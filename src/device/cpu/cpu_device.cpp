@@ -31,9 +31,11 @@ bool CpuDevice::render(const FrameRequest& request)
     }
 
     UcrFilmFillParams params{};
+    // Until the CPU backend traces (M7), every pixel is a camera ray that misses.
+    const bool domeSeen = _scene && request.domeVisibleToCamera && !_scene->domeIsDefault;
     for (int c = 0; c < 3; ++c)
-        params.color[c] = _scene ? _scene->domeRadiance[c] : 0.0f;
-    params.color[3] = 1.0f;
+        params.color[c] = domeSeen ? _scene->domeRadiance[c] : 0.0f;
+    params.color[3] = domeSeen ? 1.0f : 0.0f;
     params.width = uint32_t(_width);
     params.height = uint32_t(_height);
 

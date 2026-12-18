@@ -90,6 +90,9 @@ struct SceneDesc
     std::vector<InstanceDesc> instances;
     std::vector<UcrDistantLightGpu> distantLights;
     float domeRadiance[3] = {0.0f, 0.0f, 0.0f};
+    // The dome stands in for the lights of a scene that has none: it lights the scene but is
+    // never seen by camera rays, so an application's own background shows through (alpha 0).
+    bool domeIsDefault = false;
     // Increases with every change, so a device can tell whether it has this scene already.
     uint64_t version = 0;
 };

@@ -745,7 +745,8 @@ bool MetalDevice::render(const FrameRequest& request)
     params.maxBounces = request.maxBounces;
     params.instanceCount = _instanceCount;
     params.debugView = request.debugView;
-    params.flags = request.domeVisibleToCamera ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u;
+    const bool domeSeen = request.domeVisibleToCamera && !(_scene && _scene->domeIsDefault);
+    params.flags = domeSeen ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u;
     params.textureCount = _textureCount;
     std::memcpy(_params.contents, &params, sizeof(params));
 

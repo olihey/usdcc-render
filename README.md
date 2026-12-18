@@ -65,7 +65,9 @@ bytecode of every compiled material.
 
 The environment variables `UCR_BACKEND` and `UCR_DEBUG_VIEW` set the defaults of `ucr:backend`
 and `ucr:debugView`. Hydra's `domeLightCameraVisibility` decides whether camera rays that miss
-show the dome (`usdrecord --enableDomeLightVisibility`).
+show the dome (`usdrecord --enableDomeLightVisibility`). A scene without lights is lit by a white
+dome of radiance 1, as Storm lights it, but camera rays do not see that dome: they leave alpha 0,
+so the application's background shows through.
 
 Lights follow UsdLux: a distant light's intensity is the radiance of its disc, so with
 `normalize` off the irradiance is intensity times the disc's solid angle. Applications such as

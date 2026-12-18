@@ -80,7 +80,7 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
 constexpr int kMaxInstancingDepth = 16;
 
 // Scene-linear radiance of the dome that lights a scene without lights, as Storm's default
-// lighting does.
+// lighting does. Camera rays do not see it (SceneDesc::domeIsDefault).
 constexpr float kDefaultDomeRadiance = 1.0f;
 
 template <typename T>
@@ -664,6 +664,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     const float domeDefault = hasLights ? 0.0f : kDefaultDomeRadiance;
     for (int c = 0; c < 3; ++c)
         _building->domeRadiance[c] = hasLights ? dome[c] : domeDefault;
+    _building->domeIsDefault = !hasLights;
     if (_building->materials.empty())
         _building->materials.push_back(ucr::defaultMaterial());
 
