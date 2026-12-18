@@ -1,6 +1,7 @@
 // The interface every backend implements (docs/ARCHITECTURE.md §5). It knows nothing of Hydra.
-// M0 only fills the film; scene deltas, materials and progressive rendering come with M1.
 #pragma once
+
+#include "core/scene.h"
 
 #include <cstdint>
 #include <memory>
@@ -24,7 +25,18 @@ struct FrameRequest
 {
     int width = 0;
     int height = 0;
-    float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    // Hydra's camera matrices for row vectors, row-major.
+    double worldToClip[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    double clipToWorld[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    // Film pixel (x, y) maps to NDC as (x, y) * ndcScale + ndcOffset.
+    float ndcScale[2] = {1.0f, 1.0f};
+    float ndcOffset[2] = {0.0f, 0.0f};
+    // Samples already in the film; 0 starts the image again.
+    uint32_t sampleIndex = 0;
+    uint32_t samplesPerPixel = 1;
+    uint32_t maxBounces = 8;
+    uint32_t debugView = 0;  // UCR_DEBUG_VIEW_*
+    bool domeVisibleToCamera = true;
 };
 
 // A view of the finished film, valid until the next render() or until the device is destroyed.
@@ -35,8 +47,10 @@ struct FilmView
     int width = 0;
     int height = 0;
     const float* color = nullptr;  // RGBA, scene-linear, premultiplied
-    const float* depth = nullptr;  // clip-space, 1 is the far plane
+    const float* depth = nullptr;  // clip-space mapped to [0, 1], 1 where nothing is hit
     const int32_t* primId = nullptr;
+    const int32_t* instanceId = nullptr;
+    const int32_t* elementId = nullptr;
 };
 
 class Device
@@ -47,7 +61,10 @@ public:
     virtual Backend backend() const = 0;
     virtual std::string description() const = 0;
 
-    // Renders one frame and waits for it.
+    // Takes the scene to render. The device keeps what it built for meshes it has seen.
+    virtual void setScene(std::shared_ptr<const SceneDesc> scene) = 0;
+
+    // Adds samples to the film and waits for them. Returns false when nothing was rendered.
     virtual bool render(const FrameRequest& request) = 0;
     virtual FilmView film() const = 0;
 };

@@ -1,0 +1,90 @@
+// Builds the renderer's scene from the terminal scene index (docs/ARCHITECTURE.md §4.2): meshes,
+// instancers (point and native instancing, nested), UsdPreviewSurface and MaterialX surface
+// constants, dome and distant lights.
+//
+// Notices only record what changed; the scene is rebuilt when the render pass asks for it.
+// Triangulated meshes are kept per prim path until their topology or primvars change, and
+// the device keeps what it built for each mesh object, so edits that do not touch geometry
+// cost a scene traversal and an instance rebuild.
+#pragma once
+
+#include "core/scene.h"
+
+#include <pxr/pxr.h>
+#include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/vt/dictionary.h>
+#include <pxr/imaging/hd/sceneIndex.h>
+#include <pxr/imaging/hd/sceneIndexObserver.h>
+#include <pxr/usd/sdf/path.h>
+
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+PXR_NAMESPACE_OPEN_SCOPE
+
+class HdRenderIndex;
+
+class HdUcrSceneObserver final : public HdSceneIndexObserver
+{
+public:
+    HdUcrSceneObserver();
+    ~HdUcrSceneObserver() override;
+
+    // Starts observing sceneIndex, or stops when it is null.
+    void SetSceneIndex(HdSceneIndexBaseRefPtr const& sceneIndex);
+
+    // The current scene, rebuilt if anything changed since the last call. The render index
+    // supplies primId values, so the primId AOV matches Hydra's picking.
+    std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex);
+
+    // The namespaced settings of the RenderSettings prim the scene globals name as active,
+    // read straight from the scene index. Empty when there is none.
+    VtDictionary GetActiveRenderSettings();
+
+    void PrimsAdded(const HdSceneIndexBase& sender, const AddedPrimEntries& entries) override;
+    void PrimsRemoved(const HdSceneIndexBase& sender, const RemovedPrimEntries& entries) override;
+    void PrimsDirtied(const HdSceneIndexBase& sender, const DirtiedPrimEntries& entries) override;
+    void PrimsRenamed(const HdSceneIndexBase& sender, const RenamedPrimEntries& entries) override;
+
+private:
+    // A world transform and the instance index it came from (-1 when not instanced).
+    using Placement = std::pair<GfMatrix4d, int>;
+
+    struct InstancerData
+    {
+        std::vector<Placement> placements;  // where the instancer itself is
+        std::vector<SdfPath> prototypes;
+        std::vector<std::vector<int>> instanceIndices;  // per prototype
+        std::vector<GfMatrix4d> instanceTransforms;     // per instance
+        std::vector<bool> mask;                         // per instance; empty shows all
+        bool visible = true;
+    };
+
+    void _Rebuild(HdRenderIndex* renderIndex);
+    const std::vector<Placement>& _Placements(SdfPath const& path, int depth);
+    const InstancerData& _Instancer(SdfPath const& path, int depth);
+    std::shared_ptr<const ucr::MeshDesc> _Mesh(SdfPath const& path,
+                                               HdContainerDataSourceHandle const& prim);
+    uint32_t _Material(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim);
+
+    std::mutex _mutex;
+    HdSceneIndexBaseRefPtr _sceneIndex;
+    bool _dirty = true;
+    uint64_t _version = 0;
+    std::shared_ptr<const ucr::SceneDesc> _scene;
+
+    // Kept across rebuilds until the prim's geometry changes.
+    std::unordered_map<SdfPath, std::shared_ptr<const ucr::MeshDesc>, SdfPath::Hash> _meshCache;
+
+    // Valid during one rebuild.
+    std::shared_ptr<ucr::SceneDesc> _building;
+    std::unordered_map<SdfPath, std::vector<Placement>, SdfPath::Hash> _placements;
+    std::unordered_map<SdfPath, InstancerData, SdfPath::Hash> _instancers;
+    std::unordered_map<std::string, uint32_t> _materialIndices;
+    std::unordered_map<const ucr::MeshDesc*, uint32_t> _meshIndices;
+};
+
+PXR_NAMESPACE_CLOSE_SCOPE

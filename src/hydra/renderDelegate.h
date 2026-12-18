@@ -3,6 +3,7 @@
 #pragma once
 
 #include "device/device.h"
+#include "hydra/sceneObserver.h"
 
 #include <pxr/pxr.h>
 #include <pxr/base/tf/staticTokens.h>
@@ -17,9 +18,12 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 // Settings keys carry the delegate's namespace, so the same names work as attributes on a
 // UsdRenderSettings prim (usdcc FINAL_RENDER.md §2.2).
-#define HDUCR_SETTINGS_TOKENS     \
-    ((backend, "ucr:backend"))    \
-    ((debugColor, "ucr:debugColor"))
+#define HDUCR_SETTINGS_TOKENS             \
+    ((backend, "ucr:backend"))            \
+    ((maxSamples, "ucr:maxSamples"))      \
+    ((maxBounces, "ucr:maxBounces"))      \
+    ((frameBudgetMs, "ucr:frameBudgetMs")) \
+    ((debugView, "ucr:debugView"))
 
 TF_DECLARE_PUBLIC_TOKENS(HdUcrSettingsTokens, HDUCR_SETTINGS_TOKENS);
 
@@ -60,8 +64,7 @@ public:
 
     void CommitResources(HdChangeTracker* tracker) override;
 
-    // Hydra 2.0 hooks. M0 keeps the scene index; M1 attaches the observer that builds the scene
-    // delta here.
+    // Hydra 2.0 hooks: the scene is read from the terminal scene index, not from the Prims.
     void SetTerminalSceneIndex(HdSceneIndexBaseRefPtr const& terminalSceneIndex) override;
     void Update() override;
 
@@ -69,10 +72,19 @@ public:
     // the setting changes. Called from the render pass.
     ucr::Device* AcquireDevice();
 
+    // Applies the ucr: settings of the scene's active RenderSettings prim, read from the scene
+    // index's globals. Called before each render, so the prim works however the application
+    // activates it.
+    void ApplySceneRenderSettings();
+
+    // The scene as of now, rebuilt if the scene index changed.
+    std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex);
+
 private:
     void _Initialize();
 
     HdSceneIndexBaseRefPtr _terminalSceneIndex;
+    HdUcrSceneObserver _sceneObserver;
 
     std::mutex _deviceMutex;
     std::unique_ptr<ucr::Device> _device;

@@ -7,6 +7,12 @@
                         "bases": ["HdRendererPlugin"],
                         "displayName": "usdcc Render",
                         "priority": 99
+                    },
+                    "HdUcr_ImplicitSurfaceSceneIndexPlugin": {
+                        "bases": ["HdSceneIndexPlugin"],
+                        "displayName": "Turns implicit surfaces into meshes for usdcc Render",
+                        "loadWithRenderer": "usdcc Render",
+                        "priority": 0
                     }
                 }
             },

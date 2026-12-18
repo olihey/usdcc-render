@@ -27,11 +27,13 @@ bool CpuDevice::render(const FrameRequest& request)
         _color.assign(pixels * 4, 0.0f);
         _depth.assign(pixels, UCR_FILM_CLEAR_DEPTH);
         _primId.assign(pixels, UCR_FILM_CLEAR_ID);
+        _ids.assign(pixels, UCR_FILM_CLEAR_ID);
     }
 
     UcrFilmFillParams params{};
-    for (int c = 0; c < 4; ++c)
-        params.color[c] = request.clearColor[c];
+    for (int c = 0; c < 3; ++c)
+        params.color[c] = _scene ? _scene->domeRadiance[c] : 0.0f;
+    params.color[3] = 1.0f;
     params.width = uint32_t(_width);
     params.height = uint32_t(_height);
 
@@ -53,6 +55,8 @@ FilmView CpuDevice::film() const
     view.color = _color.data();
     view.depth = _depth.data();
     view.primId = _primId.data();
+    view.instanceId = _ids.data();
+    view.elementId = _ids.data();
     return view;
 }
 

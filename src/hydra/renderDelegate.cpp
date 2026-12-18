@@ -5,10 +5,10 @@
 #include "hydra/renderPass.h"
 #include "hydra/renderSettings.h"
 
-#include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/getenv.h>
+#include <pxr/base/tf/stringUtils.h>
 #include <pxr/base/plug/plugin.h>
 #include <pxr/base/plug/registry.h>
 #include <pxr/imaging/hd/camera.h>
@@ -21,10 +21,6 @@ PXR_NAMESPACE_OPEN_SCOPE
 TF_DEFINE_PUBLIC_TOKENS(HdUcrSettingsTokens, HDUCR_SETTINGS_TOKENS);
 
 namespace {
-
-// The fallback colour of M0's constant image: not black, not the usual grey clear colours, so
-// it shows that the kernel ran.
-const GfVec3f kDefaultDebugColor(0.8f, 0.35f, 0.1f);
 
 const TfTokenVector kSupportedRprimTypes = {HdPrimTypeTokens->mesh};
 const TfTokenVector kSupportedSprimTypes = {HdPrimTypeTokens->camera};
@@ -104,7 +100,11 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
     const std::string backend = TfGetenv("UCR_BACKEND", "auto");
     return {
         {"Backend (auto, metal, cpu)", HdUcrSettingsTokens->backend, VtValue(backend)},
-        {"Debug color", HdUcrSettingsTokens->debugColor, VtValue(kDefaultDebugColor)},
+        {"Samples per pixel", HdUcrSettingsTokens->maxSamples, VtValue(256)},
+        {"Max bounces", HdUcrSettingsTokens->maxBounces, VtValue(8)},
+        {"Time per frame (ms)", HdUcrSettingsTokens->frameBudgetMs, VtValue(33)},
+        {"Debug view (none, shadingNormal, geometricNormal, baseColor)",
+         HdUcrSettingsTokens->debugView, VtValue(TfGetenv("UCR_DEBUG_VIEW", "none"))},
     };
 }
 
@@ -194,10 +194,29 @@ void HdUcrRenderDelegate::CommitResources(HdChangeTracker*)
 void HdUcrRenderDelegate::SetTerminalSceneIndex(HdSceneIndexBaseRefPtr const& terminalSceneIndex)
 {
     _terminalSceneIndex = terminalSceneIndex;
+    _sceneObserver.SetSceneIndex(terminalSceneIndex);
 }
 
 void HdUcrRenderDelegate::Update()
 {
+    // Notices are collected as they arrive; the scene is rebuilt when a render pass needs it.
+}
+
+void HdUcrRenderDelegate::ApplySceneRenderSettings()
+{
+    for (auto const& [key, value] : _sceneObserver.GetActiveRenderSettings())
+    {
+        if (!TfStringStartsWith(key, "ucr:") || value.IsEmpty())
+            continue;
+        const TfToken token(key);
+        if (GetRenderSetting(token) != value)
+            SetRenderSetting(token, value);
+    }
+}
+
+std::shared_ptr<const ucr::SceneDesc> HdUcrRenderDelegate::GetScene(HdRenderIndex* renderIndex)
+{
+    return _sceneObserver.GetScene(renderIndex);
 }
 
 ucr::Device* HdUcrRenderDelegate::AcquireDevice()

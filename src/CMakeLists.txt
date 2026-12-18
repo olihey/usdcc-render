@@ -5,6 +5,7 @@ target_include_directories(ucr_kernel INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Backends, behind one interface. No Hydra headers here.
 add_library(ucr_device STATIC
+    core/scene.cpp
     device/device.cpp
     device/cpu/cpu_device.cpp
 )
@@ -77,8 +78,10 @@ add_library(hdUcr SHARED
     hydra/renderBuffer.cpp
     hydra/renderSettings.cpp
     hydra/mesh.cpp
+    hydra/sceneObserver.cpp
+    hydra/implicitSurfaceSceneIndexPlugin.cpp
 )
-target_link_libraries(hdUcr PRIVATE ucr_device hd hf tf gf vt sdf plug)
+target_link_libraries(hdUcr PRIVATE ucr_device hd hdsi hf tf gf vt sdf plug pxOsd cameraUtil)
 set_target_properties(hdUcr PROPERTIES
     PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${UCR_PLUGIN_DIR}"

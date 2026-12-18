@@ -3,11 +3,16 @@
 #include "hydra/renderBuffer.h"
 #include "hydra/renderDelegate.h"
 
-#include <pxr/base/gf/vec3f.h>
+#include <pxr/base/gf/rect2i.h>
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/tf/getenv.h>
+#include <pxr/imaging/cameraUtil/framing.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPassState.h>
 #include <pxr/imaging/hd/tokens.h>
+
+#include <algorithm>
+#include <chrono>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -24,8 +29,6 @@ HdUcrRenderPass::~HdUcrRenderPass() = default;
 void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState,
                                TfTokenVector const&)
 {
-    _converged = false;
-
     // Every buffer is resolved from its binding; the frame size is the first buffer's.
     HdRenderPassAovBindingVector const& bindings = renderPassState->GetAovBindings();
     std::vector<HdUcrRenderBuffer*> buffers;
@@ -49,26 +52,102 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     if (width <= 0 || height <= 0)
         return;
 
+    _renderDelegate->ApplySceneRenderSettings();
     ucr::Device* device = _renderDelegate->AcquireDevice();
-    const VtValue colorSetting = _renderDelegate->GetRenderSetting(HdUcrSettingsTokens->debugColor);
-    const GfVec3f color =
-        colorSetting.IsHolding<GfVec3f>() ? colorSetting.UncheckedGet<GfVec3f>() : GfVec3f(0.0f);
+    std::shared_ptr<const ucr::SceneDesc> scene = _renderDelegate->GetScene(GetRenderIndex());
+    device->setScene(scene);
+
+    // The projection maps the data window to NDC [-1, 1], as Storm's viewport does; film rows
+    // run bottom-up, like the data window's.
+    const CameraUtilFraming& framing = renderPassState->GetFraming();
+    GfRect2i dataWindow(GfVec2i(0, 0), width, height);
+    if (framing.IsValid())
+        dataWindow = framing.dataWindow;
+    const float ndc[4] = {2.0f / float(dataWindow.GetWidth()), 2.0f / float(dataWindow.GetHeight()),
+                          -1.0f - 2.0f * float(dataWindow.GetMinX()) / float(dataWindow.GetWidth()),
+                          -1.0f - 2.0f * float(dataWindow.GetMinY()) / float(dataWindow.GetHeight())};
+    const GfMatrix4d worldToClip =
+        renderPassState->GetWorldToViewMatrix() * renderPassState->GetProjectionMatrix();
+
+    const unsigned int settingsVersion = _renderDelegate->GetRenderSettingsVersion();
+    const bool restart = device != _device || scene->version != _sceneVersion ||
+                         settingsVersion != _settingsVersion || worldToClip != _worldToClip ||
+                         width != _width || height != _height ||
+                         !std::equal(ndc, ndc + 4, _ndc);
+    if (restart)
+    {
+        _device = device;
+        _sceneVersion = scene->version;
+        _settingsVersion = settingsVersion;
+        _worldToClip = worldToClip;
+        std::copy(ndc, ndc + 4, _ndc);
+        _width = width;
+        _height = height;
+        _samples = 0;
+        _renderSeconds = 0.0;
+    }
+
+    const uint32_t maxSamples =
+        uint32_t(std::max(1, _renderDelegate->GetRenderSetting<int>(HdUcrSettingsTokens->maxSamples, 256)));
+    const uint32_t maxBounces =
+        uint32_t(std::max(0, _renderDelegate->GetRenderSetting<int>(HdUcrSettingsTokens->maxBounces, 8)));
+    const int budgetMs = _renderDelegate->GetRenderSetting<int>(HdUcrSettingsTokens->frameBudgetMs, 33);
 
     ucr::FrameRequest request;
     request.width = width;
     request.height = height;
-    request.clearColor[0] = color[0];
-    request.clearColor[1] = color[1];
-    request.clearColor[2] = color[2];
-    request.clearColor[3] = 1.0f;
-    if (!device->render(request))
-    {
-        TF_WARN("usdcc Render: the %s backend failed to render a frame",
-                ucr::backendName(device->backend()));
-        return;
-    }
-    const ucr::FilmView film = device->film();
+    const GfMatrix4d clipToWorld = worldToClip.GetInverse();
+    std::copy(worldToClip.data(), worldToClip.data() + 16, request.worldToClip);
+    std::copy(clipToWorld.data(), clipToWorld.data() + 16, request.clipToWorld);
+    request.ndcScale[0] = ndc[0];
+    request.ndcScale[1] = ndc[1];
+    request.ndcOffset[0] = ndc[2];
+    request.ndcOffset[1] = ndc[3];
+    request.maxBounces = maxBounces;
+    request.domeVisibleToCamera = _renderDelegate->GetRenderSetting<bool>(
+        HdRenderSettingsTokens->domeLightCameraVisibility, true);
+    const std::string debugView =
+        _renderDelegate->GetRenderSetting<std::string>(HdUcrSettingsTokens->debugView, "none");
+    if (debugView == "shadingNormal")
+        request.debugView = UCR_DEBUG_VIEW_SHADING_NORMAL;
+    else if (debugView == "geometricNormal")
+        request.debugView = UCR_DEBUG_VIEW_GEOMETRIC_NORMAL;
+    else if (debugView == "baseColor")
+        request.debugView = UCR_DEBUG_VIEW_BASE_COLOR;
 
+    // Samples until the time budget is spent, so the viewport stays responsive; at least one
+    // per call, so the image always moves on.
+    const auto start = std::chrono::steady_clock::now();
+    bool rendered = false;
+    while (_samples < maxSamples)
+    {
+        request.sampleIndex = _samples;
+        request.samplesPerPixel = 1;
+        if (!device->render(request))
+        {
+            TF_WARN("usdcc Render: the %s backend failed to render a frame",
+                    ucr::backendName(device->backend()));
+            return;
+        }
+        rendered = true;
+        _samples += request.samplesPerPixel;
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() >= budgetMs)
+            break;
+    }
+    const bool wasConverged = _converged && !restart;
+    _converged = _samples >= maxSamples;
+    _renderSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
+    if (verbose && _converged && !wasConverged)
+        TF_STATUS("usdcc Render: %ux%u, %u samples in %.3f s, %.2f ms per sample, %.1f M paths/s",
+                  unsigned(width), unsigned(height), _samples, _renderSeconds,
+                  1000.0 * _renderSeconds / _samples,
+                  double(width) * height * _samples / _renderSeconds * 1e-6);
+    if (!rendered && !restart)
+        return;
+
+    const ucr::FilmView film = device->film();
     for (size_t i = 0; i < bindings.size(); ++i)
     {
         HdUcrRenderBuffer* buffer = buffers[i];
@@ -83,13 +162,14 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
             buffer->WriteFloats(film.depth, film.width, film.height, 1);
         else if (sameSize && aov == HdAovTokens->primId)
             buffer->WriteInts(film.primId, film.width, film.height);
-        else if (aov == HdAovTokens->instanceId || aov == HdAovTokens->elementId)
-            buffer->Fill(VtValue(-1));
+        else if (sameSize && aov == HdAovTokens->instanceId)
+            buffer->WriteInts(film.instanceId, film.width, film.height);
+        else if (sameSize && aov == HdAovTokens->elementId)
+            buffer->WriteInts(film.elementId, film.width, film.height);
         else
             buffer->Fill(bindings[i].clearValue);
-        buffer->SetConverged(true);
+        buffer->SetConverged(_converged);
     }
-    _converged = true;
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE

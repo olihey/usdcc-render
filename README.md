@@ -3,9 +3,12 @@
 A Hydra render delegate for OpenUSD: a path tracer with several backends, Metal first.
 The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Status: M0.** The delegate loads, is listed as "usdcc Render", and renders one constant colour
-through the Metal 4 backend or the CPU backend, from the same kernel source. Meshes are accepted
-and ignored.
+**Status: M1 in progress.** A progressive path tracer on Metal hardware ray tracing: meshes and
+implicit surfaces, point instancers and native instances, UsdPreviewSurface and MaterialX
+(standard_surface, open_pbr_surface) constants, dome and distant lights, and the `color`,
+`depth`, `primId`, `instanceId` and `elementId` AOVs. Textures, other lights and the material
+compiler come in M2 and M3 (see the milestones in the design doc). The CPU backend only shows
+the dome colour until M7.
 
 ## Build
 
@@ -25,6 +28,8 @@ cmake --build build
 ```
 
 `UCR_PXR_ROOT` is the folder holding `pxrConfig.cmake`; the default is `~/deps/usd-onetbb`.
+For OpenUSD 26.11 use a second build folder, for example
+`-B build-26.11 -DUCR_PXR_ROOT=$HOME/deps/usd-26.11`.
 The plugin is laid out in `build/plugin/usd` as USD expects, so it runs without installing.
 
 The Metal kernels are compiled at build time (`-std=metal4.0 -Wall -Werror`) into
@@ -40,34 +45,52 @@ export PXR_PLUGINPATH_NAME=$PWD/build/plugin/usd
 ```
 
 ```bash
-PYTHONPATH=$HOME/deps/usd-onetbb/lib/python3.13/site-packages $HOME/deps/usd-onetbb/bin/usdrecord -r "usdcc Render" --camera /World/Camera --imageWidth 320 tests/scenes/cube.usda out.png
+PYTHONPATH=$HOME/deps/usd-onetbb/lib/python3.13/site-packages $HOME/deps/usd-onetbb/bin/usdrecord -r "usdcc Render" --camera /World/Camera --imageWidth 800 tests/scenes/m1_features.usda out.png
 ```
+
+`UCR_VERBOSE=1` logs the lights found, a summary of each scene rebuild and, once the image has
+all its samples, the time it took.
 
 ## Settings
 
 | Key | Default | |
 |---|---|---|
 | `ucr:backend` | `auto` | `auto` (Metal where available), `metal` or `cpu` |
-| `ucr:debugColor` | (0.8, 0.35, 0.1) | M0's constant colour, scene-linear |
+| `ucr:maxSamples` | 256 | Samples per pixel; the image is converged after these |
+| `ucr:maxBounces` | 8 | Path length |
+| `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
+| `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal` or `baseColor` in place of the image |
 
-The environment variable `UCR_BACKEND` sets the default of `ucr:backend`.
+The environment variables `UCR_BACKEND` and `UCR_DEBUG_VIEW` set the defaults of `ucr:backend`
+and `ucr:debugView`. Hydra's `domeLightCameraVisibility` decides whether camera rays that miss
+show the dome (`usdrecord --enableDomeLightVisibility`).
 
-On OpenUSD 26.08, `ucr:` attributes on a UsdRenderSettings prim reach the delegate through its
-renderSettings Bprim, and only while the application has made that prim the active one.
-`usdrecord` does not make it active, so use `UCR_BACKEND` there.
+Lights follow UsdLux: a distant light's intensity is the radiance of its disc, so with
+`normalize` off the irradiance is intensity times the disc's solid angle. Applications such as
+`usdrecord` add a camera headlight of their own.
 
-## Checking M0
+`ucr:` attributes on the active UsdRenderSettings prim (stage metadata `renderSettingsPrimPath`
+or `usdrecord --renderSettingsPrimPath`) override these. The delegate reads that prim from the
+scene index's globals before each render, on 26.08 and 26.11 alike.
 
-Both backends must give the same pixels:
+## Checking M1
+
+Kitchen Set (https://openusd.org/files/Kitchen_set.zip, not in the repository) renders with
+`usdrecord` from its default framing; `UCR_VERBOSE=1` prints 1788 meshes and the timing.
+
+`tests/scenes/m1_features.usda` has every M1 feature in view of `/World/Camera`, and
+`/World/Wide` also shows the native instances. Compare with Storm for geometry, camera and
+instancing (not for shading: Storm's lighting is not physically based):
 
 ```bash
-for b in metal cpu; do UCR_BACKEND=$b $HOME/deps/usd-onetbb/bin/usdrecord -r "usdcc Render" --camera /World/Camera --imageWidth 320 tests/scenes/cube.usda m0_$b.png; done; python3 tools/png_stats.py m0_metal.png m0_cpu.png
+for r in "usdcc Render" Storm; do $HOME/deps/usd-onetbb/bin/usdrecord -r "$r" --camera /World/Wide --imageWidth 800 tests/scenes/m1_features.usda "m1_${r// /_}.png"; done
 ```
 
 ## Layout
 
 ```
 src/kernel/    single-source device code (MSL and C++ today, CUDA later)
+src/core/      the scene as the renderer sees it, free of Hydra and GPU types
 src/device/    backends behind one interface: metal/, cpu/
 src/hydra/     the render delegate
 cmake/         build helpers

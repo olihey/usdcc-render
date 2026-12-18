@@ -2,3 +2,4 @@ build/
 *.png
 *.exr
 .DS_Store
+build-*/

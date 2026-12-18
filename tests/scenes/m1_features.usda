@@ -1,0 +1,264 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+# M1 coverage: meshes, implicit surfaces, UsdPreviewSurface and MaterialX constants,
+# displayColor, a PointInstancer, native instances, a PointInstancer inside a native instance,
+# a dome light and a distant light.
+
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float focalLength = 35
+        float2 clippingRange = (0.1, 1000)
+        double3 xformOp:translate = (0, 3.2, 11)
+        float xformOp:rotateX = -14
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+    def Camera "Wide"
+    {
+        float focalLength = 18
+        float2 clippingRange = (0.1, 1000)
+        double3 xformOp:translate = (0, 9, 16)
+        float xformOp:rotateX = -28
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+    def Mesh "Ground" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Ground>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-20, 0, -20), (-20, 0, 20), (20, 0, 20), (20, 0, -20)]
+        normal3f[] normals = [(0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 1, 0)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+    }
+
+    def Sphere "RedPlastic" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/RedPlastic>
+        double radius = 1
+        double3 xformOp:translate = (-3.3, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Sphere "Gold" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Gold>
+        double radius = 1
+        double3 xformOp:translate = (-1.1, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Sphere "MtlxBlue" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/MtlxBlue>
+        double radius = 1
+        double3 xformOp:translate = (1.1, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "GreenDisplayColor"
+    {
+        color3f[] primvars:displayColor = [(0.1, 0.6, 0.15)]
+        double size = 1.6
+        double3 xformOp:translate = (3.3, 0.8, 0)
+        float3 xformOp:rotateXYZ = (0, 30, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def Sphere "Emitter" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Emitter>
+        double radius = 0.3
+        double3 xformOp:translate = (0, 0.3, 2.2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Guide"
+    {
+        uniform token purpose = "guide"
+        double size = 5
+    }
+
+    def Cube "Hidden"
+    {
+        token visibility = "invisible"
+        double size = 5
+    }
+
+    def PointInstancer "Pebbles"
+    {
+        rel prototypes = [</World/Pebbles/Prototypes/Small>, </World/Pebbles/Prototypes/Big>]
+        int[] protoIndices = [0, 1, 0, 1, 0, 1, 0, 1]
+        point3f[] positions = [(-4, 0.15, 3), (-3, 0.25, 3.5), (-2, 0.15, 3), (-1, 0.25, 3.5), (1, 0.15, 3), (2, 0.25, 3.5), (3, 0.15, 3), (4, 0.25, 3.5)]
+        float3[] scales = [(1, 1, 1), (1, 0.5, 1), (1, 1, 1), (1, 0.5, 1), (1, 1, 1), (1, 0.5, 1), (1, 1, 1), (1, 0.5, 1)]
+        int64[] invisibleIds = [6]
+        double3 xformOp:translate = (0, 0, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Scope "Prototypes"
+        {
+            def Sphere "Small"
+            {
+                color3f[] primvars:displayColor = [(0.8, 0.8, 0.8)]
+                double radius = 0.15
+            }
+
+            def Cube "Big"
+            {
+                color3f[] primvars:displayColor = [(0.2, 0.3, 0.8)]
+                double size = 0.5
+            }
+        }
+    }
+
+    def Xform "Pillar" (
+        instanceable = true
+        prepend references = </Assets/Pillar>
+    )
+    {
+        double3 xformOp:translate = (-5, 0, -3)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Xform "Pillar2" (
+        instanceable = true
+        prepend references = </Assets/Pillar>
+    )
+    {
+        double3 xformOp:translate = (5, 0, -3)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Ground"
+        {
+            token outputs:surface.connect = </World/Looks/Ground/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.5, 0.5, 0.5)
+                float inputs:roughness = 0.8
+                token outputs:surface
+            }
+        }
+
+        def Material "RedPlastic"
+        {
+            token outputs:surface.connect = </World/Looks/RedPlastic/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.7, 0.05, 0.04)
+                float inputs:roughness = 0.25
+                token outputs:surface
+            }
+        }
+
+        def Material "Gold"
+        {
+            token outputs:surface.connect = </World/Looks/Gold/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (1.0, 0.77, 0.34)
+                float inputs:metallic = 1
+                float inputs:roughness = 0.2
+                token outputs:surface
+            }
+        }
+
+        def Material "MtlxBlue"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/MtlxBlue/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.1, 0.25, 0.8)
+                float inputs:specular_roughness = 0.4
+                token outputs:out
+            }
+        }
+
+        def Material "Emitter"
+        {
+            token outputs:surface.connect = </World/Looks/Emitter/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0, 0, 0)
+                color3f inputs:emissiveColor = (8, 5, 2)
+                token outputs:surface
+            }
+        }
+    }
+
+    def DomeLight "Sky"
+    {
+        color3f inputs:color = (0.55, 0.7, 1.0)
+        float inputs:intensity = 0.6
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:angle = 1
+        float inputs:intensity = 3
+        bool inputs:normalize = true
+        color3f inputs:color = (1, 0.95, 0.85)
+        float3 xformOp:rotateXYZ = (-50, 35, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+}
+
+over "Assets"
+{
+    def Xform "Pillar"
+    {
+        def Cylinder "Column"
+        {
+            color3f[] primvars:displayColor = [(0.75, 0.7, 0.6)]
+            double radius = 0.4
+            double height = 4
+            uniform token axis = "Y"
+            double3 xformOp:translate = (0, 2, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def PointInstancer "Studs"
+        {
+            rel prototypes = [</Assets/Pillar/Studs/Stud>]
+            int[] protoIndices = [0, 0, 0]
+            point3f[] positions = [(0.6, 0.2, 0), (0, 0.2, 0.6), (-0.6, 0.2, 0)]
+
+            def Sphere "Stud"
+            {
+                color3f[] primvars:displayColor = [(0.9, 0.2, 0.6)]
+                double radius = 0.2
+            }
+        }
+    }
+}
