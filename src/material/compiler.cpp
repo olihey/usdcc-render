@@ -565,6 +565,23 @@ Val Compilation::networkOutput(const std::string& nodeName, const std::string& o
         return Val();
     const NetworkNode& node = found->second;
     mx::ConstNodeDefPtr def = _library->getNodeDef(node.nodeDef);
+    if (!def && node.nodeDef.rfind("ND_", 0) == 0)
+    {
+        // MaterialX 1.38 named some nodedefs without their type ("ND_normalmap"), as files
+        // written then still do: the first nodedef of that node that has the authored inputs,
+        // as MaterialX's own version upgrade picks.
+        for (const mx::NodeDefPtr& candidate : _library->getMatchingNodeDefs(node.nodeDef.substr(3)))
+        {
+            bool fits = true;
+            for (const auto& input : node.inputs)
+                fits = fits && candidate->getActiveInput(input.first) != nullptr;
+            if (fits)
+            {
+                def = candidate;
+                break;
+            }
+        }
+    }
     if (!def)
     {
         warn("unknown node " + node.nodeDef);

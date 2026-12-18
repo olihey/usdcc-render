@@ -8,7 +8,9 @@
 #include "kernel/scene/scene_types.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -52,22 +54,70 @@ struct InstanceDesc
 // every other format holds linear values.
 struct TextureImage
 {
+    // Grey (R) and grey-alpha (RG) images read as (g, g, g, 1) and (g, g, g, a).
     enum class Format
     {
+        R8,
+        R8Srgb,
+        Rg8,
         Rgba8,
         Rgba8Srgb,
+        R16Float,
+        Rg16Float,
         Rgba16Float,
         Rgba32Float,
     };
     int width = 0;
     int height = 0;
     Format format = Format::Rgba8;
-    std::vector<uint8_t> pixels;
 
     size_t bytesPerPixel() const
     {
-        return format == Format::Rgba16Float ? 8 : format == Format::Rgba32Float ? 16 : 4;
+        switch (format)
+        {
+        case Format::R8:
+        case Format::R8Srgb: return 1;
+        case Format::Rg8:
+        case Format::R16Float: return 2;
+        case Format::Rg16Float:
+        case Format::Rgba8:
+        case Format::Rgba8Srgb: return 4;
+        case Format::Rgba16Float: return 8;
+        case Format::Rgba32Float: return 16;
+        }
+        return 4;
     }
+
+    // The texels, rows bottom to top. A device that keeps its own copy releases them; asked for
+    // again, they are read from the file again (null if they cannot be).
+    std::shared_ptr<const std::vector<uint8_t>> pixels() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (!_pixels && reload)
+        {
+            std::vector<uint8_t> loaded = reload();
+            if (loaded.size() == size_t(width) * size_t(height) * bytesPerPixel())
+                _pixels = std::make_shared<const std::vector<uint8_t>>(std::move(loaded));
+        }
+        return _pixels;
+    }
+    void setPixels(std::vector<uint8_t> pixels)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _pixels = std::make_shared<const std::vector<uint8_t>>(std::move(pixels));
+    }
+    // Frees the texels if they can be read again.
+    void releasePixels() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (reload)
+            _pixels.reset();
+    }
+    std::function<std::vector<uint8_t>()> reload;
+
+private:
+    mutable std::mutex _mutex;
+    mutable std::shared_ptr<const std::vector<uint8_t>> _pixels;
 };
 
 // A texture a material reads, by file and the colour space its texels are in ("auto" decides by
@@ -75,9 +125,16 @@ struct TextureImage
 // material's default value stands in.
 struct TextureDesc
 {
-    std::string path;
+    std::string path;  // may hold <UDIM>
     std::string colorSpace;
     std::shared_ptr<const TextureImage> image;
+    // A UDIM set: its tiles, by index (tile number - 1001, so u + 10 v of the tile's corner).
+    struct Tile
+    {
+        int index = 0;
+        std::shared_ptr<const TextureImage> image;
+    };
+    std::vector<Tile> tiles;
 };
 
 struct SceneDesc

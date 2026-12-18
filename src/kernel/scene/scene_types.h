@@ -31,11 +31,14 @@ struct UcrPrimvarGpu
 // A texture of the scene: a texture2d<float> handle (MTLResourceID on Metal) and whether it
 // holds texels at all.
 #define UCR_TEXTURE_LOADED 0x1u
+#define UCR_TEXTURE_UDIM 0x2u  // a UDIM set: its tiles are entries udimFirst + index
 
 struct UcrTextureGpu
 {
     uint64_t handle;
     uint32_t flags;
+    uint32_t udimFirst;
+    uint32_t udimCount;  // tile indices 0 .. udimCount - 1 (tile number - 1001)
     uint32_t pad0;
 };
 

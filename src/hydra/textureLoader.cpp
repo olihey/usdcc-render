@@ -4,6 +4,7 @@
 #include <pxr/imaging/hio/image.h>
 #include <pxr/imaging/hio/types.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -32,22 +33,6 @@ float Component(const uint8_t* p, HioType type)
     case HioTypeFloat: { float v; std::memcpy(&v, p, 4); return v; }
     case HioTypeDouble: { double v; std::memcpy(&v, p, 8); return float(v); }
     default: return 0.0f;
-    }
-}
-
-// RGBA from the channels a file has: grey to grey, grey and alpha, RGB with opaque alpha.
-void Expand(const float* in, int channels, float* out)
-{
-    if (channels == 1)
-        out[0] = out[1] = out[2] = in[0], out[3] = 1.0f;
-    else if (channels == 2)
-        out[0] = out[1] = out[2] = in[0], out[3] = in[1];
-    else
-    {
-        out[0] = in[0];
-        out[1] = in[1];
-        out[2] = in[2];
-        out[3] = channels >= 4 ? in[3] : 1.0f;
     }
 }
 
@@ -103,43 +88,63 @@ std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& pat
     result->height = height;
     const size_t pixels = size_t(width) * size_t(height);
     const size_t stride = size_t(channels) * componentSize;
+    using Format = ucr::TextureImage::Format;
+    std::vector<uint8_t> texels;
 
     if (type == HioTypeUnsignedByte || type == HioTypeUnsignedByteSRGB)
     {
-        // 8-bit stays 8-bit; the GPU decodes sRGB when it samples.
-        result->format = srgb ? ucr::TextureImage::Format::Rgba8Srgb : ucr::TextureImage::Format::Rgba8;
-        result->pixels.resize(pixels * 4);
+        // 8-bit stays 8-bit, grey as one channel; the GPU decodes sRGB when it samples. Grey
+        // and alpha in sRGB becomes RGBA, as only the grey is to be decoded.
+        const int out = channels == 1 ? 1 : (channels == 2 && !srgb) ? 2 : 4;
+        result->format = out == 1   ? (srgb ? Format::R8Srgb : Format::R8)
+                         : out == 2 ? Format::Rg8
+                                    : (srgb ? Format::Rgba8Srgb : Format::Rgba8);
+        if (out == channels)
+        {
+            texels = std::move(raw);
+        }
+        else
+        {
+            texels.resize(pixels * size_t(out));
+            for (size_t i = 0; i < pixels; ++i)
+            {
+                const uint8_t* p = raw.data() + i * stride;
+                uint8_t* o = texels.data() + i * size_t(out);
+                if (channels == 2)
+                    o[0] = o[1] = o[2] = p[0], o[3] = p[1];
+                else
+                    o[0] = p[0], o[1] = p[1], o[2] = p[2], o[3] = channels >= 4 ? p[3] : 255;
+            }
+        }
+    }
+    else
+    {
+        // Everything else becomes half floats, in linear values, grey as one channel.
+        const int out = channels <= 2 ? channels : 4;
+        result->format = out == 1 ? Format::R16Float : out == 2 ? Format::Rg16Float : Format::Rgba16Float;
+        texels.resize(pixels * size_t(out) * 2);
+        GfHalf* o = reinterpret_cast<GfHalf*>(texels.data());
         for (size_t i = 0; i < pixels; ++i)
         {
-            const uint8_t* p = raw.data() + i * stride;
-            uint8_t* o = result->pixels.data() + i * 4;
-            if (channels == 1)
-                o[0] = o[1] = o[2] = p[0], o[3] = 255;
-            else if (channels == 2)
-                o[0] = o[1] = o[2] = p[0], o[3] = p[1];
-            else
-                o[0] = p[0], o[1] = p[1], o[2] = p[2], o[3] = channels >= 4 ? p[3] : 255;
+            float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            for (int c = 0; c < channels && c < 4; ++c)
+                v[c] = Component(raw.data() + i * stride + size_t(c) * componentSize, type);
+            if (srgb)
+                for (int c = 0; c < std::min(out == 4 ? 3 : 1, channels); ++c)
+                    v[c] = SrgbToLinear(v[c]);
+            for (int c = 0; c < out; ++c)
+                o[i * size_t(out) + size_t(c)] = GfHalf(v[c]);
         }
-        return result;
     }
-
-    // Everything else becomes half floats, in linear values.
-    result->format = ucr::TextureImage::Format::Rgba16Float;
-    result->pixels.resize(pixels * 8);
-    GfHalf* out = reinterpret_cast<GfHalf*>(result->pixels.data());
-    for (size_t i = 0; i < pixels; ++i)
-    {
-        float in[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-        for (int c = 0; c < channels && c < 4; ++c)
-            in[c] = Component(raw.data() + i * stride + size_t(c) * componentSize, type);
-        float rgba[4];
-        Expand(in, channels, rgba);
-        if (srgb)
-            for (int c = 0; c < 3; ++c)
-                rgba[c] = SrgbToLinear(rgba[c]);
-        for (int c = 0; c < 4; ++c)
-            out[i * 4 + c] = GfHalf(rgba[c]);
-    }
+    result->setPixels(std::move(texels));
+    // Read again on demand, once a device has its own copy.
+    const Format format0 = result->format;
+    result->reload = [path, colorSpace, format0]() {
+        std::string ignored;
+        std::shared_ptr<const ucr::TextureImage> again = HdUcrLoadTexture(path, colorSpace, &ignored);
+        std::shared_ptr<const std::vector<uint8_t>> texels = again ? again->pixels() : nullptr;
+        return texels && again->format == format0 ? *texels : std::vector<uint8_t>();
+    };
     return result;
 }
 

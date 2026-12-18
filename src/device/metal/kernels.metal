@@ -65,6 +65,8 @@ struct UcrTextureMetal
 {
     texture2d<float> texture;
     uint32_t flags;
+    uint32_t udimFirst;
+    uint32_t udimCount;
     uint32_t pad0;
 };
 
@@ -89,7 +91,25 @@ struct UcrMetalTextures
 
     bool sample(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV, thread float* out) thread
     {
-        if (id >= count || (table[id].flags & UCR_TEXTURE_LOADED) == 0u)
+        if (id >= count)
+            return false;
+        // A UDIM set: the tile under (u, v), sampled at the fraction, edges clamped.
+        if ((table[id].flags & UCR_TEXTURE_UDIM) != 0u)
+        {
+            const float fu = floor(u), fv = floor(v);
+            if (fu < 0.0f || fv < 0.0f || fu >= 10.0f)
+                return false;
+            const uint32_t tile = uint32_t(fu) + 10u * uint32_t(fv);
+            if (tile >= table[id].udimCount)
+                return false;
+            id = table[id].udimFirst + tile;
+            u -= fu;
+            v -= fv;
+            addrU = addrV = UCR_ADDRESS_CLAMP;
+            if (id >= count)
+                return false;
+        }
+        if ((table[id].flags & UCR_TEXTURE_LOADED) == 0u)
             return false;
         // Constant: the default value outside the image.
         if ((addrU == UCR_ADDRESS_CONSTANT && (u < 0.0f || u > 1.0f)) ||

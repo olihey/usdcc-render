@@ -375,8 +375,13 @@ HdMaterialNetwork2
   `mx_noise.glsl` (itself from OSL, BSD licence, notice kept), so patterns match MaterialX and
   OSL bit for bit.
 - **Textures**: read with Hio. 8-bit images stay 8-bit, sRGB ones decoded by the GPU
-  (`RGBA8Unorm_sRGB`); everything else becomes half float. One bindless table of Metal textures;
-  MaterialX address modes (periodic, clamp, mirror, constant). UsdUVTexture's
+  (`RGBA8Unorm_sRGB`); everything else becomes half float. Grey and grey-alpha images keep one or
+  two channels, a Metal swizzle reading them as (g, g, g, 1) and (g, g, g, a). Once on the GPU the
+  CPU copy is freed and read from the file again only if needed. One bindless table of Metal textures;
+  MaterialX address modes (periodic, clamp, mirror, constant). UDIM sets (`<UDIM>` in the path):
+  the tiles 1001-1100 that exist, as table entries after the scene's textures; the kernel picks
+  the tile from the integer part of the coordinates. Nodedef names from MaterialX 1.38 without
+  their type (`ND_normalmap`) resolve to the 1.39 nodedef of that node with the authored inputs. UsdUVTexture's
   `sourceColorSpace` and MaterialX `colorspace` attributes decide the decoding.
 - Primvars: every numeric primvar of a mesh is uploaded (constant, uniform, vertex, face-varying)
   and found by a name id, for `geompropvalue`, `texcoord` and `UsdPrimvarReader`. Tangents come

@@ -23,6 +23,7 @@
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/getenv.h>
 #include <pxr/base/tf/staticTokens.h>
+#include <pxr/base/tf/fileUtils.h>
 #include <pxr/base/work/loops.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/types.h>
@@ -631,35 +632,72 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         }
     }
 
-    // Texture files the materials read, new ones read in parallel.
-    std::vector<size_t> toLoad;
+    // Texture files the materials read, new ones read in parallel. A UDIM set (<UDIM> in its
+    // path) is the tiles 1001-1100 that exist.
+    struct FileToLoad
+    {
+        size_t texture;
+        int tile;  // -1: the texture itself
+        std::string path;
+        std::shared_ptr<const ucr::TextureImage> image;
+        std::string error;
+    };
+    std::vector<FileToLoad> files;
     for (size_t i = 0; i < _building->textures.size(); ++i)
     {
-        ucr::TextureDesc& texture = _building->textures[i];
-        auto cached = _textureCache.find(texture.colorSpace + "|" + texture.path);
-        if (cached != _textureCache.end())
-            texture.image = cached->second;
-        else
-            toLoad.push_back(i);
+        const ucr::TextureDesc& texture = _building->textures[i];
+        const size_t udim = texture.path.find("<UDIM>");
+        if (udim == std::string::npos)
+        {
+            files.push_back({i, -1, texture.path, nullptr, {}});
+            continue;
+        }
+        for (int tile = 0; tile < 100; ++tile)
+        {
+            std::string path = texture.path;
+            path.replace(udim, 6, std::to_string(1001 + tile));
+            if (TfIsFile(path))
+                files.push_back({i, tile, path, nullptr, {}});
+        }
     }
-    std::vector<std::string> errors(toLoad.size());
+    std::vector<size_t> toLoad;
+    for (size_t k = 0; k < files.size(); ++k)
+    {
+        auto cached = _textureCache.find(_building->textures[files[k].texture].colorSpace + "|" + files[k].path);
+        if (cached != _textureCache.end())
+            files[k].image = cached->second;
+        else
+            toLoad.push_back(k);
+    }
     WorkParallelForN(toLoad.size(), [&](size_t begin, size_t end) {
         for (size_t k = begin; k < end; ++k)
         {
-            ucr::TextureDesc& texture = _building->textures[toLoad[k]];
-            texture.image = HdUcrLoadTexture(texture.path, texture.colorSpace, &errors[k]);
+            FileToLoad& file = files[toLoad[k]];
+            file.image = HdUcrLoadTexture(file.path, _building->textures[file.texture].colorSpace, &file.error);
         }
     });
-    for (size_t k = 0; k < toLoad.size(); ++k)
+    for (size_t k : toLoad)
     {
-        const ucr::TextureDesc& texture = _building->textures[toLoad[k]];
-        _textureCache[texture.colorSpace + "|" + texture.path] = texture.image;
-        if (!texture.image)
-            TF_WARN("usdcc Render: texture %s: %s", texture.path.c_str(), errors[k].c_str());
+        const FileToLoad& file = files[k];
+        const std::string& colorSpace = _building->textures[file.texture].colorSpace;
+        _textureCache[colorSpace + "|" + file.path] = file.image;
+        if (!file.image)
+            TF_WARN("usdcc Render: texture %s: %s", file.path.c_str(), file.error.c_str());
         else if (verbose)
-            TF_STATUS("usdcc Render: texture %s (%s): %dx%d", texture.path.c_str(),
-                      texture.colorSpace.c_str(), texture.image->width, texture.image->height);
+            TF_STATUS("usdcc Render: texture %s (%s): %dx%d", file.path.c_str(), colorSpace.c_str(),
+                      file.image->width, file.image->height);
     }
+    for (const FileToLoad& file : files)
+    {
+        ucr::TextureDesc& texture = _building->textures[file.texture];
+        if (file.tile < 0)
+            texture.image = file.image;
+        else if (file.image)
+            texture.tiles.push_back({file.tile, file.image});
+    }
+    for (const ucr::TextureDesc& texture : _building->textures)
+        if (texture.path.find("<UDIM>") != std::string::npos && texture.tiles.empty())
+            TF_WARN("usdcc Render: texture %s: no UDIM tiles found", texture.path.c_str());
 
     const float domeDefault = hasLights ? 0.0f : kDefaultDomeRadiance;
     for (int c = 0; c < 3; ++c)

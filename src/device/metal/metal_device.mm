@@ -341,26 +341,38 @@ bool MetalDevice::buildTextures(const SceneDesc& scene)
 {
     std::unordered_set<const TextureImage*> wanted;
     for (const TextureDesc& t : scene.textures)
+    {
         if (t.image)
             wanted.insert(t.image.get());
+        for (const TextureDesc::Tile& tile : t.tiles)
+            if (tile.image)
+                wanted.insert(tile.image.get());
+    }
     for (auto it = _textures.begin(); it != _textures.end();)
         it = wanted.count(it->first) ? std::next(it) : _textures.erase(it);
 
-    std::vector<UcrTextureGpu> table(scene.textures.size());
-    for (size_t i = 0; i < scene.textures.size(); ++i)
-    {
-        const TextureImage* image = scene.textures[i].image.get();
-        table[i] = UcrTextureGpu{};
+    // A table entry for an image: its GPU texture, made on first use.
+    auto entryFor = [&](const TextureImage* image) {
+        UcrTextureGpu entry{};
         if (!image || image->width <= 0 || image->height <= 0)
-            continue;
+            return entry;
         auto found = _textures.find(image);
         if (found == _textures.end())
         {
+            std::shared_ptr<const std::vector<uint8_t>> pixels = image->pixels();
+            if (!pixels)
+                return entry;
             MTLPixelFormat format = MTLPixelFormatRGBA8Unorm;
+            int channels = 4;
             switch (image->format)
             {
+            case TextureImage::Format::R8: format = MTLPixelFormatR8Unorm, channels = 1; break;
+            case TextureImage::Format::R8Srgb: format = MTLPixelFormatR8Unorm_sRGB, channels = 1; break;
+            case TextureImage::Format::Rg8: format = MTLPixelFormatRG8Unorm, channels = 2; break;
             case TextureImage::Format::Rgba8: format = MTLPixelFormatRGBA8Unorm; break;
             case TextureImage::Format::Rgba8Srgb: format = MTLPixelFormatRGBA8Unorm_sRGB; break;
+            case TextureImage::Format::R16Float: format = MTLPixelFormatR16Float, channels = 1; break;
+            case TextureImage::Format::Rg16Float: format = MTLPixelFormatRG16Float, channels = 2; break;
             case TextureImage::Format::Rgba16Float: format = MTLPixelFormatRGBA16Float; break;
             case TextureImage::Format::Rgba32Float: format = MTLPixelFormatRGBA32Float; break;
             }
@@ -371,22 +383,57 @@ bool MetalDevice::buildTextures(const SceneDesc& scene)
                                                                mipmapped:NO];
             desc.storageMode = MTLStorageModeShared;
             desc.usage = MTLTextureUsageShaderRead;
+            // Grey reads as (g, g, g, 1), grey and alpha as (g, g, g, a).
+            if (channels == 1)
+                desc.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleRed,
+                                                             MTLTextureSwizzleRed, MTLTextureSwizzleOne);
+            else if (channels == 2)
+                desc.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleRed,
+                                                             MTLTextureSwizzleRed, MTLTextureSwizzleGreen);
             id<MTLTexture> texture = [_device newTextureWithDescriptor:desc];
             if (!texture)
-                continue;
+                return entry;
             texture.label = @"material texture";
             [texture replaceRegion:MTLRegionMake2D(0, 0, NSUInteger(image->width), NSUInteger(image->height))
                        mipmapLevel:0
-                         withBytes:image->pixels.data()
+                         withBytes:pixels->data()
                        bytesPerRow:NSUInteger(image->width) * image->bytesPerPixel()];
             found = _textures.emplace(image, texture).first;
+            // The GPU copy is the one in use: the texels are read from the file again if needed.
+            pixels.reset();
+            image->releasePixels();
         }
         const MTLResourceID id = found->second.gpuResourceID;
-        static_assert(sizeof(id) == sizeof(table[i].handle), "MTLResourceID is 64 bits");
-        std::memcpy(&table[i].handle, &id, sizeof(id));
-        table[i].flags = UCR_TEXTURE_LOADED;
+        static_assert(sizeof(id) == sizeof(entry.handle), "MTLResourceID is 64 bits");
+        std::memcpy(&entry.handle, &id, sizeof(id));
+        entry.flags = UCR_TEXTURE_LOADED;
+        return entry;
+    };
+
+    // The scene's textures first, as the programs number them; the tiles of UDIM sets after.
+    std::vector<UcrTextureGpu> table(scene.textures.size());
+    for (size_t i = 0; i < scene.textures.size(); ++i)
+    {
+        const TextureDesc& t = scene.textures[i];
+        if (t.tiles.empty())
+        {
+            table[i] = entryFor(t.image.get());
+            continue;
+        }
+        int count = 0;
+        for (const TextureDesc::Tile& tile : t.tiles)
+            count = std::max(count, tile.index + 1);
+        table[i] = UcrTextureGpu{};
+        table[i].flags = UCR_TEXTURE_UDIM;
+        table[i].udimFirst = uint32_t(table.size());
+        table[i].udimCount = uint32_t(count);
+        const size_t first = table.size();
+        table.resize(first + size_t(count), UcrTextureGpu{});
+        for (const TextureDesc::Tile& tile : t.tiles)
+            table[first + size_t(tile.index)] = entryFor(tile.image.get());
     }
-    _textureTable = makeBuffer(table.data(), table.size() * sizeof(UcrTextureGpu), @"texture table");
+    _textureTable = makeBuffer(table.data(), std::max<size_t>(table.size(), 1) * sizeof(UcrTextureGpu),
+                               @"texture table");
     _textureCount = uint32_t(table.size());
     return _textureTable != nil;
 }
