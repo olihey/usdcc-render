@@ -35,6 +35,11 @@ struct FrameRequest
     uint32_t sampleIndex = 0;
     uint32_t samplesPerPixel = 1;
     uint32_t maxBounces = 8;
+    // Bias against fireflies (kernel/integrator/path_trace.h): the largest channel of what
+    // one sample adds by indirect light, and how much the roughness of earlier bounces carries
+    // over to later glossy ones. 0 turns either off.
+    float clampIndirect = 0.0f;
+    float glossyFilter = 0.0f;
     uint32_t debugView = 0;  // UCR_DEBUG_VIEW_*
     bool domeVisibleToCamera = true;
     // Adaptive sampling: pixels whose relative error is below noiseThreshold stop taking

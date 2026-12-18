@@ -24,6 +24,8 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((noiseThreshold, "ucr:noiseThreshold")) \
     ((minSamples, "ucr:minSamples"))      \
     ((maxBounces, "ucr:maxBounces"))      \
+    ((clampIndirect, "ucr:clampIndirect")) \
+    ((glossyFilter, "ucr:glossyFilter"))  \
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
     ((debugView, "ucr:debugView"))
 

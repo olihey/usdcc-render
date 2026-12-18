@@ -539,6 +539,14 @@ ucr_device_fn float ucr_shadow_transmittance(ucr_constant UcrFrameParams& params
     return 0.0f;
 }
 
+// Indirect light (what reaches the path after its first bounce) scaled down so that no channel
+// passes the limit: a firefly becomes a bright pixel that converges. 0 is off.
+ucr_device_fn ucr_float3 ucr_clamp_indirect(ucr_float3 c, float limit)
+{
+    const float m = max(max(c.x, c.y), c.z);
+    return limit > 0.0f && m > limit ? c * (limit / m) : c;
+}
+
 template <typename Tracer, typename Textures>
 ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                                         UcrSceneView scene,
@@ -567,6 +575,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     uint32_t scatterMask = UCR_LINK_ALL;  // the light linking categories of what scattered it
     float segmentStart = 0.0f;
     float scatterPdf = 0.0f;
+    // Glossy filter: glossy surfaces after rough bounces are at least this rough, so that light
+    // sampling finds small bright lights in them (caustics as fireflies otherwise).
+    float minRoughness = 0.0f;
     const UcrLightPicker picker = ucr_light_picker(params, scene);
 
     for (uint32_t bounce = 0; bounce <= params.maxBounces;)
@@ -574,11 +585,15 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         const UcrHit hit = tracer.intersect(origin, direction, UCR_RAY_FAR);
 
         // Lights are not geometry: camera rays do not see them, other rays add their emission.
+        // Light reaching the first surface is direct, everything later indirect.
+        const float clampHere = bounce >= 2u ? params.clampIndirect : 0.0f;
         if (!primary && params.lightCount > 0u)
-            radiance += throughput * ucr_lights_along_ray(params, scene, textures, scatterPoint, scatterNormal,
-                                                          scatterTwoSided, direction, segmentStart,
-                                                          hit.hit ? segmentStart + hit.t : UCR_RAY_FAR, scatterPdf,
-                                                          scatterMask);
+            radiance += ucr_clamp_indirect(
+                throughput * ucr_lights_along_ray(params, scene, textures, scatterPoint, scatterNormal,
+                                                  scatterTwoSided, direction, segmentStart,
+                                                  hit.hit ? segmentStart + hit.t : UCR_RAY_FAR, scatterPdf,
+                                                  scatterMask),
+                clampHere);
 
         // Scattering inside a volume, before the next surface.
         if (ucr_feature_translucency && inVolume && openpbr_is_homogeneous_volume(volume))
@@ -597,6 +612,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 scatterMask = UCR_LINK_ALL;
                 segmentStart = 0.0f;
                 scatterPdf = 0.0f;
+                minRoughness = max(minRoughness, params.glossyFilter);
                 ++bounce;
                 primary = false;
                 continue;
@@ -705,6 +721,12 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         const ucr_float3 ct = ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_COAT_TANGENT, t);
         inputs.geometry_coat_basis = openpbr_make_basis(cn * side, ct, handed);
 
+        if (minRoughness > 0.0f)
+        {
+            inputs.specular_roughness = max(inputs.specular_roughness, minRoughness);
+            inputs.coat_roughness = max(inputs.coat_roughness, minRoughness);
+        }
+
         const OpenPBR_PreparedBsdf prepared = openpbr_prepare(
             inputs, throughput, OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
 
@@ -722,7 +744,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 emissionWeight = ucr_power_heuristic(scatterPdf, pick * lightPdf);
             }
         }
-        radiance += throughput * prepared.emission * emissionWeight;
+        radiance += ucr_clamp_indirect(throughput * prepared.emission * emissionWeight, clampHere);
         if (bounce == params.maxBounces)
             break;
 
@@ -797,8 +819,10 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             const ucr_float3 shadowOrigin = ucr_offset_origin(
                 surface.position, above ? surface.geometricNormal : -surface.geometricNormal);
             const float tMax = lightDistance >= UCR_LIGHT_INFINITE ? UCR_RAY_FAR : lightDistance * 0.999f;
-            radiance += lightContribution *
-                        ucr_shadow_transmittance(params, scene, tracer, textures, shadowOrigin, toLight, tMax, shadowMask);
+            radiance += ucr_clamp_indirect(
+                lightContribution *
+                    ucr_shadow_transmittance(params, scene, tracer, textures, shadowOrigin, toLight, tMax, shadowMask),
+                bounce >= 1u ? params.clampIndirect : 0.0f);
         }
 
         if (!(pdf > 0.0f))
@@ -806,6 +830,13 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         throughput *= openpbr_get_sum_of_diffuse_specular(weight);
         // A delta lobe's direction cannot be sampled by next event estimation.
         scatterPdf = (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u ? 0.0f : pdf;
+        if (params.glossyFilter > 0.0f)
+        {
+            const float lobeRoughness = (lobe & (OpenPBR_BsdfLobeTypeDiffuse | OpenPBR_BsdfLobeTypeVolume)) != 0u ? 1.0f
+                                        : (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u ? 0.0f
+                                                                                       : inputs.specular_roughness;
+            minRoughness = max(minRoughness, params.glossyFilter * lobeRoughness);
+        }
 
         const bool through = dot(wi, surface.geometricNormal) < 0.0f;
         if (through && !transmissive)

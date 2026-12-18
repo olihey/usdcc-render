@@ -104,6 +104,8 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Noise threshold (0 = off)", HdUcrSettingsTokens->noiseThreshold, VtValue(0.01f)},
         {"Min samples per pixel", HdUcrSettingsTokens->minSamples, VtValue(16)},
         {"Max bounces", HdUcrSettingsTokens->maxBounces, VtValue(8)},
+        {"Clamp indirect (0 = off)", HdUcrSettingsTokens->clampIndirect, VtValue(10.0f)},
+        {"Glossy filter (0 = off)", HdUcrSettingsTokens->glossyFilter, VtValue(1.0f)},
         {"Time per frame (ms)", HdUcrSettingsTokens->frameBudgetMs, VtValue(33)},
         {"Debug view (none, shadingNormal, geometricNormal, baseColor, sampleCount)",
          HdUcrSettingsTokens->debugView, VtValue(TfGetenv("UCR_DEBUG_VIEW", "none"))},

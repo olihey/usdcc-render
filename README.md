@@ -64,6 +64,8 @@ bytecode of every compiled material.
 | `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off). Lower is cleaner and slower; 0.01 is a final-frame level |
 | `ucr:minSamples` | 16 | Samples every pixel takes before adaptive sampling may stop it |
 | `ucr:maxBounces` | 8 | Path length |
+| `ucr:clampIndirect` | 10 | Largest channel one sample may add by indirect light, against fireflies (0 = off, unbiased). Darkens bright indirect light a little; 30 or more keeps more of it |
+| `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
 | `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal`, `baseColor`, or `sampleCount` (samples taken as a fraction of `ucr:maxSamples`) in place of the image |
 

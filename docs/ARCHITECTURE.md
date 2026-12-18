@@ -337,8 +337,16 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
 - **ReSTIR DI** (viewport option): unbiased weights, confidence caps, boiling filter.
   **ReSTIR PT Enhanced** and reservoir splatting are a later real-time GI mode; they are kept out
   of final frames because their noise is correlated across pixels and frames.
-- Russian roulette relative to throughput, no upper cap; separate direct and indirect clamps,
-  off by default; roughness regularisation option.
+- Russian roulette relative to throughput, no upper cap.
+- **Against fireflies, as built** (biased, on by default as in Cycles, 0 turns them off):
+  `ucr:clampIndirect` (10) scales each indirect contribution (light reaching the path after its
+  first bounce) down to that largest channel; `ucr:glossyFilter` (1) makes glossy surfaces
+  after a bounce at least as rough as that share of the roughest bounce before them (diffuse
+  and volume events count as 1, delta lobes as 0), so light sampling finds small bright
+  lights in them. On the MaterialX shaderballs under an HDRI with a sun, the sun's reflection
+  in the brass seen in the brushed metal is a firefly field still visible at 4096 samples
+  without them; the filter keeps the energy and removes some, the clamp the rest, at 8% of
+  that view's brightness (4% at a clamp of 30). Not yet: a separate direct clamp.
 - **Volumes**: null-scattering (delta and ratio tracking) with a majorant grid; NanoVDB grids.
 - Transport carries 4-component spectra (RGB plus a free lane) so a hero-wavelength mode can be
   added later without rewriting the integrator. Not the default.
@@ -550,7 +558,8 @@ A harness in `tools/bench` from the start:
 light (Blender binds materials to meshes only and imports cylinder lights as points;
 `tests/compare/to_meshes.py`), 640×467, 8 bounces, rendered by usdcc Render through
 `usdrecord --colorCorrectionMode disabled` (the default writes sRGB-encoded values even to
-EXR) and by Cycles 5.2 on Metal through `tests/compare/cycles_render.py`: no clamping, no
+EXR, and `ucr:clampIndirect` and `ucr:glossyFilter` at 0 on a UsdRenderSettings prim) and
+by Cycles 5.2 on Metal through `tests/compare/cycles_render.py`: no clamping, no
 denoising, no glossy filter (Cycles' default 1.0 blurs caustics), light tree on, lights hidden
 from the camera as ours are. Each against its own 4096-sample reference, relative to its mean
 (`tests/compare/noise.py`; Blender's importer converts UsdLux units its own way, Cycles' image
@@ -568,7 +577,7 @@ So: per sample about as fast; direct lighting 1.4× more efficient than Cycles; 
 (256 spp) to 1.8× (64 spp) behind, from the indirect light and the caustics around the
 mirror, where our error is 4-5× Cycles'. RMSE swings with single fireflies and favours us
 (Cycles keeps more of them), so it is not the measure. Next: indirect sampling (guiding, the
-Russian roulette, which a square-root survival did not improve), and clamps as options.
+Russian roulette, which a square-root survival did not improve).
 
 ## 14. Milestones
 

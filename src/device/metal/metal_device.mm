@@ -855,6 +855,8 @@ bool MetalDevice::render(const FrameRequest& request)
     params.sampleIndex = request.sampleIndex;
     params.samplesPerPixel = std::max<uint32_t>(request.samplesPerPixel, 1);
     params.maxBounces = request.maxBounces;
+    params.clampIndirect = request.clampIndirect;
+    params.glossyFilter = request.glossyFilter;
     params.instanceCount = _instanceCount;
     params.debugView = request.debugView;
     const bool domeSeen = request.domeVisibleToCamera && !(_scene && _scene->domeIsDefault);

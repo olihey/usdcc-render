@@ -208,4 +208,7 @@ struct UcrFrameParams
     float noiseThreshold;  // adaptive sampling: 0 is off (kernel/film/adaptive.h)
     uint32_t minSamples;   // and the samples every pixel takes before it may stop
     uint32_t maxSamples;
+
+    float clampIndirect;  // 0 is off; the largest channel one indirect contribution may have
+    float glossyFilter;   // 0 is off; the share of a bounce's roughness later glossy bounces keep
 };

@@ -109,6 +109,10 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.ndcOffset[0] = ndc[2];
     request.ndcOffset[1] = ndc[3];
     request.maxBounces = maxBounces;
+    request.clampIndirect = std::max(
+        0.0f, _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->clampIndirect, 10.0f));
+    request.glossyFilter = std::clamp(
+        _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->glossyFilter, 1.0f), 0.0f, 1.0f);
     request.noiseThreshold = noiseThreshold;
     request.minSamples = minSamples;
     request.maxSamples = maxSamples;
