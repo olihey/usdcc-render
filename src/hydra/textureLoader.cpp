@@ -119,21 +119,54 @@ std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& pat
     }
     else
     {
-        // Everything else becomes half floats, in linear values, grey as one channel.
-        const int out = channels <= 2 ? channels : 4;
-        result->format = out == 1 ? Format::R16Float : out == 2 ? Format::Rg16Float : Format::Rgba16Float;
-        texels.resize(pixels * size_t(out) * 2);
-        GfHalf* o = reinterpret_cast<GfHalf*>(texels.data());
-        for (size_t i = 0; i < pixels; ++i)
-        {
-            float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        // Everything else becomes half floats, in linear values, grey as one channel; full
+        // floats, RGBA, when values pass what a half holds (the sun of an HDR environment).
+        const auto texel = [&](size_t i, float* v) {
+            v[0] = v[1] = v[2] = 0.0f;
+            v[3] = 1.0f;
             for (int c = 0; c < channels && c < 4; ++c)
                 v[c] = Component(raw.data() + i * stride + size_t(c) * componentSize, type);
             if (srgb)
-                for (int c = 0; c < std::min(out == 4 ? 3 : 1, channels); ++c)
+                for (int c = 0; c < std::min(channels <= 2 ? 1 : 3, channels); ++c)
                     v[c] = SrgbToLinear(v[c]);
-            for (int c = 0; c < out; ++c)
-                o[i * size_t(out) + size_t(c)] = GfHalf(v[c]);
+        };
+        bool fitsHalf = true;
+        for (size_t i = 0; i < pixels && fitsHalf; ++i)
+        {
+            float v[4];
+            texel(i, v);
+            for (int c = 0; c < 4; ++c)
+                fitsHalf = fitsHalf && std::fabs(v[c]) <= 65504.0f;
+        }
+        if (!fitsHalf)
+        {
+            result->format = Format::Rgba32Float;
+            texels.resize(pixels * 16);
+            float* o = reinterpret_cast<float*>(texels.data());
+            for (size_t i = 0; i < pixels; ++i)
+            {
+                texel(i, o + i * 4);
+                if (channels <= 2)  // grey (and alpha) as RGBA
+                {
+                    const float a = channels == 2 ? o[i * 4 + 1] : 1.0f;
+                    o[i * 4 + 1] = o[i * 4 + 2] = o[i * 4];
+                    o[i * 4 + 3] = a;
+                }
+            }
+        }
+        else
+        {
+            const int out = channels <= 2 ? channels : 4;
+            result->format = out == 1 ? Format::R16Float : out == 2 ? Format::Rg16Float : Format::Rgba16Float;
+            texels.resize(pixels * size_t(out) * 2);
+            GfHalf* o = reinterpret_cast<GfHalf*>(texels.data());
+            for (size_t i = 0; i < pixels; ++i)
+            {
+                float v[4];
+                texel(i, v);
+                for (int c = 0; c < out; ++c)
+                    o[i * size_t(out) + size_t(c)] = GfHalf(v[c]);
+            }
         }
     }
     result->setPixels(std::move(texels));

@@ -68,18 +68,98 @@ struct UcrInstanceGpu
     uint32_t material;
     int32_t primId;
     int32_t instanceId;
-    uint32_t pad0;
-    uint32_t pad1;
+    // The light tree emitter of its first triangle when its material's emission is sampled
+    // (triangle t is emitter emitterOffset + t); UCR_NO_EMITTER otherwise.
+    uint32_t emitterOffset;
+    // Bit 0, and a bit for each light or shadow linking category it is in (UCR_LINK_*); also
+    // its instance mask in the acceleration structure.
+    uint32_t linkMask;
     uint32_t pad2;
 };
 
-// A distant light as a direction towards the light and the irradiance it gives a surface
-// facing it. M1 treats it as a delta light; angle is kept for later.
-struct UcrDistantLightGpu
+// Light linking: an instance's linkMask has UCR_LINK_EVERYONE and the bits of its categories;
+// a light reaches it, or it shadows a light, when their masks share a bit.
+#define UCR_LINK_EVERYONE 0x1u
+#define UCR_LINK_ALL 0xffffffffu  // a light without a collection
+
+#define UCR_NO_EMITTER 0xffffffffu
+
+// A UsdLux light (kernel/light/light.h). Directions and sizes are in world space.
+#define UCR_LIGHT_DISTANT 0u
+#define UCR_LIGHT_RECT 1u
+#define UCR_LIGHT_DISK 2u
+#define UCR_LIGHT_SPHERE 3u  // a point light when its radius is 0
+#define UCR_LIGHT_CYLINDER 4u
+#define UCR_LIGHT_DOME 5u  // a lat-long environment, or a constant colour without a texture
+
+#define UCR_LIGHT_NO_TEXTURE 0xffffffffu
+
+#define UCR_LIGHT_SHAPED 0x1u  // focus, cone or IES shaping applies
+#define UCR_LIGHT_IES 0x2u     // an IES profile in the light data (core/ies.h)
+
+struct UcrLightGpu
 {
-    float direction[3];
-    float cosHalfAngle;
-    float irradiance[3];
+    float position[3];  // centre
+    uint32_t type;      // UCR_LIGHT_*
+    // The emission axis, the light's -Z (shaping goes by it); for a distant light, the
+    // direction towards the light.
+    float normal[3];
+    uint32_t flags;  // UCR_LIGHT_*
+    float axisU[3];  // local X: rect width, disk and cylinder axis; the dome's X
+    float halfU;     // half width, disk radius along X, half cylinder length, sphere radius
+    float axisV[3];  // local Y
+    float halfV;     // half height, disk radius along Y, cylinder radius
+    float radiance[3];
+    float area;          // of the emitting surface
+    float focusTint[3];
+    float focus;         // 0 is off
+    float coneAngle;     // radians; pi or more is off
+    float coneSmoothStart;
+    float cosHalfAngle;  // distant lights: 1 is a delta direction
+    float power;         // a measure of the light's power for picking among lights
+    // Domes: the lat-long texture and its importance map in the light data buffer, at
+    // dataOffset: the CDF along a Hilbert curve (count + 1), each texel's probability in
+    // raster order (count), and the texel of each step of the curve (count, as exact floats).
+    // IES lights: the profile at dataOffset, mapHeight rows of theta over [0, pi] inclusive by
+    // mapWidth columns of phi over [0, 2 pi).
+    uint32_t texture;  // UCR_LIGHT_NO_TEXTURE: a constant colour
+    uint32_t dataOffset;
+    uint32_t mapWidth;
+    uint32_t mapHeight;
+    uint32_t emitter;  // its light tree emitter; UCR_NO_EMITTER for distant lights and domes
+    float iesAngleScale;  // UsdLux shaping:ies:angleScale
+    uint32_t lightLinkMask;   // the instances it lights (UCR_LINK_ALL, or one category's bit)
+    uint32_t shadowLinkMask;  // the instances that shadow it
+};
+
+// The light tree (kernel/light/light_tree.h) over local lights and emissive triangles: a binary
+// tree with one emitter per leaf. A node bounds its emitters' positions, the directions they
+// emit in (a cone of normals round axis spread by thetaO, each emitting up to thetaE past its
+// normal; kept as cosines and sines) and their power.
+#define UCR_TREE_LEAF 0x80000000u
+
+struct UcrLightTreeNodeGpu
+{
+    float bboxMin[3];
+    float energy;
+    float bboxMax[3];
+    uint32_t child;  // internal: the left child, the right one follows; leaf: UCR_TREE_LEAF | emitter
+    float axis[3];
+    float cosThetaO;
+    float sinThetaO;
+    float cosThetaE;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+// What a leaf holds: a light, or a triangle of an emissive mesh with its emitted radiance.
+struct UcrEmitterGpu
+{
+    uint32_t light;      // index into the lights; UCR_NO_EMITTER for a triangle
+    uint32_t instance;
+    uint32_t primitive;
+    uint32_t trail;      // the way down from the root: bit k set is the right child at depth k
+    float radiance[3];   // a triangle's emission (both sides)
     float pad0;
 };
 
@@ -92,6 +172,8 @@ struct UcrDistantLightGpu
 
 // Camera rays that miss show the dome.
 #define UCR_FRAME_DOME_VISIBLE_TO_CAMERA 0x1u
+// Some material is a cut-out: shadow rays look for them instead of stopping at any hit.
+#define UCR_FRAME_HAS_CUTOUTS 0x2u
 
 struct UcrFrameParams
 {
@@ -103,8 +185,14 @@ struct UcrFrameParams
     float ndcScale[2];
     float ndcOffset[2];
 
-    float domeRadiance[3];
-    uint32_t distantLightCount;
+    uint32_t lightCount;
+    // Next event estimation picks among the first sampledLightCount lights; the rest (domes of
+    // a constant colour, which BSDF sampling finds as well as anything) only BSDF rays reach.
+    uint32_t sampledLightCount;
+    // The first infiniteLightCount lights (distant lights and textured domes) are picked against
+    // the light tree; the rest up to sampledLightCount are in it.
+    uint32_t infiniteLightCount;
+    uint32_t emitterCount;  // 0: no tree
 
     uint32_t width;
     uint32_t height;

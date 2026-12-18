@@ -36,7 +36,7 @@ enum : NSUInteger
     kSlotMeshes = 1,
     kSlotInstances = 2,
     kSlotMaterials = 3,
-    kSlotDistantLights = 4,
+    kSlotLights = 4,
     kSlotAccel = 5,
     kSlotAccum = 6,
     kSlotColor = 7,
@@ -51,7 +51,10 @@ enum : NSUInteger
     kSlotPixelCount = 16,
     kSlotBelowThreshold = 17,
     kSlotActivePixels = 18,
-    kSlotCount = 19,
+    kSlotLightData = 19,
+    kSlotLightTree = 20,
+    kSlotEmitters = 21,
+    kSlotCount = 22,
 };
 
 // Threads per threadgroup: 8 x 8 = 64, what Cycles uses on M3 and later, where Dynamic Caching
@@ -131,6 +134,7 @@ private:
     id<MTLComputePipelineState> plainPipeline(NSString* name);
     std::unordered_map<std::string, id<MTLComputePipelineState>> _plain;
     uint32_t _sceneFeatures = UCR_FEATURE_ALL;
+    bool _sceneHasCutouts = false;
 
     // The scene: what setScene gave, and what was built from it.
     std::shared_ptr<const SceneDesc> _scene;
@@ -145,11 +149,14 @@ private:
     std::unordered_map<const TextureImage*, id<MTLTexture>> _textures;
     id<MTLBuffer> _textureTable = nil;
     uint32_t _textureCount = 0;
-    id<MTLBuffer> _distantLightTable = nil;
+    id<MTLBuffer> _lightTable = nil;
+    id<MTLBuffer> _lightData = nil;
+    id<MTLBuffer> _lightTree = nil;
+    id<MTLBuffer> _emitters = nil;
     id<MTLBuffer> _instanceDescriptors = nil;
     id<MTLAccelerationStructure> _tlas = nil;
     uint32_t _instanceCount = 0;
-    uint32_t _distantLightCount = 0;
+    uint32_t _lightCount = 0;
 
     // The film. Shared storage: the CPU reads the finished images in place.
     id<MTLBuffer> _params = nil;
@@ -330,7 +337,7 @@ id<MTLComputePipelineState> MetalDevice::pathTracePipeline(uint32_t features)
     function.name = @"ucr_path_trace_kernel";
     function.library = _library;
     MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
-    for (NSUInteger bit = 0; bit < 4; ++bit)
+    for (NSUInteger bit = 0; bit < UCR_FEATURE_COUNT; ++bit)
     {
         const bool on = (features >> bit) & 1u;
         [constants setConstantValue:&on type:MTLDataTypeBool atIndex:bit];
@@ -615,6 +622,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         gpu.material = inst.material < scene.materials.size() ? inst.material : 0;
         gpu.primId = inst.primId;
         gpu.instanceId = inst.instanceId;
+        gpu.emitterOffset = inst.emitterOffset;
+        gpu.linkMask = inst.linkMask;
         instanceTable.push_back(gpu);
 
         MTLIndirectAccelerationStructureInstanceDescriptor desc{};
@@ -623,7 +632,7 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
                 float(m[col * 4 + 0]), float(m[col * 4 + 1]), float(m[col * 4 + 2]));
         desc.options = MTLAccelerationStructureInstanceOptionOpaque |
                        MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
-        desc.mask = 0xFFu;
+        desc.mask = inst.linkMask;  // shadow rays of shadow-linked lights look for their category
         desc.intersectionFunctionTableOffset = 0;
         desc.userID = uint32_t(descriptors.size());
         desc.accelerationStructureID =
@@ -635,8 +644,28 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     if (materials.empty())
         materials.push_back(defaultMaterial());
     _sceneFeatures = 0;
+    _sceneHasCutouts = false;
     for (const UcrMaterialGpu& m : materials)
+    {
         _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_ALL;
+        _sceneHasCutouts = _sceneHasCutouts || (m.flags & UCR_MATERIAL_HAS_OPACITY) != 0u;
+    }
+    if (_sceneHasCutouts)
+        _sceneFeatures |= UCR_FEATURE_CUTOUTS;
+    for (const UcrLightGpu& l : scene.lights)
+    {
+        if (l.type == UCR_LIGHT_RECT || l.type == UCR_LIGHT_DISK || l.type == UCR_LIGHT_SPHERE ||
+            l.type == UCR_LIGHT_CYLINDER)
+            _sceneFeatures |= UCR_FEATURE_LOCAL_LIGHTS;
+        if (l.type == UCR_LIGHT_DOME && l.texture != UCR_LIGHT_NO_TEXTURE)
+            _sceneFeatures |= UCR_FEATURE_DOME_TEXTURE;
+    }
+    for (const UcrEmitterGpu& e : scene.emitters)
+        if (e.light == UCR_NO_EMITTER)
+        {
+            _sceneFeatures |= UCR_FEATURE_EMITTERS;
+            break;
+        }
 
     _meshTable =
         makeBuffer(meshTable.data(), meshTable.size() * sizeof(UcrMeshGpu), @"mesh table");
@@ -649,14 +678,18 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     _materialConstants =
         makeBuffer(scene.materialConstants.data(),
                    scene.materialConstants.size() * sizeof(float), @"material constants");
-    _distantLightTable =
-        makeBuffer(scene.distantLights.data(),
-                   scene.distantLights.size() * sizeof(UcrDistantLightGpu), @"distant lights");
-    _distantLightCount = uint32_t(scene.distantLights.size());
+    _lightTable =
+        makeBuffer(scene.lights.data(),
+                   scene.lights.size() * sizeof(UcrLightGpu), @"lights");
+    _lightCount = uint32_t(scene.lights.size());
+    _lightData = makeBuffer(scene.lightData.data(), scene.lightData.size() * sizeof(float), @"light data");
+    _lightTree = makeBuffer(scene.lightTree.data(), scene.lightTree.size() * sizeof(UcrLightTreeNodeGpu),
+                            @"light tree");
+    _emitters = makeBuffer(scene.emitters.data(), scene.emitters.size() * sizeof(UcrEmitterGpu), @"emitters");
     _instanceCount = uint32_t(descriptors.size());
     _tlas = nil;
     _instanceDescriptors = nil;
-    if (!_meshTable || !_instanceTable || !_materialTable || !_distantLightTable ||
+    if (!_meshTable || !_instanceTable || !_materialTable || !_lightTable || !_lightData || !_lightTree || !_emitters ||
         !_materialCode || !_materialConstants)
         return false;
     if (descriptors.empty())
@@ -774,7 +807,10 @@ void MetalDevice::updateResidency()
     add(_textureTable);
     for (const auto& entry : _textures)
         add(entry.second);
-    add(_distantLightTable);
+    add(_lightTable);
+    add(_lightData);
+    add(_lightTree);
+    add(_emitters);
     add(_instanceDescriptors);
     add(_tlas);
     add(_accum);
@@ -810,9 +846,10 @@ bool MetalDevice::render(const FrameRequest& request)
         params.ndcScale[i] = request.ndcScale[i];
         params.ndcOffset[i] = request.ndcOffset[i];
     }
-    for (int c = 0; c < 3; ++c)
-        params.domeRadiance[c] = _scene ? _scene->domeRadiance[c] : 0.0f;
-    params.distantLightCount = _distantLightCount;
+    params.sampledLightCount = _scene ? _scene->sampledLightCount : 0u;
+    params.infiniteLightCount = _scene ? _scene->infiniteLightCount : 0u;
+    params.emitterCount = _scene ? uint32_t(_scene->emitters.size()) : 0u;
+    params.lightCount = _lightCount;
     params.width = uint32_t(_width);
     params.height = uint32_t(_height);
     params.sampleIndex = request.sampleIndex;
@@ -821,7 +858,7 @@ bool MetalDevice::render(const FrameRequest& request)
     params.instanceCount = _instanceCount;
     params.debugView = request.debugView;
     const bool domeSeen = request.domeVisibleToCamera && !(_scene && _scene->domeIsDefault);
-    params.flags = domeSeen ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u;
+    params.flags = (domeSeen ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u) | (_sceneHasCutouts ? UCR_FRAME_HAS_CUTOUTS : 0u);
     params.textureCount = _textureCount;
     params.noiseThreshold = std::max(request.noiseThreshold, 0.0f);
     params.minSamples = std::max<uint32_t>(request.minSamples, 2);
@@ -835,7 +872,10 @@ bool MetalDevice::render(const FrameRequest& request)
     [_arguments setAddress:_materialCode.gpuAddress atIndex:kSlotMaterialCode];
     [_arguments setAddress:_materialConstants.gpuAddress atIndex:kSlotMaterialConstants];
     [_arguments setAddress:_textureTable.gpuAddress atIndex:kSlotTextures];
-    [_arguments setAddress:_distantLightTable.gpuAddress atIndex:kSlotDistantLights];
+    [_arguments setAddress:_lightTable.gpuAddress atIndex:kSlotLights];
+    [_arguments setAddress:_lightData.gpuAddress atIndex:kSlotLightData];
+    [_arguments setAddress:_lightTree.gpuAddress atIndex:kSlotLightTree];
+    [_arguments setAddress:_emitters.gpuAddress atIndex:kSlotEmitters];
     if (_tlas)
         [_arguments setResource:_tlas.gpuResourceID atBufferIndex:kSlotAccel];
     [_arguments setAddress:_accum.gpuAddress atIndex:kSlotAccum];

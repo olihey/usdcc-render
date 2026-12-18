@@ -17,3 +17,12 @@ add_test(NAME render_stats_test
 set_tests_properties(render_stats_test PROPERTIES
     ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
 set_target_properties(render_stats_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# UsdLux lights against irradiance computed by hand, direct lighting only.
+add_executable(light_test light_test.cpp)
+target_link_libraries(light_test PRIVATE usdImagingGL usd)
+add_dependencies(light_test hdUcr)
+add_test(NAME light_test COMMAND light_test)
+set_tests_properties(light_test PROPERTIES
+    ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+set_target_properties(light_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")

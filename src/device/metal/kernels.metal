@@ -26,7 +26,7 @@ struct UcrMetalTracer
     instance_acceleration_structure accel;
     bool empty;
 
-    UcrHit intersect(float3 origin, float3 direction, float tMax) thread
+    UcrHit intersect(float3 origin, float3 direction, float tMax, uint32_t mask = UCR_LINK_ALL) thread
     {
         UcrHit hit;
         hit.hit = false;
@@ -36,7 +36,7 @@ struct UcrMetalTracer
         isect.assume_geometry_type(geometry_type::triangle);
         isect.force_opacity(forced_opacity::opaque);
         ray r(origin, direction, 0.0f, tMax);
-        const auto result = isect.intersect(r, accel);
+        const auto result = isect.intersect(r, accel, mask);
         if (result.type == intersection_type::none)
             return hit;
         hit.hit = true;
@@ -48,7 +48,7 @@ struct UcrMetalTracer
         return hit;
     }
 
-    bool occluded(float3 origin, float3 direction, float tMax) thread
+    bool occluded(float3 origin, float3 direction, float tMax, uint32_t mask) thread
     {
         if (empty)
             return false;
@@ -57,7 +57,7 @@ struct UcrMetalTracer
         isect.force_opacity(forced_opacity::opaque);
         isect.accept_any_intersection(true);
         ray r(origin, direction, 0.0f, tMax);
-        return isect.intersect(r, accel).type != intersection_type::none;
+        return isect.intersect(r, accel, mask).type != intersection_type::none;
     }
 };
 
@@ -138,7 +138,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const UcrMeshGpu* meshes [[buffer(1)]],
                                   device const UcrInstanceGpu* instances [[buffer(2)]],
                                   device const UcrMaterialGpu* materials [[buffer(3)]],
-                                  device const UcrDistantLightGpu* distantLights [[buffer(4)]],
+                                  device const UcrLightGpu* lights [[buffer(4)]],
                                   instance_acceleration_structure accel [[buffer(5)]],
                                   device float4* accum [[buffer(6)]],
                                   device float4* color [[buffer(7)]],
@@ -151,6 +151,9 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const UcrTextureMetal* textureTable [[buffer(14)]],
                                   device float4* accumHalf [[buffer(15)]],
                                   device uint32_t* pixelCount [[buffer(16)]],
+                                  device const float* lightData [[buffer(19)]],
+                                  device const UcrLightTreeNodeGpu* lightTree [[buffer(20)]],
+                                  device const UcrEmitterGpu* emitters [[buffer(21)]],
                                   uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= params.width || gid.y >= params.height)
@@ -165,7 +168,10 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     scene.meshes = meshes;
     scene.instances = instances;
     scene.materials = materials;
-    scene.distantLights = distantLights;
+    scene.lights = lights;
+    scene.lightData = lightData;
+    scene.lightTree = lightTree;
+    scene.emitters = emitters;
     scene.materialCode = materialCode;
     scene.materialConstants = materialConstants;
     UcrMetalTextures textures;
@@ -182,11 +188,13 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     for (uint32_t s = 0; s < params.samplesPerPixel; ++s)
     {
         const uint32_t sample = params.sampleIndex + s;
-        UcrRng rng = ucr_rng_init(pixel, sample);
+        UcrRng rng = ucr_rng_init(gid.x, gid.y, sample);
         // The first sample goes through the pixel centre, so depth and ids are stable.
         const bool first = sample == 0;
-        const float jx = first ? 0.5f : ucr_rng_next(rng);
-        const float jy = first ? 0.5f : ucr_rng_next(rng);
+        float jx, jy;
+        ucr_rng_next2(rng, jx, jy);
+        if (first)
+            jx = jy = 0.5f;
         float3 origin;
         float3 direction;
         ucr_camera_ray(params, float(gid.x) + jx, float(gid.y) + jy, origin, direction);

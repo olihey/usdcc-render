@@ -297,13 +297,43 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
 
 ### 7.2 Light transport
 
-- Unidirectional path tracing, next event estimation, MIS. **As built in M2:** next event
-  estimation picks one distant light at random per vertex; shadow rays treat cut-outs as opaque
-  (stochastic opacity applies to camera and bounce rays, up to 64 pass-throughs). Volumetric
-  surfaces (transmission or subsurface, not thin-walled) run OpenPBR's homogeneous random walk
-  inside.
-- **Light tree** over emissive triangles and local lights, with automatic on/off by a
-  short measurement. The environment sampled in order along a Hilbert curve.
+- Unidirectional path tracing, next event estimation (one light per vertex), MIS with the power
+  heuristic. Volumetric surfaces (transmission or subsurface, not thin-walled) run OpenPBR's
+  homogeneous random walk inside. Shadow rays take an any-hit query first; in scenes with
+  cut-outs a blocked one is traced again through them, multiplying their transparencies.
+- **Lights, as built in M3** (`kernel/light/`, `hydra/sceneObserver.cpp`). UsdLux rect, disk,
+  sphere (radius 0: a point light), cylinder, distant and dome lights, and emissive triangles.
+  Lights are not geometry: camera rays do not see them, other rays add their emission weighted
+  against next event estimation. Radiance is intensity · 2^exposure · colour · blackbody
+  (`UsdLuxBlackbodyTemperatureAsRgb`), over the surface's area with `normalize`; a distant
+  light's intensity is the radiance of its disc (over its solid angle with `normalize`, a
+  delta direction at angle 0; Hydra's fallback intensity for it is 50000). Sampling: rects by
+  solid angle (Ureña et al. 2013), spheres by the cone they subtend, disks and cylinders by
+  area, distant lights in their cone. Shaping: focus, a cone (90° or more is off, as other
+  renderers treat it) and IES profiles (LM-63 type C, resampled to a θ×φ grid in the light
+  data, `angleScale` as UsdLux defines it; `normalize` divides by the mean intensity over the
+  sphere). A light's power for picking accounts for its shaping.
+- **Dome**: a lat-long texture (OpenEXR convention, +Y up; `poleAxis` is not read), importance
+  sampled through a map of at most 1024×512 texels of luminance × cos(latitude) laid out along
+  a generalised Hilbert curve, so one random number walks it in order and the next jitters in
+  the texel. Constant domes are left to BSDF sampling. HDR values above the half-float range
+  keep 32-bit textures (a sun in an HDRI otherwise becomes infinite).
+- **Light tree** (`core/light_tree.cpp`, `kernel/light/light_tree.h`): one emitter per leaf —
+  each local light, each triangle of a constant-emission material (emissive triangles of
+  one-sided meshes emit from their front only; two-sided meshes from both) — split at the
+  median of the widest centroid axis. Nodes bound position, the emission cone (θo, θe) and
+  power; importance is Estevez and Kulla's. Distant lights and textured domes compete with the
+  tree's root by an importance of their own; the pick pdf is recomputed at BSDF hits for MIS.
+  Scenes specialise the path tracer by function constants for the light kinds they have (local
+  lights, dome texture, emissive triangles, cut-outs), so scenes without them pay nothing.
+  Not yet: emissive triangles of textured emission, BVH traversal for BSDF rays (they test
+  every local light, fine for tens), several emitters per leaf, automatic on/off.
+- **Light linking** through Hydra's `HdsiLightLinkingSceneIndex` (`hydra/lightLinkingSceneIndexPlugin.cpp`):
+  each light or shadow link collection gets a bit (up to 31); instances carry the bits of
+  their categories, also as their Metal instance mask. A light reaches a surface when the
+  masks share a bit; shadow rays of a shadow-linked light only see its collection, and such a
+  light is left to next event estimation alone (BSDF rays would see other occluders). Emissive
+  triangles are not linked.
 - **ReSTIR DI** (viewport option): unbiased weights, confidence caps, boiling filter.
   **ReSTIR PT Enhanced** and reservoir splatting are a later real-time GI mode; they are kept out
   of final frames because their noise is correlated across pixels and frames.
@@ -315,7 +345,11 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
 
 ### 7.3 Sampling
 
-- OpenQMC Owen-scrambled Sobol per pixel for final frames.
+- OpenQMC Owen-scrambled Sobol per pixel (`kernel/util/random.h`, the sampler's headers
+  vendored in `third_party/oqmc` with the changes MSL needs). Each draw takes a new domain;
+  the parts of one decision (pixel position, light pick and position, BSDF sample) come from
+  one draw, so they are stratified together. Against PCG on `m2_materials` it lowers RMSE by
+  14% at 1024 spp (as many samples again would take 35% more), 25% at 16 spp.
 - Blue-noise error distribution (OpenQMC blue-noise variants or the Z-sampler) for low sample
   counts in the viewport. **Check against MetalFX**, which asks for decorrelated random numbers.
 - **Adaptive sampling**, settings `ucr:noiseThreshold` (default 0.01, 0 = off) and
@@ -510,6 +544,32 @@ A harness in `tools/bench` from the start:
 
 ---
 
+### 13.1 First comparison with Cycles (M3)
+
+`tests/scenes/m3_lights.usda` with its spheres and cube as meshes and without the cylinder
+light (Blender binds materials to meshes only and imports cylinder lights as points;
+`tests/compare/to_meshes.py`), 640×467, 8 bounces, rendered by usdcc Render through
+`usdrecord --colorCorrectionMode disabled` (the default writes sRGB-encoded values even to
+EXR) and by Cycles 5.2 on Metal through `tests/compare/cycles_render.py`: no clamping, no
+denoising, no glossy filter (Cycles' default 1.0 blurs caustics), light tree on, lights hidden
+from the camera as ours are. Each against its own 4096-sample reference, relative to its mean
+(`tests/compare/noise.py`; Blender's importer converts UsdLux units its own way, Cycles' image
+is about 30% brighter). Cycles' time is that of the render less that of a 1-sample render. On
+an M5 Pro:
+
+| | usdcc Render | Cycles |
+|---|---|---|
+| 64 spp: time, relative mean abs. error | 0.38 s, 0.076 | 0.33 s, 0.060 |
+| 256 spp | 1.44 s, 0.044 | 1.38 s, 0.039 |
+| Time to equal mean abs. error (256 spp) | 1.3× Cycles | 1 |
+| Direct light only, 256 spp | 0.50 s, 0.013 | 1.19 s, 0.010 |
+
+So: per sample about as fast; direct lighting 1.4× more efficient than Cycles; overall 1.3×
+(256 spp) to 1.8× (64 spp) behind, from the indirect light and the caustics around the
+mirror, where our error is 4-5× Cycles'. RMSE swings with single fireflies and favours us
+(Cycles keeps more of them), so it is not the measure. Next: indirect sampling (guiding, the
+Russian roulette, which a square-root survival did not improve), and clamps as options.
+
 ## 14. Milestones
 
 | # | Content | Done when |
@@ -520,7 +580,7 @@ A harness in `tools/bench` from the start:
 | | **State 2026-12-18:** path-traced megakernel on Metal hardware ray tracing (one primitive acceleration structure per mesh, kept while the mesh is unchanged; instance acceleration structure rebuilt per scene change). Scene read from the terminal scene index by an observer (`src/hydra/sceneObserver.cpp`): meshes (triangulated, authored vertex/uniform/face-varying normals, smooth normals for subdivision surfaces), implicit surfaces via a scene index plugin, point instancers and native instances including nesting, invisible ids, visibility and guide/proxy purpose. UsdPreviewSurface, `ND_standard_surface` and `ND_open_pbr_surface` constants (a connected input takes its texture's fallback), displayColor otherwise. Dome (constant colour) and distant lights with UsdLux units. `color` (alpha is coverage), `depth`, `primId`, `instanceId`, `elementId`; progressive accumulation within a per-call time budget; `domeLightCameraVisibility`. Matches Storm's geometry, camera and instancing on `tests/scenes/m1_features.usda`; 40 000 instances of an 8 192-triangle mesh at 1920×1401: 3.97 ms per sample at up to 8 bounces on an M5 Pro. Kitchen Set through `usdrecord`: 1788 meshes (1462 unique in `Kitchen_set_instanced.usd`), 1280×934 at 2.2 ms per sample, same pixels on 26.08 and 26.11. Builds against 26.11 with no warnings. `ucr:` settings now come from the active RenderSettings prim via the scene globals (works on both versions; the Bprim alone did not). Open: Kitchen Set interactively in usdcc, GPU render buffer handoff, wavefront driver for the comparison, AOVs other than colour checked only through debug views (usdrecord writes colour alone), CPU backend shows the dome colour only (tracing is M7) | |
 | M2 | Material compiler: IR, bytecode, MSL generation, OpenPBR closure, textures with colour spaces, MaterialX stdlib nodes | MaterialX examples match the reference renders |
 | | **State 2026-12-18:** material compiler to OpenPBR slots and bytecode with host folding through the kernel's own interpreter (§8.1); open_pbr, standard_surface (MaterialX translation graph) and UsdPreviewSurface; 668 of the 678 stdlib/pbrlib/cmlib nodedefs with value outputs compile (missing: bump, heighttonormal, hextiled image and normal map, flake2d/3d, hair helpers); MaterialX noise ported from its GLSL and matching Storm to 0.2 / 255; textures through Hio with sRGB/raw/auto and MaterialX address modes, bindless on Metal; all mesh primvars; Adobe's OpenPBR BSDF with function-constant specialisation, volumes, thin walls and stochastic cut-outs. `m1_features` 3.2-3.5 ms per sample (M1: 1.06), Kitchen Set 6.5 ms at 1280×934. Open: MSL generation per material, MaterialX example suite against MaterialXView, texture filtering by ray footprint, the wavefront driver for the BSDF's register pressure | |
-| M3 | All lights (rect, disk, sphere, cylinder, IES, emissive meshes), light tree, light linking, ordered environment sampling, OpenQMC | Equal-noise comparison with Cycles Metal on the benchmark scenes |
+| M3 | All lights (rect, disk, sphere, cylinder, IES, emissive meshes), light tree, light linking, ordered environment sampling, OpenQMC | Equal-noise comparison with Cycles Metal on the benchmark scenes. **Done, §13.1** |
 | M4 | Interactive: MetalFX denoised upscaler, resolution scaling, background specialisation, binary archives, edit latency budgets | Budgets in §11 met and in tests |
 | M5 | Final frame: adaptive sampling (first version already in, §7.3: the ordered stopping rule remains), OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
 | M6 | Curves, points, subdivision and displacement, motion blur, volumes (NanoVDB) | Feature parity with hdCycles for common production scenes |

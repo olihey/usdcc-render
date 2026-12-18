@@ -1,32 +1,53 @@
-// Random numbers. M1 uses a hash per pixel, sample and dimension; M3 replaces it with
-// OpenQMC's Owen-scrambled Sobol (docs/ARCHITECTURE.md §7.3).
+// Random numbers: OpenQMC's Owen-scrambled Sobol sequence (third_party/oqmc), per pixel and
+// sample (docs/ARCHITECTURE.md §7.3). Each draw takes a new domain of the pixel's sampler, so
+// draws are independent of each other, while the values of one draw (2 or 3 of them) are
+// stratified together across the pixel's samples: use ucr_rng_next2 and ucr_rng_next3 for
+// the parts of one decision (a light sample's two coordinates, a BSDF sample's three).
 #pragma once
 
 #include "kernel/compat/compat.h"
 
-ucr_device_fn uint32_t ucr_pcg_hash(uint32_t v)
-{
-    const uint32_t state = v * 747796405u + 2891336453u;
-    const uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
+#define OQMC_FORCE_SCALAR
+#include "third_party/oqmc/oqmc/sobol.h"
 
 struct UcrRng
 {
-    uint32_t state;
+    oqmc::SobolSampler sampler;
+    uint32_t dimension;  // the domain of the next draw
 };
 
-ucr_device_fn UcrRng ucr_rng_init(uint32_t pixel, uint32_t sample)
+// A pixel's sampler for one of its samples. OpenQMC's sequences are 2^16 samples long; later
+// ones start another sequence (its "frame").
+ucr_device_fn UcrRng ucr_rng_init(uint32_t x, uint32_t y, uint32_t sample)
 {
     UcrRng rng;
-    rng.state = ucr_pcg_hash(pixel ^ ucr_pcg_hash(sample + 0x9e3779b9u));
+    rng.sampler = oqmc::SobolSampler(int(x), int(y), int(sample >> 16), int(sample & 0xffffu), nullptr);
+    rng.dimension = 0u;
     return rng;
 }
 
 // A float in [0, 1).
 ucr_device_fn float ucr_rng_next(ucr_private UcrRng& rng)
 {
-    rng.state = rng.state * 747796405u + 2891336453u;
-    const uint32_t word = ((rng.state >> ((rng.state >> 28u) + 4u)) ^ rng.state) * 277803737u;
-    return float((word >> 22u) ^ word) * (1.0f / 4294967296.0f);
+    float v[1];
+    rng.sampler.newDomain(int(rng.dimension++)).drawSample<1>(v);
+    return v[0];
+}
+
+ucr_device_fn void ucr_rng_next2(ucr_private UcrRng& rng, ucr_private float& a, ucr_private float& b)
+{
+    float v[2];
+    rng.sampler.newDomain(int(rng.dimension++)).drawSample<2>(v);
+    a = v[0];
+    b = v[1];
+}
+
+ucr_device_fn void ucr_rng_next3(ucr_private UcrRng& rng, ucr_private float& a, ucr_private float& b,
+                                 ucr_private float& c)
+{
+    float v[3];
+    rng.sampler.newDomain(int(rng.dimension++)).drawSample<3>(v);
+    a = v[0];
+    b = v[1];
+    c = v[2];
 }

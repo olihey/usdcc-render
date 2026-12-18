@@ -1,0 +1,206 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+# M3 coverage: every UsdLux light type the kernel samples. Rect, disk, sphere and cylinder
+# lights, a point light (a sphere of radius 0), a spot light (sphere with a shaping cone), a
+# focused rect light and a soft distant light, over diffuse and glossy surfaces.
+
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float focalLength = 30
+        float2 clippingRange = (0.1, 1000)
+        double3 xformOp:translate = (0, 4.5, 13)
+        float xformOp:rotateX = -18
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+    def Mesh "Ground" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Diffuse>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-30, 0, -30), (-30, 0, 30), (30, 0, 30), (30, 0, -30)]
+        normal3f[] normals = [(0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 1, 0)] (
+            interpolation = "vertex"
+        )
+    }
+
+    def Mesh "Wall" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Diffuse>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-30, 0, -4), (30, 0, -4), (30, 12, -4), (-30, 12, -4)]
+    }
+
+    def Sphere "Diffuse" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Diffuse>
+        double radius = 1
+        double3 xformOp:translate = (-4.5, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Sphere "Glossy" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Glossy>
+        double radius = 1
+        double3 xformOp:translate = (-1.5, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Sphere "Mirror" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Mirror>
+        double radius = 1
+        double3 xformOp:translate = (1.5, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Block" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Diffuse>
+        double size = 1.6
+        double3 xformOp:translate = (4.5, 0.8, 0)
+        float xformOp:rotateY = 30
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY"]
+    }
+
+    def Scope "Lights"
+    {
+        # Facing down over the diffuse and glossy spheres, warm.
+        def RectLight "Rect"
+        {
+            float inputs:width = 2.5
+            float inputs:height = 1
+            float inputs:intensity = 12
+            bool inputs:enableColorTemperature = 1
+            float inputs:colorTemperature = 3500
+            double3 xformOp:translate = (-3, 4, 1)
+            float xformOp:rotateX = -90
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+        }
+
+        def DiskLight "Disk"
+        {
+            float inputs:radius = 0.6
+            float inputs:intensity = 15
+            color3f inputs:color = (0.4, 0.6, 1)
+            double3 xformOp:translate = (3, 4, 1)
+            float xformOp:rotateX = -90
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+        }
+
+        def SphereLight "Sphere"
+        {
+            float inputs:radius = 0.25
+            float inputs:intensity = 60
+            color3f inputs:color = (1, 0.4, 0.3)
+            double3 xformOp:translate = (0, 2.6, 2)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def CylinderLight "Tube"
+        {
+            float inputs:radius = 0.05
+            float inputs:length = 6
+            float inputs:intensity = 40
+            color3f inputs:color = (0.5, 1, 0.5)
+            double3 xformOp:translate = (0, 6, -3.5)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def SphereLight "Point" (
+            prepend apiSchemas = ["ShapingAPI"]
+        )
+        {
+            float inputs:radius = 0
+            float inputs:intensity = 8
+            double3 xformOp:translate = (6, 3, 2)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        # A spot on the wall: shaped by a cone, softened.
+        def SphereLight "Spot" (
+            prepend apiSchemas = ["ShapingAPI"]
+        )
+        {
+            float inputs:radius = 0.05
+            float inputs:intensity = 15000
+            float inputs:shaping:cone:angle = 20
+            float inputs:shaping:cone:softness = 0.3
+            double3 xformOp:translate = (-6, 5, 3)
+            float xformOp:rotateY = -20
+            float xformOp:rotateX = -25
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY", "xformOp:rotateX"]
+        }
+
+        def DistantLight "Sun"
+        {
+            float inputs:angle = 4
+            float inputs:intensity = 0.3
+            bool inputs:normalize = 1
+            float xformOp:rotateX = -60
+            float xformOp:rotateY = 40
+            uniform token[] xformOpOrder = ["xformOp:rotateY", "xformOp:rotateX"]
+        }
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Diffuse"
+        {
+            token outputs:surface.connect = </World/Looks/Diffuse/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.7, 0.7, 0.7)
+                float inputs:roughness = 1
+                token outputs:surface
+            }
+        }
+
+        def Material "Glossy"
+        {
+            token outputs:surface.connect = </World/Looks/Glossy/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.1, 0.1, 0.5)
+                float inputs:roughness = 0.25
+                token outputs:surface
+            }
+        }
+
+        def Material "Mirror"
+        {
+            token outputs:surface.connect = </World/Looks/Mirror/Shader.outputs:surface>
+            def Shader "Shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.9, 0.9, 0.9)
+                float inputs:metallic = 1
+                float inputs:roughness = 0.05
+                token outputs:surface
+            }
+        }
+    }
+}

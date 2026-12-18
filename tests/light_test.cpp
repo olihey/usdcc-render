@@ -1,0 +1,407 @@
+// Renders a white Lambertian plane lit by one UsdLux light at a time, direct lighting only, and
+// checks the radiance the camera sees straight down at the point under the light against the
+// irradiance computed by hand: Lo = E / pi. Next event estimation and BSDF rays that hit the
+// light both contribute (weighted by MIS), so wrong pdfs or weights show up as a wrong mean.
+#include <pxr/base/gf/half.h>
+#include <pxr/base/gf/vec4d.h>
+#include <pxr/base/tf/token.h>
+#include <pxr/imaging/hd/renderBuffer.h>
+#include <pxr/imaging/hd/tokens.h>
+#include <pxr/usd/sdf/layer.h>
+#include <pxr/usd/usd/prim.h>
+#include <pxr/usd/usd/stage.h>
+#include <pxr/usdImaging/usdImagingGL/engine.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <vector>
+#include <string>
+
+PXR_NAMESPACE_USING_DIRECTIVE
+
+namespace {
+
+int failures = 0;
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kHeight = 2.0;  // of every light above the plane
+
+// The scene: a white plane at y = 0 with a Lambertian OpenPBR surface, a camera far above
+// looking down at the origin through a narrow field of view, and the light under test.
+std::string sceneText(const std::string& light)
+{
+    return R"(#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+)
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float focalLength = 2000
+        float2 clippingRange = (1, 100)
+        double3 xformOp:translate = (0, 20, 0)
+        float xformOp:rotateX = -90
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+    def Mesh "Plane" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/White>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-50, 0, -50), (-50, 0, 50), (50, 0, 50), (50, 0, -50)]
+    }
+    def Material "White"
+    {
+        token outputs:mtlx:surface.connect = </World/White/Surface.outputs:out>
+        def Shader "Surface"
+        {
+            uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+            color3f inputs:base_color = (1, 1, 1)
+            float inputs:specular_weight = 0
+            token outputs:out
+        }
+    }
+)" + light + "\n}\n";
+}
+
+// The mean red value of the colour AOV once converged.
+double render(const std::string& light, const std::string& name)
+{
+    SdfLayerRefPtr layer = SdfLayer::CreateAnonymous(".usda");
+    layer->ImportFromString(sceneText(light));
+    if (const char* dump = std::getenv("UCR_LIGHT_TEST_DUMP"))  // for looking at a case
+        if (name == dump)
+            std::ofstream(name + ".usda") << sceneText(light);
+    UsdStageRefPtr stage = UsdStage::Open(layer);
+
+    UsdImagingGLEngine engine;
+    if (!engine.SetRendererPlugin(TfToken("HdUcrRendererPlugin")))
+    {
+        std::printf("FAIL %s: renderer does not load\n", name.c_str());
+        ++failures;
+        return -1.0;
+    }
+    engine.SetEnablePresentation(false);
+    engine.SetRendererSetting(TfToken("ucr:maxSamples"), VtValue(2048));
+    engine.SetRendererSetting(TfToken("ucr:noiseThreshold"), VtValue(0.0f));
+    engine.SetRendererSetting(TfToken("ucr:maxBounces"), VtValue(1));
+    engine.SetCameraPath(SdfPath("/World/Camera"));
+    engine.SetRenderViewport(GfVec4d(0, 0, 32, 32));
+    UsdImagingGLRenderParams params;
+    const auto start = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - start < std::chrono::seconds(60))
+    {
+        engine.Render(stage->GetPseudoRoot(), params);
+        if (engine.IsConverged())
+            break;
+    }
+    HdRenderBuffer* buffer = engine.GetAovRenderBuffer(HdAovTokens->color);
+    if (!buffer)
+        return -1.0;
+    buffer->Resolve();
+    const void* data = buffer->Map();
+    const size_t count = size_t(buffer->GetWidth()) * buffer->GetHeight();
+    double sum = 0.0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (buffer->GetFormat() == HdFormatFloat16Vec4)
+            sum += double(static_cast<const GfHalf*>(data)[i * 4]);
+        else if (buffer->GetFormat() == HdFormatFloat32Vec4)
+            sum += double(static_cast<const float*>(data)[i * 4]);
+    }
+    buffer->Unmap();
+    return count ? sum / double(count) : -1.0;
+}
+
+void expect(const std::string& name, const std::string& light, double irradiance, double tolerance = 0.02)
+{
+    const double expected = irradiance / kPi;
+    const double got = render(light, name);
+    const double error = std::fabs(got - expected) / std::max(expected, 1e-6);
+    const bool ok = expected > 1e-6 ? error <= tolerance : std::fabs(got) <= 1e-3;
+    std::printf("%s %-28s expected %.5f, got %.5f (%+.2f%%)\n", ok ? "ok  " : "FAIL", name.c_str(),
+                expected, got, expected > 1e-6 ? 100.0 * (got - expected) / expected : 0.0);
+    if (!ok)
+        ++failures;
+}
+
+// A light at (0, kHeight, 0) facing down (its -Z along -Y), with the given type and inputs.
+std::string downLight(const std::string& type, const std::string& inputs)
+{
+    return "    def " + type + " \"Light\"\n    {\n" + inputs +
+           "        double3 xformOp:translate = (0, " + std::to_string(kHeight) +
+           ", 0)\n        float xformOp:rotateX = -90\n"
+           "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }";
+}
+
+// The form factor from a point to a parallel rectangle [0, x] x [0, y] above it at distance 1,
+// the point under its corner.
+double cornerFormFactor(double x, double y)
+{
+    const double a = std::sqrt(1.0 + x * x), b = std::sqrt(1.0 + y * y);
+    return (x / a * std::atan(y / a) + y / b * std::atan(x / b)) / (2.0 * kPi);
+}
+
+// Irradiance under the centre of a w x h rectangle of radiance L, parallel at distance H: four
+// times the form factor from a point under a corner of a (w/2) x (h/2) rectangle.
+double rectIrradiance(double L, double w, double h, double H)
+{
+    return 4.0 * kPi * L * cornerFormFactor(0.5 * w / H, 0.5 * h / H);
+}
+
+// Irradiance at the origin (normal +Y) from the side of a cylinder of radiance L along X at
+// height H, by quadrature.
+double cylinderIrradiance(double L, double radius, double length, double H)
+{
+    const int nx = 800, np = 800;
+    double sum = 0.0;
+    for (int i = 0; i < nx; ++i)
+        for (int j = 0; j < np; ++j)
+        {
+            const double x = (-0.5 + (i + 0.5) / nx) * length;
+            const double phi = 2.0 * kPi * (j + 0.5) / np;
+            const double ny = std::cos(phi), nz = std::sin(phi);
+            const double px = x, py = H + radius * ny, pz = radius * nz;  // point on the side
+            const double d2 = px * px + py * py + pz * pz, d = std::sqrt(d2);
+            const double cosSurface = py / d;                           // at the origin, normal +Y
+            const double cosLight = -(ny * py + nz * pz) / d;            // towards the origin
+            if (cosSurface > 0.0 && cosLight > 0.0)
+                sum += L * cosSurface * cosLight / d2;
+        }
+    const double dA = (length / nx) * (2.0 * kPi * radius / np);
+    return sum * dA;
+}
+
+// A lat-long environment for the dome test, as a Radiance .hdr: the upper half sky of radiance
+// kSky, the lower half black, and a patch of kSun over the given texels (rows from the top).
+constexpr int kEnvWidth = 512, kEnvHeight = 256;
+constexpr double kSky = 0.5, kSun = 2000.0;
+constexpr int kSunCol0 = 120, kSunCol1 = 128, kSunRow0 = 60, kSunRow1 = 68;
+
+void writeEnvironment(const std::string& path)
+{
+    std::ofstream out(path, std::ios::binary);
+    out << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " << kEnvHeight << " +X " << kEnvWidth << "\n";
+    for (int row = 0; row < kEnvHeight; ++row)
+        for (int col = 0; col < kEnvWidth; ++col)
+        {
+            double v = row < kEnvHeight / 2 ? kSky : 0.0;
+            if (row >= kSunRow0 && row < kSunRow1 && col >= kSunCol0 && col < kSunCol1)
+                v = kSun;
+            unsigned char rgbe[4] = {0, 0, 0, 0};
+            if (v > 1e-32)
+            {
+                int e;
+                const double m = std::frexp(v, &e) * 256.0 / v;
+                rgbe[0] = rgbe[1] = rgbe[2] = (unsigned char)(v * m);
+                rgbe[3] = (unsigned char)(e + 128);
+            }
+            out.write(reinterpret_cast<const char*>(rgbe), 4);
+        }
+}
+
+// Irradiance of a surface facing +Y from radiance L over latitudes [lat0, lat1] and a span of
+// longitude: L * dLon * (sin^2 lat1 - sin^2 lat0) / 2.
+double bandIrradiance(double L, double lat0, double lat1, double dLon)
+{
+    return L * dLon * 0.5 * (std::sin(lat1) * std::sin(lat1) - std::sin(lat0) * std::sin(lat0));
+}
+
+}  // namespace
+
+int main()
+{
+    const double H = kHeight;
+
+    expect("rect 1 x 0.5", downLight("RectLight", "        float inputs:width = 1\n        float inputs:height = 0.5\n"),
+           rectIrradiance(1.0, 1.0, 0.5, H));
+    expect("rect, normalized", downLight("RectLight",
+                                          "        float inputs:width = 2\n        float inputs:height = 1\n"
+                                          "        bool inputs:normalize = 1\n        float inputs:intensity = 2\n"),
+           rectIrradiance(2.0 / 2.0, 2.0, 1.0, H));
+    expect("rect, exposure 1", downLight("RectLight", "        float inputs:exposure = 1\n"),
+           rectIrradiance(2.0, 1.0, 1.0, H));
+    expect("disk r 0.5", downLight("DiskLight", "        float inputs:radius = 0.5\n"),
+           kPi * 0.25 / (0.25 + H * H));
+    expect("sphere r 0.3", downLight("SphereLight", "        float inputs:radius = 0.3\n"),
+           kPi * (0.3 / H) * (0.3 / H));
+    expect("point (sphere r 0)", downLight("SphereLight", "        float inputs:radius = 0\n"), 1.0 / (H * H));
+    expect("cylinder r 0.1 l 2", downLight("CylinderLight", "        float inputs:radius = 0.1\n        float inputs:length = 2\n"),
+           cylinderIrradiance(1.0, 0.1, 2.0, H));
+    // Distant lights: UsdLux's fallback intensity is 50000, so it is set.
+    // A distant light 30 degrees off the normal, 5 degrees wide: irradiance cos(30) with
+    // normalize on; the cone's spread changes it by under 0.1%.
+    expect("distant 30 deg, normalized",
+           "    def DistantLight \"Light\"\n    {\n        float inputs:angle = 5\n        float inputs:intensity = 1\n"
+           "        bool inputs:normalize = 1\n        float xformOp:rotateX = -60\n"
+           "        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
+           std::cos(30.0 * kPi / 180.0));
+    expect("distant, delta",
+           "    def DistantLight \"Light\"\n    {\n        float inputs:angle = 0\n        float inputs:intensity = 1\n"
+           "        float xformOp:rotateX = -90\n        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
+           1.0);
+    // Shaping: a cone of 20 degrees pointed 60 degrees away from the plane's point lights
+    // nothing there; one of 60 degrees straight down leaves it unchanged.
+    expect("spot, outside its cone",
+           "    def SphereLight \"Light\" (\n        prepend apiSchemas = [\"ShapingAPI\"]\n    )\n    {\n"
+           "        float inputs:radius = 0.1\n        float inputs:shaping:cone:angle = 20\n"
+           "        double3 xformOp:translate = (0, 2, 0)\n        float xformOp:rotateX = -30\n"
+           "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }",
+           0.0);
+    expect("spot, inside its cone",
+           "    def SphereLight \"Light\" (\n        prepend apiSchemas = [\"ShapingAPI\"]\n    )\n    {\n"
+           "        float inputs:radius = 0.1\n        float inputs:shaping:cone:angle = 60\n"
+           "        double3 xformOp:translate = (0, 2, 0)\n        float xformOp:rotateX = -90\n"
+           "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }",
+           kPi * (0.1 / H) * (0.1 / H));
+
+    // Emissive meshes: a quad of OpenPBR emission, sampled through the light tree like a rect
+    // light of the same radiance. It is beside the point under test, out of the camera's view:
+    // x in [0.75, 1.25], z in [-0.25, 0.25], so from the point under the origin it is the corner
+    // rectangle [0, 1.25] less [0, 0.75], twice for z.
+    const double offsetRect = 2.0 * kPi * (cornerFormFactor(1.25 / H, 0.25 / H) - cornerFormFactor(0.75 / H, 0.25 / H));
+    const std::string quad =
+        "    def Mesh \"Panel\" (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n    )\n    {\n"
+        "        rel material:binding = </World/Glow>\n"
+        "        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n"
+        "        point3f[] points = [(0.75, 2, -0.25), (1.25, 2, -0.25), (1.25, 2, 0.25), (0.75, 2, 0.25)]\n    }\n"
+        "    def Material \"Glow\"\n    {\n"
+        "        token outputs:mtlx:surface.connect = </World/Glow/Surface.outputs:out>\n"
+        "        def Shader \"Surface\"\n        {\n"
+        "            uniform token info:id = \"ND_open_pbr_surface_surfaceshader\"\n"
+        "            color3f inputs:base_color = (0, 0, 0)\n            float inputs:specular_weight = 0\n"
+        "            float inputs:emission_luminance = 3\n            color3f inputs:emission_color = (1, 1, 1)\n"
+        "            token outputs:out\n        }\n    }";
+    // A scene without lights gets a default dome; a light of intensity 0 keeps it out.
+    expect("emissive quad", quad + "\n    def DistantLight \"Off\"\n    {\n        float inputs:intensity = 0\n    }",
+           3.0 * offsetRect);
+    // Facing away from the point it is not sampled as a light, but BSDF rays still see its back
+    // (emission is two-sided); double-sided, it is sampled from both sides.
+    std::string flipped = quad;
+    flipped.replace(flipped.find("[0, 1, 2, 3]"), 12, "[3, 2, 1, 0]");
+    expect("emissive quad, facing away", flipped + "\n    def DistantLight \"Off\"\n    {\n        float inputs:intensity = 0\n    }",
+           3.0 * offsetRect);
+    std::string twoSided = flipped;
+    twoSided.replace(twoSided.find("        int[] faceVertexCounts"), 0, "        uniform bool doubleSided = 1\n");
+    expect("emissive quad, double-sided", twoSided + "\n    def DistantLight \"Off\"\n    {\n        float inputs:intensity = 0\n    }",
+           3.0 * offsetRect);
+    // Several at once: the tree's two emitters (the quad, a rect light over the point) against a
+    // distant light.
+    expect("quad, rect light and distant",
+           quad +
+               "\n" + downLight("RectLight", "        float inputs:width = 1\n        float inputs:height = 0.5\n") +
+               "\n    def DistantLight \"Sun\"\n    {\n        float inputs:angle = 2\n        float inputs:intensity = 0.5\n"
+               "        bool inputs:normalize = 1\n        float xformOp:rotateX = -90\n"
+               "        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
+           3.0 * offsetRect + rectIrradiance(1.0, 1.0, 0.5, H) + 0.5);
+
+    // A black cut-out of opacity 0.3 between the plane and a rect light: shadow rays and BSDF
+    // rays pass it 70% of the way, and so do camera rays (it shows black the rest), 0.49 in all.
+    expect("rect behind a cut-out",
+           downLight("RectLight", "        float inputs:width = 1\n        float inputs:height = 0.5\n") +
+               "\n    def Mesh \"Screen\" (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n    )\n    {\n"
+               "        rel material:binding = </World/ScreenLook>\n"
+               "        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n"
+               "        point3f[] points = [(-20, 1, -20), (20, 1, -20), (20, 1, 20), (-20, 1, 20)]\n    }\n"
+               "    def Material \"ScreenLook\"\n    {\n"
+               "        token outputs:mtlx:surface.connect = </World/ScreenLook/Surface.outputs:out>\n"
+               "        def Shader \"Surface\"\n        {\n"
+               "            uniform token info:id = \"ND_open_pbr_surface_surfaceshader\"\n"
+               "            color3f inputs:base_color = (0, 0, 0)\n            float inputs:specular_weight = 0\n"
+               "            float inputs:geometry_opacity = 0.3\n            token outputs:out\n        }\n    }",
+           0.49 * rectIrradiance(1.0, 1.0, 0.5, H));
+
+    // IES profiles on a point light, quadrant-symmetric: C0 4, 3, 2, 1 candela at 0, 30, 60
+    // and 90 degrees from the axis, C90 twice that. Light space X is world X and light space Y
+    // world -Z, so a light at (-s, H, s) sees the point along C45, where the profile is 1.5 C0
+    // (between the mirror planes it is linear in phi; the camera's patch straddling a mirror
+    // plane would average across its kink). Irradiance from candela I at theta off the axis:
+    // I cos(theta)^3 / H^2.
+    {
+        const std::string ies = "light_test.ies";
+        std::ofstream(ies) << "IESNA:LM-63-2002\n[TEST] usdcc-render light_test\nTILT=NONE\n"
+                              "1 1000 1 4 2 1 1 0 0 0\n1 1 100\n0 30 60 90\n0 90\n4 3 2 1\n8 6 4 2\n";
+        const auto iesLight = [&](double theta, const std::string& inputs) {
+            const double s = H * std::tan(theta) / std::sqrt(2.0);
+            return "    def SphereLight \"Light\" (\n        prepend apiSchemas = [\"ShapingAPI\"]\n    )\n    {\n"
+                   "        float inputs:radius = 0\n        asset inputs:shaping:ies:file = @" + ies + "@\n" + inputs +
+                   "        double3 xformOp:translate = (" + std::to_string(-s) + ", " + std::to_string(H) + ", " +
+                   std::to_string(s) + ")\n        float xformOp:rotateX = -90\n"
+                   "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }";
+        };
+        const double c30 = std::cos(kPi / 6.0), c60 = 0.5;
+        expect("IES, 30 degrees", iesLight(kPi / 6.0, ""), 1.5 * 3.0 * c30 * c30 * c30 / (H * H));
+        expect("IES, 60 degrees", iesLight(kPi / 3.0, ""), 1.5 * 2.0 * c60 * c60 * c60 / (H * H));
+        expect("IES, angle scale 0.5", iesLight(kPi / 6.0, "        float inputs:shaping:ies:angleScale = 0.5\n"),
+               1.5 * 2.0 * c30 * c30 * c30 / (H * H));
+        // The mean over the sphere: half the integral over the lower hemisphere of
+        // 1.5 * (4 - 6 theta / pi) sin(theta), which is 0.75 (4 - 6 / pi).
+        const double mean = 0.75 * (4.0 - 6.0 / kPi);
+        expect("IES, normalized", iesLight(kPi / 6.0, "        bool inputs:shaping:ies:normalize = 1\n"),
+               1.5 * 3.0 / mean * c30 * c30 * c30 / (H * H));
+    }
+
+    // Light linking: a rect light whose collection leaves the plane out lights nothing.
+    expect("light linking, plane excluded",
+           downLight("RectLight", "        rel collection:lightLink:excludes = </World/Plane>\n"), 0.0);
+    // Shadow linking: a point light at (-2, 2, 0) and a blocker halfway, out of the camera's
+    // view, whose shadow covers the point. Irradiance unshadowed: H / d^3.
+    {
+        const std::string blocker =
+            "\n    def Mesh \"Blocker\"\n    {\n"
+            "        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n"
+            "        point3f[] points = [(-1.2, 1, -0.2), (-0.8, 1, -0.2), (-0.8, 1, 0.2), (-1.2, 1, 0.2)]\n    }";
+        const auto point = [&](const std::string& inputs) {
+            return "    def SphereLight \"Light\"\n    {\n        float inputs:radius = 0\n" + inputs +
+                   "        double3 xformOp:translate = (-2, " + std::to_string(H) + ", 0)\n"
+                   "        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }";
+        };
+        const double d = std::sqrt(4.0 + H * H);
+        expect("shadow, blocked", point("") + blocker, 0.0);
+        expect("shadow linking, blocker excluded",
+               point("        rel collection:shadowLink:excludes = </World/Blocker>\n") + blocker, H / (d * d * d));
+        expect("shadow linking, only the blocker",
+               point("        uniform bool collection:shadowLink:includeRoot = 0\n"
+                     "        rel collection:shadowLink:includes = </World/Blocker>\n") + blocker,
+               0.0);
+    }
+
+    // Domes. A constant one of radiance 1 gives irradiance pi.
+    expect("dome, constant", "    def DomeLight \"Light\"\n    {\n    }", kPi);
+    // A textured one: its sky and a bright patch, both found by the importance map.
+    const std::string env = "light_test_env.hdr";
+    writeEnvironment(env);
+    const auto lat = [](double row) { return kPi / 2.0 - kPi * row / kEnvHeight; };
+    const double dLonSun = 2.0 * kPi * (kSunCol1 - kSunCol0) / kEnvWidth;
+    const double sun = bandIrradiance(kSun - kSky, lat(kSunRow1), lat(kSunRow0), dLonSun);
+    expect("dome, textured", "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
+                                 "@\n    }",
+           kPi * kSky + sun);
+    // Turned 90 degrees about X, the sky faces the plane's side and the patch moves.
+    {
+        // Rotating the dome by +90 degrees about X takes its +Y to +Z: half of the sky
+        // hemisphere (y > 0 in dome space) is now z > 0 and lights the plane with pi/2 * sky.
+        // The patch's direction (dome space) d goes to (d.x, -d.z, d.y); it lights the plane
+        // when -d.z > 0, which for longitudes in the patch (cos(lon) < 0) it does.
+        const double lon0 = kPi - 2.0 * kPi * kSunCol1 / kEnvWidth;
+        const double lon1 = kPi - 2.0 * kPi * kSunCol0 / kEnvWidth;
+        // Irradiance on +Y from the patch: integral of L * (-cos(lat) cos(lon)) * cos(lat) dlat dlon.
+        const double a0 = lat(kSunRow1), a1 = lat(kSunRow0);
+        const double latPart = 0.5 * (a1 - a0) + 0.25 * (std::sin(2.0 * a1) - std::sin(2.0 * a0));
+        const double lonPart = -(std::sin(lon1) - std::sin(lon0));
+        const double rotatedSun = (kSun - kSky) * latPart * lonPart;
+        expect("dome, rotated 90 about X",
+               "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
+                   "@\n        float xformOp:rotateX = 90\n        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
+               0.5 * kPi * kSky + rotatedSun);
+    }
+
+    std::printf("%s\n", failures ? "lights: FAILED" : "lights: all passed");
+    return failures ? 1 : 0;
+}

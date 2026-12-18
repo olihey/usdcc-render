@@ -3,13 +3,15 @@
 A Hydra render delegate for OpenUSD: a path tracer with several backends, Metal first.
 The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Status: M2 in progress.** A progressive path tracer on Metal hardware ray tracing: meshes and
-implicit surfaces, point instancers and native instances, dome and distant lights, and the
+**Status: M3 done.** A progressive path tracer on Metal hardware ray tracing: meshes and
+implicit surfaces, point instancers and native instances, all UsdLux lights (rect, disk,
+sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes, a light tree,
+light and shadow linking, OpenQMC sampling, and the
 `color`, `depth`, `primId`, `instanceId` and `elementId` AOVs. Materials go through our own
 compiler: UsdPreviewSurface, MaterialX `open_pbr_surface` and `standard_surface` networks with
 textures and the MaterialX standard library (668 of its 678 value nodes), shaded by Adobe's
-OpenPBR BSDF with volumes, thin walls and cut-outs. Other lights come in M3 (see the milestones
-in the design doc). The CPU backend only shows the dome colour until M7.
+OpenPBR BSDF with volumes, thin walls and cut-outs. The CPU backend only shows the dome colour
+until M7.
 
 ## Build
 
@@ -78,8 +80,11 @@ dome of radiance 1, as Storm lights it, but camera rays do not see that dome: th
 so the application's background shows through.
 
 Lights follow UsdLux: a distant light's intensity is the radiance of its disc, so with
-`normalize` off the irradiance is intensity times the disc's solid angle. Applications such as
-`usdrecord` add a camera headlight of their own.
+`normalize` off the irradiance is intensity times the disc's solid angle (and Hydra's fallback
+intensity for a distant light is 50000). Shaping cones of 90° or more are off. Lights are not
+seen by camera rays. Emissive meshes are sampled as lights when their emission is constant;
+one-sided meshes from their front only. Applications such as `usdrecord` add a camera headlight
+of their own (a 0.53° distant light; `--disableCameraLight` turns it off).
 
 `ucr:` attributes on the active UsdRenderSettings prim (stage metadata `renderSettingsPrimPath`
 or `usdrecord --renderSettingsPrimPath`) override these. The delegate reads that prim from the
@@ -124,6 +129,19 @@ for r in "usdcc Render" Storm; do $HOME/deps/usd-onetbb/bin/usdrecord -r "$r" --
 python3 tests/scenes/compare_patterns.py pat_usdcc_Render.png pat_Storm.png Noise3d,Fractal3d,Cell,Worley,Noise2d,Rotate
 ```
 
+## Checking M3
+
+`light_test` (in `ctest`) renders a white plane under each kind of light and compares the
+irradiance with its closed form: every light type, exposure and normalize, shaping and IES,
+emissive quads (both sides), cut-out shadows, light and shadow linking, and constant, textured
+and rotated domes. `tests/scenes/m3_lights.usda` shows every light over diffuse, glossy and
+mirror surfaces. For the comparison with Cycles see the design doc, §13.1, and
+`tests/compare/`; render linear images with
+
+```bash
+usdrecord --colorCorrectionMode disabled --disableCameraLight -r "usdcc Render" --camera /World/Camera --imageWidth 640 tests/scenes/m3_lights.usda m3.exr
+```
+
 ## Layout
 
 ```
@@ -131,11 +149,13 @@ src/kernel/    single-source device code (MSL and C++ today, CUDA later)
 src/core/      the scene as the renderer sees it, free of Hydra and GPU types
 src/material/  the material compiler: networks to OpenPBR inputs and bytecode
 src/third_party/openpbr/  Adobe's OpenPBR BSDF (Apache 2.0), unmodified
+src/third_party/oqmc/     OpenQMC's Sobol sampler (Apache 2.0), changed to compile as MSL
 src/device/    backends behind one interface: metal/, cpu/
 src/hydra/     the render delegate
 cmake/         build helpers
 tools/         checks and benchmarks
-tests/         material compiler tests
+tests/         material compiler and light tests
 tests/scenes/  test stages
+tests/compare/ the comparison with Cycles
 docs/          architecture and research
 ```

@@ -1,7 +1,11 @@
 #include "hydra/sceneObserver.h"
 
 #include "hydra/textureLoader.h"
+#include "core/ies.h"
+#include "core/light_tree.h"
 #include "material/compiler.h"
+
+#include <unordered_map>
 
 #include <pxr/base/gf/quatd.h>
 #include <pxr/base/gf/quatf.h>
@@ -25,11 +29,16 @@
 #include <pxr/base/tf/staticTokens.h>
 #include <pxr/base/tf/fileUtils.h>
 #include <pxr/base/work/loops.h>
+#include <pxr/usd/ar/asset.h>
+#include <pxr/usd/ar/resolvedPath.h>
+#include <pxr/usd/ar/resolver.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/types.h>
+#include <pxr/imaging/hd/categoriesSchema.h>
 #include <pxr/imaging/hd/dataSourceMaterialNetworkInterface.h>
 #include <pxr/imaging/hd/instancedBySchema.h>
 #include <pxr/imaging/hd/light.h>
+#include <pxr/usd/usdLux/blackbody.h>
 #include <pxr/imaging/hd/instancerTopologySchema.h>
 #include <pxr/imaging/hd/lightSchema.h>
 #include <pxr/imaging/hd/materialBindingSchema.h>
@@ -75,7 +84,9 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
                          (file)
                          (sourceColorSpace)
                          (sRGB)
-                         (raw));
+                         (raw)
+                         (automatic)
+                         (latlong));
 
 // Nested instancers deeper than this are cut off; it guards against cycles.
 constexpr int kMaxInstancingDepth = 16;
@@ -201,6 +212,269 @@ bool ToFloat(VtValue const& value, float* result)
     else
         return false;
     return true;
+}
+
+// A light's emitted colour: intensity * 2^exposure * colour, tinted by its colour temperature
+// when that is on (UsdLux's blackbody, normalised to unit luminance).
+GfVec3f LightEmission(HdContainerDataSourceHandle const& light)
+{
+    float intensity = 1.0f, exposure = 0.0f, enableTemperature = 0.0f, temperature = 6500.0f;
+    GfVec3f color(1.0f);
+    ToFloat(SampledValue(light->Get(HdLightTokens->intensity)), &intensity);
+    ToFloat(SampledValue(light->Get(HdLightTokens->exposure)), &exposure);
+    ToColor(SampledValue(light->Get(HdLightTokens->color)), &color);
+    ToFloat(SampledValue(light->Get(HdLightTokens->enableColorTemperature)), &enableTemperature);
+    ToFloat(SampledValue(light->Get(HdLightTokens->colorTemperature)), &temperature);
+    GfVec3f emission = color * (intensity * std::exp2(exposure));
+    if (enableTemperature != 0.0f)
+        emission = GfCompMult(emission, UsdLuxBlackbodyTemperatureAsRgb(temperature));
+    return emission;
+}
+
+float Luminance(GfVec3f const& c)
+{
+    return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+}
+
+// A texel as linear RGB, any of TextureImage's formats.
+GfVec3f TexelRgb(ucr::TextureImage const& image, const uint8_t* pixels, size_t index)
+{
+    using Format = ucr::TextureImage::Format;
+    const auto srgb = [](float c) {
+        return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+    const uint8_t* p = pixels + index * image.bytesPerPixel();
+    switch (image.format)
+    {
+    case Format::R8: return GfVec3f(p[0] / 255.0f);
+    case Format::R8Srgb: return GfVec3f(srgb(p[0] / 255.0f));
+    case Format::Rg8: return GfVec3f(p[0] / 255.0f);
+    case Format::Rgba8: return GfVec3f(p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f);
+    case Format::Rgba8Srgb: return GfVec3f(srgb(p[0] / 255.0f), srgb(p[1] / 255.0f), srgb(p[2] / 255.0f));
+    case Format::R16Float:
+    case Format::Rg16Float: return GfVec3f(float(reinterpret_cast<const GfHalf*>(p)[0]));
+    case Format::Rgba16Float:
+    {
+        const GfHalf* h = reinterpret_cast<const GfHalf*>(p);
+        return GfVec3f(float(h[0]), float(h[1]), float(h[2]));
+    }
+    case Format::Rgba32Float:
+    {
+        const float* f = reinterpret_cast<const float*>(p);
+        return GfVec3f(f[0], f[1], f[2]);
+    }
+    }
+    return GfVec3f(0.0f);
+}
+
+// The cells of a w x h grid along a generalised Hilbert curve (Cerveny's gilbert2d): each step
+// moves to a neighbouring cell, for any w and h.
+void Gilbert(int x, int y, int ax, int ay, int bx, int by, std::vector<uint32_t>* order, int gridWidth)
+{
+    const auto sgn = [](int v) { return (v > 0) - (v < 0); };
+    const auto half = [](int v) { return v >= 0 ? v / 2 : -((-v + 1) / 2); };  // floor(v / 2)
+    const int w = std::abs(ax + ay), h = std::abs(bx + by);
+    const int dax = sgn(ax), day = sgn(ay), dbx = sgn(bx), dby = sgn(by);
+    if (h == 1)
+    {
+        for (int i = 0; i < w; ++i, x += dax, y += day)
+            order->push_back(uint32_t(y * gridWidth + x));
+        return;
+    }
+    if (w == 1)
+    {
+        for (int i = 0; i < h; ++i, x += dbx, y += dby)
+            order->push_back(uint32_t(y * gridWidth + x));
+        return;
+    }
+    int ax2 = half(ax), ay2 = half(ay), bx2 = half(bx), by2 = half(by);
+    const int w2 = std::abs(ax2 + ay2), h2 = std::abs(bx2 + by2);
+    if (2 * w > 3 * h)
+    {
+        if ((w2 % 2) != 0 && w > 2)
+        {
+            ax2 += dax;
+            ay2 += day;
+        }
+        Gilbert(x, y, ax2, ay2, bx, by, order, gridWidth);
+        Gilbert(x + ax2, y + ay2, ax - ax2, ay - ay2, bx, by, order, gridWidth);
+        return;
+    }
+    if ((h2 % 2) != 0 && h > 2)
+    {
+        bx2 += dbx;
+        by2 += dby;
+    }
+    Gilbert(x, y, bx2, by2, ax2, ay2, order, gridWidth);
+    Gilbert(x + bx2, y + by2, ax, ay, bx - bx2, by - by2, order, gridWidth);
+    Gilbert(x + (ax - dax) + (bx2 - dbx), y + (ay - day) + (by2 - dby), -bx2, -by2, -(ax - ax2), -(ay - ay2),
+            order, gridWidth);
+}
+
+std::vector<uint32_t> HilbertOrder(int w, int h)
+{
+    std::vector<uint32_t> order;
+    order.reserve(size_t(w) * h);
+    if (w >= h)
+        Gilbert(0, 0, w, 0, 0, h, &order, w);
+    else
+        Gilbert(0, 0, 0, h, w, 0, &order, w);
+    return order;
+}
+
+// A distant, rect, disk, sphere or cylinder light as the kernel samples it (kernel/light/light.h).
+// Sizes take the transform's scale; a sphere scaled unevenly stays a sphere of the mean radius.
+bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, GfMatrix4d const& xf,
+               UcrLightGpu* gpu, std::vector<float>* lightData)
+{
+    const auto param = [&](TfToken const& name, float fallback) {
+        float v = fallback;
+        ToFloat(SampledValue(light->Get(name)), &v);
+        return v;
+    };
+    const auto put = [](float* out, GfVec3d const& v) {
+        for (int c = 0; c < 3; ++c)
+            out[c] = float(v[c]);
+    };
+    const GfVec3f emission = LightEmission(light);
+    const bool normalize = param(HdLightTokens->normalize, 0.0f) != 0.0f;
+
+    GfVec3d axisX = xf.TransformDir(GfVec3d(1.0, 0.0, 0.0));
+    GfVec3d axisY = xf.TransformDir(GfVec3d(0.0, 1.0, 0.0));
+    GfVec3d axisZ = xf.TransformDir(GfVec3d(0.0, 0.0, 1.0));
+    const double scaleX = axisX.Normalize(), scaleY = axisY.Normalize(), scaleZ = axisZ.Normalize();
+    if (scaleX <= 0.0 || scaleY <= 0.0 || scaleZ <= 0.0)
+        return false;
+    put(gpu->position, xf.Transform(GfVec3d(0.0)));
+    put(gpu->axisU, axisX);
+    put(gpu->axisV, axisY);
+    put(gpu->normal, -axisZ);  // UsdLux lights emit along -Z
+    gpu->coneAngle = float(M_PI);
+    gpu->cosHalfAngle = 1.0f;
+
+    float area = 0.0f;
+    if (type == HdPrimTypeTokens->distantLight)
+    {
+        // Radiance from a disc of the given angle; with normalize on, the irradiance of a
+        // surface facing it is intensity itself.
+        gpu->type = UCR_LIGHT_DISTANT;
+        put(gpu->normal, axisZ);  // towards the light
+        const float angle = std::max(param(HdLightTokens->angle, 0.53f), 0.0f);
+        gpu->cosHalfAngle = std::cos(0.5f * angle * float(M_PI) / 180.0f);
+        const float solidAngle = 2.0f * float(M_PI) * (1.0f - gpu->cosHalfAngle);
+        GfVec3f radiance = emission;
+        if (solidAngle <= 1e-9f)
+            gpu->cosHalfAngle = 1.0f;  // a delta direction: radiance stands for irradiance
+        else if (normalize)
+            radiance /= solidAngle;
+        put(gpu->radiance, GfVec3d(radiance));
+        gpu->power = Luminance(solidAngle <= 1e-9f ? radiance : radiance * solidAngle);
+        return gpu->power > 0.0f;
+    }
+    if (type == HdPrimTypeTokens->rectLight)
+    {
+        gpu->type = UCR_LIGHT_RECT;
+        gpu->halfU = 0.5f * param(HdLightTokens->width, 1.0f) * float(scaleX);
+        gpu->halfV = 0.5f * param(HdLightTokens->height, 1.0f) * float(scaleY);
+        area = 4.0f * gpu->halfU * gpu->halfV;
+    }
+    else if (type == HdPrimTypeTokens->diskLight)
+    {
+        gpu->type = UCR_LIGHT_DISK;
+        const float r = param(HdLightTokens->radius, 0.5f);
+        gpu->halfU = r * float(scaleX);
+        gpu->halfV = r * float(scaleY);
+        area = float(M_PI) * gpu->halfU * gpu->halfV;
+    }
+    else if (type == HdPrimTypeTokens->sphereLight)
+    {
+        gpu->type = UCR_LIGHT_SPHERE;
+        gpu->halfU = gpu->halfV = param(HdLightTokens->radius, 0.5f) * float(scaleX + scaleY + scaleZ) / 3.0f;
+        area = 4.0f * float(M_PI) * gpu->halfU * gpu->halfU;
+    }
+    else
+    {
+        // Along local X, emitting from its side.
+        gpu->type = UCR_LIGHT_CYLINDER;
+        gpu->halfU = 0.5f * param(HdLightTokens->length, 1.0f) * float(scaleX);
+        gpu->halfV = param(HdLightTokens->radius, 0.5f) * float(scaleY);
+        area = 2.0f * float(M_PI) * gpu->halfV * 2.0f * gpu->halfU;
+    }
+    if (gpu->halfU < 0.0f || gpu->halfV < 0.0f)
+        return false;
+    gpu->area = area;
+    // A sphere of radius 0 is a point light whose intensity is radiant intensity.
+    const GfVec3f radiance = normalize && area > 0.0f ? emission / area : emission;
+    put(gpu->radiance, GfVec3d(radiance));
+    // Emitted power: radiance * area * pi for each emitting side, 4 pi intensity for a point.
+    gpu->power = Luminance(radiance) * (area > 0.0f ? area * float(M_PI) : 4.0f * float(M_PI));
+
+    // Shaping (UsdLuxShapingAPI): focus, and a cone that 90 degrees or more leaves off, as
+    // other renderers do.
+    gpu->focus = std::max(param(HdLightTokens->shapingFocus, 0.0f), 0.0f);
+    GfVec3f tint(0.0f);
+    ToColor(SampledValue(light->Get(HdLightTokens->shapingFocusTint)), &tint);
+    put(gpu->focusTint, GfVec3d(tint));
+    const float cone = param(HdLightTokens->shapingConeAngle, 180.0f);
+    if (cone < 90.0f)
+    {
+        gpu->coneAngle = std::max(cone, 0.0f) * float(M_PI) / 180.0f;
+        const float softness = std::clamp(param(HdLightTokens->shapingConeSoftness, 0.0f), 0.0f, 1.0f);
+        gpu->coneSmoothStart = gpu->coneAngle * (1.0f - softness);
+    }
+    if (gpu->focus > 0.0f || gpu->coneAngle < float(M_PI))
+        gpu->flags |= UCR_LIGHT_SHAPED;
+    // The power the shaping lets through, for picking among lights: what focus keeps of the
+    // light leaving each side (|cos|^focus averaged over a cosine-weighted hemisphere for rect
+    // and disk lights, over all directions for the others, lerped towards the tint), and what
+    // the cone keeps (its share of those directions).
+    const bool oneSided = gpu->type == UCR_LIGHT_RECT || gpu->type == UCR_LIGHT_DISK;
+    if (gpu->focus > 0.0f)
+    {
+        const float kept = oneSided ? 2.0f / (gpu->focus + 2.0f) : 1.0f / (gpu->focus + 1.0f);
+        const float tintLum = std::clamp(Luminance(tint), 0.0f, 1.0f);
+        gpu->power *= tintLum + (1.0f - tintLum) * kept;
+    }
+    if (gpu->coneAngle < float(M_PI))
+    {
+        const float s = std::sin(gpu->coneAngle);
+        gpu->power *= oneSided ? s * s : 0.5f * (1.0f - std::cos(gpu->coneAngle));
+    }
+
+    // An IES profile: candela scale the radiance, divided by their mean over the sphere with
+    // normalize on (core/ies.h).
+    const VtValue iesFile = SampledValue(light->Get(HdLightTokens->shapingIesFile));
+    if (iesFile.IsHolding<SdfAssetPath>())
+    {
+        const SdfAssetPath& asset = iesFile.UncheckedGet<SdfAssetPath>();
+        const std::string path = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
+        if (!path.empty())
+        {
+            std::string text, error;
+            if (std::shared_ptr<ArAsset> file = ArGetResolver().OpenAsset(ArResolvedPath(path)))
+                if (std::shared_ptr<const char> bytes = file->GetBuffer())
+                    text.assign(bytes.get(), file->GetSize());
+            ucr::IesProfile profile;
+            if (text.empty())
+                TF_WARN("usdcc Render: cannot read IES profile %s", path.c_str());
+            else if (!ucr::parseIes(text, &profile, &error))
+                TF_WARN("usdcc Render: IES profile %s: %s", path.c_str(), error.c_str());
+            else
+            {
+                if (profile.photometricType != 1)
+                    TF_WARN("usdcc Render: IES profile %s is not type C photometry; read as type C", path.c_str());
+                const ucr::IesGrid grid = ucr::bakeIes(profile, param(HdLightTokens->shapingIesNormalize, 0.0f) != 0.0f);
+                gpu->flags |= UCR_LIGHT_SHAPED | UCR_LIGHT_IES;
+                gpu->dataOffset = uint32_t(lightData->size());
+                gpu->mapWidth = uint32_t(grid.width);
+                gpu->mapHeight = uint32_t(grid.height);
+                gpu->iesAngleScale = param(HdLightTokens->shapingIesAngleScale, 0.0f);
+                lightData->insert(lightData->end(), grid.values.begin(), grid.values.end());
+                gpu->power *= float(grid.mean);
+            }
+        }
+    }
+    return gpu->power > 0.0f;
 }
 
 // Numbers of a VtValue, flattened: a scalar or vector, or an array of them. False for other
@@ -405,6 +679,33 @@ std::vector<float> SmoothNormals(std::vector<float> const& positions,
 
 }  // namespace
 
+namespace {
+
+// Texture and primvar ids for the materials of the scene being built.
+class SceneResources final : public ucr::MaterialResources
+{
+public:
+    explicit SceneResources(ucr::SceneDesc* scene)
+        : _scene(scene)
+    {
+    }
+    uint32_t textureId(const std::string& path, const std::string& colorSpace) override
+    {
+        const std::string key = colorSpace + "|" + path;
+        for (size_t i = 0; i < _scene->textures.size(); ++i)
+            if (_scene->textures[i].colorSpace + "|" + _scene->textures[i].path == key)
+                return uint32_t(i);
+        _scene->textures.push_back({path, colorSpace});
+        return uint32_t(_scene->textures.size() - 1);
+    }
+    uint32_t primvarId(const std::string& name) override { return ucr::primvarNameId(name); }
+
+private:
+    ucr::SceneDesc* _scene;
+};
+
+}  // namespace
+
 HdUcrSceneObserver::HdUcrSceneObserver() = default;
 
 HdUcrSceneObserver::~HdUcrSceneObserver()
@@ -516,6 +817,31 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
 
     static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
     bool hasLights = false;
+
+    // Light linking (hydra/lightLinkingSceneIndexPlugin.h): each category a light's light or
+    // shadow link names gets a bit from 1 on; instances get the bits of theirs once all are known.
+    std::unordered_map<TfToken, uint32_t, TfToken::HashFunctor> linkBits;
+    bool linkOverflow = false;
+    const auto linkMask = [&](HdContainerDataSourceHandle const& light, TfToken const& name) -> uint32_t {
+        TfToken category;
+        const VtValue value = SampledValue(light->Get(name));
+        if (value.IsHolding<TfToken>())
+            category = value.UncheckedGet<TfToken>();
+        if (category.IsEmpty())
+            return UCR_LINK_ALL;
+        auto found = linkBits.find(category);
+        if (found == linkBits.end())
+        {
+            if (linkBits.size() >= 31)
+            {
+                linkOverflow = true;
+                return UCR_LINK_ALL;
+            }
+            found = linkBits.emplace(category, 1u << uint32_t(linkBits.size() + 1)).first;
+        }
+        return found->second;
+    };
+    std::vector<VtArray<TfToken>> instanceCategories;  // of each of _building->instances
     float dome[3] = {0.0f, 0.0f, 0.0f};
 
     for (const SdfPath& path : HdSceneIndexPrimView(_sceneIndex))
@@ -527,8 +853,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         if (verbose && HdPrimTypeIsLight(prim.primType))
             TF_STATUS("usdcc Render: light %s (%s)%s", path.GetText(), prim.primType.GetText(),
                       PrimVisible(prim.dataSource) ? "" : ", invisible");
-        if (prim.primType == HdPrimTypeTokens->domeLight ||
-            prim.primType == HdPrimTypeTokens->distantLight)
+        if (prim.primType == HdPrimTypeTokens->domeLight)
         {
             hasLights = true;
             if (!PrimVisible(prim.dataSource))
@@ -537,42 +862,72 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                 HdContainerDataSource::Cast(prim.dataSource->Get(HdLightSchemaTokens->light));
             if (!light)
                 continue;
-            float intensity = 1.0f, exposure = 0.0f;
-            GfVec3f color(1.0f);
-            ToFloat(SampledValue(light->Get(HdLightTokens->intensity)), &intensity);
-            ToFloat(SampledValue(light->Get(HdLightTokens->exposure)), &exposure);
-            ToColor(SampledValue(light->Get(HdLightTokens->color)), &color);
-            const GfVec3f emission = color * (intensity * std::exp2(exposure));
-
-            if (prim.primType == HdPrimTypeTokens->domeLight)
-            {
-                // Textured domes come with M2; their colour and intensity light the scene.
-                for (int c = 0; c < 3; ++c)
-                    dome[c] += emission[c];
-                continue;
-            }
-            // A distant light shines along its -Z axis. As UsdLux defines it, intensity is the
-            // radiance of a disc of the given angle, so a surface facing it receives radiance
-            // times the disc's solid angle; with normalize on, it receives intensity itself.
+            const GfVec3f emission = LightEmission(light);
+            // The dome's frame: its rotation, without scale. Lat-long maps only, +Y up.
             const GfMatrix4d xf = PrimTransform(prim.dataSource);
-            GfVec3d toLight = xf.TransformDir(GfVec3d(0.0, 0.0, 1.0));
-            if (toLight.Normalize() <= 0.0)
+            GfVec3d axisX = xf.TransformDir(GfVec3d(1.0, 0.0, 0.0));
+            GfVec3d axisY = xf.TransformDir(GfVec3d(0.0, 1.0, 0.0));
+            GfVec3d axisZ = xf.TransformDir(GfVec3d(0.0, 0.0, 1.0));
+            if (axisX.Normalize() <= 0.0 || axisY.Normalize() <= 0.0 || axisZ.Normalize() <= 0.0)
                 continue;
-            float angle = 0.53f;
-            ToFloat(SampledValue(light->Get(HdLightTokens->angle)), &angle);
-            float normalize = 0.0f;
-            ToFloat(SampledValue(light->Get(HdLightTokens->normalize)), &normalize);
-            const float cosHalfAngle = std::cos(0.5f * angle * float(M_PI) / 180.0f);
-            const float solidAngle = 2.0f * float(M_PI) * (1.0f - cosHalfAngle);
-            const float scale = normalize != 0.0f || solidAngle <= 0.0f ? 1.0f : solidAngle;
-            UcrDistantLightGpu gpu{};
+            UcrLightGpu gpu{};
+            gpu.type = UCR_LIGHT_DOME;
+            gpu.texture = UCR_LIGHT_NO_TEXTURE;
             for (int c = 0; c < 3; ++c)
             {
-                gpu.direction[c] = float(toLight[c]);
-                gpu.irradiance[c] = emission[c] * scale;
+                gpu.axisU[c] = float(axisX[c]);
+                gpu.axisV[c] = float(axisY[c]);
+                gpu.normal[c] = float(axisZ[c]);
+                gpu.radiance[c] = emission[c];
             }
-            gpu.cosHalfAngle = cosHalfAngle;
-            _building->distantLights.push_back(gpu);
+            gpu.coneAngle = float(M_PI);
+            gpu.power = Luminance(emission) * 4.0f * float(M_PI);
+            const VtValue file = SampledValue(light->Get(HdLightTokens->textureFile));
+            std::string path;
+            if (file.IsHolding<SdfAssetPath>())
+            {
+                const SdfAssetPath& asset = file.UncheckedGet<SdfAssetPath>();
+                path = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
+            }
+            if (!path.empty())
+            {
+                TfToken format;
+                const VtValue formatValue = SampledValue(light->Get(HdLightTokens->textureFormat));
+                if (formatValue.IsHolding<TfToken>())
+                    format = formatValue.UncheckedGet<TfToken>();
+                if (!format.IsEmpty() && format != _tokens->automatic && format != _tokens->latlong)
+                    TF_WARN("usdcc Render: dome %s: texture format %s is not supported, read as latlong",
+                            path.c_str(), format.GetText());
+                gpu.texture = SceneResources(_building.get()).textureId(path, "auto");
+            }
+            else
+                for (int c = 0; c < 3; ++c)
+                    dome[c] += emission[c];
+            gpu.lightLinkMask = linkMask(light, HdTokens->lightLink);
+            gpu.shadowLinkMask = linkMask(light, HdTokens->shadowLink);
+            _building->lights.push_back(gpu);
+            continue;
+        }
+        if (prim.primType == HdPrimTypeTokens->distantLight ||
+            prim.primType == HdPrimTypeTokens->rectLight ||
+            prim.primType == HdPrimTypeTokens->diskLight ||
+            prim.primType == HdPrimTypeTokens->sphereLight ||
+            prim.primType == HdPrimTypeTokens->cylinderLight)
+        {
+            hasLights = true;
+            if (!PrimVisible(prim.dataSource))
+                continue;
+            HdContainerDataSourceHandle light =
+                HdContainerDataSource::Cast(prim.dataSource->Get(HdLightSchemaTokens->light));
+            if (!light)
+                continue;
+            UcrLightGpu gpu{};
+            if (MakeLight(prim.primType, light, PrimTransform(prim.dataSource), &gpu, &_building->lightData))
+            {
+                gpu.lightLinkMask = linkMask(light, HdTokens->lightLink);
+                gpu.shadowLinkMask = linkMask(light, HdTokens->shadowLink);
+                _building->lights.push_back(gpu);
+            }
             continue;
         }
 
@@ -618,6 +973,9 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         if (renderIndex)
             if (HdRprim const* rprim = renderIndex->GetRprim(path))
                 primId = rprim->GetPrimId();
+        VtArray<TfToken> categories;
+        if (HdCategoriesSchema schema = HdCategoriesSchema::GetFromParent(prim.dataSource))
+            categories = schema.GetIncludedCategoryNames();
 
         for (const Placement& placement : placements)
         {
@@ -629,8 +987,20 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
             const double* m = placement.first.data();
             std::copy(m, m + 16, inst.objectToWorld);
             _building->instances.push_back(inst);
+            instanceCategories.push_back(categories);
         }
     }
+
+    if (linkOverflow)
+        TF_WARN("usdcc Render: more than 31 light linking collections; the rest light everything");
+    if (!linkBits.empty())
+        for (size_t i = 0; i < _building->instances.size(); ++i)
+            for (const TfToken& category : instanceCategories[i])
+            {
+                const auto found = linkBits.find(category);
+                if (found != linkBits.end())
+                    _building->instances[i].linkMask |= found->second;
+            }
 
     // Texture files the materials read, new ones read in parallel. A UDIM set (<UDIM> in its
     // path) is the tiles 1001-1100 that exist.
@@ -699,6 +1069,43 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         if (texture.path.find("<UDIM>") != std::string::npos && texture.tiles.empty())
             TF_WARN("usdcc Render: texture %s: no UDIM tiles found", texture.path.c_str());
 
+    // Importance maps of the domes' textures; a dome whose texture cannot be read is its colour.
+    for (UcrLightGpu& light : _building->lights)
+    {
+        if (light.type != UCR_LIGHT_DOME || light.texture == UCR_LIGHT_NO_TEXTURE)
+            continue;
+        const ucr::TextureDesc& texture = _building->textures[light.texture];
+        if (!texture.image)
+        {
+            light.texture = UCR_LIGHT_NO_TEXTURE;
+            continue;
+        }
+        const DomeMap& map = _DomeMap(texture.colorSpace + "|" + texture.path, texture.image);
+        light.mapWidth = map.width;
+        light.mapHeight = map.height;
+        // Its importance against other lights: the irradiance of its mean radiance.
+        light.power = float(M_PI) * map.meanLuminance *
+                      Luminance(GfVec3f(light.radiance[0], light.radiance[1], light.radiance[2]));
+        light.dataOffset = uint32_t(_building->lightData.size());
+        _building->lightData.insert(_building->lightData.end(), map.data.begin(), map.data.end());
+    }
+    if (!hasLights)
+    {
+        // The default lighting: a constant dome, also sampled as a light.
+        UcrLightGpu gpu{};
+        gpu.type = UCR_LIGHT_DOME;
+        gpu.texture = UCR_LIGHT_NO_TEXTURE;
+        gpu.axisU[0] = gpu.axisV[1] = gpu.normal[2] = 1.0f;
+        gpu.coneAngle = float(M_PI);
+        for (int c = 0; c < 3; ++c)
+            gpu.radiance[c] = kDefaultDomeRadiance;
+        gpu.power = kDefaultDomeRadiance * 4.0f * float(M_PI);
+        gpu.lightLinkMask = gpu.shadowLinkMask = UCR_LINK_ALL;
+        _building->lights.push_back(gpu);
+    }
+
+    _BuildLightTree(_building.get());
+
     const float domeDefault = hasLights ? 0.0f : kDefaultDomeRadiance;
     for (int c = 0; c < 3; ++c)
         _building->domeRadiance[c] = hasLights ? dome[c] : domeDefault;
@@ -708,14 +1115,210 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
 
     if (verbose)
         TF_STATUS("usdcc Render: scene %llu: %zu meshes, %zu instances, %zu materials, "
-                  "%zu distant lights, dome (%g, %g, %g)",
+                  "%zu lights, %zu emitters in the light tree, dome (%g, %g, %g)",
                   (unsigned long long)_building->version, _building->meshes.size(),
                   _building->instances.size(), _building->materials.size(),
-                  _building->distantLights.size(), _building->domeRadiance[0],
+                  _building->lights.size(), _building->emitters.size(), _building->domeRadiance[0],
                   _building->domeRadiance[1], _building->domeRadiance[2]);
     _placements.clear();
     _instancers.clear();
     _scene = std::move(_building);
+}
+
+// Orders the lights (distant lights and textured domes, then local lights, then constant domes)
+// and builds the light tree over the local lights and the triangles of emissive meshes whose
+// emission next event estimation can sample: a constant one, not under a coat or fuzz, on a
+// surface that is not volumetric. The others are found by BSDF rays alone.
+void HdUcrSceneObserver::_BuildLightTree(ucr::SceneDesc* scene)
+{
+    auto& lights = scene->lights;
+    const auto infinite = [](UcrLightGpu const& l) {
+        return l.type == UCR_LIGHT_DISTANT || (l.type == UCR_LIGHT_DOME && l.texture != UCR_LIGHT_NO_TEXTURE);
+    };
+    const auto local = std::stable_partition(lights.begin(), lights.end(), infinite);
+    const auto constant = std::stable_partition(local, lights.end(),
+                                                [](UcrLightGpu const& l) { return l.type != UCR_LIGHT_DOME; });
+    scene->infiniteLightCount = uint32_t(local - lights.begin());
+    scene->sampledLightCount = uint32_t(constant - lights.begin());
+
+    std::vector<ucr::LightBounds> bounds;
+    scene->emitters.clear();
+    const auto vec = [](const float* v) { return GfVec3f(v[0], v[1], v[2]); };
+    for (uint32_t i = scene->infiniteLightCount; i < scene->sampledLightCount; ++i)
+    {
+        UcrLightGpu& light = lights[i];
+        ucr::LightBounds b{};
+        const GfVec3f c = vec(light.position), u = vec(light.axisU) * light.halfU, v = vec(light.axisV) * light.halfV;
+        GfVec3f lo = c, hi = c;
+        const auto grow = [&](GfVec3f const& p) {
+            for (int k = 0; k < 3; ++k)
+            {
+                lo[k] = std::min(lo[k], p[k]);
+                hi[k] = std::max(hi[k], p[k]);
+            }
+        };
+        if (light.type == UCR_LIGHT_RECT || light.type == UCR_LIGHT_DISK)
+        {
+            for (float su : {-1.0f, 1.0f})
+                for (float sv : {-1.0f, 1.0f})
+                    grow(c + u * su + v * sv);
+        }
+        else if (light.type == UCR_LIGHT_CYLINDER)
+        {
+            const GfVec3f r(light.halfV);
+            for (float su : {-1.0f, 1.0f})
+            {
+                grow(c + u * su + r);
+                grow(c + u * su - r);
+            }
+        }
+        else  // a sphere or point
+        {
+            grow(c + GfVec3f(light.halfU));
+            grow(c - GfVec3f(light.halfU));
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            b.bboxMin[k] = lo[k];
+            b.bboxMax[k] = hi[k];
+            b.axis[k] = light.normal[k];
+        }
+        const bool oneSided = light.type == UCR_LIGHT_RECT || light.type == UCR_LIGHT_DISK;
+        const bool cone = (light.flags & UCR_LIGHT_SHAPED) != 0u && light.coneAngle < float(M_PI);
+        // A shaping cone bounds the directions light leaves in, round the axis, wherever on
+        // the light it leaves from.
+        b.thetaO = oneSided || cone ? 0.0f : float(M_PI);
+        b.thetaE = cone ? std::min(light.coneAngle, oneSided ? float(M_PI) / 2.0f : float(M_PI))
+                        : float(M_PI) / 2.0f;
+        b.energy = light.power;
+        light.emitter = uint32_t(scene->emitters.size());
+        UcrEmitterGpu e{};
+        e.light = i;
+        e.instance = e.primitive = UCR_NO_EMITTER;
+        scene->emitters.push_back(e);
+        bounds.push_back(b);
+    }
+    for (UcrLightGpu& light : lights)
+        if (light.type == UCR_LIGHT_DISTANT || light.type == UCR_LIGHT_DOME)
+            light.emitter = UCR_NO_EMITTER;
+
+    // Emissive triangles: from the front only unless the mesh is double-sided. A closed one-sided
+    // mesh shows only its front from outside, so no samples go to its back faces.
+    for (size_t index = 0; index < scene->instances.size(); ++index)
+    {
+        ucr::InstanceDesc& inst = scene->instances[index];
+        inst.emitterOffset = UCR_NO_EMITTER;
+        if (inst.material >= scene->materials.size() || inst.mesh >= scene->meshes.size())
+            continue;
+        const UcrMaterialGpu& m = scene->materials[inst.material];
+        const uint32_t features = m.flags >> UCR_MATERIAL_FEATURE_SHIFT;
+        if ((m.flags & UCR_MATERIAL_EMISSIVE) == 0u || (m.flags & UCR_MATERIAL_VARYING_EMISSION) != 0u ||
+            (features & (UCR_FEATURE_COAT_FUZZ | UCR_FEATURE_TRANSLUCENCY)) != 0u)
+            continue;
+        const GfVec3f radiance = vec(m.slots + UCR_SLOT_EMISSION_COLOR) * m.slots[UCR_SLOT_EMISSION_LUMINANCE];
+        if (!(Luminance(radiance) > 0.0f))
+            continue;
+        const ucr::MeshDesc& mesh = *scene->meshes[inst.mesh];
+        const double* x = inst.objectToWorld;
+        const auto world = [&](uint32_t vertex) {
+            const float* p = mesh.positions.data() + size_t(vertex) * 3;
+            return GfVec3f(float(p[0] * x[0] + p[1] * x[4] + p[2] * x[8] + x[12]),
+                           float(p[0] * x[1] + p[1] * x[5] + p[2] * x[9] + x[13]),
+                           float(p[0] * x[2] + p[1] * x[6] + p[2] * x[10] + x[14]));
+        };
+        inst.emitterOffset = uint32_t(scene->emitters.size());
+        for (size_t t = 0; t < mesh.triangleCount(); ++t)
+        {
+            const GfVec3f p0 = world(mesh.triangles[t * 3]), p1 = world(mesh.triangles[t * 3 + 1]),
+                          p2 = world(mesh.triangles[t * 3 + 2]);
+            GfVec3f n = GfCross(p1 - p0, p2 - p0);
+            const float area = 0.5f * n.Normalize();
+            ucr::LightBounds b{};
+            for (int k = 0; k < 3; ++k)
+            {
+                b.bboxMin[k] = std::min({p0[k], p1[k], p2[k]});
+                b.bboxMax[k] = std::max({p0[k], p1[k], p2[k]});
+                b.axis[k] = area > 0.0f ? n[k] : (k == 2 ? 1.0f : 0.0f);
+            }
+            b.thetaO = mesh.doubleSided ? float(M_PI) : 0.0f;
+            b.thetaE = float(M_PI) / 2.0f;
+            b.energy = (mesh.doubleSided ? 2.0f : 1.0f) * float(M_PI) * Luminance(radiance) * area;
+            UcrEmitterGpu e{};
+            e.light = UCR_NO_EMITTER;
+            e.instance = uint32_t(index);
+            e.primitive = uint32_t(t);
+            for (int k = 0; k < 3; ++k)
+                e.radiance[k] = radiance[k];
+            scene->emitters.push_back(e);
+            bounds.push_back(b);
+        }
+    }
+
+    const ucr::LightTree tree = ucr::buildLightTree(bounds);
+    scene->lightTree = tree.nodes;
+    for (size_t i = 0; i < scene->emitters.size(); ++i)
+        scene->emitters[i].trail = tree.trails[i];
+}
+
+const HdUcrSceneObserver::DomeMap& HdUcrSceneObserver::_DomeMap(
+    std::string const& key, std::shared_ptr<const ucr::TextureImage> const& image)
+{
+    DomeMap& map = _domeMaps[key];
+    if (map.image == image && !map.data.empty())
+        return map;
+    map = DomeMap();
+    map.image = image;
+    const auto pixels = image->pixels();
+    if (!pixels || image->width <= 0 || image->height <= 0)
+        return map;
+
+    // At most 1024 x 512 texels, each the mean luminance of the texels it covers, weighted by
+    // the solid angle of its row.
+    const int W = image->width, H = image->height;
+    const int w = std::min(W, 1024), h = std::min(H, 512);
+    std::vector<double> weight(size_t(w) * h, 0.0);
+    WorkParallelForN(size_t(h), [&](size_t begin, size_t end) {
+        for (size_t y = begin; y < end; ++y)
+        {
+            const int y0 = int(y * H / h), y1 = std::max(int((y + 1) * H / h), y0 + 1);
+            const double lat = ((double(y) + 0.5) / h - 0.5) * M_PI;
+            for (int x = 0; x < w; ++x)
+            {
+                const int x0 = x * W / w, x1 = std::max((x + 1) * W / w, x0 + 1);
+                double sum = 0.0;
+                for (int sy = y0; sy < y1; ++sy)
+                    for (int sx = x0; sx < x1; ++sx)
+                        sum += std::max(0.0f, Luminance(TexelRgb(*image, pixels->data(), size_t(sy) * W + sx)));
+                weight[y * w + x] = sum / double((y1 - y0) * (x1 - x0)) * std::cos(lat);
+            }
+        }
+    });
+    const std::vector<uint32_t> order = HilbertOrder(w, h);
+    const size_t count = size_t(w) * h;
+    double total = 0.0;
+    for (double v : weight)
+        total += v;
+    if (!(total > 0.0))
+        return map;
+    map.width = uint32_t(w);
+    map.height = uint32_t(h);
+    map.data.resize(3 * count + 1);
+    double running = 0.0;
+    map.data[0] = 0.0f;
+    for (size_t i = 0; i < count; ++i)
+    {
+        running += weight[order[i]];
+        map.data[i + 1] = float(running / total);
+        map.data[2 * count + 1 + i] = float(order[i]);
+    }
+    map.data[count] = 1.0f;
+    for (size_t i = 0; i < count; ++i)
+        map.data[count + 1 + i] = float(weight[i] / total);
+    double rowWeights = 0.0;
+    for (int y = 0; y < h; ++y)
+        rowWeights += std::cos(((double(y) + 0.5) / h - 0.5) * M_PI) * w;
+    map.meanLuminance = float(total / rowWeights);
+    return map;
 }
 
 const std::vector<HdUcrSceneObserver::Placement>&
@@ -856,6 +1459,8 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
     util.ComputeTriangleIndices(&triangles, &primitiveParams);
 
     auto mesh = std::make_shared<ucr::MeshDesc>();
+    if (HdBoolDataSourceHandle doubleSided = meshSchema.GetDoubleSided())
+        mesh->doubleSided = doubleSided->GetTypedValue(0.0f);
     mesh->positions.resize(points.size() * 3);
     for (size_t i = 0; i < points.size(); ++i)
         for (int c = 0; c < 3; ++c)
@@ -1007,32 +1612,6 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
     return result;
 }
 
-namespace {
-
-// Texture and primvar ids for the materials of the scene being built.
-class SceneResources final : public ucr::MaterialResources
-{
-public:
-    explicit SceneResources(ucr::SceneDesc* scene)
-        : _scene(scene)
-    {
-    }
-    uint32_t textureId(const std::string& path, const std::string& colorSpace) override
-    {
-        const std::string key = colorSpace + "|" + path;
-        for (size_t i = 0; i < _scene->textures.size(); ++i)
-            if (_scene->textures[i].colorSpace + "|" + _scene->textures[i].path == key)
-                return uint32_t(i);
-        _scene->textures.push_back({path, colorSpace});
-        return uint32_t(_scene->textures.size() - 1);
-    }
-    uint32_t primvarId(const std::string& name) override { return ucr::primvarNameId(name); }
-
-private:
-    ucr::SceneDesc* _scene;
-};
-
-}  // namespace
 
 uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath,
                                        HdContainerDataSourceHandle const& prim)

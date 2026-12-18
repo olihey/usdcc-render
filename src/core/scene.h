@@ -21,6 +21,9 @@ struct MeshDesc
     std::vector<float> positions;       // xyz per vertex, object space
     std::vector<float> normals;         // xyz per vertex or per triangle corner, may be empty
     bool normalsPerCorner = false;
+    // Seen from both sides. Emissive one-sided meshes are sampled as lights from the front only
+    // (the side of the triangles' winding).
+    bool doubleSided = false;
     std::vector<uint32_t> triangles;    // three vertex indices per triangle
     std::vector<int32_t> faceIds;       // authored face of each triangle
 
@@ -47,6 +50,8 @@ struct InstanceDesc
     double objectToWorld[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     int32_t primId = -1;
     int32_t instanceId = -1;
+    uint32_t emitterOffset = UCR_NO_EMITTER;  // UcrInstanceGpu::emitterOffset
+    uint32_t linkMask = UCR_LINK_EVERYONE;    // UcrInstanceGpu::linkMask
 };
 
 // Texels of a texture, RGBA, rows bottom to top: row 0 is t = 0 of the texture coordinates, as
@@ -145,7 +150,12 @@ struct SceneDesc
     std::vector<float> materialConstants;  // and their constants
     std::vector<TextureDesc> textures;      // indexed by the programs' IMAGE instructions
     std::vector<InstanceDesc> instances;
-    std::vector<UcrDistantLightGpu> distantLights;
+    std::vector<UcrLightGpu> lights;
+    std::vector<float> lightData;  // dome importance maps (UcrLightGpu::dataOffset)
+    uint32_t sampledLightCount = 0;  // the lights next event estimation picks from come first
+    uint32_t infiniteLightCount = 0;  // and of them, distant lights and textured domes first
+    std::vector<UcrLightTreeNodeGpu> lightTree;
+    std::vector<UcrEmitterGpu> emitters;
     float domeRadiance[3] = {0.0f, 0.0f, 0.0f};
     // The dome stands in for the lights of a scene that has none: it lights the scene but is
     // never seen by camera rays, so an application's own background shows through (alpha 0).

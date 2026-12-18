@@ -1371,6 +1371,22 @@ bool Compilation::run()
             varyingOpacity = true;
     if (opacity < 1.0f || varyingOpacity)
         _result->flags |= UCR_MATERIAL_HAS_OPACITY;
+    bool varyingEmission = false;
+    for (const UcrInstr& i : _result->code)
+    {
+        // A store covers slots [imm, imm + width).
+        const uint32_t first = i.imm, last = i.imm + ((i.op >> 16) & 0xfu);
+        const auto covers = [&](uint32_t slot, uint32_t n) { return first < slot + n && slot < last; };
+        if ((i.op & 0xffffu) == UCR_OP_STORE &&
+            (covers(UCR_SLOT_EMISSION_LUMINANCE, 1) || covers(UCR_SLOT_EMISSION_COLOR, 3)))
+            varyingEmission = true;
+    }
+    const float* emissionColor = _result->slots + UCR_SLOT_EMISSION_COLOR;
+    if (varyingEmission)
+        _result->flags |= UCR_MATERIAL_EMISSIVE | UCR_MATERIAL_VARYING_EMISSION;
+    else if (_result->slots[UCR_SLOT_EMISSION_LUMINANCE] > 0.0f &&
+             (emissionColor[0] > 0.0f || emissionColor[1] > 0.0f || emissionColor[2] > 0.0f))
+        _result->flags |= UCR_MATERIAL_EMISSIVE;
 
     // The OpenPBR features the material needs: a slot that is not zero, or that the program
     // writes.

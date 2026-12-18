@@ -88,6 +88,17 @@ private:
     // Texture images by colour space and path, kept across rebuilds; null for files that
     // could not be read.
     std::unordered_map<std::string, std::shared_ptr<const ucr::TextureImage>> _textureCache;
+    // Dome importance maps (kernel/light/dome.h), by the image they were made from.
+    struct DomeMap
+    {
+        std::shared_ptr<const ucr::TextureImage> image;
+        uint32_t width = 0, height = 0;
+        std::vector<float> data;  // CDF, probabilities, curve
+        float meanLuminance = 0.0f;  // over the sphere
+    };
+    std::unordered_map<std::string, DomeMap> _domeMaps;
+    const DomeMap& _DomeMap(std::string const& key, std::shared_ptr<const ucr::TextureImage> const& image);
+    static void _BuildLightTree(ucr::SceneDesc* scene);
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE
