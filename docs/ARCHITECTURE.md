@@ -347,6 +347,32 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   in the brass seen in the brushed metal is a firefly field still visible at 4096 samples
   without them; the filter keeps the energy and removes some, the clamp the rest, at 8% of
   that view's brightness (4% at a clamp of 30). Not yet: a separate direct clamp.
+- **Path guiding, as built** (`kernel/integrator/guiding.h`, `ucr:pathGuiding`, off by
+  default; see §13.2): a world-space hash grid of 2^15 cells, each about 0.12 × its distance
+  from the camera (rounded down to a power of two, so cells grow with distance as pixels do),
+  claimed by compare-and-swap with linear probing. A cell models incident luminance × cosine
+  to the shading normal as a mixture of 8 von Mises–Fisher lobes plus 10% uniform (Vorba et
+  al. 2014; Ruppert et al. 2020 without the parallax and splitting). Each path records up to
+  4 rough, non-transmissive vertices and, when it ends, splats what came back through each
+  over its pdf; next event estimation splats its MIS-weighted light directly. A splat adds w
+  and w·direction to each lobe that takes at least 2% of it (its responsibility under the
+  current mixture). Before each of the first 32 samples, then every eighth, a pass refits
+  every cell, one step of weighted EM: a lobe's weight is its share (at least 1%), its axis
+  the normalised sum of directions, its κ from their mean length r̄ by Banerjee's
+  r̄(3 − r̄²)/(1 − r̄²), at most 400; the statistics then decay by 0.75. Cells start as eight
+  broad lobes towards a cube's corners and guide once they have 256 vertices, 16 of which
+  brought light. Training stops after 256 samples of an image; later samples use the
+  mixtures as they are (no atomics, no refits). 13 MB in all. Sampling is one-sample MIS:
+  at such vertices half the directions come from the guide, half from the BSDF, weighted by
+  the mixture of both pdfs (delta lobes by 1/(1 − 0.5)); light sampling's MIS uses the same
+  mixture, and the choice between them reuses the bounce's first random number (one more,
+  drawn only at guided vertices, would shift the path's later sampler dimensions). Each
+  sample uses one set of mixtures throughout, so the estimate stays unbiased while they
+  change. Scenes without it pay nothing (function constant 8). The first version, 16×16
+  equal-area histograms per cell, was replaced: from most of the slit room the lit patch is
+  smaller than a bin (§13.2). Tried and dropped: 70% of directions from the guide, 2 guided
+  vertices, alternating guide and BSDF over a pixel's samples (biased). Not yet: parallax compensation and lobe splitting (Open PGL), product with the
+  BSDF, guided Russian roulette, guiding in volumes.
 - **Volumes**: null-scattering (delta and ratio tracking) with a majorant grid; NanoVDB grids.
 - Transport carries 4-component spectra (RGB plus a free lane) so a hero-wavelength mode can be
   added later without rewriting the integrator. Not the default.
@@ -357,7 +383,9 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   vendored in `third_party/oqmc` with the changes MSL needs). Each draw takes a new domain;
   the parts of one decision (pixel position, light pick and position, BSDF sample) come from
   one draw, so they are stratified together. Against PCG on `m2_materials` it lowers RMSE by
-  14% at 1024 spp (as many samples again would take 35% more), 25% at 16 spp.
+  14% at 1024 spp (as many samples again would take 35% more), 25% at 16 spp. The
+  sequences depend on pixel and sample index alone; `ucr:seed` moves to another run of them
+  (OpenQMC's frame index, 2^16 frames apart), for references and animation frames.
 - Blue-noise error distribution (OpenQMC blue-noise variants or the Z-sampler) for low sample
   counts in the viewport. **Check against MetalFX**, which asks for decorrelated random numbers.
 - **Adaptive sampling**, settings `ucr:noiseThreshold` (default 0.01, 0 = off) and
@@ -577,7 +605,60 @@ So: per sample about as fast; direct lighting 1.4× more efficient than Cycles; 
 (256 spp) to 1.8× (64 spp) behind, from the indirect light and the caustics around the
 mirror, where our error is 4-5× Cycles'. RMSE swings with single fireflies and favours us
 (Cycles keeps more of them), so it is not the measure. Next: indirect sampling (guiding, the
-Russian roulette, which a square-root survival did not improve).
+Russian roulette, which a square-root survival did not improve; path guiding,
+§13.2, helps where light arrives through small openings).
+
+### 13.2 Path guiding against the build before it
+
+Three stages at 640×467, 8 bounces, on an M5 Pro, at the default firefly settings
+(`ucr:clampIndirect` 10, `ucr:glossyFilter` 1), with `tests/compare/convergence.py` (relMSE:
+mean of (x − ref)² / (ref² + 0.01), corrected for the reference's own noise; time without
+the 1-sample overhead): `tests/scenes/guiding_room.usda` (sun and sky through a 2 × 1.2 m
+window), the same room with a 0.8 × 0.3 m slit and a brighter sun (its light reaches most of
+the room after two bounces), and the MaterialX shaderballs (`Usd-Mtlx-Example`, an HDRI
+with a sun). References: 16384 samples unguided with `ucr:seed` 1. (A first round used
+seed-0 references, which hold the first 4096 samples of every unguided run: unguided error
+seemed to fall 6× from 1024 to 4096 samples, as if the Sobol sampler beat 1/n, and guiding
+seemed to lose that. Against independent references it falls 4.3×, as guided error does.)
+Guiding off gives the same pixels as the build before it (b38250b) at the same speed.
+
+| relMSE (time) | samples | guiding off | vMF guiding |
+|---|---|---|---|
+| Slit room | 256 | 0.01819 (1.7 s) | **0.00944** (2.2 s) |
+| | 1024 | 0.00407 (7.5 s) | **0.00233** (8.8 s) |
+| | 4096 | 0.00095 (29.4 s) | **0.00064** (35.8 s) |
+| Room | 256 | 0.00275 (1.8 s) | 0.00216 (2.1 s) |
+| | 1024 | 0.00064 (7.2 s) | 0.00052 (8.7 s) |
+| | 4096 | 0.00016 (28.8 s) | 0.00013 (34.9 s) |
+| Shaderballs | 256 | 0.00147 (2.0 s) | 0.00161 (3.3 s) |
+| | 1024 | 0.00030 (8.4 s) | 0.00041 (13.3 s) |
+
+Error × time at 1024 / 4096 samples (lower is better): slit room 0.0304 / 0.0278 off,
+**0.0206 / 0.0228** guided (32% / 18% less: as fast to a given noise in two thirds to four
+fifths of the time); room 0.0046 / 0.0045 both; shaderballs 0.0025 off, 0.0054 guided. At
+4096 samples single fireflies of the sun caustic under the glass ball decide the shaderballs'
+relMSE in either run (0.0030 / 0.0031); their relMAE is 0.0155 off, 0.0186 guided.
+
+- **Gain**: per sample, guiding halves the slit room's error up to 256 samples and takes
+  a third off later (the mixtures stop learning at 256); 20% in the window room. The
+  first version, 16×16 equal-area histograms per cell, took 15-30% off in the slit room:
+  from most of it the lit patch is smaller than a bin.
+- **Cost**: 20% per sample in the rooms (mixture pdfs for light sampling's MIS, the guided
+  samples, training until sample 256), 60% on the shaderballs, whose many small curved
+  surfaces fill more cells with more rough vertices and gain nothing from it. Spacing the
+  refits out and stopping training after 256 samples took the slit room from 31% to 12-20%.
+- **Tried and dropped**: 70% of directions from the guide (worse), guiding only 2 vertices
+  per path (worse), alternating guide and BSDF over a pixel's samples instead of choosing by
+  the first random number (biased by ±1%: past the first bounce even and odd samples reach
+  different vertices).
+- **Clamping**: with the clamp on, guiding converges to a slightly different image (up to
+  −0.3%), as clamping depends on the sampling. Unbiased (clamp and filter at 0) histogram
+  guiding gave the shaderballs 10× the error: it sends the cloth under the glass ball through
+  the glass to the sun more often, a caustic that 16384 unguided samples do not resolve either.
+
+So `ucr:pathGuiding` stays off by default: it pays in interiors and costs on objects under an
+environment. Next: guiding only cells whose mixture is far from the BSDF's (most shaderball
+cells), and a cheaper light-sampling MIS (the BSDF pdf alone where the guide is near uniform).
 
 ## 14. Milestones
 

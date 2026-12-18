@@ -29,3 +29,20 @@ ucr_device_fn ucr_float4 ucr_make_float4(float x, float y, float z, float w)
 {
     return float4(x, y, z, w);
 }
+
+// Relaxed atomics on buffer memory.
+ucr_device_fn void ucr_atomic_add(device float* p, float v)
+{
+    atomic_fetch_add_explicit(reinterpret_cast<device atomic_float*>(p), v, memory_order_relaxed);
+}
+ucr_device_fn uint32_t ucr_atomic_load(device uint32_t* p)
+{
+    return atomic_load_explicit(reinterpret_cast<device atomic_uint*>(p), memory_order_relaxed);
+}
+// Stores desired where the value is expected; returns the value found.
+ucr_device_fn uint32_t ucr_atomic_cas(device uint32_t* p, uint32_t expected, uint32_t desired)
+{
+    atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>(p), &expected, desired,
+                                          memory_order_relaxed, memory_order_relaxed);
+    return expected;
+}

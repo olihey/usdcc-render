@@ -11,6 +11,7 @@
 
 #include "kernel/closure/openpbr.h"
 #include "kernel/compat/compat.h"
+#include "kernel/integrator/guiding.h"
 #include "kernel/light/dome.h"
 #include "kernel/light/light.h"
 #include "kernel/light/light_tree.h"
@@ -44,6 +45,7 @@ struct UcrSceneView
     ucr_global const UcrEmitterGpu* emitters;
     ucr_global const UcrInstr* materialCode;
     ucr_global const float* materialConstants;
+    UcrGuideView guide;  // path guiding, with the UCR_FEATURE_GUIDING variant
 };
 
 // What the first hit of a pixel's sample writes besides colour.
@@ -579,6 +581,19 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     // sampling finds small bright lights in them (caustics as fireflies otherwise).
     float minRoughness = 0.0f;
     const UcrLightPicker picker = ucr_light_picker(params, scene);
+    // Path guiding: the camera the grid's cells are sized from, and the vertices that will
+    // teach it what came back along the directions they took: their cell and direction,
+    // the luminance gathered by then, and the cosine to the shading normal over the throughput's
+    // luminance after the bounce and the direction's pdf. The grid learns incident luminance
+    // times that cosine (the shape of a diffuse surface's integrand: radiance alone would send
+    // a floor's samples to grazing bright spots that hardly light it), over its pdf.
+    const ucr_float3 camera = origin;
+    uint32_t guideCount = 0, guideVertices = 0;
+    const bool guideTraining = params.sampleIndex < UCR_GUIDE_TRAIN_SAMPLES;
+    uint32_t guideCells[UCR_GUIDE_VERTICES];
+    ucr_float3 guideDirs[UCR_GUIDE_VERTICES];
+    float guideGathered[UCR_GUIDE_VERTICES];
+    float guideScale[UCR_GUIDE_VERTICES];
 
     for (uint32_t bounce = 0; bounce <= params.maxBounces;)
     {
@@ -730,6 +745,21 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         const OpenPBR_PreparedBsdf prepared = openpbr_prepare(
             inputs, throughput, OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
 
+        // Guiding where the surface scatters widely (diffuse or rough, not transmissive), from
+        // the vertices that still train the grid; it samples once its cell has learnt enough.
+        const float diffuseShare = inputs.base_weight * (1.0f - inputs.base_metalness);
+        const bool rough = diffuseShare > 0.2f || inputs.specular_roughness >= 0.25f;
+        uint32_t guideCell = UCR_GUIDE_NO_CELL;
+        float guideProb = 0.0f;
+        if (ucr_feature_guiding && rough && !transmissive && guideVertices < UCR_GUIDE_VERTICES)
+        {
+            guideCell = guideTraining ? ucr_guide_claim(scene.guide, surface.position, camera)
+                                      : ucr_guide_find(scene.guide, surface.position, camera);
+            guideVertices += guideCell != UCR_GUIDE_NO_CELL ? 1u : 0u;
+            if (ucr_guide_ready(scene.guide, guideCell))
+                guideProb = 0.5f;
+        }
+
         // Emission, weighted against next event estimation when it samples this triangle.
         float emissionWeight = 1.0f;
         if (ucr_feature_emitters && !primary && scatterPdf > 0.0f && ucr_luminance(prepared.emission) > 0.0f)
@@ -756,6 +786,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         float lightDistance = UCR_LIGHT_INFINITE;
         const uint32_t receiverMask = scene.instances[surface.instance].linkMask;
         uint32_t shadowMask = UCR_LINK_ALL;
+        float guideLight = 0.0f;  // what the light sample teaches the grid, before its shadow
         if (params.infiniteLightCount + params.emitterCount > 0u)
         {
             // The pick and the point on the light, stratified together.
@@ -792,10 +823,17 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 if (ucr_luminance(f) > 0.0f && ucr_luminance(ls.radiance) > 0.0f)
                 {
                     // A shadow-linked light only comes through here (ucr_lights_along_ray).
+                    // The pdf of reaching the light by the BSDF-or-guide sample below.
+                    float scatterPdfToLight = openpbr_pdf(prepared, toLight);
+                    if (guideProb > 0.0f)
+                        scatterPdfToLight = guideProb * ucr_guide_pdf(scene.guide, guideCell, toLight) +
+                                            (1.0f - guideProb) * scatterPdfToLight;
                     const float w = ls.delta || shadowMask != UCR_LINK_ALL
                                         ? 1.0f
-                                        : ucr_power_heuristic(pick.pdf * ls.pdf, openpbr_pdf(prepared, toLight));
+                                        : ucr_power_heuristic(pick.pdf * ls.pdf, scatterPdfToLight);
                     lightContribution = throughput * f * ls.radiance * (w / (pick.pdf * ls.pdf));
+                    if (!ls.delta)
+                        guideLight = ucr_luminance(ls.radiance) * (w / (pick.pdf * ls.pdf));
                 }
             }
         }
@@ -804,10 +842,48 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         float r0, r1, r2;
         ucr_rng_next3(rng, r0, r1, r2);
         ucr_float3 wi;
-        OpenPBR_DiffuseSpecular weight;
+        ucr_float3 sampleWeight = ucr_make_float3(0.0f, 0.0f, 0.0f);
         float pdf = 0.0f;
-        OpenPBR_BsdfLobeType lobe;
-        openpbr_sample(prepared, ucr_make_float3(r0, r1, r2), wi, weight, pdf, lobe);
+        OpenPBR_BsdfLobeType lobe = OpenPBR_BsdfLobeTypeNone;
+        // One-sample MIS of the guide and the BSDF: the direction comes from either, its pdf
+        // is their mix. Delta lobes only the BSDF samples, so their weight is that of choosing it.
+        // The choice reuses the first random number, stretched back to [0, 1) in either
+        // branch: drawing one more only at guided vertices would shift every later dimension
+        // of the path and lose the sampler's stratification.
+        // (Alternating guide and BSDF over a pixel's samples instead is biased past the first
+        // bounce: even and odd samples reach different vertices there.)
+        const bool guided = guideProb > 0.0f && r0 < guideProb;
+        if (guideProb > 0.0f)
+            r0 = guided ? r0 / guideProb : (r0 - guideProb) / (1.0f - guideProb);
+        r0 = min(r0, 0.99999994f);
+        if (guided)
+        {
+            float guidePdf = 0.0f;
+            wi = ucr_guide_sample(scene.guide, guideCell, r0, r1, r2, guidePdf);
+            pdf = guideProb * guidePdf + (1.0f - guideProb) * openpbr_pdf(prepared, wi);
+            if (pdf > 0.0f)
+                sampleWeight = openpbr_get_sum_of_diffuse_specular(openpbr_eval(prepared, wi)) / pdf;
+            lobe = OpenPBR_BsdfLobeTypeReflection |
+                   (diffuseShare > 0.2f ? OpenPBR_BsdfLobeTypeDiffuse : OpenPBR_BsdfLobeTypeGlossy);
+        }
+        else
+        {
+            OpenPBR_DiffuseSpecular weight;
+            openpbr_sample(prepared, ucr_make_float3(r0, r1, r2), wi, weight, pdf, lobe);
+            sampleWeight = openpbr_get_sum_of_diffuse_specular(weight);
+            if (guideProb > 0.0f && pdf > 0.0f)
+            {
+                if ((lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u)
+                    sampleWeight *= 1.0f / (1.0f - guideProb);
+                else
+                {
+                    const float mixed =
+                        guideProb * ucr_guide_pdf(scene.guide, guideCell, wi) + (1.0f - guideProb) * pdf;
+                    sampleWeight *= pdf / mixed;
+                    pdf = mixed;
+                }
+            }
+        }
         const bool enteredVolume = volumetric && pdf > 0.0f;
         OpenPBR_HomogeneousVolume nextVolume = volume;
         if (enteredVolume)
@@ -819,15 +895,17 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             const ucr_float3 shadowOrigin = ucr_offset_origin(
                 surface.position, above ? surface.geometricNormal : -surface.geometricNormal);
             const float tMax = lightDistance >= UCR_LIGHT_INFINITE ? UCR_RAY_FAR : lightDistance * 0.999f;
-            radiance += ucr_clamp_indirect(
-                lightContribution *
-                    ucr_shadow_transmittance(params, scene, tracer, textures, shadowOrigin, toLight, tMax, shadowMask),
-                bounce >= 1u ? params.clampIndirect : 0.0f);
+            const ucr_float3 transmittance =
+                ucr_shadow_transmittance(params, scene, tracer, textures, shadowOrigin, toLight, tMax, shadowMask);
+            radiance += ucr_clamp_indirect(lightContribution * transmittance, bounce >= 1u ? params.clampIndirect : 0.0f);
+            if (ucr_feature_guiding && guideTraining && guideCell != UCR_GUIDE_NO_CELL)
+                ucr_guide_add(scene.guide, guideCell, toLight,
+                              guideLight * ucr_luminance(transmittance) * fabs(dot(toLight, n)));
         }
 
         if (!(pdf > 0.0f))
             break;
-        throughput *= openpbr_get_sum_of_diffuse_specular(weight);
+        throughput *= sampleWeight;
         // A delta lobe's direction cannot be sampled by next event estimation.
         scatterPdf = (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u ? 0.0f : pdf;
         if (params.glossyFilter > 0.0f)
@@ -858,6 +936,20 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             throughput *= 1.0f / survive;
         }
 
+        if (ucr_feature_guiding && guideTraining && guideCell != UCR_GUIDE_NO_CELL && scatterPdf > 0.0f)
+        {
+            const float carried = ucr_luminance(throughput) * pdf / fabs(dot(wi, n));
+            if (carried > 0.0f && isfinite(carried))
+            {
+                guideCells[guideCount] = guideCell;
+                guideDirs[guideCount] = wi;
+                guideGathered[guideCount] = ucr_luminance(radiance);
+                guideScale[guideCount] = 1.0f / carried;
+                ++guideCount;
+                ucr_guide_count(scene.guide, guideCell);
+            }
+        }
+
         origin = ucr_offset_origin(surface.position,
                                    through ? -surface.geometricNormal : surface.geometricNormal);
         scatterPoint = surface.position;
@@ -868,6 +960,15 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         direction = wi;
         primary = false;
         ++bounce;
+    }
+
+    // What came back along each training vertex's direction: the radiance gathered after it,
+    // over the throughput that carried it.
+    if (ucr_feature_guiding && guideCount > 0u)
+    {
+        const float total = ucr_luminance(radiance);
+        for (uint32_t i = 0; i < guideCount; ++i)
+            ucr_guide_add(scene.guide, guideCells[i], guideDirs[i], (total - guideGathered[i]) * guideScale[i]);
     }
     return radiance;
 }

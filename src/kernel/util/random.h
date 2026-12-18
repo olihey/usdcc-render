@@ -17,11 +17,11 @@ struct UcrRng
 };
 
 // A pixel's sampler for one of its samples. OpenQMC's sequences are 2^16 samples long; later
-// ones start another sequence (its "frame").
-ucr_device_fn UcrRng ucr_rng_init(uint32_t x, uint32_t y, uint32_t sample)
+// ones start another sequence (its "frame"), and each seed its own run of them.
+ucr_device_fn UcrRng ucr_rng_init(uint32_t x, uint32_t y, uint32_t sample, uint32_t seed = 0u)
 {
     UcrRng rng;
-    rng.sampler = oqmc::SobolSampler(int(x), int(y), int(sample >> 16), int(sample & 0xffffu), nullptr);
+    rng.sampler = oqmc::SobolSampler(int(x), int(y), int((sample >> 16) + seed * 0x10000u), int(sample & 0xffffu), nullptr);
     rng.dimension = 0u;
     return rng;
 }

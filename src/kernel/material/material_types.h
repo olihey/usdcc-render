@@ -76,7 +76,9 @@
 #define UCR_FEATURE_DOME_TEXTURE 0x20u
 #define UCR_FEATURE_EMITTERS 0x40u      // emissive triangles that are sampled as lights
 #define UCR_FEATURE_CUTOUTS 0x80u
-#define UCR_FEATURE_COUNT 8u
+// A frame feature rather than a scene one: the render setting ucr:pathGuiding.
+#define UCR_FEATURE_GUIDING 0x100u
+#define UCR_FEATURE_COUNT 9u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 
 struct UcrMaterialGpu

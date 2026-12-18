@@ -175,6 +175,19 @@ struct UcrEmitterGpu
 // Some material is a cut-out: shadow rays look for them instead of stopping at any hit.
 #define UCR_FRAME_HAS_CUTOUTS 0x2u
 
+// The path guiding grid (kernel/integrator/guiding.h): cells of the hash table and the
+// direction bins of each (16 x 16 over the sphere).
+#define UCR_GUIDE_CELL_BITS 15u
+#define UCR_GUIDE_CELLS (1u << UCR_GUIDE_CELL_BITS)
+// Each cell's distribution is a mixture of this many von Mises-Fisher lobes (guiding.h):
+// its statistics take 4 floats a lobe, its model 8.
+#define UCR_GUIDE_LOBES 8u
+#define UCR_GUIDE_STATS (UCR_GUIDE_LOBES * 4u)
+#define UCR_GUIDE_MODEL (UCR_GUIDE_LOBES * 8u)
+// Paths train the guiding grid during this many samples of an image; later samples use the
+// distributions as they are then, which spares them the grid's atomics and rebuilds.
+#define UCR_GUIDE_TRAIN_SAMPLES 256u
+
 struct UcrFrameParams
 {
     // Hydra's matrices for row vectors (p' = p * M), row-major.
@@ -211,4 +224,5 @@ struct UcrFrameParams
 
     float clampIndirect;  // 0 is off; the largest channel one indirect contribution may have
     float glossyFilter;   // 0 is off; the share of a bounce's roughness later glossy bounces keep
+    uint32_t seed;        // picks another set of the sampler's sequences (kernel/util/random.h)
 };

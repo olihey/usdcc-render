@@ -1,0 +1,246 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    doc = "A closed room lit only through one window by a sun and a sky: nearly all the light inside is indirect, from the sunlit patch on the floor. For path guiding (docs/ARCHITECTURE.md §13.2)."
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def "Looks"
+    {
+        def Material "Plaster"
+        {
+            token outputs:surface.connect = </World/Looks/Plaster/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.8, 0.8, 0.78)
+                float inputs:metallic = 0
+                float inputs:roughness = 0.9
+                token outputs:surface
+            }
+        }
+
+        def Material "Floor"
+        {
+            token outputs:surface.connect = </World/Looks/Floor/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.55, 0.35, 0.2)
+                float inputs:metallic = 0
+                float inputs:roughness = 0.5
+                token outputs:surface
+            }
+        }
+
+        def Material "Metal"
+        {
+            token outputs:surface.connect = </World/Looks/Metal/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.9, 0.85, 0.8)
+                float inputs:metallic = 1
+                float inputs:roughness = 0.3
+                token outputs:surface
+            }
+        }
+
+        def Material "Red"
+        {
+            token outputs:surface.connect = </World/Looks/Red/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.7, 0.08, 0.06)
+                float inputs:metallic = 0
+                float inputs:roughness = 0.6
+                token outputs:surface
+            }
+        }
+
+        def Material "Blue"
+        {
+            token outputs:surface.connect = </World/Looks/Blue/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.1, 0.2, 0.6)
+                float inputs:metallic = 0
+                float inputs:roughness = 0.4
+                token outputs:surface
+            }
+        }
+    }
+
+    def "Room"
+    {
+        def Mesh "Floor" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Looks/Floor>
+            point3f[] points = [(-4, 0, -4), (-4, 0, 4), (4, 0, 4), (4, 0, -4)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "Ceiling" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Looks/Plaster>
+            point3f[] points = [(-4, 3, -4), (4, 3, -4), (4, 3, 4), (-4, 3, 4)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "WallBack" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Looks/Plaster>
+            point3f[] points = [(-4, 0, -4), (4, 0, -4), (4, 3, -4), (-4, 3, -4)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "WallFront" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Looks/Plaster>
+            point3f[] points = [(-4, 0, 4), (-4, 3, 4), (4, 3, 4), (4, 0, 4)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "WallLeft" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Looks/Plaster>
+            point3f[] points = [(-4, 0, -4), (-4, 3, -4), (-4, 3, 4), (-4, 0, 4)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "WallRightLow" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Looks/Plaster>
+            point3f[] points = [(4, 0, -4), (4, 0, 4), (4, 1, 4), (4, 1, -4)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "WallRightHigh" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Looks/Plaster>
+            point3f[] points = [(4, 2.2, -4), (4, 2.2, 4), (4, 3, 4), (4, 3, -4)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "WallRightA" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Looks/Plaster>
+            point3f[] points = [(4, 1, -4), (4, 1, -1), (4, 2.2, -1), (4, 2.2, -4)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Mesh "WallRightB" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            rel material:binding = </World/Looks/Plaster>
+            point3f[] points = [(4, 1, 1), (4, 1, 4), (4, 2.2, 4), (4, 2.2, 1)]
+            uniform token subdivisionScheme = "none"
+        }
+    }
+
+    def "Props"
+    {
+        def Sphere "MetalBall" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Looks/Metal>
+            double radius = 0.7
+            double3 xformOp:translate = (-1.8, 0.7, -1.2)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Sphere "RedBall" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Looks/Red>
+            double radius = 0.5
+            double3 xformOp:translate = (2.4, 0.5, -2.9)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Cube "Box" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            rel material:binding = </World/Looks/Blue>
+            double size = 1
+            float xformOp:rotateY = 30
+            float3 xformOp:scale = (1, 1.2, 1)
+            double3 xformOp:translate = (0.2, 0.6, -2.6)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY", "xformOp:scale"]
+        }
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:angle = 0.53
+        color3f inputs:color = (1, 0.95, 0.85)
+        float inputs:intensity = 8
+        bool inputs:normalize = 1
+        float xformOp:rotateX = -35
+        float xformOp:rotateY = 90
+        uniform token[] xformOpOrder = ["xformOp:rotateY", "xformOp:rotateX"]
+    }
+
+    def DomeLight "Sky"
+    {
+        color3f inputs:color = (0.55, 0.7, 1)
+        float inputs:intensity = 0.6
+    }
+
+    def Camera "Camera"
+    {
+        float2 clippingRange = (0.05, 100)
+        float focalLength = 18
+        matrix4d xformOp:transform = ( (0.6853646990049911, 0, 0.728199992692803, -0), (0.10293157764980819, 0.9899595850437435, -0.09687677896452536, 0), (-0.720888562595024, 0.1413506985480439, 0.6784833530306109, 0), (-3.5999999999999996, 1.7000000000000004, 3.6000000000000005, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+}
+

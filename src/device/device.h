@@ -40,6 +40,11 @@ struct FrameRequest
     // over to later glossy ones. 0 turns either off.
     float clampIndirect = 0.0f;
     float glossyFilter = 0.0f;
+    // Another seed gives noise independent of seed 0's (for references, or animation frames).
+    uint32_t seed = 0;
+    // Path guiding (kernel/integrator/guiding.h): learns where light comes from while it
+    // renders, and starts again with the image.
+    bool pathGuiding = false;
     uint32_t debugView = 0;  // UCR_DEBUG_VIEW_*
     bool domeVisibleToCamera = true;
     // Adaptive sampling: pixels whose relative error is below noiseThreshold stop taking

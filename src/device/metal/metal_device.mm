@@ -54,7 +54,11 @@ enum : NSUInteger
     kSlotLightData = 19,
     kSlotLightTree = 20,
     kSlotEmitters = 21,
-    kSlotCount = 22,
+    kSlotGuideKeys = 22,
+    kSlotGuideTrain = 23,
+    kSlotGuideCounts = 24,
+    kSlotGuideModel = 25,
+    kSlotCount = 26,
 };
 
 // Threads per threadgroup: 8 x 8 = 64, what Cycles uses on M3 and later, where Dynamic Caching
@@ -153,6 +157,11 @@ private:
     id<MTLBuffer> _lightData = nil;
     id<MTLBuffer> _lightTree = nil;
     id<MTLBuffer> _emitters = nil;
+    // Path guiding's grid, made the first time a frame asks for guiding (about 64 MB).
+    id<MTLBuffer> _guideKeys = nil;
+    id<MTLBuffer> _guideTrain = nil;
+    id<MTLBuffer> _guideCounts = nil;
+    id<MTLBuffer> _guideModel = nil;
     id<MTLBuffer> _instanceDescriptors = nil;
     id<MTLAccelerationStructure> _tlas = nil;
     uint32_t _instanceCount = 0;
@@ -811,6 +820,10 @@ void MetalDevice::updateResidency()
     add(_lightData);
     add(_lightTree);
     add(_emitters);
+    add(_guideKeys);
+    add(_guideTrain);
+    add(_guideCounts);
+    add(_guideModel);
     add(_instanceDescriptors);
     add(_tlas);
     add(_accum);
@@ -857,6 +870,7 @@ bool MetalDevice::render(const FrameRequest& request)
     params.maxBounces = request.maxBounces;
     params.clampIndirect = request.clampIndirect;
     params.glossyFilter = request.glossyFilter;
+    params.seed = request.seed;
     params.instanceCount = _instanceCount;
     params.debugView = request.debugView;
     const bool domeSeen = request.domeVisibleToCamera && !(_scene && _scene->domeIsDefault);
@@ -891,7 +905,51 @@ bool MetalDevice::render(const FrameRequest& request)
     [_arguments setAddress:_belowThreshold.gpuAddress atIndex:kSlotBelowThreshold];
     [_arguments setAddress:_activeCounter.gpuAddress atIndex:kSlotActivePixels];
 
-    id<MTLComputePipelineState> pipeline = pathTracePipeline(_sceneFeatures);
+    // Path guiding: its grid, emptied when the image starts again and otherwise refitted
+    // before the samples that use it.
+    bool guiding = request.pathGuiding;
+    if (guiding && !_guideKeys)
+    {
+        const size_t cells = UCR_GUIDE_CELLS;
+        _guideKeys = makeBuffer(nullptr, cells * sizeof(uint32_t), @"guide keys");
+        _guideTrain = makeBuffer(nullptr, cells * UCR_GUIDE_STATS * sizeof(float), @"guide statistics");
+        _guideCounts = makeBuffer(nullptr, cells * 2 * sizeof(float), @"guide counts");
+        _guideModel = makeBuffer(nullptr, cells * UCR_GUIDE_MODEL * sizeof(float), @"guide models");
+        if (!_guideKeys || !_guideTrain || !_guideCounts || !_guideModel)
+        {
+            _guideKeys = _guideTrain = _guideCounts = _guideModel = nil;
+            NSLog(@"usdcc-render: could not allocate the path guiding grid");
+        }
+        else
+        {
+            updateResidency();
+            [_residency commit];
+        }
+    }
+    guiding = guiding && _guideKeys;
+    id<MTLComputePipelineState> guidePipeline = nil;
+    if (guiding)
+    {
+        [_arguments setAddress:_guideKeys.gpuAddress atIndex:kSlotGuideKeys];
+        [_arguments setAddress:_guideTrain.gpuAddress atIndex:kSlotGuideTrain];
+        [_arguments setAddress:_guideCounts.gpuAddress atIndex:kSlotGuideCounts];
+        [_arguments setAddress:_guideModel.gpuAddress atIndex:kSlotGuideModel];
+        // The distributions change most in the first samples; later they are rebuilt every
+        // eighth sample (the pass reads the whole grid), and once training ends
+        // (UCR_GUIDE_TRAIN_SAMPLES) no more. Between rebuilds samples keep using the last ones,
+        // which keeps each sample's pdfs consistent.
+        const uint32_t s = params.sampleIndex, previous = s - std::min(s, params.samplesPerPixel);
+        const bool clear = s == 0u;
+        const bool build = s <= 32u || (previous < UCR_GUIDE_TRAIN_SAMPLES && s / 8u != previous / 8u);
+        guidePipeline = clear ? plainPipeline(@"ucr_guide_clear_kernel")
+                        : build ? plainPipeline(@"ucr_guide_build_kernel")
+                                : nil;
+        guiding = !(clear || build) || guidePipeline != nil;
+    }
+    const MTLSize guideGrid = MTLSizeMake(UCR_GUIDE_CELLS, 1, 1);
+
+    id<MTLComputePipelineState> pipeline =
+        pathTracePipeline(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u));
     if (!pipeline)
         pipeline = pathTracePipeline(UCR_FEATURE_ALL);
     if (!pipeline)
@@ -911,6 +969,15 @@ bool MetalDevice::render(const FrameRequest& request)
     const MTLSize grid = MTLSizeMake(NSUInteger(_width), NSUInteger(_height), 1);
     const MTLSize group = MTLSizeMake(kGroupWidth, kGroupHeight, 1);
     const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+        if (guidePipeline)
+        {
+            [encoder setComputePipelineState:guidePipeline];
+            [encoder setArgumentTable:arguments];
+            [encoder dispatchThreads:guideGrid threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [encoder barrierAfterEncoderStages:MTLStageDispatch
+                           beforeEncoderStages:MTLStageDispatch
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+        }
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:arguments];
         [encoder dispatchThreads:grid threadsPerThreadgroup:group];

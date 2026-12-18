@@ -66,6 +66,8 @@ bytecode of every compiled material.
 | `ucr:maxBounces` | 8 | Path length |
 | `ucr:clampIndirect` | 10 | Largest channel one sample may add by indirect light, against fireflies (0 = off, unbiased). Darkens bright indirect light a little; 30 or more keeps more of it |
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
+| `ucr:pathGuiding` | off | Learns where light comes from as the image renders and sends part of the diffuse and rough bounces there. Learns where light comes from as the image renders and sends half of the rough bounces there. 20-30% faster to equal noise in interiors lit through small openings, as fast in open rooms, slower on objects under an HDRI (it costs 20-60% per sample), so off by default (design doc, §13.2) |
+| `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
 | `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal`, `baseColor`, or `sampleCount` (samples taken as a fraction of `ucr:maxSamples`) in place of the image |
 
@@ -144,6 +146,16 @@ mirror surfaces. For the comparison with Cycles see the design doc, §13.1, and
 usdrecord --colorCorrectionMode disabled --disableCameraLight -r "usdcc Render" --camera /World/Camera --imageWidth 640 tests/scenes/m3_lights.usda m3.exr
 ```
 
+Path guiding is checked in `light_test` too (the same irradiances with `ucr:pathGuiding` on).
+`tests/scenes/guiding_room.usda` is a room lit by the sun and sky through a window, the
+benchmark of §13.2. `tests/compare/convergence.py` (run with a Python that has numpy and
+OpenImageIO) renders a stage at increasing sample counts against a converged reference and
+prints the error and time of each:
+
+```bash
+python3 tests/compare/convergence.py --plugin build/plugin/usd --stage tests/scenes/guiding_room.usda --camera /World/Camera --reference room_ref.exr --reference-samples 16384 --samples 64,256,1024 --set ucr:pathGuiding=1 --out runs --label guided
+```
+
 ## Layout
 
 ```
@@ -158,6 +170,6 @@ cmake/         build helpers
 tools/         checks and benchmarks
 tests/         material compiler and light tests
 tests/scenes/  test stages
-tests/compare/ the comparison with Cycles
+tests/compare/ the comparison with Cycles, convergence.py (error against a converged reference over samples and time)
 docs/          architecture and research
 ```

@@ -154,6 +154,10 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const float* lightData [[buffer(19)]],
                                   device const UcrLightTreeNodeGpu* lightTree [[buffer(20)]],
                                   device const UcrEmitterGpu* emitters [[buffer(21)]],
+                                  device uint32_t* guideKeys [[buffer(22)]],
+                                  device float* guideTrain [[buffer(23)]],
+                                  device float* guideCounts [[buffer(24)]],
+                                  device const float* guideModel [[buffer(25)]],
                                   uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= params.width || gid.y >= params.height)
@@ -174,6 +178,10 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     scene.emitters = emitters;
     scene.materialCode = materialCode;
     scene.materialConstants = materialConstants;
+    scene.guide.keys = guideKeys;
+    scene.guide.train = guideTrain;
+    scene.guide.counts = guideCounts;
+    scene.guide.model = guideModel;
     UcrMetalTextures textures;
     textures.table = textureTable;
     textures.count = params.textureCount;
@@ -188,7 +196,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     for (uint32_t s = 0; s < params.samplesPerPixel; ++s)
     {
         const uint32_t sample = params.sampleIndex + s;
-        UcrRng rng = ucr_rng_init(gid.x, gid.y, sample);
+        UcrRng rng = ucr_rng_init(gid.x, gid.y, sample, params.seed);
         // The first sample goes through the pixel centre, so depth and ids are stable.
         const bool first = sample == 0;
         float jx, jy;
@@ -233,6 +241,35 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     color[pixel] = total / float(samples);
     if (params.debugView == UCR_DEBUG_VIEW_SAMPLE_COUNT)
         color[pixel] = float4(float3(float(samples) / float(max(params.maxSamples, 1u))), 1.0f);
+}
+
+// Path guiding (kernel/integrator/guiding.h): the grid emptied when the image starts again,
+// one thread per cell.
+kernel void ucr_guide_clear_kernel(device uint32_t* keys [[buffer(22)]],
+                                   device float* train [[buffer(23)]],
+                                   device float* counts [[buffer(24)]],
+                                   device float* model [[buffer(25)]],
+                                   uint gid [[thread_position_in_grid]])
+{
+    if (gid >= UCR_GUIDE_CELLS)
+        return;
+    keys[gid] = 0u;
+    counts[gid * 2u] = 0.0f;
+    counts[gid * 2u + 1u] = 0.0f;
+    for (uint32_t i = 0; i < UCR_GUIDE_STATS; ++i)
+        train[gid * UCR_GUIDE_STATS + i] = 0.0f;
+    ucr_guide_reset(model, gid);
+}
+
+// And every cell's model refitted to what the paths so far brought back, one thread per cell.
+kernel void ucr_guide_build_kernel(device const uint32_t* keys [[buffer(22)]],
+                                   device float* train [[buffer(23)]],
+                                   device const float* counts [[buffer(24)]],
+                                   device float* model [[buffer(25)]],
+                                   uint gid [[thread_position_in_grid]])
+{
+    if (gid < UCR_GUIDE_CELLS)
+        ucr_guide_build(keys, train, counts, model, gid);
 }
 
 // Adaptive sampling, first pass: whether each pixel's own error is below the threshold.

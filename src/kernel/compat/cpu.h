@@ -28,6 +28,26 @@ ucr_device_fn ucr_float4 ucr_make_float4(float x, float y, float z, float w)
     return ucr_float4{x, y, z, w};
 }
 
+// Relaxed atomics on buffer memory.
+ucr_device_fn void ucr_atomic_add(float* p, float v)
+{
+    float old;
+    __atomic_load(p, &old, __ATOMIC_RELAXED);
+    float sum = old + v;
+    while (!__atomic_compare_exchange(p, &old, &sum, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        sum = old + v;
+}
+ucr_device_fn uint32_t ucr_atomic_load(uint32_t* p)
+{
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+// Stores desired where the value is expected; returns the value found.
+ucr_device_fn uint32_t ucr_atomic_cas(uint32_t* p, uint32_t expected, uint32_t desired)
+{
+    __atomic_compare_exchange_n(p, &expected, desired, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    return expected;
+}
+
 // What MSL has built in for float3 and scalars, under the same names.
 struct ucr_float3
 {

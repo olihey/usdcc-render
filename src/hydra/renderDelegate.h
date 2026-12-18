@@ -26,6 +26,8 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((maxBounces, "ucr:maxBounces"))      \
     ((clampIndirect, "ucr:clampIndirect")) \
     ((glossyFilter, "ucr:glossyFilter"))  \
+    ((pathGuiding, "ucr:pathGuiding"))    \
+    ((seed, "ucr:seed"))                  \
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
     ((debugView, "ucr:debugView"))
 

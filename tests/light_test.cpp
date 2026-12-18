@@ -71,6 +71,8 @@ def Xform "World"
 }
 
 // The mean red value of the colour AOV once converged.
+bool gGuiding = false;  // ucr:pathGuiding for the next render
+
 double render(const std::string& light, const std::string& name)
 {
     SdfLayerRefPtr layer = SdfLayer::CreateAnonymous(".usda");
@@ -91,6 +93,7 @@ double render(const std::string& light, const std::string& name)
     engine.SetRendererSetting(TfToken("ucr:maxSamples"), VtValue(2048));
     engine.SetRendererSetting(TfToken("ucr:noiseThreshold"), VtValue(0.0f));
     engine.SetRendererSetting(TfToken("ucr:maxBounces"), VtValue(1));
+    engine.SetRendererSetting(TfToken("ucr:pathGuiding"), VtValue(gGuiding));
     engine.SetCameraPath(SdfPath("/World/Camera"));
     engine.SetRenderViewport(GfVec4d(0, 0, 32, 32));
     UsdImagingGLRenderParams params;
@@ -129,6 +132,15 @@ void expect(const std::string& name, const std::string& light, double irradiance
                 expected, got, expected > 1e-6 ? 100.0 * (got - expected) / expected : 0.0);
     if (!ok)
         ++failures;
+}
+
+// The same with path guiding, whose directions BSDF rays then take part of the time: the
+// result must not change.
+void expectGuided(const std::string& name, const std::string& light, double irradiance)
+{
+    gGuiding = true;
+    expect(name + ", guided", light, irradiance);
+    gGuiding = false;
 }
 
 // A light at (0, kHeight, 0) facing down (its -Z along -Y), with the given type and inputs.
@@ -221,6 +233,8 @@ int main()
 
     expect("rect 1 x 0.5", downLight("RectLight", "        float inputs:width = 1\n        float inputs:height = 0.5\n"),
            rectIrradiance(1.0, 1.0, 0.5, H));
+    expectGuided("rect 1 x 0.5", downLight("RectLight", "        float inputs:width = 1\n        float inputs:height = 0.5\n"),
+           rectIrradiance(1.0, 1.0, 0.5, H));
     expect("rect, normalized", downLight("RectLight",
                                           "        float inputs:width = 2\n        float inputs:height = 1\n"
                                           "        bool inputs:normalize = 1\n        float inputs:intensity = 2\n"),
@@ -231,6 +245,8 @@ int main()
            kPi * 0.25 / (0.25 + H * H));
     expect("sphere r 0.3", downLight("SphereLight", "        float inputs:radius = 0.3\n"),
            kPi * (0.3 / H) * (0.3 / H));
+    expectGuided("sphere r 0.3", downLight("SphereLight", "        float inputs:radius = 0.3\n"),
+           kPi * (0.3 / H) * (0.3 / H));
     expect("point (sphere r 0)", downLight("SphereLight", "        float inputs:radius = 0\n"), 1.0 / (H * H));
     expect("cylinder r 0.1 l 2", downLight("CylinderLight", "        float inputs:radius = 0.1\n        float inputs:length = 2\n"),
            cylinderIrradiance(1.0, 0.1, 2.0, H));
@@ -238,6 +254,11 @@ int main()
     // A distant light 30 degrees off the normal, 5 degrees wide: irradiance cos(30) with
     // normalize on; the cone's spread changes it by under 0.1%.
     expect("distant 30 deg, normalized",
+           "    def DistantLight \"Light\"\n    {\n        float inputs:angle = 5\n        float inputs:intensity = 1\n"
+           "        bool inputs:normalize = 1\n        float xformOp:rotateX = -60\n"
+           "        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
+           std::cos(30.0 * kPi / 180.0));
+    expectGuided("distant 30 deg, normalized",
            "    def DistantLight \"Light\"\n    {\n        float inputs:angle = 5\n        float inputs:intensity = 1\n"
            "        bool inputs:normalize = 1\n        float xformOp:rotateX = -60\n"
            "        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
@@ -393,6 +414,7 @@ int main()
 
     // Domes. A constant one of radiance 1 gives irradiance pi.
     expect("dome, constant", "    def DomeLight \"Light\"\n    {\n    }", kPi);
+    expectGuided("dome, constant", "    def DomeLight \"Light\"\n    {\n    }", kPi);
     // A textured one: its sky and a bright patch, both found by the importance map.
     const std::string env = "light_test_env.hdr";
     writeEnvironment(env);
@@ -400,6 +422,9 @@ int main()
     const double dLonSun = 2.0 * kPi * (kSunCol1 - kSunCol0) / kEnvWidth;
     const double sun = bandIrradiance(kSun - kSky, lat(kSunRow1), lat(kSunRow0), dLonSun);
     expect("dome, textured", "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
+                                 "@\n    }",
+           kPi * kSky + sun);
+    expectGuided("dome, textured", "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
                                  "@\n    }",
            kPi * kSky + sun);
     // Turned 90 degrees about X, the sky faces the plane's side and the patch moves.
