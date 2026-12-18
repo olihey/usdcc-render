@@ -88,6 +88,7 @@ struct UcrDistantLightGpu
 #define UCR_DEBUG_VIEW_SHADING_NORMAL 1u
 #define UCR_DEBUG_VIEW_GEOMETRIC_NORMAL 2u
 #define UCR_DEBUG_VIEW_BASE_COLOR 3u
+#define UCR_DEBUG_VIEW_SAMPLE_COUNT 4u  // samples taken, as a fraction of maxSamples
 
 // Camera rays that miss show the dome.
 #define UCR_FRAME_DOME_VISIBLE_TO_CAMERA 0x1u
@@ -116,7 +117,7 @@ struct UcrFrameParams
     uint32_t flags;      // UCR_FRAME_*
 
     uint32_t textureCount;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
+    float noiseThreshold;  // adaptive sampling: 0 is off (kernel/film/adaptive.h)
+    uint32_t minSamples;   // and the samples every pixel takes before it may stop
+    uint32_t maxSamples;
 };

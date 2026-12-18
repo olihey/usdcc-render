@@ -90,8 +90,8 @@ roughly in order of impact for the viewport:
 7. **Later: neural caches.** An NRC-style radiance cache on the M5 Neural Accelerators, to end
    paths early in the viewport. Octane ships NRC on Metal, so it is practical.
 
-For final frames: unbiased light tree and MIS, adaptive sampling that does not darken (§12), OIDN with clean auxiliary AOVs, full specialisation, compacted acceleration structures,
-and later GPU path guiding.
+For final frames: unbiased light tree and MIS, adaptive sampling that does not darken (§7.3), OIDN with clean auxiliary
+AOVs, full specialisation, compacted acceleration structures, and later GPU path guiding.
 
 **How we prove it** (§13): equal-noise render time and time to first pixel, against Cycles
 Metal (Blender and its Hydra delegate), hdEmbree, RenderMan RIS and Redshift on the same Mac.
@@ -318,8 +318,21 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
 - OpenQMC Owen-scrambled Sobol per pixel for final frames.
 - Blue-noise error distribution (OpenQMC blue-noise variants or the Z-sampler) for low sample
   counts in the viewport. **Check against MetalFX**, which asks for decorrelated random numbers.
-- Adaptive sampling with an ordered stopping rule, so stopped pixels do not bias the image
-  darker.
+- **Adaptive sampling**, settings `ucr:noiseThreshold` (default 0.01, 0 = off) and
+  `ucr:minSamples` (default 16), for the viewport and final frames alike. As built
+  (`kernel/film/adaptive.h`): every second sample also goes, doubled, into a half buffer; a
+  pixel's relative error is |full − half| / √|full| per sample (Cycles' measure, after Dammertz
+  et al.). It is checked every fourth sample from `minSamples` on, in two passes over the film:
+  each pixel's own error, then a pixel stops only when its whole 3×3 neighbourhood is below the
+  threshold. Each pixel keeps its own sample count and is divided by it, and stopped pixels
+  return at the top of the path tracer. The image is converged at `maxSamples` or when every
+  pixel has stopped. Render stats report `samples`/`maxSamples`, `percentDone`, `activePixels`.
+  Measured on `m2_materials` (600×437, against 8192 spp): at 0.01 and 1024 spp the sky stops
+  after 16 samples, 7-18% less time over three runs, same error; at 0.05 the mean darkens by 0.09 / 255
+  (0.03 without), so the stopping rule still needs the ordering that keeps it unbiased, and
+  at equal time loose thresholds lose to uniform sampling on this evenly noisy scene. To do:
+  the ordered stopping rule, stopped pixels compacted out of the dispatch (today they still
+  occupy SIMD lanes), and the threshold on the denoised image for the viewport.
 
 ---
 
@@ -456,7 +469,7 @@ HdMaterialNetwork2
 | | Interactive | Final frame |
 |---|---|---|
 | Resolution | 50-67% while navigating, full when still | Full |
-| Samples | 1 spp per frame, accumulating when still | Adaptive, to a noise threshold |
+| Samples | 1 spp per frame, accumulating when still; adaptive (`ucr:noiseThreshold`) | Adaptive, to a noise threshold (`ucr:noiseThreshold`, `ucr:minSamples`) |
 | Denoiser | MetalFX denoised upscaler | OIDN 2.5+ (Metal), per lobe optionally |
 | Lights | Light tree + optional ReSTIR DI | Light tree, MIS |
 | Kernels | Generic → scene-specialised, hot-swapped | Fully specialised before the first sample |
@@ -509,7 +522,7 @@ A harness in `tools/bench` from the start:
 | | **State 2026-12-18:** material compiler to OpenPBR slots and bytecode with host folding through the kernel's own interpreter (§8.1); open_pbr, standard_surface (MaterialX translation graph) and UsdPreviewSurface; 668 of the 678 stdlib/pbrlib/cmlib nodedefs with value outputs compile (missing: bump, heighttonormal, hextiled image and normal map, flake2d/3d, hair helpers); MaterialX noise ported from its GLSL and matching Storm to 0.2 / 255; textures through Hio with sRGB/raw/auto and MaterialX address modes, bindless on Metal; all mesh primvars; Adobe's OpenPBR BSDF with function-constant specialisation, volumes, thin walls and stochastic cut-outs. `m1_features` 3.2-3.5 ms per sample (M1: 1.06), Kitchen Set 6.5 ms at 1280×934. Open: MSL generation per material, MaterialX example suite against MaterialXView, texture filtering by ray footprint, the wavefront driver for the BSDF's register pressure | |
 | M3 | All lights (rect, disk, sphere, cylinder, IES, emissive meshes), light tree, light linking, ordered environment sampling, OpenQMC | Equal-noise comparison with Cycles Metal on the benchmark scenes |
 | M4 | Interactive: MetalFX denoised upscaler, resolution scaling, background specialisation, binary archives, edit latency budgets | Budgets in §11 met and in tests |
-| M5 | Final frame: adaptive sampling, OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
+| M5 | Final frame: adaptive sampling (first version already in, §7.3: the ordered stopping rule remains), OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
 | M6 | Curves, points, subdivision and displacement, motion blur, volumes (NanoVDB) | Feature parity with hdCycles for common production scenes |
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | — |
 | M8 | OptiX backend | — |

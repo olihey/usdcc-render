@@ -21,6 +21,8 @@ PXR_NAMESPACE_OPEN_SCOPE
 #define HDUCR_SETTINGS_TOKENS             \
     ((backend, "ucr:backend"))            \
     ((maxSamples, "ucr:maxSamples"))      \
+    ((noiseThreshold, "ucr:noiseThreshold")) \
+    ((minSamples, "ucr:minSamples"))      \
     ((maxBounces, "ucr:maxBounces"))      \
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
     ((debugView, "ucr:debugView"))
@@ -43,6 +45,11 @@ public:
     HdResourceRegistrySharedPtr GetResourceRegistry() const override;
 
     HdRenderSettingDescriptorList GetRenderSettingDescriptors() const override;
+    // percentDone (0-100), samples and maxSamples (the samples per pixel taken and the most
+    // that will be), activePixels and pixels (adaptive sampling: those still sampling, of all),
+    // totalClockTime (seconds spent on the image so far), and progressText ("95/256", samples of
+    // maxSamples) for an application to show as it is.
+    VtDictionary GetRenderStats() const override;
     HdAovDescriptor GetDefaultAovDescriptor(TfToken const& name) const override;
 
     HdRenderPassSharedPtr CreateRenderPass(HdRenderIndex* index,
@@ -77,6 +84,18 @@ public:
     // activates it.
     void ApplySceneRenderSettings();
 
+    // How far the image has got, for GetRenderStats. Called by the render pass.
+    struct Progress
+    {
+        uint32_t samples = 0;
+        uint32_t maxSamples = 0;
+        int64_t activePixels = -1;
+        int64_t pixels = 0;
+        double seconds = 0.0;
+        bool converged = false;
+    };
+    void SetProgress(const Progress& progress);
+
     // The scene as of now, rebuilt if the scene index changed.
     std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex);
 
@@ -92,6 +111,9 @@ private:
     unsigned int _deviceSettingsVersion = ~0u;
 
     std::unique_ptr<HdRenderParam> _renderParam;
+
+    mutable std::mutex _progressMutex;
+    Progress _progress;
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

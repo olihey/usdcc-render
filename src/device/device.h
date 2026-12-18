@@ -37,6 +37,11 @@ struct FrameRequest
     uint32_t maxBounces = 8;
     uint32_t debugView = 0;  // UCR_DEBUG_VIEW_*
     bool domeVisibleToCamera = true;
+    // Adaptive sampling: pixels whose relative error is below noiseThreshold stop taking
+    // samples, once they have minSamples. 0 is off.
+    float noiseThreshold = 0.0f;
+    uint32_t minSamples = 16;
+    uint32_t maxSamples = 0;  // for the sample count debug view
 };
 
 // A view of the finished film, valid until the next render() or until the device is destroyed.
@@ -67,6 +72,9 @@ public:
     // Adds samples to the film and waits for them. Returns false when nothing was rendered.
     virtual bool render(const FrameRequest& request) = 0;
     virtual FilmView film() const = 0;
+    // The pixels still taking samples after the last render(); -1 when the backend does not
+    // sample adaptively.
+    virtual int64_t activePixels() const { return -1; }
 };
 
 struct DeviceOptions

@@ -101,11 +101,42 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
     return {
         {"Backend (auto, metal, cpu)", HdUcrSettingsTokens->backend, VtValue(backend)},
         {"Samples per pixel", HdUcrSettingsTokens->maxSamples, VtValue(256)},
+        {"Noise threshold (0 = off)", HdUcrSettingsTokens->noiseThreshold, VtValue(0.01f)},
+        {"Min samples per pixel", HdUcrSettingsTokens->minSamples, VtValue(16)},
         {"Max bounces", HdUcrSettingsTokens->maxBounces, VtValue(8)},
         {"Time per frame (ms)", HdUcrSettingsTokens->frameBudgetMs, VtValue(33)},
-        {"Debug view (none, shadingNormal, geometricNormal, baseColor)",
+        {"Debug view (none, shadingNormal, geometricNormal, baseColor, sampleCount)",
          HdUcrSettingsTokens->debugView, VtValue(TfGetenv("UCR_DEBUG_VIEW", "none"))},
     };
+}
+
+void HdUcrRenderDelegate::SetProgress(const Progress& progress)
+{
+    std::lock_guard<std::mutex> lock(_progressMutex);
+    _progress = progress;
+}
+
+VtDictionary HdUcrRenderDelegate::GetRenderStats() const
+{
+    Progress progress;
+    {
+        std::lock_guard<std::mutex> lock(_progressMutex);
+        progress = _progress;
+    }
+    VtDictionary stats;
+    double percent = progress.maxSamples > 0 ? 100.0 * progress.samples / progress.maxSamples : 0.0;
+    if (progress.converged)
+        percent = 100.0;
+    stats["percentDone"] = VtValue(std::min(percent, 100.0));
+    stats["samples"] = VtValue(int(progress.samples));
+    stats["maxSamples"] = VtValue(int(progress.maxSamples));
+    stats["activePixels"] = VtValue(progress.activePixels < 0 ? progress.pixels : progress.activePixels);
+    stats["pixels"] = VtValue(progress.pixels);
+    stats["totalClockTime"] = VtValue(progress.seconds);
+    stats["converged"] = VtValue(progress.converged);
+    // For an application to show as it is: samples taken of the most there will be.
+    stats["progressText"] = VtValue(std::to_string(progress.samples) + "/" + std::to_string(progress.maxSamples));
+    return stats;
 }
 
 HdAovDescriptor HdUcrRenderDelegate::GetDefaultAovDescriptor(TfToken const& name) const

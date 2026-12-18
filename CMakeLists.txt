@@ -16,6 +16,8 @@ endif()
 set(UCR_PXR_ROOT "$ENV{HOME}/deps/usd-onetbb" CACHE PATH "OpenUSD install to build against")
 # USD's own dependencies (oneTBB, MaterialX, OpenColorIO, ...) are installed beside it.
 list(PREPEND CMAKE_PREFIX_PATH "${UCR_PXR_ROOT}")
+# OpenUSD's imaging targets (garch, used by the UsdImagingGL test) link OpenGL::GL.
+find_package(OpenGL)
 find_package(pxr CONFIG REQUIRED PATHS "${UCR_PXR_ROOT}" NO_DEFAULT_PATH)
 message(STATUS "usdcc-render: OpenUSD ${PXR_VERSION} from ${UCR_PXR_ROOT}")
 

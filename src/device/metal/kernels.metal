@@ -4,6 +4,7 @@
 #include <metal_raytracing>
 
 #include "kernel/compat/compat.h"
+#include "kernel/film/adaptive.h"
 #include "kernel/film/film_fill.h"
 #include "kernel/integrator/path_trace.h"
 
@@ -148,11 +149,17 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const UcrInstr* materialCode [[buffer(12)]],
                                   device const float* materialConstants [[buffer(13)]],
                                   device const UcrTextureMetal* textureTable [[buffer(14)]],
+                                  device float4* accumHalf [[buffer(15)]],
+                                  device uint32_t* pixelCount [[buffer(16)]],
                                   uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= params.width || gid.y >= params.height)
         return;
     const uint32_t pixel = gid.y * params.width + gid.x;
+    // A pixel adaptive sampling has stopped keeps its value.
+    const uint32_t counted = params.sampleIndex == 0 ? 0u : pixelCount[pixel];
+    if ((counted & UCR_PIXEL_STOPPED) != 0u)
+        return;
 
     UcrSceneView scene;
     scene.meshes = meshes;
@@ -170,6 +177,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     tracer.empty = params.instanceCount == 0;
 
     float3 sum = float3(0.0f);
+    float3 halfSum = float3(0.0f);
     float alpha = 0.0f;
     for (uint32_t s = 0; s < params.samplesPerPixel; ++s)
     {
@@ -194,6 +202,8 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
         if (!all(isfinite(l)))
             l = float3(0.0f);
         sum += l;
+        if ((sample & 1u) != 0u)
+            halfSum += 2.0f * l;
         alpha += aovs.alpha;
         if (first)
         {
@@ -204,9 +214,62 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
         }
     }
 
-    // Every pixel has the same number of samples, so the accumulator keeps alpha in w.
-    const float4 total = (params.sampleIndex == 0 ? float4(0.0f) : accum[pixel]) + float4(sum, alpha);
+    // The accumulator keeps alpha in w; each pixel is divided by its own sample count.
+    const bool restart = params.sampleIndex == 0;
+    const float4 total = (restart ? float4(0.0f) : accum[pixel]) + float4(sum, alpha);
     accum[pixel] = total;
-    const float samples = float(params.sampleIndex + params.samplesPerPixel);
-    color[pixel] = total / samples;
+    if (params.noiseThreshold > 0.0f)
+        accumHalf[pixel] = (restart ? float4(0.0f) : accumHalf[pixel]) + float4(halfSum, 0.0f);
+    const uint32_t samples = (counted & UCR_PIXEL_COUNT_MASK) + params.samplesPerPixel;
+    pixelCount[pixel] = samples;
+    color[pixel] = total / float(samples);
+    if (params.debugView == UCR_DEBUG_VIEW_SAMPLE_COUNT)
+        color[pixel] = float4(float3(float(samples) / float(max(params.maxSamples, 1u))), 1.0f);
+}
+
+// Adaptive sampling, first pass: whether each pixel's own error is below the threshold.
+kernel void ucr_adaptive_error_kernel(constant UcrFrameParams& params [[buffer(0)]],
+                                      device const float4* accum [[buffer(6)]],
+                                      device const float4* accumHalf [[buffer(15)]],
+                                      device const uint32_t* pixelCount [[buffer(16)]],
+                                      device uint8_t* below [[buffer(17)]],
+                                      uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= params.width || gid.y >= params.height)
+        return;
+    const uint32_t pixel = gid.y * params.width + gid.x;
+    const uint32_t counted = pixelCount[pixel];
+    const uint32_t samples = counted & UCR_PIXEL_COUNT_MASK;
+    bool ok = (counted & UCR_PIXEL_STOPPED) != 0u;
+    if (!ok && samples >= params.minSamples && (samples & 1u) == 0u)
+        ok = ucr_adaptive_error(accum[pixel].xyz, accumHalf[pixel].xyz, float(samples)) <
+             params.noiseThreshold;
+    below[pixel] = ok ? 1 : 0;
+}
+
+// Second pass: a pixel stops when its whole 3x3 neighbourhood is below the threshold; the
+// pixels still sampling are counted.
+kernel void ucr_adaptive_stop_kernel(constant UcrFrameParams& params [[buffer(0)]],
+                                     device uint32_t* pixelCount [[buffer(16)]],
+                                     device const uint8_t* below [[buffer(17)]],
+                                     device atomic_uint* active [[buffer(18)]],
+                                     uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= params.width || gid.y >= params.height)
+        return;
+    const uint32_t pixel = gid.y * params.width + gid.x;
+    if ((pixelCount[pixel] & UCR_PIXEL_STOPPED) != 0u)
+        return;
+    bool stop = true;
+    for (int dy = -1; dy <= 1 && stop; ++dy)
+        for (int dx = -1; dx <= 1 && stop; ++dx)
+        {
+            const int x = int(gid.x) + dx, y = int(gid.y) + dy;
+            if (x >= 0 && y >= 0 && x < int(params.width) && y < int(params.height))
+                stop = below[uint32_t(y) * params.width + uint32_t(x)] != 0;
+        }
+    if (stop)
+        pixelCount[pixel] |= UCR_PIXEL_STOPPED;
+    else
+        atomic_fetch_add_explicit(active, 1u, memory_order_relaxed);
 }

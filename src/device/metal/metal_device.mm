@@ -47,7 +47,11 @@ enum : NSUInteger
     kSlotMaterialCode = 12,
     kSlotMaterialConstants = 13,
     kSlotTextures = 14,
-    kSlotCount = 15,
+    kSlotAccumHalf = 15,
+    kSlotPixelCount = 16,
+    kSlotBelowThreshold = 17,
+    kSlotActivePixels = 18,
+    kSlotCount = 19,
 };
 
 // Threads per threadgroup: 8 x 8 = 64, what Cycles uses on M3 and later, where Dynamic Caching
@@ -89,6 +93,7 @@ public:
     void setScene(std::shared_ptr<const SceneDesc> scene) override;
     bool render(const FrameRequest& request) override;
     FilmView film() const override;
+    int64_t activePixels() const override { return _activePixels; }
 
 private:
     id<MTLLibrary> loadKernels(id<MTL4Compiler> compiler,
@@ -122,6 +127,9 @@ private:
     id<MTL4Compiler> _compiler = nil;
     id<MTLLibrary> _library = nil;
     std::unordered_map<uint32_t, id<MTLComputePipelineState>> _pathTrace;
+    // A kernel without specialisation, made on first use.
+    id<MTLComputePipelineState> plainPipeline(NSString* name);
+    std::unordered_map<std::string, id<MTLComputePipelineState>> _plain;
     uint32_t _sceneFeatures = UCR_FEATURE_ALL;
 
     // The scene: what setScene gave, and what was built from it.
@@ -151,6 +159,13 @@ private:
     id<MTLBuffer> _primId = nil;
     id<MTLBuffer> _instanceId = nil;
     id<MTLBuffer> _elementId = nil;
+    // Adaptive sampling (kernel/film/adaptive.h): the half sums, each pixel's sample count,
+    // whether it is below the threshold, and how many pixels are still sampling.
+    id<MTLBuffer> _accumHalf = nil;
+    id<MTLBuffer> _pixelCount = nil;
+    id<MTLBuffer> _belowThreshold = nil;
+    id<MTLBuffer> _activeCounter = nil;
+    int64_t _activePixels = -1;
     int _width = 0;
     int _height = 0;
 };
@@ -709,8 +724,17 @@ bool MetalDevice::resizeFilm(int width, int height)
     id<MTLBuffer> primId = makeBuffer(nullptr, pixels * sizeof(int32_t), @"film primId");
     id<MTLBuffer> instanceId = makeBuffer(nullptr, pixels * sizeof(int32_t), @"film instanceId");
     id<MTLBuffer> elementId = makeBuffer(nullptr, pixels * sizeof(int32_t), @"film elementId");
-    if (!accum || !color || !depth || !primId || !instanceId || !elementId)
+    id<MTLBuffer> accumHalf = makeBuffer(nullptr, pixels * 4 * sizeof(float), @"film half accumulation");
+    id<MTLBuffer> pixelCount = makeBuffer(nullptr, pixels * sizeof(uint32_t), @"film sample counts");
+    id<MTLBuffer> below = makeBuffer(nullptr, pixels, @"film below threshold");
+    if (!_activeCounter)
+        _activeCounter = makeBuffer(nullptr, sizeof(uint32_t), @"film active pixels");
+    if (!accum || !color || !depth || !primId || !instanceId || !elementId || !accumHalf ||
+        !pixelCount || !below || !_activeCounter)
         return false;
+    _accumHalf = accumHalf;
+    _pixelCount = pixelCount;
+    _belowThreshold = below;
     _accum = accum;
     _color = color;
     _depth = depth;
@@ -759,6 +783,10 @@ void MetalDevice::updateResidency()
     add(_primId);
     add(_instanceId);
     add(_elementId);
+    add(_accumHalf);
+    add(_pixelCount);
+    add(_belowThreshold);
+    add(_activeCounter);
 }
 
 bool MetalDevice::render(const FrameRequest& request)
@@ -795,6 +823,9 @@ bool MetalDevice::render(const FrameRequest& request)
     const bool domeSeen = request.domeVisibleToCamera && !(_scene && _scene->domeIsDefault);
     params.flags = domeSeen ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u;
     params.textureCount = _textureCount;
+    params.noiseThreshold = std::max(request.noiseThreshold, 0.0f);
+    params.minSamples = std::max<uint32_t>(request.minSamples, 2);
+    params.maxSamples = request.maxSamples;
     std::memcpy(_params.contents, &params, sizeof(params));
 
     [_arguments setAddress:_params.gpuAddress atIndex:kSlotParams];
@@ -813,20 +844,74 @@ bool MetalDevice::render(const FrameRequest& request)
     [_arguments setAddress:_primId.gpuAddress atIndex:kSlotPrimId];
     [_arguments setAddress:_instanceId.gpuAddress atIndex:kSlotInstanceId];
     [_arguments setAddress:_elementId.gpuAddress atIndex:kSlotElementId];
+    [_arguments setAddress:_accumHalf.gpuAddress atIndex:kSlotAccumHalf];
+    [_arguments setAddress:_pixelCount.gpuAddress atIndex:kSlotPixelCount];
+    [_arguments setAddress:_belowThreshold.gpuAddress atIndex:kSlotBelowThreshold];
+    [_arguments setAddress:_activeCounter.gpuAddress atIndex:kSlotActivePixels];
 
     id<MTLComputePipelineState> pipeline = pathTracePipeline(_sceneFeatures);
     if (!pipeline)
         pipeline = pathTracePipeline(UCR_FEATURE_ALL);
     if (!pipeline)
         return false;
+    // Which pixels may stop: checked at even sample counts from minSamples on, every fourth
+    // sample, as the check costs two passes over the film.
+    const uint32_t samplesAfter = params.sampleIndex + params.samplesPerPixel;
+    const bool check = params.noiseThreshold > 0.0f && samplesAfter >= params.minSamples &&
+                       samplesAfter % 4u == 0u;
+    id<MTLComputePipelineState> errorPipeline = check ? plainPipeline(@"ucr_adaptive_error_kernel") : nil;
+    id<MTLComputePipelineState> stopPipeline = check ? plainPipeline(@"ucr_adaptive_stop_kernel") : nil;
+    const bool checking = errorPipeline && stopPipeline;
+    if (checking)
+        *static_cast<uint32_t*>(_activeCounter.contents) = 0u;
+
     id<MTL4ArgumentTable> arguments = _arguments;
     const MTLSize grid = MTLSizeMake(NSUInteger(_width), NSUInteger(_height), 1);
-    return submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+    const MTLSize group = MTLSizeMake(kGroupWidth, kGroupHeight, 1);
+    const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:arguments];
-        [encoder dispatchThreads:grid
-            threadsPerThreadgroup:MTLSizeMake(kGroupWidth, kGroupHeight, 1)];
+        [encoder dispatchThreads:grid threadsPerThreadgroup:group];
+        if (!checking)
+            return;
+        [encoder barrierAfterEncoderStages:MTLStageDispatch
+                       beforeEncoderStages:MTLStageDispatch
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+        [encoder setComputePipelineState:errorPipeline];
+        [encoder dispatchThreads:grid threadsPerThreadgroup:group];
+        [encoder barrierAfterEncoderStages:MTLStageDispatch
+                       beforeEncoderStages:MTLStageDispatch
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+        [encoder setComputePipelineState:stopPipeline];
+        [encoder dispatchThreads:grid threadsPerThreadgroup:group];
     });
+    if (!ok)
+        return false;
+    if (checking)
+        _activePixels = int64_t(*static_cast<const uint32_t*>(_activeCounter.contents));
+    else if (params.sampleIndex == 0)
+        _activePixels = params.noiseThreshold > 0.0f ? int64_t(_width) * _height : -1;
+    return true;
+}
+
+id<MTLComputePipelineState> MetalDevice::plainPipeline(NSString* name)
+{
+    const std::string key = name.UTF8String;
+    auto found = _plain.find(key);
+    if (found != _plain.end())
+        return found->second;
+    MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
+    function.name = name;
+    function.library = _library;
+    MTL4ComputePipelineDescriptor* pipelineDesc = [MTL4ComputePipelineDescriptor new];
+    pipelineDesc.computeFunctionDescriptor = function;
+    NSError* error = nil;
+    id<MTLComputePipelineState> pipeline =
+        [_compiler newComputePipelineStateWithDescriptor:pipelineDesc compilerTaskOptions:nil error:&error];
+    if (!pipeline)
+        NSLog(@"usdcc-render: %@: %@", name, error.localizedDescription);
+    _plain[key] = pipeline;
+    return pipeline;
 }
 
 FilmView MetalDevice::film() const

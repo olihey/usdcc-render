@@ -466,7 +466,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             }
         }
 
-        if (params.debugView != UCR_DEBUG_VIEW_NONE)
+        if (params.debugView != UCR_DEBUG_VIEW_NONE && params.debugView != UCR_DEBUG_VIEW_SAMPLE_COUNT)
         {
             if (params.debugView == UCR_DEBUG_VIEW_SHADING_NORMAL)
                 return ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_NORMAL, surface.shadingNormal) * 0.5f +

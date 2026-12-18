@@ -59,9 +59,17 @@ bytecode of every compiled material.
 |---|---|---|
 | `ucr:backend` | `auto` | `auto` (Metal where available), `metal` or `cpu` |
 | `ucr:maxSamples` | 256 | Samples per pixel; the image is converged after these |
+| `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off). Lower is cleaner and slower; 0.01 is a final-frame level |
+| `ucr:minSamples` | 16 | Samples every pixel takes before adaptive sampling may stop it |
 | `ucr:maxBounces` | 8 | Path length |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
-| `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal` or `baseColor` in place of the image |
+| `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal`, `baseColor`, or `sampleCount` (samples taken as a fraction of `ucr:maxSamples`) in place of the image |
+
+Progress is in the render stats (`HdRenderDelegate::GetRenderStats`, `UsdImagingGLEngine::GetRenderStats`):
+`progressText` ("95/256": samples taken of `maxSamples`, for an application to show as it is),
+`samples` and `maxSamples`, `percentDone` (0-100; 100 once
+converged, also when every pixel stopped early), `activePixels` of `pixels` (those adaptive
+sampling has not stopped), `totalClockTime` in seconds and `converged`.
 
 The environment variables `UCR_BACKEND` and `UCR_DEBUG_VIEW` set the defaults of `ucr:backend`
 and `ucr:debugView`. Hydra's `domeLightCameraVisibility` decides whether camera rays that miss

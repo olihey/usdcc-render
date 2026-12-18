@@ -37,6 +37,7 @@ private:
     int _width = 0;
     int _height = 0;
     uint32_t _samples = 0;
+    bool _allStopped = false;  // adaptive sampling stopped every pixel
     double _renderSeconds = 0.0;  // GPU-side time spent on the samples in the film
 };
 

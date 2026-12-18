@@ -84,6 +84,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _width = width;
         _height = height;
         _samples = 0;
+        _allStopped = false;
         _renderSeconds = 0.0;
     }
 
@@ -92,6 +93,10 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const uint32_t maxBounces =
         uint32_t(std::max(0, _renderDelegate->GetRenderSetting<int>(HdUcrSettingsTokens->maxBounces, 8)));
     const int budgetMs = _renderDelegate->GetRenderSetting<int>(HdUcrSettingsTokens->frameBudgetMs, 33);
+    const float noiseThreshold = std::max(
+        0.0f, _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->noiseThreshold, 0.01f));
+    const uint32_t minSamples =
+        uint32_t(std::max(1, _renderDelegate->GetRenderSetting<int>(HdUcrSettingsTokens->minSamples, 16)));
 
     ucr::FrameRequest request;
     request.width = width;
@@ -104,6 +109,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.ndcOffset[0] = ndc[2];
     request.ndcOffset[1] = ndc[3];
     request.maxBounces = maxBounces;
+    request.noiseThreshold = noiseThreshold;
+    request.minSamples = minSamples;
+    request.maxSamples = maxSamples;
     request.domeVisibleToCamera = _renderDelegate->GetRenderSetting<bool>(
         HdRenderSettingsTokens->domeLightCameraVisibility, true);
     const std::string debugView =
@@ -114,12 +122,14 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         request.debugView = UCR_DEBUG_VIEW_GEOMETRIC_NORMAL;
     else if (debugView == "baseColor")
         request.debugView = UCR_DEBUG_VIEW_BASE_COLOR;
+    else if (debugView == "sampleCount")
+        request.debugView = UCR_DEBUG_VIEW_SAMPLE_COUNT;
 
     // Samples until the time budget is spent, so the viewport stays responsive; at least one
     // per call, so the image always moves on.
     const auto start = std::chrono::steady_clock::now();
     bool rendered = false;
-    while (_samples < maxSamples)
+    while (_samples < maxSamples && !_allStopped)
     {
         request.sampleIndex = _samples;
         request.samplesPerPixel = 1;
@@ -131,19 +141,31 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         }
         rendered = true;
         _samples += request.samplesPerPixel;
+        _allStopped = device->activePixels() == 0;
         const auto elapsed = std::chrono::steady_clock::now() - start;
         if (std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() >= budgetMs)
             break;
     }
     const bool wasConverged = _converged && !restart;
-    _converged = _samples >= maxSamples;
+    _converged = _samples >= maxSamples || _allStopped;
+    {
+        HdUcrRenderDelegate::Progress progress;
+        progress.samples = _samples;
+        progress.maxSamples = maxSamples;
+        progress.activePixels = device->activePixels();
+        progress.pixels = int64_t(width) * height;
+        progress.seconds = _renderSeconds + std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        progress.converged = _converged;
+        _renderDelegate->SetProgress(progress);
+    }
     _renderSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
     if (verbose && _converged && !wasConverged)
-        TF_STATUS("usdcc Render: %ux%u, %u samples in %.3f s, %.2f ms per sample, %.1f M paths/s",
+        TF_STATUS("usdcc Render: %ux%u, %u samples in %.3f s, %.2f ms per sample, %lld pixels "
+                  "still sampling",
                   unsigned(width), unsigned(height), _samples, _renderSeconds,
                   1000.0 * _renderSeconds / _samples,
-                  double(width) * height * _samples / _renderSeconds * 1e-6);
+                  (long long)(device->activePixels() < 0 ? int64_t(width) * height : device->activePixels()));
     if (!rendered && !restart)
         return;
 
