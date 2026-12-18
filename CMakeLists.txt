@@ -1,0 +1,62 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(usdcc_render VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 17)
+endif()
+
+# The OpenUSD install to build against: the folder that holds pxrConfig.cmake.
+set(UCR_PXR_ROOT "$ENV{HOME}/deps/usd-onetbb" CACHE PATH "OpenUSD install to build against")
+# USD's own dependencies (oneTBB, MaterialX, OpenColorIO, ...) are installed beside it.
+list(PREPEND CMAKE_PREFIX_PATH "${UCR_PXR_ROOT}")
+find_package(pxr CONFIG REQUIRED PATHS "${UCR_PXR_ROOT}" NO_DEFAULT_PATH)
+message(STATUS "usdcc-render: OpenUSD ${PXR_VERSION} from ${UCR_PXR_ROOT}")
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+option(UCR_ENABLE_METAL "Build the Metal backend" ${APPLE})
+
+if(UCR_ENABLE_METAL)
+    # OFFLINE compiles kernels into a metallib at build time and needs the Metal toolchain
+    # (xcodebuild -downloadComponent MetalToolchain); SOURCE compiles them at run time.
+    execute_process(COMMAND xcrun -sdk macosx -f metal OUTPUT_VARIABLE UCR_METAL
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    execute_process(COMMAND xcrun -sdk macosx -f metallib OUTPUT_VARIABLE UCR_METALLIB_TOOL
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    set(_metal_works FALSE)
+    if(UCR_METAL)
+        execute_process(COMMAND "${UCR_METAL}" --version RESULT_VARIABLE _metal_result
+                        OUTPUT_QUIET ERROR_QUIET)
+        if(_metal_result EQUAL 0)
+            set(_metal_works TRUE)
+        endif()
+    endif()
+    if(_metal_works)
+        set(_kernels_default OFFLINE)
+    else()
+        set(_kernels_default SOURCE)
+    endif()
+    set(UCR_METAL_KERNELS ${_kernels_default}
+        CACHE STRING "How Metal kernels are compiled: OFFLINE or SOURCE")
+    set_property(CACHE UCR_METAL_KERNELS PROPERTY STRINGS OFFLINE SOURCE)
+    if(UCR_METAL_KERNELS STREQUAL "OFFLINE" AND NOT _metal_works)
+        message(FATAL_ERROR "UCR_METAL_KERNELS=OFFLINE needs the Metal toolchain: "
+                            "xcodebuild -downloadComponent MetalToolchain")
+    endif()
+    message(STATUS "usdcc-render: Metal kernels compiled ${UCR_METAL_KERNELS}")
+endif()
+
+# Plugins are laid out as USD expects, in the build tree and in the install tree alike:
+#   <plugin dir>/hdUcr.dylib
+#   <plugin dir>/hdUcr/resources/plugInfo.json
+# so PXR_PLUGINPATH_NAME=<plugin dir> finds the delegate without installing.
+set(UCR_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugin/usd")
+
+add_subdirectory(src)

@@ -1,0 +1,55 @@
+// An AOV buffer in host memory. M1 replaces the color buffer's storage with a Metal texture
+// handed to Hydra through GetResource() (docs/ARCHITECTURE.md §2, item 6).
+#pragma once
+
+#include <pxr/pxr.h>
+#include <pxr/imaging/hd/renderBuffer.h>
+
+#include <atomic>
+#include <cstdint>
+#include <vector>
+
+PXR_NAMESPACE_OPEN_SCOPE
+
+class HdUcrRenderBuffer final : public HdRenderBuffer
+{
+public:
+    explicit HdUcrRenderBuffer(SdfPath const& id);
+    ~HdUcrRenderBuffer() override;
+
+    bool Allocate(GfVec3i const& dimensions, HdFormat format, bool multiSampled) override;
+
+    unsigned int GetWidth() const override { return _width; }
+    unsigned int GetHeight() const override { return _height; }
+    unsigned int GetDepth() const override { return 1; }
+    HdFormat GetFormat() const override { return _format; }
+    bool IsMultiSampled() const override { return _multiSampled; }
+
+    void* Map() override;
+    void Unmap() override;
+    bool IsMapped() const override { return _mappers.load() > 0; }
+
+    void Resolve() override {}
+    bool IsConverged() const override { return _converged.load(); }
+    void SetConverged(bool converged) { _converged.store(converged); }
+
+    // Writes width x height pixels of components floats each, converted to the buffer's format.
+    // Missing channels become 0, or 1 for alpha. Sizes must match the buffer's.
+    void WriteFloats(const float* source, int width, int height, int components);
+    void WriteInts(const int32_t* source, int width, int height);
+    // Fills every pixel with a Hydra clear value (float, int, GfVec3f or GfVec4f).
+    void Fill(VtValue const& value);
+
+private:
+    void _Deallocate() override;
+
+    unsigned int _width = 0;
+    unsigned int _height = 0;
+    HdFormat _format = HdFormatInvalid;
+    bool _multiSampled = false;
+    std::vector<uint8_t> _data;
+    std::atomic<int> _mappers{0};
+    std::atomic<bool> _converged{false};
+};
+
+PXR_NAMESPACE_CLOSE_SCOPE

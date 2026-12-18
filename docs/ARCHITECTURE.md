@@ -1,0 +1,520 @@
+# usdcc-render: architecture and research
+
+A Hydra render delegate for OpenUSD: a path tracer with several backends, Metal first. It is
+meant to be faster than other renderers in the viewport (time to first pixel, time to a clean
+image, latency after an edit) and still able to make final frames.
+
+Compiled 2026-12-18. Sources are at the end; **[unverified]** marks points no primary source
+confirmed.
+
+---
+
+## 0. Decisions in one page
+
+| Topic | Decision | Why |
+|---|---|---|
+| Kernel language | **One source** in a C++ subset, compiled as MSL, as C++ for the CPU, and later as CUDA, through thin compatibility headers | Cycles and Adobe's OpenPBR BSDF both do this. No extra toolchain, and the CPU build is a debuggable reference |
+| Hydra | A Hydra 1 `HdRenderDelegate` that keeps its Rprims thin and **observes the terminal scene index** (`SetTerminalSceneIndex` + `Update`), plus an `HdRendererPlugin` and our own scene index plugins | Works in usdview, Houdini, Maya and usdcc today. Ready for `HdRenderer` when that gets a real API |
+| Metal API | **Metal 4** (`MTL4CommandQueue`, argument tables, residency sets, `MTL4Compiler`). The fast path needs Apple9+ (M3 and later) | Hardware RT, intersection function buffers, MetalFX denoiser. M1/M2 are served by a slower path or not at all (open question §14) |
+| Execution | **Wavefront with sorting by material** as the default. The same stage functions also build a megakernel for previews; both are measured on the M5 in milestone 1 | Metal has no shader execution reordering for our shading code; many USD materials make coherence matter |
+| Materials | **Our own compiler**: Hydra network → flattened MaterialX → our IR → (a) bytecode at once, (b) specialised MSL compiled in the background and swapped in | No compile wait on the first pixel or on an edit; full speed once compiled |
+| BSDF | **OpenPBR 1.1** for every surface model, through Adobe's open-source implementation (already in our deps) | UsdPreviewSurface, standard_surface and glTF PBR map onto it; one closure to optimise |
+| Sampling | Owen-scrambled Sobol and blue-noise variants from **OpenQMC** (already in our deps) | Progressive, low-discrepancy, a known library |
+| Lights | Light tree (Conty-Kulla) everywhere, ordered environment sampling (§12), ReSTIR DI optional in the viewport | Unbiased for final frames; ReSTIR only where its correlation is acceptable |
+| Denoisers | Viewport: **MetalFX temporal denoised upscaler**. Final frame: **OIDN 2.5+** (Metal device) | 2.5.0 fixed wrong output on the M5 Pro/Max |
+| AOVs | Light path expressions compiled to a small automaton; Cryptomatte as Cycles accumulates it; multi-part EXR | Production compatibility |
+| Colour | Render in the RenderSettings' `renderingColorSpace` (ACEScg by default, lin_rec709 fallback); textures converted once at load; display transform left to the host | Hydra expects scene-linear AOVs; usdcc already applies OCIO |
+
+---
+
+## 1. Where we start from
+
+**Machine:** Apple M5 Pro (GPU family Apple10), macOS 27.3, Xcode 27.3, CMake 4.5.
+
+- The **Metal toolchain** (27C47) is installed (`xcodebuild -downloadComponent MetalToolchain`,
+  a separate download from Xcode). Kernels compile at build time into a metallib; without the
+  toolchain the build falls back to compiling them from embedded source at start-up.
+- **Target: OpenUSD 26.11** (26.11.0 released 2026-10-20, 26.11.1 on 2026-10-21). What is
+  installed today is **OpenUSD 26.08** (`HD_API_VERSION 103`) at `~/deps/usd`, the build usdcc
+  uses, so the table below is 26.08's. 26.11 builds against VFX Reference Platform 2025: oneTBB by
+  default, newer OpenColorIO, OpenImageIO, OpenEXR and OpenVDB, OpenSubdiv 3.6 at least, no
+  Python 3.9/3.10. 27.02 deprecates classic TBB. Moving means rebuilding usdcc's deps (§15).
+  Until then the code must build against 26.08 too; the few 26.11-only calls (§4.3) sit behind
+  `PXR_VERSION` checks.
+
+| Library at `~/deps/usd` | Version | Use |
+|---|---|---|
+| MaterialX | 1.39.5 | Document handling, stdlib definitions, reference renders for tests |
+| OpenColorIO | 2.4.2 | Colour conversion. **ACES 2.0 built-in configs need 2.5** (§10) |
+| OpenImageIO | 2.5.16 | Texture loading, tiling, mip maps |
+| OpenEXR | 3.1.11 | Multi-part and deep output, Cryptomatte metadata |
+| OpenSubdiv | 3.6.1 | Subdivision surfaces |
+| Embree | 4.3.3 | CPU backend traversal |
+| TBB | 2020.3 (classic) | Threading on the host. 26.11 defaults to oneTBB; we write against oneTBB's API, which `~/deps/usd-onetbb` (26.08) already lets us test |
+| `include/openpbr` | OpenPBR 1.1 | Adobe's BSDF: evaluate, sample, pdf; targets C++, MSL, CUDA, GLSL, Slang |
+| `include/oqmc` | OpenQMC | Sobol, PMJ, lattice samplers and their blue-noise variants |
+| OpenVDB, OSL | absent | Volumes need NanoVDB or our own reader; no OSL |
+| OIDN | absent | Must be added (2.5.x or later) |
+
+**Host:** usdcc on macOS runs Hydra on **HgiMetal** and composites into OpenGL
+(usdcc `docs/MACOS.md`). It applies OCIO through `HdxColorCorrectionTask` to the `color` AOV
+(usdcc `docs/COLOR_MANAGEMENT.md`). Final renders come from the stage's `UsdRenderSettings` prim
+(usdcc `docs/FINAL_RENDER.md`). Our settings live in that prim, in our namespace.
+
+---
+
+## 2. How we beat other renderers
+
+Ray traversal is only about 20% of a production renderer's time; most goes to light sampling,
+shading and textures. Hardware RT helps, but the gains come from the rest. These are the levers,
+roughly in order of impact for the viewport:
+
+1. **No compile on the critical path.** Karma XPU users still wait 15-20 s for the first pixel;
+   the first Cycles Metal render waits on kernel compiles. We start on a precompiled generic
+   kernel with materials as bytecode, compile specialised pipelines in the background, swap them
+   in, and keep them in Metal binary archives.
+2. **Fewer, cleaner pixels.** Trace at 50-67% resolution, about 1 sample per pixel, and let the
+   MetalFX denoised upscaler rebuild the frame. Feed it correct inputs: separate diffuse and
+   specular albedo, signed world normals, roughness, dejittered motion, specular hit distance,
+   and primary surface replacement for glass and mirrors.
+3. **Less noise per sample.** Light tree, Hilbert-ordered environment sampling, deal light
+   candidates across light types, Owen-Sobol, ReSTIR DI in the
+   viewport.
+4. **Coherence without SER.** Sort paths by material between stages; shade each material bucket
+   with its own specialised kernel.
+5. **Edits cost what they change.** A transform edit refits or updates one instance; a
+   parameter edit rewrites a few bytes of material data; nothing rebuilds the whole scene.
+6. **No copies.** Unified memory: CPU-written scene data is shared storage. The `color` AOV is
+   an `MTLTexture` handed to Hydra through `HdRenderBuffer::GetResource()` as an
+   `HgiTextureHandle`, so presenting needs no read-back (usdcc's Hgi is Metal).
+7. **Later: neural caches.** An NRC-style radiance cache on the M5 Neural Accelerators, to end
+   paths early in the viewport. Octane ships NRC on Metal, so it is practical.
+
+For final frames: unbiased light tree and MIS, adaptive sampling that does not darken (§12), OIDN with clean auxiliary AOVs, full specialisation, compacted acceleration structures,
+and later GPU path guiding.
+
+**How we prove it** (§13): equal-noise render time and time to first pixel, against Cycles
+Metal (Blender and its Hydra delegate), hdEmbree, RenderMan RIS and Redshift on the same Mac.
+
+---
+
+## 3. Code layout
+
+```
+usdcc-render/
+  CMakeLists.txt
+  src/
+    core/          host side, no GPU API: scene model, material IR, LPE compiler, settings
+    kernel/        single-source device code (.h only), compiled per backend
+      compat/      metal.h, cpu.h, cuda.h: address spaces, math, atomics, textures
+      integrator/  stages: camera, intersect, shade_surface, shade_volume, shadow, film
+      closure/     OpenPBR wrapper (Adobe lib), emission, volume phase
+      material/    bytecode interpreter + node implementations (shared with codegen)
+      light/       light tree, environment, area, point/spot/distant, IES
+      film/        AOV writes, LPE automaton, cryptomatte, adaptive sampling
+    device/
+      device.h     the backend interface (§5)
+      metal/       Metal 4 backend (.mm), acceleration structures, pipelines, MetalFX
+      cpu/         Embree 4 + TBB, runs the same kernel headers as C++
+      optix/       later
+    hydra/         render delegate, Rprims/Sprims/Bprims, scene index observer, render buffers
+    output/        EXR writer, cryptomatte manifest, OCIO display pass for standalone use
+  tools/           ucr (command line render of a .usd), bench harness, material checker
+  tests/           unit tests, image tests against references
+  docs/
+```
+
+`core/` and `kernel/` must not include Hydra headers, so the renderer is usable and testable
+without USD.
+
+---
+
+## 4. Hydra integration
+
+### 4.1 What Hydra 2.0 looks like in 26.08 and 26.11
+
+- Scene index emulation is **always on** (`hd/version.h`, step 98→99). UsdImaging produces
+  scene indices; Hydra 1 delegates get emulated `HdSceneDelegate` calls on top.
+- `HdRenderer` (`hd/renderer.h`) is "the Hydra 2.0 replacement of the HdRenderDelegate", but its
+  only virtual today is `GetLegacyRenderControl()`. The Hydra guide says there is **no pure Hydra
+  2.0 renderer yet**; hdPrman's pure observer path is experimental.
+- `HdRenderDelegate` has the migration hooks we need: `SetTerminalSceneIndex()` and `Update()`,
+  "to directly process change notices from observing the terminal scene index".
+- `HdsiPrimManagingSceneIndexObserver` is the Hydra 2 counterpart of the prim index.
+- **26.11 changes none of this.** `HdRenderer` is still a stub; the changelog lists no
+  `HdRenderDelegate` deprecation, no `HdSceneDelegate` removal and no move of hdPrman or hdEmbree
+  to a pure observer. Its Hydra changes all point the way our design already goes (§4.3).
+
+### 4.2 Our structure
+
+1. **`HdUcrRendererPlugin`** (working name; `HdRendererPlugin`) creates the delegate and answers
+   `GetSceneIndexCreateArgs()` with motion blur support on and, on 26.11, our render settings
+   descriptors (§4.3).
+2. **`HdUcrRenderDelegate`** declares mesh, basisCurves, points, volume; light Sprims; camera;
+   material; renderSettings, renderBuffer Bprims. The Prim classes stay thin.
+3. **Scene index observer.** In `SetTerminalSceneIndex()` we attach our observer. In `Update()`
+   we read `HdMeshSchema`, `HdPrimvarsSchema`, `HdMaterialSchema`, `HdInstancerTopologySchema`,
+   light, camera and `HdRenderSettingsSchema` data sources directly, and gather every change of
+   the frame into one **scene delta**. The renderer applies the delta in one step: upload,
+   acceleration structure builds and refits, material compiles queued.
+4. **Scene index plugins** (`loadWithRenderer` in plugInfo), modelled on Storm's set:
+   implicit surface (sphere, cylinder, cone, capsule kept native as procedural primitives where
+   it pays), material binding resolving (purposes full, preview), node identifier resolving,
+   material primvar transfer, unbound material pruning, velocity motion resolving, light linking,
+   render settings filtering (namespace `ucr`), NURBS approximating, and our own material filter
+   that flattens MaterialX node graphs. Render pass pruning is our own plugin on 26.08 only: 26.11
+   registers one for every renderer (and removed Storm's and hdPrman's own).
+5. **Instancing.** We get `instancer` prims with prototypes and instance indices, not flattened
+   copies. This maps directly onto Metal: one primitive acceleration structure per prototype,
+   instance acceleration structures above, nested for point instancers.
+6. **Render passes and settings.** `HdRenderSettings` and its products and vars drive final
+   renders; usdcc's Final Render reads them. Interactive passes use `HdRenderPassAovBinding`s.
+
+When `HdRenderer` gains a real API, the observer and scene delta become the renderer and the
+Rprim classes go.
+
+### 4.3 What 26.11 adds, and how we use it
+
+From the 26.11.0 changelog (dev branch); the headers were not yet read, so check names when
+building against it.
+
+- **Render settings travel through scene indices.** 26.11 prepares for this:
+  `HdRenderDelegateAdapterRenderer` turns render settings in the terminal scene index into
+  `HdRenderDelegate::SetRenderSettings` calls. We read `HdRenderSettingsSchema` from the scene
+  index in `Update()` anyway (§4.2 step 3), and treat `SetRenderSettings` as a second way in for
+  the same values, so both arrive at one settings object.
+- **Renderers advertise their settings**: `HdSceneIndexCreateArgsSchema::GetRenderSettingsDescriptors()`,
+  returned from `HdRendererPlugin::GetSceneIndexCreateArgs()`. Our settings (samples, bounces,
+  denoiser, clamps, ...) are declared once in `core/` and published here, and through
+  `GetRenderSettingDescriptors()` on 26.08. usdcc can then list them without a schema of its own
+  (usdcc `FINAL_RENDER.md` §2.2).
+- **Scene index plugins get the create args.** Applications pass them to
+  `HdSceneIndexPluginRegistry::AppendSceneIndicesForRenderer`, so our plugins can see what the
+  renderer was created with (motion blur, purposes) instead of guessing.
+- **Prim ids come from a filtering scene index**, `HdsiPrimIdSceneIndex`, not from the render
+  index. The `primId` AOV and picking read the id from there on 26.11, from the Rprim on 26.08.
+- **Non-colour AOVs must not be colour transformed.** hdPrman fixed exactly this bug in 26.11.
+  Only `color` and LPE colour AOVs are in the working colour space; `depth`, normals, positions,
+  ids and Cryptomatte are data (§10).
+- **Scene index constructors** in UsdImaging move to `New([input scene,] container data source)`.
+  Our own filtering scene indices follow the same form.
+- `HdxTaskController` and other Hydra 1.0 classes were marked deprecated in 26.08. We do not use
+  them; the host does, and tasks are the host's business.
+
+---
+
+## 5. Backends
+
+```cpp
+// device/device.h, shape only
+class Device {
+  virtual Caps caps() const = 0;                 // RT hardware, MetalFX, tensor units, memory
+  virtual void applySceneDelta(const SceneDelta&) = 0;   // buffers, BLAS/TLAS, textures
+  virtual void updateMaterials(const MaterialSet&) = 0;  // bytecode now, pipelines later
+  virtual void render(const FrameRequest&) = 0;  // samples into film, async
+  virtual void resolve(const ResolveRequest&) = 0;       // denoise, AOV outputs
+  virtual GpuImage outputImage(AovId) = 0;       // MTLTexture / host buffer / CUDA ptr
+};
+```
+
+- **Metal** (first): Metal 4, `MTL4CommandQueue` and `MTL4CommandAllocator`, one bindless
+  argument table, queue residency sets updated off the main thread, `MTL4Compiler` on background
+  QoS threads.
+- **CPU**: the same kernel headers compiled as C++, Embree 4 for traversal, TBB over tiles.
+  It is the correctness reference for tests and runs on CI machines without a GPU.
+- **OptiX** (later): the same kernels as CUDA, OptiX for traversal, OptiX shader execution
+  reordering, DLSS Ray Reconstruction for the viewport.
+
+The single-source rule: kernel code uses only what the three targets share (no virtual
+functions, no exceptions, no dynamic allocation, explicit address-space macros). The Adobe
+OpenPBR library is written this way already.
+
+---
+
+## 6. Metal backend specifics
+
+**Acceleration structures**
+- One primitive acceleration structure per prototype; instance acceleration structures for the
+  scene and per point instancer. Static content built with `PreferFastIntersection` and
+  compacted; animated content built for fast refit. On M5, keep small dynamic objects as
+  separate instances rather than merging them (Apple, 2025).
+- Deforming meshes refit every frame and are rebuilt when the oldest full build is stale
+  Many builds batched in one encoder with rotating scratch buffers.
+- **Per-primitive data** in the acceleration structure (material id, index of the triangle's
+  attributes): Apple measured 10-16% from removing those dependent loads.
+- Motion blur: primitive and instance motion acceleration structures (Metal keyframes).
+- Curves: native Metal curves (Bezier, Catmull-Rom, B-spline, linear; round or flat).
+
+**Traversal**
+- The `intersector` object, never `intersection_query` on the hot path: the query path turns off
+  the hardware's reordering of intersection-function calls.
+- `intersection_result_ref` inside the `intersect()` lambda to avoid copying hits.
+- Alpha cut-outs and curves as separate intersection functions addressed through an
+  **intersection function buffer** (Apple9+), geometry multiplier = number of ray types
+  (camera/indirect and shadow). M5 indexes these buffers in hardware.
+- Opaque geometry flagged so no intersection function runs.
+
+**Kernels and occupancy**
+- Threadgroups of 64 on M3+ (what Cycles uses; Dynamic Caching handles occupancy), tuned with
+  Xcode's occupancy target and per-line live-register counters.
+- FP16 where precision allows (FP16, FP32 and integer pipes co-issue on M3+).
+- Path state in structure-of-arrays, private storage; scene data shared storage.
+- Function constants for specialisation, three levels as in Cycles: generic, scene-specialised
+  (feature flags off for what the scene lacks), and material-specialised.
+
+**Textures**
+- One bindless table (1M textures per stage on Apple9+). Mip-mapped, tiled from OIIO.
+- Turn off lossless compression for randomly sampled material textures
+  (`allowGPUOptimizedContents = false`, as Cycles does); measure with the compression counters.
+- UDIMs and large sets streamed with placement sparse textures (Metal 4) at the mip level the
+  rays ask for.
+
+---
+
+## 7. Integrator
+
+### 7.1 Stages (wavefront)
+
+```
+camera rays ─► intersect ─► sort by material ─► shade_surface[material bucket] ─┐
+                    ▲            └► shade_volume, shade_background                │
+                    └──────────── continue/shadow queues ◄──────────────────────┘
+                                   shadow ─► film (AOVs, LPEs, cryptomatte)
+```
+
+- Each stage is a function in `kernel/integrator/`. The wavefront driver dispatches them as
+  separate kernels over compacted queues. A megakernel driver calls them in a loop per pixel.
+- **"Paths travel light"** applies to both: sample the next direction before the shadow
+  ray, write denoiser inputs at the first hit, keep live state small.
+- Measure both drivers on the M5 in milestone 1 and keep both if each wins somewhere
+  (megakernel for simple scenes and previews, wavefront for many materials).
+
+### 7.2 Light transport
+
+- Unidirectional path tracing, next event estimation, MIS.
+- **Light tree** over emissive triangles and local lights, with automatic on/off by a
+  short measurement. The environment sampled in order along a Hilbert curve.
+- **ReSTIR DI** (viewport option): unbiased weights, confidence caps, boiling filter.
+  **ReSTIR PT Enhanced** and reservoir splatting are a later real-time GI mode; they are kept out
+  of final frames because their noise is correlated across pixels and frames.
+- Russian roulette relative to throughput, no upper cap; separate direct and indirect clamps,
+  off by default; roughness regularisation option.
+- **Volumes**: null-scattering (delta and ratio tracking) with a majorant grid; NanoVDB grids.
+- Transport carries 4-component spectra (RGB plus a free lane) so a hero-wavelength mode can be
+  added later without rewriting the integrator. Not the default.
+
+### 7.3 Sampling
+
+- OpenQMC Owen-scrambled Sobol per pixel for final frames.
+- Blue-noise error distribution (OpenQMC blue-noise variants or the Z-sampler) for low sample
+  counts in the viewport. **Check against MetalFX**, which asks for decorrelated random numbers.
+- Adaptive sampling with an ordered stopping rule, so stopped pixels do not bias the image
+  darker.
+
+---
+
+## 8. Materials
+
+### 8.1 Pipeline
+
+```
+HdMaterialNetwork2
+  └► material filter scene index: resolve node ids, flatten MaterialX node graphs
+       (HdMtlx → MaterialX document → flatten to stdlib leaf nodes)
+  └► recognise the surface terminal:
+       open_pbr_surface ─────────────────┐
+       standard_surface ─► translation ──┤
+       UsdPreviewSurface (2.6) ─► mapping┼─► one OpenPBR closure (+ displacement, volume)
+       gltf_pbr ─► mapping ──────────────┘
+  └► pattern graph (textures, math, noise, UV, colour) ─► our IR (SSA, typed)
+       ├► bytecode: runs at once in a generic interpreter kernel
+       └► MSL: one function per material, compiled in the background, swapped in
+```
+
+- **Our own implementations** of the MaterialX stdlib and pbrlib pattern nodes, written once in
+  the single-source kernel language and used by both the interpreter and the code generator.
+  MaterialX's own MSL generator is for rasterisers: its closures evaluate only and have no
+  sampling or pdf. We only take its node definitions and use its reference renders as tests.
+- **OpenPBR closure** from Adobe's library (evaluate, sample, pdf, homogeneous volume, coated
+  emission). Specialised by function constants on which lobes are active.
+- **UsdPreviewSurface 2.6** rules followed exactly, including `opacityMode` and
+  `opacityThreshold`, `UsdUVTexture.sourceColorSpace` (raw, sRGB, auto) and `UsdTransform2d`.
+- Parameter edits change only the material's constant block: no recompile, no restart beyond
+  accumulation.
+- Displacement: tessellated on the GPU, diced by screen size, cached and re-diced only when the
+  camera moves far.
+
+### 8.2 Checking it
+
+A material test tool renders each MaterialX example (the stdlib test suite, OpenPBR and
+standard_surface examples) with our CPU backend and with MaterialX's reference GLSL renderer
+(MaterialXView), and compares pattern outputs node by node.
+
+---
+
+## 9. AOVs, LPEs, Cryptomatte
+
+- **Hydra AOVs**: `color` (premultiplied, float), `depth`, `cameraDepth`, `primId` (from
+  `HdsiPrimIdSceneIndex` on 26.11),
+  `instanceId`, `elementId`, `Neye`, `normal`, `Peye`, `primvars:*`, `lpe:*`, and our
+  denoising AOVs. The `color` buffer is an `MTLTexture` returned through `GetResource()`; other
+  buffers map on demand.
+- **LPEs**: RenderVars with `sourceType = lpe` (OSL-style syntax, e.g. `C<RD>.*L`). Each
+  expression is compiled on the host to a small finite automaton over event labels (reflection,
+  transmission, volume; diffuse, glossy, specular; light groups). The kernel steps every active
+  automaton at each path vertex and adds into that AOV's slot; one byte of path state per LPE.
+- **Denoising AOVs**: written at the first non-specular hit (or through primary surface
+  replacement): diffuse albedo, specular albedo, signed world normal, roughness, linear depth,
+  motion, specular hit distance. Per-lobe beauty (diffuse/specular × direct/indirect) for final
+  frames.
+- **Cryptomatte** (object, material, asset): MurmurHash3 of the USD path or name, as the spec
+  says. Accumulated as Cycles does: per pixel 8-16 (id, weight) slots, claimed with an atomic
+  compare-and-swap, weights added atomically, sorted by weight at resolve; 6 ranks written by
+  default. Only computed when asked for.
+- **Output**: multi-part EXR through OpenEXR 3.1: beauty, AOVs, one part per Cryptomatte layer
+  with float (never half) ids and the `cryptomatte/<hash>/…` metadata and manifest.
+  Check exact metadata strings against the spec PDF before release.
+
+---
+
+## 10. Colour management
+
+- **Working space**: `RenderSettings.renderingColorSpace` (in `HdRenderSettingsSchema`).
+  Default ACEScg (`lin_ap1_scene`); USD's own default is lin_rec709, so the host must say what it
+  wants. usdcc currently assumes lin_rec709 (usdcc `COLOR_MANAGEMENT.md`), so we agree on it with
+  usdcc before changing the default.
+- **Inputs**: colour spaces come through `UsdColorSpaceAPI` (resolved per attribute, prim,
+  ancestors) and reach Hydra as `colorSpace` on material parameters and primvars. Textures are
+  converted once into the working space at load (OIIO/OCIO), cached per (file, colour space);
+  constants with `GfColorSpace`.
+- **Outputs**: AOVs stay scene-linear. The host applies display and view (`HdxColorCorrectionTask`
+  or the app's own OCIO). For the standalone tool and final-frame previews we generate the OCIO
+  display transform as MSL (`GPU_LANGUAGE_MSL_2_0`) and run it on the GPU.
+- **Data AOVs are never converted**: only colour AOVs are in the working space (§4.3).
+- **OCIO 2.5** is needed for the ACES 2.0 built-in configs (`ocio://cg-config-latest`) and is
+  in VFX Reference Platform CY2026. Our deps have 2.4.2; upgrading is a deps change in usdcc.
+
+---
+
+## 11. Interactive versus final frame
+
+| | Interactive | Final frame |
+|---|---|---|
+| Resolution | 50-67% while navigating, full when still | Full |
+| Samples | 1 spp per frame, accumulating when still | Adaptive, to a noise threshold |
+| Denoiser | MetalFX denoised upscaler | OIDN 2.5+ (Metal), per lobe optionally |
+| Lights | Light tree + optional ReSTIR DI | Light tree, MIS |
+| Kernels | Generic → scene-specialised, hot-swapped | Fully specialised before the first sample |
+| Acceleration structures | Fast build and refit | Compacted, fast intersection |
+| Later | Neural radiance cache, ReSTIR PT | GPU path guiding, spectral |
+
+Interactive budgets on the M5 Pro, to be checked in milestone 1 and turned into regression tests:
+first pixel of a loaded scene under 0.5 s with no kernel compiled; a parameter edit visible in the
+next frame; a transform edit under 5 ms of scene update.
+
+---
+
+## 12. Techniques to measure on Metal
+
+Each has paid off elsewhere and is to be measured again on Metal:
+
+- Scene-specialised kernels: features the scene lacks are compile-time constants (16-25%).
+- "Paths travel light": small live state across traces (21-37%).
+- Environment sampled in order along a Hilbert curve, with a two-level table (2-45% less noise).
+- Light candidates dealt across light types; one candidate for sky-only scenes.
+- Light tree with automatic on/off by a short measurement at start-up.
+- Adaptive sampling whose stopping rule does not darken the image.
+- Per-hit precomputation of everything the BSDF needs per view direction.
+- Refit every frame, rebuilding the oldest structure in turn.
+
+---
+
+## 13. Benchmarks
+
+A harness in `tools/bench` from the start:
+
+- **Scenes**: the Khronos glTF sample models converted to USD, ALab, Kitchen Set, the MaterialX example
+  materials, a large instancing scene, a many-lights scene, a volume scene.
+- **Metrics**: time to first pixel (cold and warm), equal-noise render time (relMSE against each
+  renderer's own converged reference), edit latency, memory. FLIP for denoised comparisons.
+- **Against**: Cycles Metal (Blender and hdCycles), hdEmbree, Storm for latency, RenderMan RIS,
+  Redshift if a licence is available. Rules: matched bounces and clamps, linear EXR, denoised and raw reported separately.
+
+---
+
+## 14. Milestones
+
+| # | Content | Done when |
+|---|---|---|
+| M0 | CMake project that builds against OpenUSD 26.08 (`~/deps/usd`, `~/deps/usd-onetbb`) and 26.11, plugin loads in usdview and usdcc, Metal toolchain installed, CI build | Delegate is listed and renders a constant colour |
+| | **State 2026-12-18:** builds against `usd-onetbb` (26.08) with no warnings; listed and rendering through `usdrecord`, Metal and CPU giving identical pixels. Kernels compiled offline into `ucr_kernels.metallib`. Open: build against 26.11, load in usdcc, CI, `ucr:` settings from an active RenderSettings prim (§4.3) | |
+| M1 | Meshes, instancing, camera, dome + distant lights, UsdPreviewSurface constants, `color`/`depth`/`primId` AOVs, GPU render buffer, progressive accumulation. Megakernel and wavefront drivers measured | Kitchen Set renders interactively in usdcc; driver choice made with numbers |
+| M2 | Material compiler: IR, bytecode, MSL generation, OpenPBR closure, textures with colour spaces, MaterialX stdlib nodes | MaterialX examples match the reference renders |
+| M3 | All lights (rect, disk, sphere, cylinder, IES, emissive meshes), light tree, light linking, ordered environment sampling, OpenQMC | Equal-noise comparison with Cycles Metal on the benchmark scenes |
+| M4 | Interactive: MetalFX denoised upscaler, resolution scaling, background specialisation, binary archives, edit latency budgets | Budgets in §11 met and in tests |
+| M5 | Final frame: adaptive sampling, OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
+| M6 | Curves, points, subdivision and displacement, motion blur, volumes (NanoVDB) | Feature parity with hdCycles for common production scenes |
+| M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | — |
+| M8 | OptiX backend | — |
+
+---
+
+## 15. Open questions
+
+1. **Minimum hardware.** Apple9+ only (M3 and later), or a Metal 3 path for M1/M2 without
+   intersection function buffers and MetalFX denoising?
+2. **Name.** Working names: plugin `HdUcrRendererPlugin`, settings namespace `ucr`.
+3. **Moving usdcc to OpenUSD 26.11**, which brings oneTBB and the VFX Reference Platform 2025
+   libraries; which OpenColorIO version that pins (2.5 is needed for ACES 2.0) is not yet
+   checked. OIDN has to be added either way. usdcc owns the OpenUSD build.
+4. **Working colour space default** (ACEScg vs lin_rec709), agreed with usdcc.
+5. **Repository**: public like usdcc, or private? Licence?
+
+---
+
+## Sources
+
+**Metal**
+- Discover Metal 4, WWDC25 205: https://developer.apple.com/videos/play/wwdc2025/205/
+- Go further with Metal 4 games (ray tracing, MetalFX denoiser), WWDC25 211: https://developer.apple.com/videos/play/wwdc2025/211/
+- Real-time neural rendering pipelines with Metal, WWDC26 359: https://developer.apple.com/videos/play/wwdc2026/359/
+- Metal tensors / ML, WWDC26 330: https://developer.apple.com/videos/play/wwdc2026/330/
+- Your guide to Metal ray tracing, WWDC23 10128: https://developer.apple.com/videos/play/wwdc2023/10128/
+- Maximize Metal ray tracing performance, WWDC22 10105: https://developer.apple.com/videos/play/wwdc2022/10105/
+- M3 GPU / Dynamic Caching, Tech Talk 111375: https://developer.apple.com/videos/play/tech-talks/111375
+- M5 GPU, Tech Talks 111431 and 111432: https://developer.apple.com/videos/play/tech-talks/111431/ , https://developer.apple.com/videos/play/tech-talks/111432/
+- Metal Feature Set Tables (Oct 2026): https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
+- MSL specification 4.1: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
+- Cycles Metal device: https://github.com/blender/blender/tree/main/intern/cycles/device/metal
+- OIDN releases (2.5.0 M5 Pro/Max fix): https://github.com/RenderKit/oidn/releases
+- Metal 4 acceleration-structure usage enum names from generated bindings **[unverified against Apple docs]**: https://searchfox.org/firefox-main/source/third_party/rust/objc2-metal/src/generated/MTLAccelerationStructure.rs
+
+**Rendering methods**
+- ReSTIR PT Enhanced (I3D 2026): https://research.nvidia.com/labs/rtr/publication/lin2026restirptenhanced/
+- Reservoir Splatting (SIGGRAPH 2025): https://research.nvidia.com/labs/rtr/publication/liu2025splatting
+- Multi-Layer Reservoir Splatting (SIGGRAPH 2026): https://research.nvidia.com/labs/rtr/publication/hong2026multilayer/
+- ReSTIR BDPT: https://research.nvidia.com/labs/rtr/publication/hedstrom2025restir/
+- ReSTIR PG: https://research.nvidia.com/labs/rtr/publication/zeng2025restirpg
+- Many-lights light tree, Conty & Kulla 2018: https://fpsunflower.github.io/ckulla/data/many-lights-hpg2018.pdf
+- Neural importance sampling of many lights: https://arxiv.org/abs/2505.11729
+- Online neural path guiding: https://arxiv.org/abs/2303.08064
+- Open PGL 0.7: https://phoronix.com/news/Intel-Open-PGL-0.7
+- Octane 2027.1 NRC: https://www.cgchannel.com/2026/11/otoy-releases-octanerender-2027-1-2/
+- OIDN 3 temporal: https://www.cgchannel.com/2026/01/open-image-denoise-3-will-support-temporal-denoising/
+- Owen-Sobol blue noise (Heitz et al. 2019): https://hal.archives-ouvertes.fr/hal-02150657
+- Megakernel vs wavefront (2026): https://arxiv.org/abs/2605.27323
+- RenderMan XPU (CGF 2025): https://diglib7.eg.org/handle/10.1111/cgf70218
+- Volume space skipping: https://arxiv.org/abs/2504.04564
+- Karma precompile: https://www.sidefx.com/docs/houdini/solaris/support/karma_precompile.html
+- RenderMan 28: https://www.cgchannel.com/2026/12/pixar-releases-renderman-28/
+
+**Hydra, materials, output, colour**
+- OpenUSD 26.11 changelog (dev branch): https://raw.githubusercontent.com/PixarAnimationStudios/OpenUSD/dev/CHANGELOG.md
+- Hydra getting started guide: https://openusd.org/dev/api/_page__hydra__getting__started__guide.html
+- OpenUSD changelog: https://raw.githubusercontent.com/PixarAnimationStudios/OpenUSD/release/CHANGELOG.md
+- hdPrman Riley scene index observer (experimental): https://openusd.org/dev/api/class_hd_prman___riley_conversion_scene_index_plugin.html
+- Local headers: `~/deps/usd/include/pxr/imaging/hd/{renderer,rendererPlugin,renderDelegate,sceneIndexPluginRegistry,aov,renderBuffer,renderSettingsSchema,materialNetworkInterface}.h`, `hdsi/*`, `hdMtlx/hdMtlx.h`, `hdx/colorCorrectionTask.h`, `usd/usd/colorSpaceAPI.h`, `base/gf/colorSpace.h`
+- UsdPreviewSurface spec: https://openusd.org/release/spec_usdpreviewsurface.html
+- Cryptomatte: https://github.com/Psyop/Cryptomatte ; Cycles accumulation: https://github.com/blender/cycles/blob/main/src/kernel/film/cryptomatte_passes.h
+- OCIO 2.5: https://opencolorio.readthedocs.io/en/latest/releases/ocio_2_5.html
+- Adobe OpenPBR BSDF: `~/deps/usd/include/openpbr/README.md`, https://github.com/adobe/openpbr-bsdf

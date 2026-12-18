@@ -1,0 +1,228 @@
+#include "hydra/renderDelegate.h"
+
+#include "hydra/mesh.h"
+#include "hydra/renderBuffer.h"
+#include "hydra/renderPass.h"
+#include "hydra/renderSettings.h"
+
+#include <pxr/base/gf/vec3f.h>
+#include <pxr/base/gf/vec4f.h>
+#include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/tf/getenv.h>
+#include <pxr/base/plug/plugin.h>
+#include <pxr/base/plug/registry.h>
+#include <pxr/imaging/hd/camera.h>
+#include <pxr/imaging/hd/instancer.h>
+#include <pxr/imaging/hd/renderThread.h>
+#include <pxr/imaging/hd/tokens.h>
+
+PXR_NAMESPACE_OPEN_SCOPE
+
+TF_DEFINE_PUBLIC_TOKENS(HdUcrSettingsTokens, HDUCR_SETTINGS_TOKENS);
+
+namespace {
+
+// The fallback colour of M0's constant image: not black, not the usual grey clear colours, so
+// it shows that the kernel ran.
+const GfVec3f kDefaultDebugColor(0.8f, 0.35f, 0.1f);
+
+const TfTokenVector kSupportedRprimTypes = {HdPrimTypeTokens->mesh};
+const TfTokenVector kSupportedSprimTypes = {HdPrimTypeTokens->camera};
+const TfTokenVector kSupportedBprimTypes = {HdPrimTypeTokens->renderBuffer,
+                                            HdPrimTypeTokens->renderSettings};
+
+// Hydra asks for a render param; M0 keeps nothing in it.
+class HdUcrRenderParam final : public HdRenderParam
+{
+};
+
+// The plugin's resources folder, where ucr_kernels.metallib is.
+std::string KernelDirectory()
+{
+    PlugPluginPtr plugin = PlugRegistry::GetInstance().GetPluginWithName("hdUcr");
+    return plugin ? plugin->GetResourcePath() : std::string();
+}
+
+HdResourceRegistrySharedPtr SharedResourceRegistry()
+{
+    static HdResourceRegistrySharedPtr registry = std::make_shared<HdResourceRegistry>();
+    return registry;
+}
+
+}  // namespace
+
+HdUcrRenderDelegate::HdUcrRenderDelegate()
+{
+    _Initialize();
+}
+
+HdUcrRenderDelegate::HdUcrRenderDelegate(HdRenderSettingsMap const& settingsMap)
+    : HdRenderDelegate(settingsMap)
+{
+    _Initialize();
+}
+
+HdUcrRenderDelegate::~HdUcrRenderDelegate() = default;
+
+void HdUcrRenderDelegate::_Initialize()
+{
+    _renderParam = std::make_unique<HdUcrRenderParam>();
+    // Settings not given at creation get their defaults.
+    for (HdRenderSettingDescriptor const& descriptor : GetRenderSettingDescriptors())
+        if (_settingsMap.find(descriptor.key) == _settingsMap.end())
+            _settingsMap[descriptor.key] = descriptor.defaultValue;
+}
+
+HdRenderParam* HdUcrRenderDelegate::GetRenderParam() const
+{
+    return _renderParam.get();
+}
+
+const TfTokenVector& HdUcrRenderDelegate::GetSupportedRprimTypes() const
+{
+    return kSupportedRprimTypes;
+}
+
+const TfTokenVector& HdUcrRenderDelegate::GetSupportedSprimTypes() const
+{
+    return kSupportedSprimTypes;
+}
+
+const TfTokenVector& HdUcrRenderDelegate::GetSupportedBprimTypes() const
+{
+    return kSupportedBprimTypes;
+}
+
+HdResourceRegistrySharedPtr HdUcrRenderDelegate::GetResourceRegistry() const
+{
+    return SharedResourceRegistry();
+}
+
+HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors() const
+{
+    // UCR_BACKEND sets the default backend, for tests and machines without a usable GPU.
+    const std::string backend = TfGetenv("UCR_BACKEND", "auto");
+    return {
+        {"Backend (auto, metal, cpu)", HdUcrSettingsTokens->backend, VtValue(backend)},
+        {"Debug color", HdUcrSettingsTokens->debugColor, VtValue(kDefaultDebugColor)},
+    };
+}
+
+HdAovDescriptor HdUcrRenderDelegate::GetDefaultAovDescriptor(TfToken const& name) const
+{
+    if (name == HdAovTokens->color)
+        return HdAovDescriptor(HdFormatFloat32Vec4, false, VtValue(GfVec4f(0.0f)));
+    if (name == HdAovTokens->depth)
+        return HdAovDescriptor(HdFormatFloat32, false, VtValue(1.0f));
+    if (name == HdAovTokens->primId || name == HdAovTokens->instanceId ||
+        name == HdAovTokens->elementId)
+        return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
+    return HdAovDescriptor();
+}
+
+HdRenderPassSharedPtr HdUcrRenderDelegate::CreateRenderPass(HdRenderIndex* index,
+                                                            HdRprimCollection const& collection)
+{
+    return std::make_shared<HdUcrRenderPass>(index, collection, this);
+}
+
+HdInstancer* HdUcrRenderDelegate::CreateInstancer(HdSceneDelegate* delegate, SdfPath const& id)
+{
+    return new HdInstancer(delegate, id);
+}
+
+void HdUcrRenderDelegate::DestroyInstancer(HdInstancer* instancer)
+{
+    delete instancer;
+}
+
+HdRprim* HdUcrRenderDelegate::CreateRprim(TfToken const& typeId, SdfPath const& rprimId)
+{
+    if (typeId == HdPrimTypeTokens->mesh)
+        return new HdUcrMesh(rprimId);
+    TF_CODING_ERROR("Unknown Rprim type %s", typeId.GetText());
+    return nullptr;
+}
+
+void HdUcrRenderDelegate::DestroyRprim(HdRprim* rPrim)
+{
+    delete rPrim;
+}
+
+HdSprim* HdUcrRenderDelegate::CreateSprim(TfToken const& typeId, SdfPath const& sprimId)
+{
+    if (typeId == HdPrimTypeTokens->camera)
+        return new HdCamera(sprimId);
+    TF_CODING_ERROR("Unknown Sprim type %s", typeId.GetText());
+    return nullptr;
+}
+
+HdSprim* HdUcrRenderDelegate::CreateFallbackSprim(TfToken const& typeId)
+{
+    return CreateSprim(typeId, SdfPath::EmptyPath());
+}
+
+void HdUcrRenderDelegate::DestroySprim(HdSprim* sprim)
+{
+    delete sprim;
+}
+
+HdBprim* HdUcrRenderDelegate::CreateBprim(TfToken const& typeId, SdfPath const& bprimId)
+{
+    if (typeId == HdPrimTypeTokens->renderBuffer)
+        return new HdUcrRenderBuffer(bprimId);
+    if (typeId == HdPrimTypeTokens->renderSettings)
+        return new HdUcrRenderSettings(bprimId, this);
+    TF_CODING_ERROR("Unknown Bprim type %s", typeId.GetText());
+    return nullptr;
+}
+
+HdBprim* HdUcrRenderDelegate::CreateFallbackBprim(TfToken const& typeId)
+{
+    return CreateBprim(typeId, SdfPath::EmptyPath());
+}
+
+void HdUcrRenderDelegate::DestroyBprim(HdBprim* bprim)
+{
+    delete bprim;
+}
+
+void HdUcrRenderDelegate::CommitResources(HdChangeTracker*)
+{
+}
+
+void HdUcrRenderDelegate::SetTerminalSceneIndex(HdSceneIndexBaseRefPtr const& terminalSceneIndex)
+{
+    _terminalSceneIndex = terminalSceneIndex;
+}
+
+void HdUcrRenderDelegate::Update()
+{
+}
+
+ucr::Device* HdUcrRenderDelegate::AcquireDevice()
+{
+    std::lock_guard<std::mutex> lock(_deviceMutex);
+    const unsigned int version = GetRenderSettingsVersion();
+    if (_device && version == _deviceSettingsVersion)
+        return _device.get();
+    _deviceSettingsVersion = version;
+
+    const ucr::Backend wanted =
+        ucr::parseBackend(GetRenderSetting<std::string>(HdUcrSettingsTokens->backend, "auto"));
+    if (_device && wanted == _deviceBackend)
+        return _device.get();
+
+    std::string log;
+    ucr::DeviceOptions options;
+    options.backend = wanted;
+    options.kernelDirectory = KernelDirectory();
+    _device = ucr::createDevice(options, &log);
+    _deviceBackend = wanted;
+    if (!log.empty())
+        TF_WARN("usdcc Render: %s", log.c_str());
+    TF_STATUS("usdcc Render: %s", _device->description().c_str());
+    return _device.get();
+}
+
+PXR_NAMESPACE_CLOSE_SCOPE

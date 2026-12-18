@@ -1,0 +1,104 @@
+# Kernel headers: single-source device code, compiled as MSL by the Metal backend and as C++ by
+# the CPU backend (docs/ARCHITECTURE.md §5).
+add_library(ucr_kernel INTERFACE)
+target_include_directories(ucr_kernel INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# Backends, behind one interface. No Hydra headers here.
+add_library(ucr_device STATIC
+    device/device.cpp
+    device/cpu/cpu_device.cpp
+)
+target_include_directories(ucr_device PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(ucr_device PUBLIC ucr_kernel TBB::tbb)
+set_target_properties(ucr_device PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+if(UCR_ENABLE_METAL)
+    set(_kernel_entry "${CMAKE_CURRENT_SOURCE_DIR}/device/metal/kernels.metal")
+    target_sources(ucr_device PRIVATE device/metal/metal_device.mm)
+    target_compile_definitions(ucr_device PUBLIC UCR_HAS_METAL=1)
+    target_compile_options(ucr_device PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+    target_link_libraries(ucr_device PUBLIC "-framework Metal" "-framework Foundation")
+
+    if(UCR_METAL_KERNELS STREQUAL "OFFLINE")
+        # Kernels compiled at build time into a metallib beside plugInfo.json, so shader errors
+        # stop the build and nothing is compiled on the first render.
+        set(_kernel_air "${CMAKE_CURRENT_BINARY_DIR}/kernels/ucr_kernels.air")
+        set(UCR_METALLIB "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.metallib")
+        set(UCR_METALLIB "${UCR_METALLIB}" PARENT_SCOPE)
+        set(_metal_flags -std=metal4.0 -Wall -Werror -ffast-math)
+        if(CMAKE_BUILD_TYPE MATCHES "Debug|RelWithDebInfo")
+            # Shader source and line tables for Xcode's GPU debugger and profiler.
+            list(APPEND _metal_flags -frecord-sources -gline-tables-only)
+        endif()
+        add_custom_command(
+            OUTPUT "${_kernel_air}"
+            COMMAND "${UCR_METAL}" ${_metal_flags} -I "${CMAKE_CURRENT_SOURCE_DIR}"
+                    -MD -MF "${_kernel_air}.d" -c "${_kernel_entry}" -o "${_kernel_air}"
+            DEPENDS "${_kernel_entry}"
+            DEPFILE "${_kernel_air}.d"
+            COMMENT "Compiling Metal kernels"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${UCR_METALLIB}"
+            COMMAND "${UCR_METALLIB_TOOL}" "${_kernel_air}" -o "${UCR_METALLIB}"
+            DEPENDS "${_kernel_air}"
+            COMMENT "Linking ucr_kernels.metallib"
+            VERBATIM
+        )
+        add_custom_target(ucr_metallib ALL DEPENDS "${UCR_METALLIB}")
+        add_dependencies(ucr_device ucr_metallib)
+        target_compile_definitions(ucr_device PRIVATE UCR_METAL_KERNELS_OFFLINE=1)
+    else()
+        # Without the Metal toolchain, kernels are compiled at run time from a source string
+        # with every quoted include inlined.
+        set(_kernel_header "${CMAKE_CURRENT_BINARY_DIR}/generated/ucr_metal_kernel_source.h")
+        add_custom_command(
+            OUTPUT "${_kernel_header}"
+            COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/cmake/embed_kernel.py"
+                    "${_kernel_entry}" "${_kernel_header}" ucrMetalKernelSource
+                    "${CMAKE_CURRENT_SOURCE_DIR}"
+            DEPENDS "${_kernel_entry}" "${PROJECT_SOURCE_DIR}/cmake/embed_kernel.py"
+            DEPFILE "${_kernel_header}.d"
+            COMMENT "Embedding Metal kernel source"
+            VERBATIM
+        )
+        target_sources(ucr_device PRIVATE "${_kernel_header}")
+        target_include_directories(ucr_device PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+        target_compile_definitions(ucr_device PRIVATE UCR_METAL_KERNELS_SOURCE=1)
+    endif()
+endif()
+
+# The Hydra render delegate, a USD plugin.
+add_library(hdUcr SHARED
+    hydra/rendererPlugin.cpp
+    hydra/renderDelegate.cpp
+    hydra/renderPass.cpp
+    hydra/renderBuffer.cpp
+    hydra/renderSettings.cpp
+    hydra/mesh.cpp
+)
+target_link_libraries(hdUcr PRIVATE ucr_device hd hf tf gf vt sdf plug)
+set_target_properties(hdUcr PROPERTIES
+    PREFIX ""
+    LIBRARY_OUTPUT_DIRECTORY "${UCR_PLUGIN_DIR}"
+    INSTALL_RPATH "${UCR_PXR_ROOT}/lib"
+    BUILD_RPATH "${UCR_PXR_ROOT}/lib"
+)
+# USD's plugin registration (TF_REGISTRY_FUNCTION) needs the module name.
+target_compile_definitions(hdUcr PRIVATE MFB_PACKAGE_NAME=hdUcr MFB_ALT_PACKAGE_NAME=hdUcr
+    MFB_PACKAGE_MODULE=HdUcr)
+
+# Relative to the plugin root, which is the resources folder's parent.
+set(PLUG_INFO_LIBRARY_PATH "../hdUcr${CMAKE_SHARED_LIBRARY_SUFFIX}")
+configure_file(hydra/plugInfo.json.in "${UCR_PLUGIN_DIR}/hdUcr/resources/plugInfo.json" @ONLY)
+# USD reads <dir>/plugInfo.json for every folder on PXR_PLUGINPATH_NAME; this one only points
+# at the plugin's own. It is not installed: an OpenUSD install's plugin/usd has its own.
+file(WRITE "${UCR_PLUGIN_DIR}/plugInfo.json" "{ \"Includes\": [ \"*/resources/\" ] }\n")
+
+install(TARGETS hdUcr LIBRARY DESTINATION plugin/usd)
+install(FILES "${UCR_PLUGIN_DIR}/hdUcr/resources/plugInfo.json"
+        DESTINATION plugin/usd/hdUcr/resources)
+if(UCR_METALLIB)
+    install(FILES "${UCR_METALLIB}" DESTINATION plugin/usd/hdUcr/resources)
+endif()
