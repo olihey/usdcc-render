@@ -1,0 +1,2 @@
+OpenPBR BSDF reference implementation by Adobe, Apache License 2.0 (LICENSE).
+Upstream commit 7879f3e33bda6565e0a85e33841ef7fb9c1d7a6d, unmodified.

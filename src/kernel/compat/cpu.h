@@ -12,6 +12,8 @@
 #define ucr_global
 #define ucr_constant const
 #define ucr_private
+// Member functions called on objects in thread memory.
+#define ucr_method
 
 // A pointer stored in a buffer: 8 bytes on every target.
 #define UCR_PTR(T) const T*

@@ -1,15 +1,29 @@
 #include "hydra/sceneObserver.h"
 
+#include "hydra/textureLoader.h"
+#include "material/compiler.h"
+
 #include <pxr/base/gf/quatd.h>
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/quath.h>
 #include <pxr/base/gf/rotation.h>
+#include <pxr/base/gf/half.h>
+#include <pxr/base/gf/vec2d.h>
+#include <pxr/base/gf/vec2f.h>
+#include <pxr/base/gf/vec2h.h>
+#include <pxr/base/gf/vec2i.h>
 #include <pxr/base/gf/vec3d.h>
+#include <pxr/base/gf/vec3h.h>
+#include <pxr/base/gf/vec3i.h>
+#include <pxr/base/gf/vec4d.h>
+#include <pxr/base/gf/vec4h.h>
+#include <pxr/base/gf/vec4i.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/getenv.h>
 #include <pxr/base/tf/staticTokens.h>
+#include <pxr/base/work/loops.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/types.h>
 #include <pxr/imaging/hd/dataSourceMaterialNetworkInterface.h>
@@ -35,13 +49,20 @@
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/visibilitySchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
+#include <pxr/imaging/hdMtlx/hdMtlx.h>
+#include <pxr/usd/sdf/assetPath.h>
+
+#include <MaterialXFormat/XmlIo.h>
 #include <pxr/imaging/pxOsd/tokens.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 
 PXR_NAMESPACE_OPEN_SCOPE
+
+namespace mx = MaterialX;
 
 namespace {
 
@@ -50,41 +71,10 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
                          (mtlx)
                          (guide)
                          (proxy)
-                         // UsdPreviewSurface
-                         (UsdPreviewSurface)
-                         ((ND_UsdPreviewSurface, "ND_UsdPreviewSurface_surfaceshader"))
-                         (diffuseColor)
-                         (emissiveColor)
-                         (useSpecularWorkflow)
-                         (specularColor)
-                         (metallic)
-                         (roughness)
-                         (clearcoat)
-                         (clearcoatRoughness)
-                         (opacity)
-                         (ior)
-                         // Upstream nodes whose fallback stands in for a texture until M2
-                         (fallback)
-                         (default_)
-                         // MaterialX standard_surface
-                         ((ND_standard_surface, "ND_standard_surface_surfaceshader"))
-                         (base)
-                         (base_color)
-                         (metalness)
-                         (specular_roughness)
-                         (specular_IOR)
-                         (emission)
-                         (emission_color)
-                         (coat)
-                         (coat_roughness)
-                         // MaterialX open_pbr_surface
-                         ((ND_open_pbr_surface, "ND_open_pbr_surface_surfaceshader"))
-                         (base_weight)
-                         (base_metalness)
-                         (specular_ior)
-                         (emission_luminance)
-                         (coat_weight)
-                         (geometry_opacity));
+                         (file)
+                         (sourceColorSpace)
+                         (sRGB)
+                         (raw));
 
 // Nested instancers deeper than this are cut off; it guards against cycles.
 constexpr int kMaxInstancingDepth = 16;
@@ -212,118 +202,175 @@ bool ToFloat(VtValue const& value, float* result)
     return true;
 }
 
-// Reads the constant inputs of a surface shader. A connected input takes the fallback or
-// default of the node it is connected to (a texture's, until textures come in M2).
-class ShaderInputs
+// Numbers of a VtValue, flattened: a scalar or vector, or an array of them. False for other
+// types (strings, matrices).
+template <typename V>
+bool AppendVec(VtValue const& value, uint32_t* width, std::vector<float>* out)
 {
-public:
-    ShaderInputs(HdMaterialNetworkInterface const& network, TfToken const& node)
-        : _network(network)
-        , _node(node)
+    if (value.IsHolding<V>())
     {
+        const V& v = value.UncheckedGet<V>();
+        *width = uint32_t(V::dimension);
+        for (size_t c = 0; c < V::dimension; ++c)
+            out->push_back(float(v[c]));
+        return true;
     }
-
-    VtValue Get(TfToken const& name) const
+    if (value.IsHolding<VtArray<V>>())
     {
-        const HdMaterialNetworkInterface::InputConnectionVector connections =
-            _network.GetNodeInputConnection(_node, name);
-        if (!connections.empty())
-        {
-            const TfToken& upstream = connections[0].upstreamNodeName;
-            VtValue fallback = _network.GetNodeParameterValue(upstream, _tokens->fallback);
-            if (fallback.IsEmpty())
-                fallback = _network.GetNodeParameterValue(upstream, TfToken("default"));
-            if (!fallback.IsEmpty())
-                return fallback;
-        }
-        return _network.GetNodeParameterValue(_node, name);
+        *width = uint32_t(V::dimension);
+        for (const V& v : value.UncheckedGet<VtArray<V>>())
+            for (size_t c = 0; c < V::dimension; ++c)
+                out->push_back(float(v[c]));
+        return true;
     }
-
-    float Float(TfToken const& name, float fallback) const
-    {
-        float value = fallback;
-        ToFloat(Get(name), &value);
-        return value;
-    }
-
-    GfVec3f Color(TfToken const& name, GfVec3f const& fallback) const
-    {
-        GfVec3f value = fallback;
-        ToColor(Get(name), &value);
-        return value;
-    }
-
-private:
-    HdMaterialNetworkInterface const& _network;
-    TfToken _node;
-};
-
-void SetColor(float* dst, GfVec3f const& c)
-{
-    dst[0] = c[0];
-    dst[1] = c[1];
-    dst[2] = c[2];
+    return false;
 }
 
-// Fills m from the surface shader of a material network. Returns false when the network has
-// no surface shader this milestone knows.
-bool ReadSurface(HdMaterialNetworkInterface const& network, UcrMaterialGpu* m)
+template <typename T>
+bool AppendScalar(VtValue const& value, uint32_t* width, std::vector<float>* out)
+{
+    if (value.IsHolding<T>())
+    {
+        *width = 1;
+        out->push_back(float(value.UncheckedGet<T>()));
+        return true;
+    }
+    if (value.IsHolding<VtArray<T>>())
+    {
+        *width = 1;
+        for (const T& v : value.UncheckedGet<VtArray<T>>())
+            out->push_back(float(v));
+        return true;
+    }
+    return false;
+}
+
+bool ToFloats(VtValue const& value, uint32_t* width, std::vector<float>* out)
+{
+    out->clear();
+    return AppendScalar<float>(value, width, out) || AppendScalar<double>(value, width, out) ||
+           AppendScalar<int>(value, width, out) || AppendScalar<GfHalf>(value, width, out) ||
+           AppendScalar<bool>(value, width, out) ||
+           AppendVec<GfVec2f>(value, width, out) || AppendVec<GfVec2d>(value, width, out) ||
+           AppendVec<GfVec2h>(value, width, out) || AppendVec<GfVec2i>(value, width, out) ||
+           AppendVec<GfVec3f>(value, width, out) || AppendVec<GfVec3d>(value, width, out) ||
+           AppendVec<GfVec3h>(value, width, out) || AppendVec<GfVec3i>(value, width, out) ||
+           AppendVec<GfVec4f>(value, width, out) || AppendVec<GfVec4d>(value, width, out) ||
+           AppendVec<GfVec4h>(value, width, out) || AppendVec<GfVec4i>(value, width, out);
+}
+
+ucr::ParamValue ToParam(VtValue const& value)
+{
+    ucr::ParamValue param;
+    uint32_t width = 0;
+    if (value.IsHolding<SdfAssetPath>())
+    {
+        const SdfAssetPath& asset = value.UncheckedGet<SdfAssetPath>();
+        param.kind = ucr::ParamValue::Kind::String;
+        param.string = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
+    }
+    else if (value.IsHolding<TfToken>())
+    {
+        param.kind = ucr::ParamValue::Kind::String;
+        param.string = value.UncheckedGet<TfToken>().GetString();
+    }
+    else if (value.IsHolding<std::string>())
+    {
+        param.kind = ucr::ParamValue::Kind::String;
+        param.string = value.UncheckedGet<std::string>();
+    }
+    else if (!value.IsArrayValued() && ToFloats(value, &width, &param.floats))
+        param.kind = ucr::ParamValue::Kind::Floats;
+    return param;
+}
+
+// The network of a material, as the compiler takes it. Hydra's node types are MaterialX
+// nodedef names, or the ids of UsdPreviewSurface's shaders.
+bool ReadNetwork(HdMaterialNetworkInterface const& network, ucr::NetworkDesc* desc)
 {
     const HdMaterialNetworkInterface::InputConnectionResult terminal =
         network.GetTerminalConnection(HdMaterialTerminalTokens->surface);
     if (!terminal.first)
         return false;
-    const TfToken& node = terminal.second.upstreamNodeName;
-    const TfToken type = network.GetNodeType(node);
-    const ShaderInputs in(network, node);
+    desc->surfaceNode = terminal.second.upstreamNodeName.GetString();
+    for (const TfToken& name : network.GetNodeNames())
+    {
+        ucr::NetworkNode& node = desc->nodes[name.GetString()];
+        const TfToken type = network.GetNodeType(name);
+        node.nodeDef = ucr::MaterialCompiler::nodeDefForShaderId(type.GetString());
+        // UsdUVTexture names the colour space of its file in an input of its own; UsdImaging
+        // usually moves it onto the file parameter already.
+        std::string sourceColorSpace;
+        if (type.GetString() == "UsdUVTexture")
+        {
+            const VtValue cs = network.GetNodeParameterValue(name, _tokens->sourceColorSpace);
+            if (cs.IsHolding<TfToken>())
+                sourceColorSpace = cs.UncheckedGet<TfToken>().GetString();
+            else if (cs.IsHolding<std::string>())
+                sourceColorSpace = cs.UncheckedGet<std::string>();
+        }
+        for (const TfToken& param : network.GetAuthoredNodeParameterNames(name))
+        {
+            const HdMaterialNetworkInterface::NodeParamData data =
+                network.GetNodeParameterData(name, param);
+            ucr::NetworkInput& input = node.inputs[param.GetString()];
+            input.value = ToParam(data.value);
+            input.value.colorSpace = data.colorSpace.GetString();
+            if (param == _tokens->file && !sourceColorSpace.empty())
+                input.value.colorSpace = sourceColorSpace;
+            // USD's names for the two colour spaces UsdUVTexture knows.
+            if (input.value.colorSpace == _tokens->sRGB)
+                input.value.colorSpace = "srgb_texture";
+            // UsdUVTexture's default is auto; a MaterialX file without a colour space is in
+            // the working space and needs no conversion.
+            if (param == _tokens->file && input.value.colorSpace.empty())
+                input.value.colorSpace = type.GetString() == "UsdUVTexture" ? "auto" : "raw";
+        }
+        for (const TfToken& inputName : network.GetNodeInputConnectionNames(name))
+        {
+            const HdMaterialNetworkInterface::InputConnectionVector connections =
+                network.GetNodeInputConnection(name, inputName);
+            if (connections.empty())
+                continue;
+            ucr::NetworkInput& input = node.inputs[inputName.GetString()];
+            input.upstreamNode = connections[0].upstreamNodeName.GetString();
+            input.upstreamOutput = connections[0].upstreamOutputName.GetString();
+        }
+    }
+    return desc->nodes.count(desc->surfaceNode) > 0;
+}
 
-    if (type == _tokens->UsdPreviewSurface || type == _tokens->ND_UsdPreviewSurface)
-    {
-        SetColor(m->baseColor, in.Color(_tokens->diffuseColor, GfVec3f(0.18f)));
-        SetColor(m->emission, in.Color(_tokens->emissiveColor, GfVec3f(0.0f)));
-        SetColor(m->specularColor, in.Color(_tokens->specularColor, GfVec3f(0.0f)));
-        m->metallic = in.Float(_tokens->metallic, 0.0f);
-        m->roughness = in.Float(_tokens->roughness, 0.5f);
-        m->clearcoat = in.Float(_tokens->clearcoat, 0.0f);
-        m->clearcoatRoughness = in.Float(_tokens->clearcoatRoughness, 0.01f);
-        m->opacity = in.Float(_tokens->opacity, 1.0f);
-        m->ior = in.Float(_tokens->ior, 1.5f);
-        if (in.Float(_tokens->useSpecularWorkflow, 0.0f) != 0.0f)
-            m->flags |= UCR_MATERIAL_SPECULAR_WORKFLOW;
-        return true;
-    }
-    if (type == _tokens->ND_standard_surface)
-    {
-        SetColor(m->baseColor,
-                 in.Color(_tokens->base_color, GfVec3f(0.8f)) * in.Float(_tokens->base, 1.0f));
-        SetColor(m->emission, in.Color(_tokens->emission_color, GfVec3f(1.0f)) *
-                                  in.Float(_tokens->emission, 0.0f));
-        m->metallic = in.Float(_tokens->metalness, 0.0f);
-        m->roughness = in.Float(_tokens->specular_roughness, 0.2f);
-        m->ior = in.Float(_tokens->specular_IOR, 1.5f);
-        m->clearcoat = in.Float(_tokens->coat, 0.0f);
-        m->clearcoatRoughness = in.Float(_tokens->coat_roughness, 0.1f);
-        const GfVec3f opacity = in.Color(_tokens->opacity, GfVec3f(1.0f));
-        m->opacity = (opacity[0] + opacity[1] + opacity[2]) / 3.0f;
-        return true;
-    }
-    if (type == _tokens->ND_open_pbr_surface)
-    {
-        SetColor(m->baseColor, in.Color(_tokens->base_color, GfVec3f(0.8f)) *
-                                   in.Float(_tokens->base_weight, 1.0f));
-        // OpenPBR gives emission in nits; the film is scene-linear with 1.0 as diffuse white.
-        // M3 settles the scale with the OpenPBR closure; until then nits are used as is.
-        SetColor(m->emission, in.Color(_tokens->emission_color, GfVec3f(1.0f)) *
-                                  in.Float(_tokens->emission_luminance, 0.0f));
-        m->metallic = in.Float(_tokens->base_metalness, 0.0f);
-        m->roughness = in.Float(_tokens->specular_roughness, 0.3f);
-        m->ior = in.Float(_tokens->specular_ior, 1.5f);
-        m->clearcoat = in.Float(_tokens->coat_weight, 0.0f);
-        m->clearcoatRoughness = in.Float(_tokens->coat_roughness, 0.0f);
-        m->opacity = in.Float(_tokens->geometry_opacity, 1.0f);
-        return true;
-    }
-    return false;
+// The standard libraries, loaded once, with the translation graphs Hydra's do not include.
+const ucr::MaterialCompiler& Compiler()
+{
+    static const ucr::MaterialCompiler compiler([] {
+        mx::DocumentPtr library = mx::createDocument();
+        library->importLibrary(HdMtlxStdLibraries());
+        if (library->getNodeDef("ND_standard_surface_to_open_pbr_surface"))
+            return mx::ConstDocumentPtr(library);
+        const mx::FileSearchPath& paths = HdMtlxSearchPaths();
+        for (const char* file : {"bxdf/translation/standard_surface_to_open_pbr.mtlx",
+                                 "libraries/bxdf/translation/standard_surface_to_open_pbr.mtlx"})
+        {
+            const mx::FilePath found = paths.find(file);
+            if (found.exists())
+            {
+                try
+                {
+                    mx::DocumentPtr translation = mx::createDocument();
+                    mx::readFromXmlFile(translation, found, paths);
+                    library->importLibrary(translation);
+                }
+                catch (const std::exception& e)
+                {
+                    TF_WARN("usdcc Render: cannot read %s: %s", found.asString().c_str(), e.what());
+                }
+                break;
+            }
+        }
+        return mx::ConstDocumentPtr(library);
+    }());
+    return compiler;
 }
 
 // Smooth vertex normals, weighted by triangle area.
@@ -584,6 +631,36 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         }
     }
 
+    // Texture files the materials read, new ones read in parallel.
+    std::vector<size_t> toLoad;
+    for (size_t i = 0; i < _building->textures.size(); ++i)
+    {
+        ucr::TextureDesc& texture = _building->textures[i];
+        auto cached = _textureCache.find(texture.colorSpace + "|" + texture.path);
+        if (cached != _textureCache.end())
+            texture.image = cached->second;
+        else
+            toLoad.push_back(i);
+    }
+    std::vector<std::string> errors(toLoad.size());
+    WorkParallelForN(toLoad.size(), [&](size_t begin, size_t end) {
+        for (size_t k = begin; k < end; ++k)
+        {
+            ucr::TextureDesc& texture = _building->textures[toLoad[k]];
+            texture.image = HdUcrLoadTexture(texture.path, texture.colorSpace, &errors[k]);
+        }
+    });
+    for (size_t k = 0; k < toLoad.size(); ++k)
+    {
+        const ucr::TextureDesc& texture = _building->textures[toLoad[k]];
+        _textureCache[texture.colorSpace + "|" + texture.path] = texture.image;
+        if (!texture.image)
+            TF_WARN("usdcc Render: texture %s: %s", texture.path.c_str(), errors[k].c_str());
+        else if (verbose)
+            TF_STATUS("usdcc Render: texture %s (%s): %dx%d", texture.path.c_str(),
+                      texture.colorSpace.c_str(), texture.image->width, texture.image->height);
+    }
+
     const float domeDefault = hasLights ? 0.0f : kDefaultDomeRadiance;
     for (int c = 0; c < 3; ++c)
         _building->domeRadiance[c] = hasLights ? dome[c] : domeDefault;
@@ -824,14 +901,104 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
             mesh->normals = SmoothNormals(mesh->positions, mesh->triangles);
     }
 
+    // Every other numeric primvar, for the materials' primvar readers.
+    HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim);
+    for (const TfToken& name : primvars.GetPrimvarNames())
+    {
+        if (name == HdTokens->points || name == HdTokens->normals)
+            continue;
+        TfToken interp;
+        const VtValue value = PrimvarValue(prim, name, &interp);
+        ucr::MeshDesc::Primvar pv;
+        std::vector<float> values;
+        if (!ToFloats(value, &pv.width, &values) || pv.width == 0 || pv.width > 4 || values.empty())
+            continue;
+        pv.name = ucr::primvarNameId(name.GetString());
+        const size_t count = values.size() / pv.width;
+        if (interp == HdPrimvarSchemaTokens->constant || count == 1)
+        {
+            pv.interpolation = UCR_PRIMVAR_CONSTANT;
+            values.resize(pv.width);
+            pv.data = std::move(values);
+        }
+        else if (interp == HdPrimvarSchemaTokens->uniform)
+        {
+            pv.interpolation = UCR_PRIMVAR_UNIFORM;
+            pv.data.reserve(kept.size() * pv.width);
+            for (size_t i = 0; i < kept.size(); ++i)
+            {
+                const int face = mesh->faceIds[i];
+                for (uint32_t c = 0; c < pv.width; ++c)
+                    pv.data.push_back(face >= 0 && size_t(face) < count ? values[face * pv.width + c] : 0.0f);
+            }
+        }
+        else if ((interp == HdPrimvarSchemaTokens->vertex || interp == HdPrimvarSchemaTokens->varying) &&
+                 count == points.size())
+        {
+            pv.interpolation = UCR_PRIMVAR_VERTEX;
+            pv.data = std::move(values);
+        }
+        else if (interp == HdPrimvarSchemaTokens->faceVarying)
+        {
+            static const HdType types[] = {HdTypeFloat, HdTypeFloatVec2, HdTypeFloatVec3,
+                                           HdTypeFloatVec4};
+            VtValue triangulated;
+            if (util.ComputeTriangulatedFaceVaryingPrimvar(values.data(), int(count),
+                                                           types[pv.width - 1], &triangulated) !=
+                HdMeshComputationResult::Success)
+                continue;
+            std::vector<float> corners;
+            uint32_t width = 0;
+            if (!ToFloats(triangulated, &width, &corners) || width != pv.width ||
+                corners.size() != triangles.size() * 3 * width)
+                continue;
+            pv.interpolation = UCR_PRIMVAR_CORNER;
+            pv.data.reserve(kept.size() * 3 * width);
+            for (size_t t : kept)
+                pv.data.insert(pv.data.end(), corners.begin() + t * 3 * width,
+                               corners.begin() + (t + 1) * 3 * width);
+        }
+        else
+            continue;
+        mesh->primvars.push_back(std::move(pv));
+    }
+
     std::shared_ptr<const ucr::MeshDesc> result = std::move(mesh);
     _meshCache[path] = result;
     return result;
 }
 
+namespace {
+
+// Texture and primvar ids for the materials of the scene being built.
+class SceneResources final : public ucr::MaterialResources
+{
+public:
+    explicit SceneResources(ucr::SceneDesc* scene)
+        : _scene(scene)
+    {
+    }
+    uint32_t textureId(const std::string& path, const std::string& colorSpace) override
+    {
+        const std::string key = colorSpace + "|" + path;
+        for (size_t i = 0; i < _scene->textures.size(); ++i)
+            if (_scene->textures[i].colorSpace + "|" + _scene->textures[i].path == key)
+                return uint32_t(i);
+        _scene->textures.push_back({path, colorSpace});
+        return uint32_t(_scene->textures.size() - 1);
+    }
+    uint32_t primvarId(const std::string& name) override { return ucr::primvarNameId(name); }
+
+private:
+    ucr::SceneDesc* _scene;
+};
+
+}  // namespace
+
 uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath,
                                        HdContainerDataSourceHandle const& prim)
 {
+    static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
     UcrMaterialGpu material = ucr::defaultMaterial();
     std::string key;
 
@@ -848,11 +1015,40 @@ uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath,
         {
             HdMaterialSchema schema = HdMaterialSchema::GetFromParent(materialPrim.dataSource);
             HdMaterialNetworkSchema network = schema.GetMaterialNetwork(TfTokenVector{_tokens->mtlx});
+            ucr::NetworkDesc desc;
             if (HdContainerDataSourceHandle container = network.GetContainer())
             {
                 HdDataSourceMaterialNetworkInterface interface(materialPath, container,
                                                                materialPrim.dataSource);
-                fromNetwork = ReadSurface(interface, &material);
+                if (ReadNetwork(interface, &desc))
+                {
+                    SceneResources resources(_building.get());
+                    ucr::CompiledMaterial compiled;
+                    fromNetwork = Compiler().compile(desc, resources, &compiled);
+                    for (const std::string& warning : compiled.warnings)
+                        TF_WARN("usdcc Render: %s: %s", materialPath.GetText(), warning.c_str());
+                    if (fromNetwork)
+                    {
+                        std::copy(compiled.slots, compiled.slots + UCR_SLOT_STORAGE, material.slots);
+                        material.flags = compiled.flags;
+                        material.codeOffset = uint32_t(_building->materialCode.size());
+                        material.codeCount = uint32_t(compiled.code.size());
+                        material.constOffset = uint32_t(_building->materialConstants.size());
+                        _building->materialCode.insert(_building->materialCode.end(),
+                                                       compiled.code.begin(), compiled.code.end());
+                        _building->materialConstants.insert(_building->materialConstants.end(),
+                                                            compiled.constants.begin(),
+                                                            compiled.constants.end());
+                        if (verbose)
+                            TF_STATUS("usdcc Render: material %s: %zu instructions, %zu constants",
+                                      materialPath.GetText(), compiled.code.size(),
+                                      compiled.constants.size());
+                        static const bool dump = TfGetenvBool("UCR_DUMP_MATERIALS", false);
+                        if (dump)
+                            std::printf("%s:\n%s", materialPath.GetText(),
+                                        ucr::disassemble(compiled).c_str());
+                    }
+                }
             }
         }
         if (!fromNetwork)
@@ -861,10 +1057,11 @@ uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath,
 
     if (!fromNetwork)
     {
-        // No material this milestone reads: the prim's display colour on the default surface.
+        // No material the compiler can read: the prim's display colour on the default surface.
         GfVec3f color(0.18f);
         ToColor(PrimvarValue(prim, _tokens->displayColor), &color);
-        SetColor(material.baseColor, color);
+        for (int c = 0; c < 3; ++c)
+            material.slots[UCR_SLOT_BASE_COLOR + c] = color[c];
         char buffer[96];
         std::snprintf(buffer, sizeof(buffer), "displayColor %.9g %.9g %.9g", color[0], color[1],
                       color[2]);

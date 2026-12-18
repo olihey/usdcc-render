@@ -1,0 +1,364 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+# Written by make_patterns.py. MaterialX patterns as emission on quads, for comparison with
+# Storm, which runs MaterialX's own GLSL. Top row: Noise3d, Fractal3d, Cell;
+# bottom row: Worley, Noise2d, Rotate. No lights; base and specular off.
+
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float focalLength = 50
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        float3 xformOp:translate = (0, 0, 16)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Mesh "Noise3dQuad" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1.5, -1.5, 0), (1.5, -1.5, 0), (1.5, 1.5, 0), (-1.5, 1.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        double3 xformOp:translate = (-3.30, 1.65, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Noise3d>
+    }
+
+    def Mesh "Fractal3dQuad" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1.5, -1.5, 0), (1.5, -1.5, 0), (1.5, 1.5, 0), (-1.5, 1.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        double3 xformOp:translate = (0.00, 1.65, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Fractal3d>
+    }
+
+    def Mesh "CellQuad" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1.5, -1.5, 0), (1.5, -1.5, 0), (1.5, 1.5, 0), (-1.5, 1.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        double3 xformOp:translate = (3.30, 1.65, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Cell>
+    }
+
+    def Mesh "WorleyQuad" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1.5, -1.5, 0), (1.5, -1.5, 0), (1.5, 1.5, 0), (-1.5, 1.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        double3 xformOp:translate = (-3.30, -1.65, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Worley>
+    }
+
+    def Mesh "Noise2dQuad" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1.5, -1.5, 0), (1.5, -1.5, 0), (1.5, 1.5, 0), (-1.5, 1.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        double3 xformOp:translate = (0.00, -1.65, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Noise2d>
+    }
+
+    def Mesh "RotateQuad" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1.5, -1.5, 0), (1.5, -1.5, 0), (1.5, 1.5, 0), (-1.5, 1.5, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        double3 xformOp:translate = (3.30, -1.65, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Rotate>
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Noise3d"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Noise3d/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                float inputs:base_weight = 0
+                float inputs:specular_weight = 0
+                float inputs:emission_luminance = 1
+                color3f inputs:emission_color.connect = </World/Looks/Noise3d/Color.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Pos"
+            {
+                uniform token info:id = "ND_position_vector3"
+                string inputs:space = "object"
+                float3 outputs:out
+            }
+            def Shader "Coord"
+            {
+                uniform token info:id = "ND_multiply_vector3FA"
+                float3 inputs:in1.connect = <../Pos.outputs:out>
+                float inputs:in2 = 3
+                float3 outputs:out
+            }
+            def Shader "Color"
+            {
+                uniform token info:id = "ND_noise3d_color3"
+                float3 inputs:position.connect = <../Coord.outputs:out>
+                color3f inputs:amplitude = (0.5, 0.5, 0.5)
+                float inputs:pivot = 0.5
+                color3f outputs:out
+            }
+        }
+        def Material "Fractal3d"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Fractal3d/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                float inputs:base_weight = 0
+                float inputs:specular_weight = 0
+                float inputs:emission_luminance = 1
+                color3f inputs:emission_color.connect = </World/Looks/Fractal3d/Color.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Pos"
+            {
+                uniform token info:id = "ND_position_vector3"
+                string inputs:space = "object"
+                float3 outputs:out
+            }
+            def Shader "Coord"
+            {
+                uniform token info:id = "ND_multiply_vector3FA"
+                float3 inputs:in1.connect = <../Pos.outputs:out>
+                float inputs:in2 = 2
+                float3 outputs:out
+            }
+            def Shader "Raw"
+            {
+                uniform token info:id = "ND_fractal3d_color3"
+                float3 inputs:position.connect = <../Coord.outputs:out>
+                int inputs:octaves = 4
+                color3f inputs:amplitude = (0.5, 0.5, 0.5)
+                color3f outputs:out
+            }
+            def Shader "Color"
+            {
+                uniform token info:id = "ND_add_color3FA"
+                color3f inputs:in1.connect = <../Raw.outputs:out>
+                float inputs:in2 = 0.5
+                color3f outputs:out
+            }
+        }
+        def Material "Cell"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Cell/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                float inputs:base_weight = 0
+                float inputs:specular_weight = 0
+                float inputs:emission_luminance = 1
+                color3f inputs:emission_color.connect = </World/Looks/Cell/Color.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Pos"
+            {
+                uniform token info:id = "ND_position_vector3"
+                string inputs:space = "object"
+                float3 outputs:out
+            }
+            def Shader "Coord"
+            {
+                uniform token info:id = "ND_multiply_vector3FA"
+                float3 inputs:in1.connect = <../Pos.outputs:out>
+                float inputs:in2 = 4
+                float3 outputs:out
+            }
+            def Shader "Raw"
+            {
+                uniform token info:id = "ND_cellnoise3d_float"
+                float3 inputs:position.connect = <../Coord.outputs:out>
+                float outputs:out
+            }
+            def Shader "Color"
+            {
+                uniform token info:id = "ND_convert_float_color3"
+                float inputs:in.connect = <../Raw.outputs:out>
+                color3f outputs:out
+            }
+        }
+        def Material "Worley"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Worley/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                float inputs:base_weight = 0
+                float inputs:specular_weight = 0
+                float inputs:emission_luminance = 1
+                color3f inputs:emission_color.connect = </World/Looks/Worley/Color.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "St"
+            {
+                uniform token info:id = "ND_texcoord_vector2"
+                float2 outputs:out
+            }
+            def Shader "Coord"
+            {
+                uniform token info:id = "ND_multiply_vector2FA"
+                float2 inputs:in1.connect = <../St.outputs:out>
+                float inputs:in2 = 5
+                float2 outputs:out
+            }
+            def Shader "Raw"
+            {
+                uniform token info:id = "ND_worleynoise2d_vector3"
+                float2 inputs:texcoord.connect = <../Coord.outputs:out>
+                float inputs:jitter = 0.8
+                vector3f outputs:out
+            }
+            def Shader "Color"
+            {
+                uniform token info:id = "ND_convert_vector3_color3"
+                vector3f inputs:in.connect = <../Raw.outputs:out>
+                color3f outputs:out
+            }
+        }
+        def Material "Noise2d"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Noise2d/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                float inputs:base_weight = 0
+                float inputs:specular_weight = 0
+                float inputs:emission_luminance = 1
+                color3f inputs:emission_color.connect = </World/Looks/Noise2d/Color.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "St"
+            {
+                uniform token info:id = "ND_texcoord_vector2"
+                float2 outputs:out
+            }
+            def Shader "Coord"
+            {
+                uniform token info:id = "ND_multiply_vector2FA"
+                float2 inputs:in1.connect = <../St.outputs:out>
+                float inputs:in2 = 6
+                float2 outputs:out
+            }
+            def Shader "Raw"
+            {
+                uniform token info:id = "ND_noise2d_vector3"
+                float2 inputs:texcoord.connect = <../Coord.outputs:out>
+                vector3f inputs:amplitude = (0.5, 0.5, 0.5)
+                float inputs:pivot = 0.5
+                vector3f outputs:out
+            }
+            def Shader "Color"
+            {
+                uniform token info:id = "ND_convert_vector3_color3"
+                vector3f inputs:in.connect = <../Raw.outputs:out>
+                color3f outputs:out
+            }
+        }
+        def Material "Rotate"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Rotate/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                float inputs:base_weight = 0
+                float inputs:specular_weight = 0
+                float inputs:emission_luminance = 1
+                color3f inputs:emission_color.connect = </World/Looks/Rotate/Color.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Pos"
+            {
+                uniform token info:id = "ND_position_vector3"
+                string inputs:space = "object"
+                float3 outputs:out
+            }
+            def Shader "Coord"
+            {
+                uniform token info:id = "ND_multiply_vector3FA"
+                float3 inputs:in1.connect = <../Pos.outputs:out>
+                float inputs:in2 = 1
+                float3 outputs:out
+            }
+            def Shader "Raw"
+            {
+                uniform token info:id = "ND_rotate3d_vector3"
+                float3 inputs:in.connect = <../Coord.outputs:out>
+                float inputs:amount = 60
+                vector3f inputs:axis = (0, 0, 1)
+                vector3f outputs:out
+            }
+            def Shader "Color"
+            {
+                uniform token info:id = "ND_convert_vector3_color3"
+                vector3f inputs:in.connect = <../Raw.outputs:out>
+                color3f outputs:out
+            }
+        }
+    }
+}

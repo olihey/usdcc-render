@@ -1,8 +1,12 @@
 """Turn a Metal kernel source into one self-contained string, embedded in a C++ header.
 
-Quoted includes ("...") are inlined recursively, each file once, so the result compiles with
-the runtime Metal compiler, which has no include path. Angle-bracket includes (<metal_stdlib>)
-are left as they are.
+Quoted includes ("...") are inlined recursively, so the result compiles with the runtime Metal
+compiler, which has no include path. A file is inlined wherever it is included, so an include in
+a branch the preprocessor skips (OpenPBR picks its interop header by #if) does not stop the same
+file from being included elsewhere; files with #pragma once get a generated include guard, and
+unguarded files (OpenPBR includes some several times under different macros) are inlined each
+time. A guarded file already inlined outside any #if is not inlined again. Angle-bracket includes (<metal_stdlib>) are left
+as they are.
 
 Usage: embed_kernel.py <entry .metal> <output .h> <symbol> <include dir>...
 """
@@ -23,20 +27,52 @@ def resolve(name, current, include_dirs):
     raise SystemExit(f"embed_kernel: cannot find \"{name}\" included from {current}")
 
 
-def expand(path, include_dirs, seen, deps, out):
-    if path in seen:
-        return
-    seen.add(path)
-    deps.append(path)
+IF = re.compile(r"^\s*#\s*if")
+ENDIF = re.compile(r"^\s*#\s*endif")
+
+
+def guard_name(path):
+    return "UCR_EMBED_" + re.sub(r"[^A-Za-z0-9]", "_", str(path)).upper()
+
+
+def classic_guard(lines):
+    """True when the file is wrapped in #ifndef X / #define X ... #endif."""
+    text = re.sub(r"/\*.*?\*/", "", "".join(lines), flags=re.S)
+    code = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("//")]
+    return (len(code) >= 3 and code[0].startswith("#ifndef") and code[1].startswith("#define")
+            and code[-1].startswith("#endif"))
+
+
+def expand(path, include_dirs, seen, deps, out, depth=0):
+    """depth: #if nesting around this include, not counting files' own include guards."""
+    lines = path.read_text().splitlines(keepends=True)
+    once = any(PRAGMA_ONCE.match(l) for l in lines)
+    guarded = classic_guard(lines)
+    if (once or guarded) and path in seen:
+        return  # already inlined unconditionally; its guard would skip it anyway
+    if (once or guarded) and depth == 0:
+        seen.add(path)
+    if path not in deps:
+        deps.append(path)
     out.append(f"// begin {path.name}\n")
-    for line in path.read_text().splitlines(keepends=True):
+    if once:
+        out.append(f"#ifndef {guard_name(path)}\n#define {guard_name(path)}\n")
+    level = 0
+    for line in lines:
         if PRAGMA_ONCE.match(line):
             continue
+        if IF.match(line):
+            level += 1
+        elif ENDIF.match(line):
+            level -= 1
         match = INCLUDE.match(line)
         if match:
-            expand(resolve(match.group(1), path, include_dirs), include_dirs, seen, deps, out)
+            inner = depth + max(level - (1 if guarded else 0), 0)
+            expand(resolve(match.group(1), path, include_dirs), include_dirs, seen, deps, out, inner)
             continue
         out.append(line)
+    if once:
+        out.append("#endif\n")
     out.append(f"// end {path.name}\n")
 
 

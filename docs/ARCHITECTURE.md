@@ -109,7 +109,7 @@ usdcc-render/
       compat/      metal.h, cpu.h, cuda.h: address spaces, math, atomics, textures
       integrator/  stages: camera, intersect, shade_surface, shade_volume, shadow, film
       closure/     OpenPBR wrapper (Adobe lib), emission, volume phase
-      material/    bytecode interpreter + node implementations (shared with codegen)
+      material/    bytecode interpreter, MaterialX noise (shared with codegen)
       light/       light tree, environment, area, point/spot/distant, IES
       film/        AOV writes, LPE automaton, cryptomatte, adaptive sampling
     device/
@@ -288,10 +288,20 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   ray, write denoiser inputs at the first hit, keep live state small.
 - Measure both drivers on the M5 in milestone 1 and keep both if each wins somewhere
   (megakernel for simple scenes and previews, wavefront for many materials).
+- **Measured in M2:** with the full OpenPBR BSDF in the megakernel, register pressure made
+  `m1_features` 30-40 times slower than M1's Lambert. Specialising the pipeline on the scene's
+  OpenPBR features and tracing the shadow ray after BSDF sampling (so the prepared BSDF is not
+  live across a ray query) brought it to 3.2-3.5 ms per sample, against M1's 1.06. The wavefront
+  split, which keeps the BSDF and the ray queries in different kernels, is the next step for
+  this.
 
 ### 7.2 Light transport
 
-- Unidirectional path tracing, next event estimation, MIS.
+- Unidirectional path tracing, next event estimation, MIS. **As built in M2:** next event
+  estimation picks one distant light at random per vertex; shadow rays treat cut-outs as opaque
+  (stochastic opacity applies to camera and bounce rays, up to 64 pass-throughs). Volumetric
+  surfaces (transmission or subsurface, not thin-walled) run OpenPBR's homogeneous random walk
+  inside.
 - **Light tree** over emissive triangles and local lights, with automatic on/off by a
   short measurement. The environment sampled in order along a Hilbert curve.
 - **ReSTIR DI** (viewport option): unbiased weights, confidence caps, boiling filter.
@@ -344,11 +354,51 @@ HdMaterialNetwork2
 - Displacement: tessellated on the GPU, diced by screen size, cached and re-diced only when the
   camera moves far.
 
+**As built in M2** (`src/material/compiler.cpp`, `src/kernel/material/`):
+
+- A material compiles to the inputs of `open_pbr_surface`: 67 float **slots**. Everything that
+  does not vary over the surface is folded to a constant slot on the host. Only inputs that vary
+  get a **bytecode program** (`UcrInstr`: opcode, width, destination, four register arguments,
+  an immediate) that writes their slots at each hit.
+- Folding runs the ops through the **same interpreter** the kernels run (`material_eval.h`,
+  templated on the environment), so a folded value and a per-hit value cannot differ.
+- The compiler walks the network on MaterialX nodedefs (HdMtlx's standard libraries). A node is
+  either **native** (an opcode or a few) or **expanded** through its nodedef's node graph, so
+  stdlib graphs (contrast, hsvadjust, the colour-space transforms, ...) need no code of ours.
+  Constants are reused, common subexpressions shared, identities (`x * 1`, `x + 0`) dropped,
+  dead code removed, and 48 registers allocated by linear scan.
+- Surfaces: `open_pbr_surface` directly; `standard_surface` through MaterialX's
+  `ND_standard_surface_to_open_pbr_surface` translation graph; UsdPreviewSurface by our own
+  mapping (specular workflow to IOR and specular colour, `opacityThreshold` as a cut-out,
+  tangent-space normals).
+- **Noise** (`mx_noise.h`): MaterialX's Perlin, fractal, cell and Worley noise ported from its
+  `mx_noise.glsl` (itself from OSL, BSD licence, notice kept), so patterns match MaterialX and
+  OSL bit for bit.
+- **Textures**: read with Hio. 8-bit images stay 8-bit, sRGB ones decoded by the GPU
+  (`RGBA8Unorm_sRGB`); everything else becomes half float. One bindless table of Metal textures;
+  MaterialX address modes (periodic, clamp, mirror, constant). UsdUVTexture's
+  `sourceColorSpace` and MaterialX `colorspace` attributes decide the decoding.
+- Primvars: every numeric primvar of a mesh is uploaded (constant, uniform, vertex, face-varying)
+  and found by a name id, for `geompropvalue`, `texcoord` and `UsdPrimvarReader`. Tangents come
+  from `st` derivatives.
+- **OpenPBR BSDF**: Adobe's library (Apache 2.0), vendored unmodified in
+  `src/third_party/openpbr` with MSL shims in `kernel/closure/openpbr.h`. Its four feature
+  toggles (coat and fuzz, dispersion, translucency, metallic) are Metal function constants; the
+  path-trace pipeline is specialised for the features the scene's materials use and cached.
+- Not done yet: MSL generation per material (the interpreter is fast enough so far), `bump` and
+  `heighttonormal` (need derivatives), hex tiling, flakes, hair nodes, texture filtering by ray
+  footprint (the finest level is sampled and pixel samples filter it).
+
 ### 8.2 Checking it
 
-A material test tool renders each MaterialX example (the stdlib test suite, OpenPBR and
-standard_surface examples) with our CPU backend and with MaterialX's reference GLSL renderer
-(MaterialXView), and compares pattern outputs node by node.
+- `tests/material_tests.cpp` (CTest): folded node values against hand-computed ones, and every
+  stdlib nodedef compiled to find the ones without an implementation.
+- `tests/scenes/m2_patterns.usda`: patterns as emission, rendered by us and by Storm (which runs
+  MaterialX's GLSL) and compared per patch by `compare_patterns.py`. On 2026-12-18 noise3d,
+  fractal3d, worleynoise2d, noise2d and rotate3d differ by 0.03-0.23 / 255 on average;
+  cellnoise3d by 1.1 / 255, all at cell edges, where we antialias and Storm does not.
+- Later: the MaterialX example materials and its stdlib test suite, compared node by node with
+  MaterialXView's reference renders.
 
 ---
 
@@ -451,6 +501,7 @@ A harness in `tools/bench` from the start:
 | M1 | Meshes, instancing, camera, dome + distant lights, UsdPreviewSurface constants, `color`/`depth`/`primId` AOVs, GPU render buffer, progressive accumulation. Megakernel and wavefront drivers measured | Kitchen Set renders interactively in usdcc; driver choice made with numbers |
 | | **State 2026-12-18:** path-traced megakernel on Metal hardware ray tracing (one primitive acceleration structure per mesh, kept while the mesh is unchanged; instance acceleration structure rebuilt per scene change). Scene read from the terminal scene index by an observer (`src/hydra/sceneObserver.cpp`): meshes (triangulated, authored vertex/uniform/face-varying normals, smooth normals for subdivision surfaces), implicit surfaces via a scene index plugin, point instancers and native instances including nesting, invisible ids, visibility and guide/proxy purpose. UsdPreviewSurface, `ND_standard_surface` and `ND_open_pbr_surface` constants (a connected input takes its texture's fallback), displayColor otherwise. Dome (constant colour) and distant lights with UsdLux units. `color` (alpha is coverage), `depth`, `primId`, `instanceId`, `elementId`; progressive accumulation within a per-call time budget; `domeLightCameraVisibility`. Matches Storm's geometry, camera and instancing on `tests/scenes/m1_features.usda`; 40 000 instances of an 8 192-triangle mesh at 1920×1401: 3.97 ms per sample at up to 8 bounces on an M5 Pro. Kitchen Set through `usdrecord`: 1788 meshes (1462 unique in `Kitchen_set_instanced.usd`), 1280×934 at 2.2 ms per sample, same pixels on 26.08 and 26.11. Builds against 26.11 with no warnings. `ucr:` settings now come from the active RenderSettings prim via the scene globals (works on both versions; the Bprim alone did not). Open: Kitchen Set interactively in usdcc, GPU render buffer handoff, wavefront driver for the comparison, AOVs other than colour checked only through debug views (usdrecord writes colour alone), CPU backend shows the dome colour only (tracing is M7) | |
 | M2 | Material compiler: IR, bytecode, MSL generation, OpenPBR closure, textures with colour spaces, MaterialX stdlib nodes | MaterialX examples match the reference renders |
+| | **State 2026-12-18:** material compiler to OpenPBR slots and bytecode with host folding through the kernel's own interpreter (§8.1); open_pbr, standard_surface (MaterialX translation graph) and UsdPreviewSurface; 668 of the 678 stdlib/pbrlib/cmlib nodedefs with value outputs compile (missing: bump, heighttonormal, hextiled image and normal map, flake2d/3d, hair helpers); MaterialX noise ported from its GLSL and matching Storm to 0.2 / 255; textures through Hio with sRGB/raw/auto and MaterialX address modes, bindless on Metal; all mesh primvars; Adobe's OpenPBR BSDF with function-constant specialisation, volumes, thin walls and stochastic cut-outs. `m1_features` 3.2-3.5 ms per sample (M1: 1.06), Kitchen Set 6.5 ms at 1280×934. Open: MSL generation per material, MaterialX example suite against MaterialXView, texture filtering by ray footprint, the wavefront driver for the BSDF's register pressure | |
 | M3 | All lights (rect, disk, sphere, cylinder, IES, emissive meshes), light tree, light linking, ordered environment sampling, OpenQMC | Equal-noise comparison with Cycles Metal on the benchmark scenes |
 | M4 | Interactive: MetalFX denoised upscaler, resolution scaling, background specialisation, binary archives, edit latency budgets | Budgets in §11 met and in tests |
 | M5 | Final frame: adaptive sampling, OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |

@@ -3,13 +3,41 @@
 #pragma once
 
 #include "kernel/compat/compat.h"
+#include "kernel/material/material_types.h"
 
 // Mesh flags.
 #define UCR_MESH_NORMALS_PER_CORNER 0x1u  // three normals per triangle instead of one per vertex
 #define UCR_MESH_HAS_NORMALS 0x2u          // else the geometric normal is used
 
-// Material flags.
-#define UCR_MATERIAL_SPECULAR_WORKFLOW 0x1u
+// How a primvar's values map onto a mesh's triangles.
+#define UCR_PRIMVAR_CONSTANT 0u  // one value
+#define UCR_PRIMVAR_UNIFORM 1u   // one value per triangle
+#define UCR_PRIMVAR_VERTEX 2u    // one value per vertex
+#define UCR_PRIMVAR_CORNER 3u    // one value per triangle corner (face-varying)
+
+// The primvar name id of "st", the first texture coordinate set; its derivatives give the
+// surface's tangent.
+#define UCR_PRIMVAR_ST 0u
+
+struct UcrPrimvarGpu
+{
+    UCR_PTR(float) data;  // width floats per value
+    uint32_t name;        // a process-wide name id (ucr::primvarNameId)
+    uint32_t width;       // 1 to 4
+    uint32_t interpolation;
+    uint32_t pad0;
+};
+
+// A texture of the scene: a texture2d<float> handle (MTLResourceID on Metal) and whether it
+// holds texels at all.
+#define UCR_TEXTURE_LOADED 0x1u
+
+struct UcrTextureGpu
+{
+    uint64_t handle;
+    uint32_t flags;
+    uint32_t pad0;
+};
 
 // A triangle mesh in object space. The pointers are GPU addresses on Metal and host addresses
 // on the CPU; the acceleration structure has its own copy of the positions.
@@ -19,10 +47,11 @@ struct UcrMeshGpu
     UCR_PTR(float) normals;    // xyz per vertex, or per triangle corner
     UCR_PTR(uint32_t) triangles;  // three vertex indices per triangle
     UCR_PTR(int32_t) faceIds;  // authored face of each triangle, for the elementId AOV
+    UCR_PTR(UcrPrimvarGpu) primvars;
     uint32_t triangleCount;
     uint32_t flags;
+    uint32_t primvarCount;
     uint32_t pad0;
-    uint32_t pad1;
 };
 
 // One placed copy of a mesh. Its index is the instance's index in the acceleration structure.
@@ -39,21 +68,6 @@ struct UcrInstanceGpu
     uint32_t pad0;
     uint32_t pad1;
     uint32_t pad2;
-};
-
-// UsdPreviewSurface constants for M1 (docs/ARCHITECTURE.md §8 replaces this with OpenPBR).
-struct UcrMaterialGpu
-{
-    float baseColor[3];
-    float metallic;
-    float specularColor[3];
-    float roughness;
-    float emission[3];
-    float ior;
-    float opacity;
-    float clearcoat;
-    float clearcoatRoughness;
-    uint32_t flags;
 };
 
 // A distant light as a direction towards the light and the irradiance it gives a surface
@@ -97,4 +111,9 @@ struct UcrFrameParams
     uint32_t instanceCount;
     uint32_t debugView;  // UCR_DEBUG_VIEW_*
     uint32_t flags;      // UCR_FRAME_*
+
+    uint32_t textureCount;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
 };

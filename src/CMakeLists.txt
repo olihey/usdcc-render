@@ -70,6 +70,13 @@ if(UCR_ENABLE_METAL)
     endif()
 endif()
 
+# The material compiler: shading networks on MaterialX nodedefs to OpenPBR inputs and bytecode
+# (docs/ARCHITECTURE.md §8). No Hydra headers here.
+add_library(ucr_material STATIC material/compiler.cpp)
+target_include_directories(ucr_material PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(ucr_material PUBLIC ucr_kernel MaterialXCore MaterialXFormat)
+set_target_properties(ucr_material PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # The Hydra render delegate, a USD plugin.
 add_library(hdUcr SHARED
     hydra/rendererPlugin.cpp
@@ -79,9 +86,11 @@ add_library(hdUcr SHARED
     hydra/renderSettings.cpp
     hydra/mesh.cpp
     hydra/sceneObserver.cpp
+    hydra/textureLoader.cpp
     hydra/implicitSurfaceSceneIndexPlugin.cpp
 )
-target_link_libraries(hdUcr PRIVATE ucr_device hd hdsi hf tf gf vt sdf plug pxOsd cameraUtil)
+target_link_libraries(hdUcr PRIVATE ucr_device ucr_material hd hdsi hdMtlx hio hf tf gf vt sdf
+    plug pxOsd work cameraUtil)
 set_target_properties(hdUcr PROPERTIES
     PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${UCR_PLUGIN_DIR}"

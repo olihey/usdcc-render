@@ -85,6 +85,9 @@ private:
     std::unordered_map<SdfPath, InstancerData, SdfPath::Hash> _instancers;
     std::unordered_map<std::string, uint32_t> _materialIndices;
     std::unordered_map<const ucr::MeshDesc*, uint32_t> _meshIndices;
+    // Texture images by colour space and path, kept across rebuilds; null for files that
+    // could not be read.
+    std::unordered_map<std::string, std::shared_ptr<const ucr::TextureImage>> _textureCache;
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

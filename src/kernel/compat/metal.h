@@ -11,6 +11,8 @@ using namespace metal;
 #define ucr_global device
 #define ucr_constant constant
 #define ucr_private thread
+// Member functions called on objects in thread memory.
+#define ucr_method thread
 
 // A pointer stored in a buffer: 8 bytes on every target.
 #define UCR_PTR(T) device const T*

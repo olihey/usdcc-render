@@ -3,12 +3,13 @@
 A Hydra render delegate for OpenUSD: a path tracer with several backends, Metal first.
 The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Status: M1 in progress.** A progressive path tracer on Metal hardware ray tracing: meshes and
-implicit surfaces, point instancers and native instances, UsdPreviewSurface and MaterialX
-(standard_surface, open_pbr_surface) constants, dome and distant lights, and the `color`,
-`depth`, `primId`, `instanceId` and `elementId` AOVs. Textures, other lights and the material
-compiler come in M2 and M3 (see the milestones in the design doc). The CPU backend only shows
-the dome colour until M7.
+**Status: M2 in progress.** A progressive path tracer on Metal hardware ray tracing: meshes and
+implicit surfaces, point instancers and native instances, dome and distant lights, and the
+`color`, `depth`, `primId`, `instanceId` and `elementId` AOVs. Materials go through our own
+compiler: UsdPreviewSurface, MaterialX `open_pbr_surface` and `standard_surface` networks with
+textures and the MaterialX standard library (668 of its 678 value nodes), shaded by Adobe's
+OpenPBR BSDF with volumes, thin walls and cut-outs. Other lights come in M3 (see the milestones
+in the design doc). The CPU backend only shows the dome colour until M7.
 
 ## Build
 
@@ -48,8 +49,9 @@ export PXR_PLUGINPATH_NAME=$PWD/build/plugin/usd
 PYTHONPATH=$HOME/deps/usd-onetbb/lib/python3.13/site-packages $HOME/deps/usd-onetbb/bin/usdrecord -r "usdcc Render" --camera /World/Camera --imageWidth 800 tests/scenes/m1_features.usda out.png
 ```
 
-`UCR_VERBOSE=1` logs the lights found, a summary of each scene rebuild and, once the image has
-all its samples, the time it took.
+`UCR_VERBOSE=1` logs the lights, materials and textures found, a summary of each scene rebuild
+and, once the image has all its samples, the time it took. `UCR_DUMP_MATERIALS=1` prints the
+bytecode of every compiled material.
 
 ## Settings
 
@@ -86,15 +88,44 @@ instancing (not for shading: Storm's lighting is not physically based):
 for r in "usdcc Render" Storm; do $HOME/deps/usd-onetbb/bin/usdrecord -r "$r" --camera /World/Wide --imageWidth 800 tests/scenes/m1_features.usda "m1_${r// /_}.png"; done
 ```
 
+## Checking M2
+
+```bash
+cmake --build build && ctest --test-dir build --output-on-failure
+```
+
+`material_tests` folds MaterialX nodes with constant inputs on the host, through the same
+interpreter the GPU runs, and compares them with values worked out by hand; it also compiles
+every stdlib nodedef and lists the ones without an implementation.
+
+`tests/scenes/m2_materials.usda` shows each kind of network: an open_pbr node graph on `st`,
+glass, a standard_surface coat, a procedural pattern, emission, a UsdPrimvarReader, a cut-out
+and textured UsdPreviewSurface and MaterialX posters (colour and normal maps; the textures are
+written by `tests/scenes/textures/make_textures.py`).
+
+`tests/scenes/m2_patterns.usda` (written by `make_patterns.py`) shows MaterialX patterns as
+emission, so they can be compared with Storm, which runs MaterialX's own GLSL:
+
+```bash
+for r in "usdcc Render" Storm; do $HOME/deps/usd-onetbb/bin/usdrecord -r "$r" --camera /World/Camera --imageWidth 600 tests/scenes/m2_patterns.usda "pat_${r// /_}.png"; done
+```
+
+```bash
+python3 tests/scenes/compare_patterns.py pat_usdcc_Render.png pat_Storm.png Noise3d,Fractal3d,Cell,Worley,Noise2d,Rotate
+```
+
 ## Layout
 
 ```
 src/kernel/    single-source device code (MSL and C++ today, CUDA later)
 src/core/      the scene as the renderer sees it, free of Hydra and GPU types
+src/material/  the material compiler: networks to OpenPBR inputs and bytecode
+src/third_party/openpbr/  Adobe's OpenPBR BSDF (Apache 2.0), unmodified
 src/device/    backends behind one interface: metal/, cpu/
 src/hydra/     the render delegate
 cmake/         build helpers
 tools/         checks and benchmarks
+tests/         material compiler tests
 tests/scenes/  test stages
 docs/          architecture and research
 ```

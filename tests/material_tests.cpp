@@ -1,0 +1,332 @@
+// Material compiler tests (docs/ARCHITECTURE.md §8):
+// - coverage: every MaterialX stdlib nodedef with a value output is compiled on its own; the
+//   ones the compiler cannot implement are listed by category.
+// - values: networks with constant inputs fold to a constant on the host, through the same
+//   interpreter the kernels run, and are compared with values worked out by hand.
+//
+// Usage: material_tests <MaterialX libraries folder> [--list]
+#include "material/compiler.h"
+
+#include <MaterialXCore/Document.h>
+#include <MaterialXFormat/Util.h>
+
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace mx = MaterialX;
+
+namespace {
+
+struct Resources final : ucr::MaterialResources
+{
+    uint32_t textureId(const std::string&, const std::string&) override { return 0; }
+    uint32_t primvarId(const std::string& name) override
+    {
+        auto found = ids.find(name);
+        if (found != ids.end())
+            return found->second;
+        return ids[name] = uint32_t(ids.size());
+    }
+    std::map<std::string, uint32_t> ids;
+};
+
+int typeWidth(const std::string& type)
+{
+    if (type == "float" || type == "integer" || type == "boolean")
+        return 1;
+    if (type == "vector2")
+        return 2;
+    if (type == "vector3" || type == "color3")
+        return 3;
+    if (type == "vector4" || type == "color4")
+        return 4;
+    return 0;
+}
+
+// The open_pbr_surface input that shows a node's value: a float in specular_roughness (which
+// nothing clamps), anything wider in base_color.
+struct Probe
+{
+    const char* input;
+    int slot;
+};
+
+Probe probeFor(int width)
+{
+    return width == 1 ? Probe{"specular_roughness", UCR_SLOT_SPECULAR_ROUGHNESS}
+                      : Probe{"base_color", UCR_SLOT_BASE_COLOR};
+}
+
+ucr::NetworkDesc probeNetwork(const std::string& nodeDef, const std::string& output, int width)
+{
+    ucr::NetworkDesc network;
+    network.nodes["n"].nodeDef = nodeDef;
+    ucr::NetworkNode& surface = network.nodes["s"];
+    surface.nodeDef = "ND_open_pbr_surface_surfaceshader";
+    ucr::NetworkInput& in = surface.inputs[probeFor(width).input];
+    in.upstreamNode = "n";
+    in.upstreamOutput = output;
+    network.surfaceNode = "s";
+    return network;
+}
+
+ucr::ParamValue floats(std::initializer_list<float> v)
+{
+    ucr::ParamValue p;
+    p.kind = ucr::ParamValue::Kind::Floats;
+    p.floats = v;
+    return p;
+}
+
+int failures = 0;
+int checks = 0;
+
+// Compiles nodeDef with the given constant inputs and compares its folded output.
+void expect(const ucr::MaterialCompiler& compiler, const std::string& nodeDef,
+            const std::map<std::string, ucr::ParamValue>& inputs, std::vector<float> expected,
+            float tolerance = 1e-4f)
+{
+    ++checks;
+    const int width = int(expected.size());
+    ucr::NetworkDesc network = probeNetwork(nodeDef, "out", width);
+    for (const auto& [name, value] : inputs)
+        network.nodes["n"].inputs[name].value = value;
+    Resources resources;
+    ucr::CompiledMaterial result;
+    compiler.compile(network, resources, &result);
+    const int slot = probeFor(width).slot;
+    bool ok = result.code.empty() && result.warnings.empty();
+    for (int k = 0; k < width && k < 3; ++k)
+        ok = ok && std::fabs(result.slots[slot + k] - expected[k]) <= tolerance;
+    if (ok)
+        return;
+    ++failures;
+    std::printf("FAIL %s: got", nodeDef.c_str());
+    for (int k = 0; k < width && k < 3; ++k)
+        std::printf(" %g", result.slots[slot + k]);
+    std::printf(", expected");
+    for (int k = 0; k < width && k < 3; ++k)
+        std::printf(" %g", expected[k]);
+    if (!result.code.empty())
+        std::printf(" (not folded: %zu instructions)", result.code.size());
+    for (const std::string& w : result.warnings)
+        std::printf(" [%s]", w.c_str());
+    std::printf("\n");
+}
+
+// The surface translations: slots of a surface node with the given inputs.
+void expectSurface(const ucr::MaterialCompiler& compiler, const std::string& nodeDef,
+                   const std::map<std::string, ucr::ParamValue>& inputs,
+                   const std::map<int, float>& expected)
+{
+    ++checks;
+    ucr::NetworkDesc network;
+    network.nodes["s"].nodeDef = nodeDef;
+    for (const auto& [name, value] : inputs)
+        network.nodes["s"].inputs[name].value = value;
+    network.surfaceNode = "s";
+    Resources resources;
+    ucr::CompiledMaterial result;
+    const bool known = compiler.compile(network, resources, &result);
+    bool ok = known && result.code.empty() && result.warnings.empty();
+    for (const auto& [slot, value] : expected)
+        ok = ok && std::fabs(result.slots[slot] - value) <= 1e-3f;
+    if (ok)
+        return;
+    ++failures;
+    std::printf("FAIL %s:", nodeDef.c_str());
+    for (const auto& [slot, value] : expected)
+        std::printf(" slot %d = %g (expected %g)", slot, result.slots[slot], value);
+    for (const std::string& w : result.warnings)
+        std::printf(" [%s]", w.c_str());
+    std::printf("\n");
+}
+
+void valueTests(const ucr::MaterialCompiler& c)
+{
+    const float pi = 3.14159265f;
+    expect(c, "ND_add_float", {{"in1", floats({1})}, {"in2", floats({2})}}, {3});
+    expect(c, "ND_subtract_vector3", {{"in1", floats({1, 2, 3})}, {"in2", floats({3, 2, 1})}}, {-2, 0, 2});
+    expect(c, "ND_multiply_color3FA", {{"in1", floats({0.5f, 1, 2})}, {"in2", floats({2})}}, {1, 2, 4});
+    expect(c, "ND_divide_float", {{"in1", floats({1})}, {"in2", floats({4})}}, {0.25f});
+    expect(c, "ND_modulo_float", {{"in1", floats({-1})}, {"in2", floats({3})}}, {2});
+    expect(c, "ND_power_float", {{"in1", floats({2})}, {"in2", floats({3})}}, {8});
+    expect(c, "ND_invert_float", {{"in", floats({0.25f})}}, {0.75f});
+    expect(c, "ND_absval_vector3", {{"in", floats({-1, 2, -3})}}, {1, 2, 3});
+    expect(c, "ND_floor_float", {{"in", floats({-1.5f})}}, {-2});
+    expect(c, "ND_ceil_float", {{"in", floats({1.25f})}}, {2});
+    expect(c, "ND_round_float", {{"in", floats({2.5f})}}, {3});
+    expect(c, "ND_sign_float", {{"in", floats({-4})}}, {-1});
+    expect(c, "ND_sqrt_float", {{"in", floats({9})}}, {3});
+    expect(c, "ND_exp_float", {{"in", floats({1})}}, {2.7182818f});
+    expect(c, "ND_ln_float", {{"in", floats({1})}}, {0});
+    expect(c, "ND_sin_float", {{"in", floats({pi / 2})}}, {1});
+    expect(c, "ND_atan2_float", {{"iny", floats({1})}, {"inx", floats({1})}}, {pi / 4});
+    expect(c, "ND_clamp_float", {{"in", floats({3})}, {"low", floats({0})}, {"high", floats({1})}}, {1});
+    expect(c, "ND_min_float", {{"in1", floats({3})}, {"in2", floats({2})}}, {2});
+    expect(c, "ND_max_vector3", {{"in1", floats({1, 5, 3})}, {"in2", floats({2, 2, 2})}}, {2, 5, 3});
+    expect(c, "ND_remap_float",
+           {{"in", floats({0.5f})}, {"inlow", floats({0})}, {"inhigh", floats({1})},
+            {"outlow", floats({2})}, {"outhigh", floats({4})}},
+           {3});
+    expect(c, "ND_smoothstep_float", {{"in", floats({0.25f})}, {"low", floats({0})}, {"high", floats({1})}},
+           {0.15625f});
+    expect(c, "ND_mix_color3", {{"fg", floats({1, 0, 0})}, {"bg", floats({0, 0, 1})}, {"mix", floats({0.25f})}},
+           {0.25f, 0, 0.75f});
+    expect(c, "ND_ifgreater_float",
+           {{"value1", floats({2})}, {"value2", floats({1})}, {"in1", floats({5})}, {"in2", floats({7})}}, {5});
+    expect(c, "ND_ifequal_float",
+           {{"value1", floats({2})}, {"value2", floats({1})}, {"in1", floats({5})}, {"in2", floats({7})}}, {7});
+    expect(c, "ND_dotproduct_vector3", {{"in1", floats({1, 2, 3})}, {"in2", floats({4, 5, 6})}}, {32});
+    expect(c, "ND_crossproduct_vector3", {{"in1", floats({1, 0, 0})}, {"in2", floats({0, 1, 0})}}, {0, 0, 1});
+    expect(c, "ND_normalize_vector3", {{"in", floats({3, 0, 4})}}, {0.6f, 0, 0.8f});
+    expect(c, "ND_magnitude_vector3", {{"in", floats({3, 0, 4})}}, {5});
+    expect(c, "ND_combine3_color3", {{"in1", floats({0.1f})}, {"in2", floats({0.2f})}, {"in3", floats({0.3f})}},
+           {0.1f, 0.2f, 0.3f});
+    expect(c, "ND_extract_color3", {{"in", floats({0.1f, 0.2f, 0.3f})}, {"index", floats({1})}}, {0.2f});
+    expect(c, "ND_hsvtorgb_color3", {{"in", floats({0, 1, 1})}}, {1, 0, 0});
+    expect(c, "ND_hsvtorgb_color3", {{"in", floats({1.0f / 3.0f, 1, 1})}}, {0, 1, 0});
+    expect(c, "ND_rgbtohsv_color3", {{"in", floats({0, 0, 1})}}, {2.0f / 3.0f, 1, 1});
+    expect(c, "ND_luminance_color3", {{"in", floats({1, 0, 0})}}, {0.2722287f, 0.2722287f, 0.2722287f});
+    expect(c, "ND_burn_float", {{"fg", floats({0.5f})}, {"bg", floats({0.5f})}}, {0});
+    expect(c, "ND_screen_float", {{"fg", floats({0.5f})}, {"bg", floats({0.5f})}}, {0.75f});
+    expect(c, "ND_convert_float_color3", {{"in", floats({0.5f})}}, {0.5f, 0.5f, 0.5f});
+    // Node graphs of the standard library, expanded down to native operations.
+    expect(c, "ND_contrast_float", {{"in", floats({0.75f})}, {"amount", floats({2})}, {"pivot", floats({0.5f})}},
+           {1.0f});
+    expect(c, "ND_hsvadjust_color3", {{"in", floats({1, 0, 0})}, {"amount", floats({0.5f, 1, 1})}}, {0, 1, 1});
+    expect(c, "ND_saturate_color3", {{"in", floats({1, 0, 0})}, {"amount", floats({0})}},
+           {0.2722287f, 0.2722287f, 0.2722287f});
+    // safepower keeps the sign of the base: sign(in1) * pow(abs(in1), in2).
+    expect(c, "ND_safepower_float", {{"in1", floats({-2})}, {"in2", floats({2})}}, {-4});
+    expect(c, "ND_distance_vector3", {{"in1", floats({1, 1, 1})}, {"in2", floats({1, 4, 5})}}, {5});
+
+    // Surfaces.
+    expectSurface(c, "ND_UsdPreviewSurface_surfaceshader", {},
+                  {{UCR_SLOT_BASE_COLOR, 0.18f}, {UCR_SLOT_SPECULAR_ROUGHNESS, 0.5f},
+                   {UCR_SLOT_SPECULAR_IOR, 1.5f}, {UCR_SLOT_BASE_METALNESS, 0.0f},
+                   {UCR_SLOT_GEOMETRY_OPACITY, 1.0f}});
+    expectSurface(c, "ND_UsdPreviewSurface_surfaceshader",
+                  {{"useSpecularWorkflow", floats({1})}, {"specularColor", floats({0.04f, 0.04f, 0.04f})}},
+                  {{UCR_SLOT_SPECULAR_IOR, 1.5f}, {UCR_SLOT_SPECULAR_COLOR, 1.0f}});
+    expectSurface(c, "ND_UsdPreviewSurface_surfaceshader",
+                  {{"opacity", floats({0.4f})}, {"opacityThreshold", floats({0.5f})}},
+                  {{UCR_SLOT_GEOMETRY_OPACITY, 0.0f}});
+    expectSurface(c, "ND_open_pbr_surface_surfaceshader", {},
+                  {{UCR_SLOT_BASE_COLOR, 0.8f}, {UCR_SLOT_SPECULAR_ROUGHNESS, 0.3f},
+                   {UCR_SLOT_COAT_IOR, 1.6f}});
+    expectSurface(c, "ND_standard_surface_surfaceshader",
+                  {{"metalness", floats({1})}, {"coat", floats({0.5f})}},
+                  {{UCR_SLOT_BASE_METALNESS, 1.0f}, {UCR_SLOT_COAT_WEIGHT, 0.0f}});  // coat tints the metal
+    expectSurface(c, "ND_standard_surface_surfaceshader", {{"coat", floats({0.5f})}},
+                  {{UCR_SLOT_COAT_WEIGHT, 0.5f}});
+
+    // Noise. Perlin noise is zero on the lattice; one octave of fractal noise is noise.
+    expect(c, "ND_noise3d_float", {{"position", floats({2, -3, 5})}}, {0});
+    expect(c, "ND_noise2d_vector3", {{"texcoord", floats({4, 7})}}, {0, 0, 0});
+    expect(c, "ND_noise3d_float", {{"position", floats({0.5f, 0.5f, 0.5f})}, {"pivot", floats({0.5f})}, {"amplitude", floats({0})}},
+           {0.5f});
+    {
+        ucr::NetworkDesc a = probeNetwork("ND_noise3d_float", "out", 1);
+        a.nodes["n"].inputs["position"].value = floats({1.3f, 2.7f, -0.4f});
+        ucr::NetworkDesc b = probeNetwork("ND_fractal3d_float", "out", 1);
+        b.nodes["n"].inputs["position"].value = floats({1.3f, 2.7f, -0.4f});
+        b.nodes["n"].inputs["octaves"].value = floats({1});
+        Resources res;
+        ucr::CompiledMaterial ra, rb;
+        c.compile(a, res, &ra);
+        c.compile(b, res, &rb);
+        ++checks;
+        const float na = ra.slots[UCR_SLOT_SPECULAR_ROUGHNESS], nb = rb.slots[UCR_SLOT_SPECULAR_ROUGHNESS];
+        if (na != nb || na == 0.0f || std::fabs(na) > 1.0f)
+        {
+            ++failures;
+            std::printf("FAIL noise3d %g vs fractal3d %g\n", na, nb);
+        }
+    }
+    // A feature point sits in every cell: jitter 0 puts it at the centre.
+    expect(c, "ND_worleynoise2d_float", {{"texcoord", floats({3.5f, 1.5f})}, {"jitter", floats({0})}}, {0});
+    expect(c, "ND_worleynoise3d_float", {{"position", floats({3.5f, 1.5f, 2.0f})}, {"jitter", floats({0})}}, {0.5f});
+    expect(c, "ND_cellnoise2d_float", {{"texcoord", floats({3.2f, 1.7f})}}, {0}, 2.0f);  // in range
+
+    // Geometry and colour.
+    expect(c, "ND_rotate3d_vector3", {{"in", floats({1, 0, 0})}, {"amount", floats({90})}, {"axis", floats({0, 0, 1})}},
+           {0, -1, 0});  // MaterialX rotates row vectors: v' = v * M
+    expect(c, "ND_blackbody", {{"temperature", floats({6504})}}, {1.0f, 1.0f, 1.0f}, 0.06f);
+    expect(c, "ND_over_color4", {{"fg", floats({1, 0, 0, 0.5f})}, {"bg", floats({0, 0, 1, 1})}}, {1, 0, 0.5f});
+    expect(c, "ND_acescg_to_lin_rec709_color3", {{"in", floats({1, 1, 1})}}, {1, 1, 1}, 1e-3f);
+    expect(c, "ND_roughness_anisotropy", {{"roughness", floats({0.5f})}, {"anisotropy", floats({0})}}, {0.25f, 0.25f});
+}
+
+void coverage(const ucr::MaterialCompiler& compiler, const mx::DocumentPtr& library, bool list)
+{
+    static const std::set<std::string> skipTypes = {
+        "surfaceshader", "displacementshader", "volumeshader", "lightshader", "material",
+        "BSDF", "EDF", "VDF", "matrix33", "matrix44", "string", "filename"};
+    std::map<std::string, std::vector<std::string>> missing;  // category -> nodedefs
+    std::set<std::string> categories;
+    size_t total = 0, supported = 0;
+    for (const mx::NodeDefPtr& def : library->getNodeDefs())
+    {
+        mx::OutputPtr output = def->getOutputs().empty() ? nullptr : def->getOutputs()[0];
+        if (!output || skipTypes.count(output->getType()) || typeWidth(output->getType()) == 0)
+            continue;
+        ++total;
+        categories.insert(def->getNodeString());
+        ucr::NetworkDesc network =
+            probeNetwork(def->getName(), output->getName(), typeWidth(output->getType()));
+        Resources resources;
+        ucr::CompiledMaterial result;
+        compiler.compile(network, resources, &result);
+        if (result.warnings.empty())
+            ++supported;
+        else
+        {
+            missing[def->getNodeString()].push_back(def->getName());
+            if (list)
+                for (const std::string& w : result.warnings)
+                    std::printf("  %s: %s\n", def->getName().c_str(), w.c_str());
+        }
+    }
+    std::printf("coverage: %zu of %zu nodedefs with value outputs (%zu of %zu categories)\n",
+                supported, total, categories.size() - missing.size(), categories.size());
+    std::printf("not covered:");
+    for (const auto& [category, defs] : missing)
+        std::printf(" %s(%zu)", category.c_str(), defs.size());
+    std::printf("\n");
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc < 2)
+    {
+        std::fprintf(stderr, "usage: material_tests <MaterialX libraries folder> [--list]\n");
+        return 2;
+    }
+    mx::DocumentPtr library = mx::createDocument();
+    try
+    {
+        mx::loadLibraries({"stdlib", "pbrlib", "bxdf", "cmlib"}, mx::FileSearchPath(argv[1]), library);
+    }
+    catch (const std::exception& e)
+    {
+        std::fprintf(stderr, "cannot load the MaterialX libraries: %s\n", e.what());
+        return 2;
+    }
+    if (library->getNodeDefs().empty())
+    {
+        std::fprintf(stderr, "no nodedefs under %s\n", argv[1]);
+        return 2;
+    }
+    const ucr::MaterialCompiler compiler(library);
+    valueTests(compiler);
+    coverage(compiler, library, argc > 2 && std::string(argv[2]) == "--list");
+    std::printf("values: %d of %d checks passed\n", checks - failures, checks);
+    return failures == 0 ? 0 : 1;
+}

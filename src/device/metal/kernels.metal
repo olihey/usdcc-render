@@ -60,6 +60,59 @@ struct UcrMetalTracer
     }
 };
 
+// The scene's textures: UcrTextureGpu as MSL sees it, the handle being the texture itself.
+struct UcrTextureMetal
+{
+    texture2d<float> texture;
+    uint32_t flags;
+    uint32_t pad0;
+};
+
+ucr_device_fn float ucr_wrap(float x, uint32_t mode)
+{
+    if (mode == UCR_ADDRESS_PERIODIC)
+        return x - floor(x);
+    if (mode == UCR_ADDRESS_MIRROR)
+    {
+        const float t = x - 2.0f * floor(0.5f * x);
+        return t > 1.0f ? 2.0f - t : t;
+    }
+    return clamp(x, 0.0f, 1.0f);
+}
+
+// Texture lookups with MaterialX's address modes. Without ray differentials yet, the finest
+// level is sampled; the samples of a pixel filter it.
+struct UcrMetalTextures
+{
+    device const UcrTextureMetal* table;
+    uint32_t count;
+
+    bool sample(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV, thread float* out) thread
+    {
+        if (id >= count || (table[id].flags & UCR_TEXTURE_LOADED) == 0u)
+            return false;
+        // Constant: the default value outside the image.
+        if ((addrU == UCR_ADDRESS_CONSTANT && (u < 0.0f || u > 1.0f)) ||
+            (addrV == UCR_ADDRESS_CONSTANT && (v < 0.0f || v > 1.0f)))
+            return false;
+        constexpr sampler repeat(filter::linear, address::repeat);
+        constexpr sampler mirror(filter::linear, address::mirrored_repeat);
+        constexpr sampler edge(filter::linear, address::clamp_to_edge);
+        float4 c;
+        if (addrU == addrV && addrU == UCR_ADDRESS_PERIODIC)
+            c = table[id].texture.sample(repeat, float2(u, v), level(0.0f));
+        else if (addrU == addrV && addrU == UCR_ADDRESS_MIRROR)
+            c = table[id].texture.sample(mirror, float2(u, v), level(0.0f));
+        else
+            c = table[id].texture.sample(edge, float2(ucr_wrap(u, addrU), ucr_wrap(v, addrV)), level(0.0f));
+        out[0] = c.x;
+        out[1] = c.y;
+        out[2] = c.z;
+        out[3] = c.w;
+        return true;
+    }
+};
+
 kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const UcrMeshGpu* meshes [[buffer(1)]],
                                   device const UcrInstanceGpu* instances [[buffer(2)]],
@@ -72,6 +125,9 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device int32_t* primId [[buffer(9)]],
                                   device int32_t* instanceId [[buffer(10)]],
                                   device int32_t* elementId [[buffer(11)]],
+                                  device const UcrInstr* materialCode [[buffer(12)]],
+                                  device const float* materialConstants [[buffer(13)]],
+                                  device const UcrTextureMetal* textureTable [[buffer(14)]],
                                   uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= params.width || gid.y >= params.height)
@@ -83,6 +139,11 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     scene.instances = instances;
     scene.materials = materials;
     scene.distantLights = distantLights;
+    scene.materialCode = materialCode;
+    scene.materialConstants = materialConstants;
+    UcrMetalTextures textures;
+    textures.table = textureTable;
+    textures.count = params.textureCount;
 
     UcrMetalTracer tracer;
     tracer.accel = accel;
@@ -108,7 +169,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
         aovs.primId = -1;
         aovs.instanceId = -1;
         aovs.elementId = -1;
-        float3 l = ucr_path_trace(params, scene, tracer, origin, direction, rng, first, aovs);
+        float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs);
         // A sample that is not finite would ruin the pixel for good.
         if (!all(isfinite(l)))
             l = float3(0.0f);

@@ -44,7 +44,10 @@ enum : NSUInteger
     kSlotPrimId = 9,
     kSlotInstanceId = 10,
     kSlotElementId = 11,
-    kSlotCount = 12,
+    kSlotMaterialCode = 12,
+    kSlotMaterialConstants = 13,
+    kSlotTextures = 14,
+    kSlotCount = 15,
 };
 
 // Threads per threadgroup: 8 x 8 = 64, what Cycles uses on M3 and later, where Dynamic Caching
@@ -70,6 +73,8 @@ struct MeshEntry
     id<MTLBuffer> normals = nil;
     id<MTLBuffer> triangles = nil;
     id<MTLBuffer> faceIds = nil;
+    id<MTLBuffer> primvarData = nil;   // every primvar's values, one after the other
+    id<MTLBuffer> primvarTable = nil;  // UcrPrimvarGpu per primvar, pointing into primvarData
     id<MTLAccelerationStructure> blas = nil;
 };
 
@@ -95,6 +100,7 @@ private:
     bool buildScene();
     bool buildMeshes(const SceneDesc& scene);
     bool buildInstances(const SceneDesc& scene);
+    bool buildTextures(const SceneDesc& scene);
     bool resizeFilm(int width, int height);
     // Puts every allocation the device owns in the residency set; the caller commits it.
     void updateResidency();
@@ -110,7 +116,13 @@ private:
     id<MTLSharedEvent> _done = nil;
     uint64_t _doneValue = 0;
 
-    id<MTLComputePipelineState> _pathTrace = nil;
+    // The path tracer specialised for a set of material features (UCR_FEATURE_*), made when a
+    // scene first needs it.
+    id<MTLComputePipelineState> pathTracePipeline(uint32_t features);
+    id<MTL4Compiler> _compiler = nil;
+    id<MTLLibrary> _library = nil;
+    std::unordered_map<uint32_t, id<MTLComputePipelineState>> _pathTrace;
+    uint32_t _sceneFeatures = UCR_FEATURE_ALL;
 
     // The scene: what setScene gave, and what was built from it.
     std::shared_ptr<const SceneDesc> _scene;
@@ -119,6 +131,12 @@ private:
     id<MTLBuffer> _meshTable = nil;
     id<MTLBuffer> _instanceTable = nil;
     id<MTLBuffer> _materialTable = nil;
+    id<MTLBuffer> _materialCode = nil;
+    id<MTLBuffer> _materialConstants = nil;
+    // GPU textures by image, kept while the same image is in the scene.
+    std::unordered_map<const TextureImage*, id<MTLTexture>> _textures;
+    id<MTLBuffer> _textureTable = nil;
+    uint32_t _textureCount = 0;
     id<MTLBuffer> _distantLightTable = nil;
     id<MTLBuffer> _instanceDescriptors = nil;
     id<MTLAccelerationStructure> _tlas = nil;
@@ -186,21 +204,15 @@ bool MetalDevice::init(const DeviceOptions& options, std::string* reason)
         return false;
     }
 
-    id<MTLLibrary> library = loadKernels(compiler, options, reason);
-    if (!library)
+    _compiler = compiler;
+    _library = loadKernels(compiler, options, reason);
+    if (!_library)
         return false;
-
-    MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
-    function.name = @"ucr_path_trace_kernel";
-    function.library = library;
-    MTL4ComputePipelineDescriptor* pipelineDesc = [MTL4ComputePipelineDescriptor new];
-    pipelineDesc.computeFunctionDescriptor = function;
-    _pathTrace = [compiler newComputePipelineStateWithDescriptor:pipelineDesc
-                                             compilerTaskOptions:nil
-                                                           error:&error];
-    if (!_pathTrace)
+    // The variant without optional features, which scenes of plain materials use, is made
+    // here, so a broken kernel shows at start-up.
+    if (!pathTracePipeline(0))
     {
-        *reason = "pipeline creation failed: " + toString(error);
+        *reason = "pipeline creation failed";
         return false;
     }
 
@@ -293,6 +305,92 @@ bool MetalDevice::submit(void (^encode)(id<MTL4ComputeCommandEncoder> encoder))
     return [_done waitUntilSignaledValue:_doneValue timeoutMS:kWaitTimeoutMs];
 }
 
+id<MTLComputePipelineState> MetalDevice::pathTracePipeline(uint32_t features)
+{
+    auto found = _pathTrace.find(features);
+    if (found != _pathTrace.end())
+        return found->second;
+
+    MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
+    function.name = @"ucr_path_trace_kernel";
+    function.library = _library;
+    MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+    for (NSUInteger bit = 0; bit < 4; ++bit)
+    {
+        const bool on = (features >> bit) & 1u;
+        [constants setConstantValue:&on type:MTLDataTypeBool atIndex:bit];
+    }
+    MTL4SpecializedFunctionDescriptor* specialized = [MTL4SpecializedFunctionDescriptor new];
+    specialized.functionDescriptor = function;
+    specialized.constantValues = constants;
+    MTL4ComputePipelineDescriptor* pipelineDesc = [MTL4ComputePipelineDescriptor new];
+    pipelineDesc.computeFunctionDescriptor = specialized;
+    NSError* error = nil;
+    id<MTLComputePipelineState> pipeline =
+        [_compiler newComputePipelineStateWithDescriptor:pipelineDesc
+                                     compilerTaskOptions:nil
+                                                   error:&error];
+    if (!pipeline)
+        NSLog(@"usdcc-render: path tracer for features 0x%x: %@", features,
+              error.localizedDescription);
+    _pathTrace[features] = pipeline;
+    return pipeline;
+}
+
+bool MetalDevice::buildTextures(const SceneDesc& scene)
+{
+    std::unordered_set<const TextureImage*> wanted;
+    for (const TextureDesc& t : scene.textures)
+        if (t.image)
+            wanted.insert(t.image.get());
+    for (auto it = _textures.begin(); it != _textures.end();)
+        it = wanted.count(it->first) ? std::next(it) : _textures.erase(it);
+
+    std::vector<UcrTextureGpu> table(scene.textures.size());
+    for (size_t i = 0; i < scene.textures.size(); ++i)
+    {
+        const TextureImage* image = scene.textures[i].image.get();
+        table[i] = UcrTextureGpu{};
+        if (!image || image->width <= 0 || image->height <= 0)
+            continue;
+        auto found = _textures.find(image);
+        if (found == _textures.end())
+        {
+            MTLPixelFormat format = MTLPixelFormatRGBA8Unorm;
+            switch (image->format)
+            {
+            case TextureImage::Format::Rgba8: format = MTLPixelFormatRGBA8Unorm; break;
+            case TextureImage::Format::Rgba8Srgb: format = MTLPixelFormatRGBA8Unorm_sRGB; break;
+            case TextureImage::Format::Rgba16Float: format = MTLPixelFormatRGBA16Float; break;
+            case TextureImage::Format::Rgba32Float: format = MTLPixelFormatRGBA32Float; break;
+            }
+            MTLTextureDescriptor* desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                   width:NSUInteger(image->width)
+                                                                  height:NSUInteger(image->height)
+                                                               mipmapped:NO];
+            desc.storageMode = MTLStorageModeShared;
+            desc.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> texture = [_device newTextureWithDescriptor:desc];
+            if (!texture)
+                continue;
+            texture.label = @"material texture";
+            [texture replaceRegion:MTLRegionMake2D(0, 0, NSUInteger(image->width), NSUInteger(image->height))
+                       mipmapLevel:0
+                         withBytes:image->pixels.data()
+                       bytesPerRow:NSUInteger(image->width) * image->bytesPerPixel()];
+            found = _textures.emplace(image, texture).first;
+        }
+        const MTLResourceID id = found->second.gpuResourceID;
+        static_assert(sizeof(id) == sizeof(table[i].handle), "MTLResourceID is 64 bits");
+        std::memcpy(&table[i].handle, &id, sizeof(id));
+        table[i].flags = UCR_TEXTURE_LOADED;
+    }
+    _textureTable = makeBuffer(table.data(), table.size() * sizeof(UcrTextureGpu), @"texture table");
+    _textureCount = uint32_t(table.size());
+    return _textureTable != nil;
+}
+
 bool MetalDevice::buildMeshes(const SceneDesc& scene)
 {
     // Drop what the scene no longer has.
@@ -325,6 +423,32 @@ bool MetalDevice::buildMeshes(const SceneDesc& scene)
         entry.faceIds = makeBuffer(mesh->faceIds.data(), mesh->faceIds.size() * sizeof(int32_t),
                                    @"mesh face ids");
         if (!entry.positions || !entry.normals || !entry.triangles || !entry.faceIds)
+            return false;
+
+        size_t primvarFloats = 0;
+        for (const MeshDesc::Primvar& pv : mesh->primvars)
+            primvarFloats += pv.data.size();
+        entry.primvarData = makeBuffer(nullptr, primvarFloats * sizeof(float), @"mesh primvars");
+        if (!entry.primvarData)
+            return false;
+        std::vector<UcrPrimvarGpu> table;
+        size_t offset = 0;
+        for (const MeshDesc::Primvar& pv : mesh->primvars)
+        {
+            std::memcpy(static_cast<float*>(entry.primvarData.contents) + offset, pv.data.data(),
+                        pv.data.size() * sizeof(float));
+            UcrPrimvarGpu gpu{};
+            gpu.data = reinterpret_cast<const float*>(entry.primvarData.gpuAddress +
+                                                      offset * sizeof(float));
+            gpu.name = pv.name;
+            gpu.width = pv.width;
+            gpu.interpolation = pv.interpolation;
+            table.push_back(gpu);
+            offset += pv.data.size();
+        }
+        entry.primvarTable = makeBuffer(table.data(), table.size() * sizeof(UcrPrimvarGpu),
+                                        @"mesh primvar table");
+        if (!entry.primvarTable)
             return false;
 
         MTL4AccelerationStructureTriangleGeometryDescriptor* geometry =
@@ -390,6 +514,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         gpu.normals = reinterpret_cast<const float*>(entry.normals.gpuAddress);
         gpu.triangles = reinterpret_cast<const uint32_t*>(entry.triangles.gpuAddress);
         gpu.faceIds = reinterpret_cast<const int32_t*>(entry.faceIds.gpuAddress);
+        gpu.primvars = reinterpret_cast<const UcrPrimvarGpu*>(entry.primvarTable.gpuAddress);
+        gpu.primvarCount = uint32_t(entry.desc->primvars.size());
         gpu.triangleCount = uint32_t(entry.desc->triangleCount());
         if (!entry.desc->normals.empty())
             gpu.flags |= UCR_MESH_HAS_NORMALS;
@@ -446,6 +572,9 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     std::vector<UcrMaterialGpu> materials = scene.materials;
     if (materials.empty())
         materials.push_back(defaultMaterial());
+    _sceneFeatures = 0;
+    for (const UcrMaterialGpu& m : materials)
+        _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_ALL;
 
     _meshTable =
         makeBuffer(meshTable.data(), meshTable.size() * sizeof(UcrMeshGpu), @"mesh table");
@@ -453,6 +582,11 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
                                 instanceTable.size() * sizeof(UcrInstanceGpu), @"instance table");
     _materialTable = makeBuffer(materials.data(), materials.size() * sizeof(UcrMaterialGpu),
                                 @"material table");
+    _materialCode = makeBuffer(scene.materialCode.data(),
+                               scene.materialCode.size() * sizeof(UcrInstr), @"material code");
+    _materialConstants =
+        makeBuffer(scene.materialConstants.data(),
+                   scene.materialConstants.size() * sizeof(float), @"material constants");
     _distantLightTable =
         makeBuffer(scene.distantLights.data(),
                    scene.distantLights.size() * sizeof(UcrDistantLightGpu), @"distant lights");
@@ -460,7 +594,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     _instanceCount = uint32_t(descriptors.size());
     _tlas = nil;
     _instanceDescriptors = nil;
-    if (!_meshTable || !_instanceTable || !_materialTable || !_distantLightTable)
+    if (!_meshTable || !_instanceTable || !_materialTable || !_distantLightTable ||
+        !_materialCode || !_materialConstants)
         return false;
     if (descriptors.empty())
     {
@@ -511,7 +646,7 @@ bool MetalDevice::buildScene()
         return true;
     @autoreleasepool
     {
-        if (!buildMeshes(*_scene) || !buildInstances(*_scene))
+        if (!buildTextures(*_scene) || !buildMeshes(*_scene) || !buildInstances(*_scene))
             return false;
     }
     _builtVersion = _scene->version;
@@ -555,12 +690,19 @@ void MetalDevice::updateResidency()
         add(entry.second.normals);
         add(entry.second.triangles);
         add(entry.second.faceIds);
+        add(entry.second.primvarData);
+        add(entry.second.primvarTable);
         add(entry.second.blas);
     }
     add(_params);
     add(_meshTable);
     add(_instanceTable);
     add(_materialTable);
+    add(_materialCode);
+    add(_materialConstants);
+    add(_textureTable);
+    for (const auto& entry : _textures)
+        add(entry.second);
     add(_distantLightTable);
     add(_instanceDescriptors);
     add(_tlas);
@@ -604,12 +746,16 @@ bool MetalDevice::render(const FrameRequest& request)
     params.instanceCount = _instanceCount;
     params.debugView = request.debugView;
     params.flags = request.domeVisibleToCamera ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u;
+    params.textureCount = _textureCount;
     std::memcpy(_params.contents, &params, sizeof(params));
 
     [_arguments setAddress:_params.gpuAddress atIndex:kSlotParams];
     [_arguments setAddress:_meshTable.gpuAddress atIndex:kSlotMeshes];
     [_arguments setAddress:_instanceTable.gpuAddress atIndex:kSlotInstances];
     [_arguments setAddress:_materialTable.gpuAddress atIndex:kSlotMaterials];
+    [_arguments setAddress:_materialCode.gpuAddress atIndex:kSlotMaterialCode];
+    [_arguments setAddress:_materialConstants.gpuAddress atIndex:kSlotMaterialConstants];
+    [_arguments setAddress:_textureTable.gpuAddress atIndex:kSlotTextures];
     [_arguments setAddress:_distantLightTable.gpuAddress atIndex:kSlotDistantLights];
     if (_tlas)
         [_arguments setResource:_tlas.gpuResourceID atBufferIndex:kSlotAccel];
@@ -620,7 +766,11 @@ bool MetalDevice::render(const FrameRequest& request)
     [_arguments setAddress:_instanceId.gpuAddress atIndex:kSlotInstanceId];
     [_arguments setAddress:_elementId.gpuAddress atIndex:kSlotElementId];
 
-    id<MTLComputePipelineState> pipeline = _pathTrace;
+    id<MTLComputePipelineState> pipeline = pathTracePipeline(_sceneFeatures);
+    if (!pipeline)
+        pipeline = pathTracePipeline(UCR_FEATURE_ALL);
+    if (!pipeline)
+        return false;
     id<MTL4ArgumentTable> arguments = _arguments;
     const MTLSize grid = MTLSizeMake(NSUInteger(_width), NSUInteger(_height), 1);
     return submit(^(id<MTL4ComputeCommandEncoder> encoder) {

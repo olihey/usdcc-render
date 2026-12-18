@@ -60,3 +60,8 @@ endif()
 set(UCR_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugin/usd")
 
 add_subdirectory(src)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

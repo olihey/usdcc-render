@@ -1,0 +1,219 @@
+// Materials as the kernels see them (docs/ARCHITECTURE.md §8).
+//
+// Every material ends in the inputs of one OpenPBR surface: the slots below, named after the
+// inputs of MaterialX's open_pbr_surface. A material carries the slots' values with everything
+// constant folded on the host, plus a bytecode program that overwrites the slots that vary
+// over the surface (textures, primvars, procedural patterns). A material without varying
+// inputs has no program.
+#pragma once
+
+#include "kernel/compat/compat.h"
+
+// Slots: offsets into UcrMaterialGpu::slots. Colours and vectors take three floats.
+#define UCR_SLOT_BASE_WEIGHT 0
+#define UCR_SLOT_BASE_COLOR 1
+#define UCR_SLOT_BASE_DIFFUSE_ROUGHNESS 4
+#define UCR_SLOT_BASE_METALNESS 5
+#define UCR_SLOT_SPECULAR_WEIGHT 6
+#define UCR_SLOT_SPECULAR_COLOR 7
+#define UCR_SLOT_SPECULAR_ROUGHNESS 10
+#define UCR_SLOT_SPECULAR_ROUGHNESS_ANISOTROPY 11
+#define UCR_SLOT_SPECULAR_IOR 12
+#define UCR_SLOT_TRANSMISSION_WEIGHT 13
+#define UCR_SLOT_TRANSMISSION_COLOR 14
+#define UCR_SLOT_TRANSMISSION_DEPTH 17
+#define UCR_SLOT_TRANSMISSION_SCATTER 18
+#define UCR_SLOT_TRANSMISSION_SCATTER_ANISOTROPY 21
+#define UCR_SLOT_TRANSMISSION_DISPERSION_SCALE 22
+#define UCR_SLOT_TRANSMISSION_DISPERSION_ABBE_NUMBER 23
+#define UCR_SLOT_SUBSURFACE_WEIGHT 24
+#define UCR_SLOT_SUBSURFACE_COLOR 25
+#define UCR_SLOT_SUBSURFACE_RADIUS 28
+#define UCR_SLOT_SUBSURFACE_RADIUS_SCALE 29
+#define UCR_SLOT_SUBSURFACE_SCATTER_ANISOTROPY 32
+#define UCR_SLOT_FUZZ_WEIGHT 33
+#define UCR_SLOT_FUZZ_COLOR 34
+#define UCR_SLOT_FUZZ_ROUGHNESS 37
+#define UCR_SLOT_COAT_WEIGHT 38
+#define UCR_SLOT_COAT_COLOR 39
+#define UCR_SLOT_COAT_ROUGHNESS 42
+#define UCR_SLOT_COAT_ROUGHNESS_ANISOTROPY 43
+#define UCR_SLOT_COAT_IOR 44
+#define UCR_SLOT_COAT_DARKENING 45
+#define UCR_SLOT_THIN_FILM_WEIGHT 46
+#define UCR_SLOT_THIN_FILM_THICKNESS 47
+#define UCR_SLOT_THIN_FILM_IOR 48
+#define UCR_SLOT_EMISSION_LUMINANCE 49
+#define UCR_SLOT_EMISSION_COLOR 50
+#define UCR_SLOT_GEOMETRY_OPACITY 53
+#define UCR_SLOT_GEOMETRY_THIN_WALLED 54
+// World-space directions; all zero means the surface's own (interpolated normal, tangent from
+// the texture coordinates).
+#define UCR_SLOT_GEOMETRY_NORMAL 55
+#define UCR_SLOT_GEOMETRY_TANGENT 58
+#define UCR_SLOT_GEOMETRY_COAT_NORMAL 61
+#define UCR_SLOT_GEOMETRY_COAT_TANGENT 64
+#define UCR_SLOT_COUNT 67
+#define UCR_SLOT_STORAGE 68  // rounded up to 16 bytes
+
+// UcrMaterialGpu::flags
+#define UCR_MATERIAL_HAS_OPACITY 0x1u  // geometry_opacity may be below 1 somewhere
+
+// OpenPBR's optional parts a material uses, in UcrMaterialGpu::flags from bit
+// UCR_MATERIAL_FEATURE_SHIFT on. The kernels are specialised for the features a scene's
+// materials use, since the full BSDF costs many times the registers of a plain one
+// (docs/ARCHITECTURE.md §8.2). Bit n is Metal function constant n.
+#define UCR_FEATURE_COAT_FUZZ 0x1u     // coat or fuzz
+#define UCR_FEATURE_DISPERSION 0x2u
+#define UCR_FEATURE_TRANSLUCENCY 0x4u  // transmission or subsurface
+#define UCR_FEATURE_METALLIC 0x8u
+#define UCR_FEATURE_ALL 0xfu
+#define UCR_MATERIAL_FEATURE_SHIFT 8u
+
+struct UcrMaterialGpu
+{
+    float slots[UCR_SLOT_STORAGE];
+    uint32_t codeOffset;   // first instruction in the scene's code buffer
+    uint32_t codeCount;    // 0: the slots are final
+    uint32_t constOffset;  // first float of this material's constants
+    uint32_t flags;
+};
+
+// One instruction: four words.
+//   op:   opcode in bits 0-15, value width (1-4 floats) in bits 16-19
+//   dst:  destination register
+//   args: up to four source registers, one byte each (a = bits 0-7)
+//   imm:  an operand that is not a register (constant offset, slot, texture, primvar, ...)
+struct UcrInstr
+{
+    uint32_t op;
+    uint32_t dst;
+    uint32_t args;
+    uint32_t imm;
+};
+
+#define UCR_MAT_MAX_REGISTERS 48
+#define UCR_MAT_NO_REGISTER 255u
+
+// Opcodes. Element-wise ops work on the first `width` floats of their registers; the compiler
+// broadcasts scalars to the width first, so the operands of an element-wise op have one width.
+#define UCR_OP_CONST 1        // dst = constants[imm .. imm + width)
+#define UCR_OP_STORE 2        // slots[imm .. imm + width) = a
+#define UCR_OP_SPLAT 3        // dst = a.x in every element
+#define UCR_OP_EXTRACT 4      // dst.x = a[imm]
+#define UCR_OP_COMBINE 5      // dst = (a.x, b.x, c.x, d.x) up to width
+#define UCR_OP_MOVE 6         // dst = a; imm != 0 fills the elements from width to 3 with imm's
+                              // fill pattern: 1 = 0,0,0  2 = 1 for the 4th element
+#define UCR_OP_ADD 10
+#define UCR_OP_SUB 11
+#define UCR_OP_MUL 12
+#define UCR_OP_DIV 13
+#define UCR_OP_MOD 14         // MaterialX mx_mod: a - b * floor(a / b)
+#define UCR_OP_POW 15
+#define UCR_OP_MIN 16
+#define UCR_OP_MAX 17
+#define UCR_OP_ATAN2 18       // atan2(a = y, b = x)
+#define UCR_OP_ABS 20
+#define UCR_OP_SIGN 21
+#define UCR_OP_FLOOR 22
+#define UCR_OP_CEIL 23
+#define UCR_OP_ROUND 24
+#define UCR_OP_FRACT 25
+#define UCR_OP_SQRT 26
+#define UCR_OP_EXP 27
+#define UCR_OP_LN 28
+#define UCR_OP_SIN 29
+#define UCR_OP_COS 30
+#define UCR_OP_TAN 31
+#define UCR_OP_ASIN 32
+#define UCR_OP_ACOS 33
+#define UCR_OP_CLAMP 40       // clamp(a, b, c)
+#define UCR_OP_MIX 41         // mix(bg = a, fg = b, amount = c)
+#define UCR_OP_SMOOTHSTEP 42  // smoothstep(low = b, high = c, a)
+#define UCR_OP_SELECT_GT 43   // (a > b) ? c : d, comparing first elements
+#define UCR_OP_SELECT_GE 44   // (a >= b) ? c : d
+#define UCR_OP_SELECT_EQ 45   // (a == b) ? c : d
+#define UCR_OP_AND 46         // booleans are 0 and 1
+#define UCR_OP_OR 47
+#define UCR_OP_NOT 48
+#define UCR_OP_XOR 49
+#define UCR_OP_DOT 50         // dst.x = dot(a, b) over width
+#define UCR_OP_CROSS 51
+#define UCR_OP_LENGTH 52      // dst.x = length(a) over width
+#define UCR_OP_NORMALIZE 53
+#define UCR_OP_LUMINANCE 54   // dst = dot(a.rgb, b.rgb) in the first three elements, a.w kept
+#define UCR_OP_RGB_TO_HSV 55
+#define UCR_OP_HSV_TO_RGB 56
+// MaterialX noise (kernel/material/mx_noise.h); imm: dimensions (2 or 3) of position a.
+#define UCR_OP_NOISE 60       // perlin noise, before amplitude and pivot
+#define UCR_OP_FRACTAL 61     // octaves b, lacunarity c, diminish d
+#define UCR_OP_CELLNOISE 62
+#define UCR_OP_WORLEY 63      // jitter b, style c
+#define UCR_OP_BLACKBODY 64   // linear Rec.709 colour of temperature a in kelvin
+// Surface context
+#define UCR_OP_POSITION 70    // imm: UCR_SPACE_*
+#define UCR_OP_NORMAL 71
+#define UCR_OP_TANGENT 72
+#define UCR_OP_BITANGENT 73
+#define UCR_OP_PRIMVAR 75     // imm: primvar name id; a: fallback
+#define UCR_OP_TIME 76
+#define UCR_OP_TRANSFORM 77   // a between spaces; imm: kind | from << 4 | to << 8
+// Textures
+#define UCR_OP_IMAGE 80       // dst = texture imm at uv a, b if the texture is missing;
+                              // c and d: address modes in u and v (UCR_ADDRESS_*)
+
+#define UCR_SPACE_OBJECT 0u
+#define UCR_SPACE_WORLD 1u
+
+#define UCR_TRANSFORM_POINT 0u
+#define UCR_TRANSFORM_VECTOR 1u
+#define UCR_TRANSFORM_NORMAL 2u
+
+#define UCR_ADDRESS_PERIODIC 0u
+#define UCR_ADDRESS_CLAMP 1u
+#define UCR_ADDRESS_MIRROR 2u
+#define UCR_ADDRESS_CONSTANT 3u  // outside [0, 1] gives the default value
+
+// open_pbr_surface's own defaults.
+ucr_device_fn void ucr_material_set_defaults(ucr_private float* s)
+{
+    for (int i = 0; i < UCR_SLOT_STORAGE; ++i)
+        s[i] = 0.0f;
+    s[UCR_SLOT_BASE_WEIGHT] = 1.0f;
+    s[UCR_SLOT_BASE_COLOR + 0] = s[UCR_SLOT_BASE_COLOR + 1] = s[UCR_SLOT_BASE_COLOR + 2] = 0.8f;
+    s[UCR_SLOT_SPECULAR_WEIGHT] = 1.0f;
+    s[UCR_SLOT_SPECULAR_COLOR + 0] = s[UCR_SLOT_SPECULAR_COLOR + 1] = s[UCR_SLOT_SPECULAR_COLOR + 2] = 1.0f;
+    s[UCR_SLOT_SPECULAR_ROUGHNESS] = 0.3f;
+    s[UCR_SLOT_SPECULAR_IOR] = 1.5f;
+    s[UCR_SLOT_TRANSMISSION_COLOR + 0] = s[UCR_SLOT_TRANSMISSION_COLOR + 1] = s[UCR_SLOT_TRANSMISSION_COLOR + 2] = 1.0f;
+    s[UCR_SLOT_TRANSMISSION_DISPERSION_ABBE_NUMBER] = 20.0f;
+    s[UCR_SLOT_SUBSURFACE_COLOR + 0] = s[UCR_SLOT_SUBSURFACE_COLOR + 1] = s[UCR_SLOT_SUBSURFACE_COLOR + 2] = 0.8f;
+    s[UCR_SLOT_SUBSURFACE_RADIUS] = 1.0f;
+    s[UCR_SLOT_SUBSURFACE_RADIUS_SCALE + 0] = 1.0f;
+    s[UCR_SLOT_SUBSURFACE_RADIUS_SCALE + 1] = 0.5f;
+    s[UCR_SLOT_SUBSURFACE_RADIUS_SCALE + 2] = 0.25f;
+    s[UCR_SLOT_FUZZ_COLOR + 0] = s[UCR_SLOT_FUZZ_COLOR + 1] = s[UCR_SLOT_FUZZ_COLOR + 2] = 1.0f;
+    s[UCR_SLOT_FUZZ_ROUGHNESS] = 0.5f;
+    s[UCR_SLOT_COAT_COLOR + 0] = s[UCR_SLOT_COAT_COLOR + 1] = s[UCR_SLOT_COAT_COLOR + 2] = 1.0f;
+    s[UCR_SLOT_COAT_IOR] = 1.6f;
+    s[UCR_SLOT_COAT_DARKENING] = 1.0f;
+    s[UCR_SLOT_THIN_FILM_THICKNESS] = 0.5f;
+    s[UCR_SLOT_THIN_FILM_IOR] = 1.4f;
+    s[UCR_SLOT_EMISSION_COLOR + 0] = s[UCR_SLOT_EMISSION_COLOR + 1] = s[UCR_SLOT_EMISSION_COLOR + 2] = 1.0f;
+    s[UCR_SLOT_GEOMETRY_OPACITY] = 1.0f;
+}
+
+ucr_device_fn uint32_t ucr_instr_opcode(UcrInstr i)
+{
+    return i.op & 0xffffu;
+}
+
+ucr_device_fn uint32_t ucr_instr_width(UcrInstr i)
+{
+    return (i.op >> 16) & 0xfu;
+}
+
+ucr_device_fn uint32_t ucr_instr_arg(UcrInstr i, uint32_t n)
+{
+    return (i.args >> (8u * n)) & 0xffu;
+}

@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace ucr {
@@ -20,6 +21,17 @@ struct MeshDesc
     bool normalsPerCorner = false;
     std::vector<uint32_t> triangles;    // three vertex indices per triangle
     std::vector<int32_t> faceIds;       // authored face of each triangle
+
+    // Numeric primvars other than points and normals, ready for the kernels: uniform ones per
+    // triangle, face-varying ones per triangle corner.
+    struct Primvar
+    {
+        uint32_t name = 0;  // primvarNameId
+        uint32_t width = 1;
+        uint32_t interpolation = UCR_PRIMVAR_CONSTANT;
+        std::vector<float> data;
+    };
+    std::vector<Primvar> primvars;
 
     size_t vertexCount() const { return positions.size() / 3; }
     size_t triangleCount() const { return triangles.size() / 3; }
@@ -35,10 +47,46 @@ struct InstanceDesc
     int32_t instanceId = -1;
 };
 
+// Texels of a texture, RGBA, rows bottom to top: row 0 is t = 0 of the texture coordinates, as
+// USD's st has it. Colour data that is sRGB encoded stays so in Rgba8Srgb (the GPU decodes it);
+// every other format holds linear values.
+struct TextureImage
+{
+    enum class Format
+    {
+        Rgba8,
+        Rgba8Srgb,
+        Rgba16Float,
+        Rgba32Float,
+    };
+    int width = 0;
+    int height = 0;
+    Format format = Format::Rgba8;
+    std::vector<uint8_t> pixels;
+
+    size_t bytesPerPixel() const
+    {
+        return format == Format::Rgba16Float ? 8 : format == Format::Rgba32Float ? 16 : 4;
+    }
+};
+
+// A texture a material reads, by file and the colour space its texels are in ("auto" decides by
+// the file's format, as UsdUVTexture does). image is null when the file could not be read; the
+// material's default value stands in.
+struct TextureDesc
+{
+    std::string path;
+    std::string colorSpace;
+    std::shared_ptr<const TextureImage> image;
+};
+
 struct SceneDesc
 {
     std::vector<std::shared_ptr<const MeshDesc>> meshes;
     std::vector<UcrMaterialGpu> materials;
+    std::vector<UcrInstr> materialCode;     // the programs of all materials
+    std::vector<float> materialConstants;  // and their constants
+    std::vector<TextureDesc> textures;      // indexed by the programs' IMAGE instructions
     std::vector<InstanceDesc> instances;
     std::vector<UcrDistantLightGpu> distantLights;
     float domeRadiance[3] = {0.0f, 0.0f, 0.0f};
@@ -46,6 +94,11 @@ struct SceneDesc
     uint64_t version = 0;
 };
 
+// The surface of geometry without a material: UsdPreviewSurface's defaults.
 UcrMaterialGpu defaultMaterial();
+
+// A stable id for a primvar name, the same for the life of the process. "st" is
+// UCR_PRIMVAR_ST.
+uint32_t primvarNameId(const std::string& name);
 
 }  // namespace ucr

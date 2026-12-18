@@ -1,0 +1,392 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+# M2 coverage: shading networks compiled to OpenPBR inputs.
+# - Ground: open_pbr_surface, base_color from MaterialX's checkerboard node graph on "st".
+# - Glass: open_pbr_surface with full transmission (a volumetric interface).
+# - Coated: standard_surface with a clear coat, through MaterialX's translation graph.
+# - Pattern: open_pbr_surface, base_color from position -> multiply -> sin -> abs -> convert.
+# - Emitter: open_pbr_surface emission in nits.
+# - Faces: UsdPreviewSurface, diffuseColor from a UsdPrimvarReader of a uniform displayColor.
+# - Leaf: UsdPreviewSurface with opacity 0.3 (a stochastic cut-out).
+# - Poster: UsdPreviewSurface with UsdUVTexture colour (sRGB) and a tangent-space normal map.
+# - MtlxPoster: open_pbr_surface with tiledimage colour and a normalmap node.
+# The textures come from textures/make_textures.py; st = (0, 0) is the white corner.
+
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float focalLength = 24
+        float2 clippingRange = (0.1, 1000)
+        double3 xformOp:translate = (0, 3.5, 12)
+        float xformOp:rotateX = -14
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+    def Mesh "Ground" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-10, 0, 10), (10, 0, 10), (10, 0, -10), (-10, 0, -10)]
+        normal3f[] normals = [(0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 1, 0)] (
+            interpolation = "vertex"
+        )
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Looks/Checker>
+    }
+
+    def Sphere "Glass" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 1
+        double3 xformOp:translate = (-4.5, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Glass>
+    }
+
+    def Sphere "Coated" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 1
+        double3 xformOp:translate = (-1.5, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Coated>
+    }
+
+    def Sphere "Pattern" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 1
+        double3 xformOp:translate = (1.5, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Pattern>
+    }
+
+    def Sphere "Emitter" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 0.5
+        double3 xformOp:translate = (4.5, 0.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Emitter>
+    }
+
+    def Mesh "Faces" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [0, 1, 3, 2, 2, 3, 5, 4, 4, 5, 7, 6, 6, 7, 1, 0, 1, 7, 5, 3, 6, 0, 2, 4]
+        point3f[] points = [(-0.8, -0.8, 0.8), (0.8, -0.8, 0.8), (-0.8, 0.8, 0.8), (0.8, 0.8, 0.8), (-0.8, 0.8, -0.8), (0.8, 0.8, -0.8), (-0.8, -0.8, -0.8), (0.8, -0.8, -0.8)]
+        color3f[] primvars:displayColor = [(0.9, 0.1, 0.1), (0.1, 0.9, 0.1), (0.1, 0.1, 0.9), (0.9, 0.9, 0.1), (0.1, 0.9, 0.9), (0.9, 0.1, 0.9)] (
+            interpolation = "uniform"
+        )
+        uniform token subdivisionScheme = "none"
+        double3 xformOp:translate = (0, 0.8, -3.5)
+        float xformOp:rotateY = 35
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY"]
+        rel material:binding = </World/Looks/Faces>
+    }
+
+    def Mesh "Leaf" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1, 0, 0), (1, 0, 0), (1, 2, 0), (-1, 2, 0)]
+        uniform token subdivisionScheme = "none"
+        double3 xformOp:translate = (3.2, 0, 2.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Leaf>
+    }
+
+    def Mesh "Poster" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-6.5, 0.2, -5), (-2.5, 0.2, -5), (-2.5, 4.2, -5), (-6.5, 4.2, -5)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Looks/Poster>
+    }
+
+    def Mesh "MtlxPoster" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(2.5, 0.2, -5), (6.5, 0.2, -5), (6.5, 4.2, -5), (2.5, 4.2, -5)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "faceVarying"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Looks/MtlxPoster>
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Poster"
+        {
+            token outputs:surface.connect = </World/Looks/Poster/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </World/Looks/Poster/Color.outputs:rgb>
+                normal3f inputs:normal.connect = </World/Looks/Poster/Bumps.outputs:rgb>
+                float inputs:roughness = 0.35
+                token outputs:surface
+            }
+
+            def Shader "St"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+
+            def Shader "Color"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @textures/grid.png@
+                token inputs:sourceColorSpace = "sRGB"
+                float2 inputs:st.connect = </World/Looks/Poster/St.outputs:result>
+                float3 outputs:rgb
+            }
+
+            def Shader "Bumps"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @textures/bumps.png@
+                token inputs:sourceColorSpace = "raw"
+                float4 inputs:scale = (2, 2, 2, 1)
+                float4 inputs:bias = (-1, -1, -1, 0)
+                float2 inputs:st.connect = </World/Looks/Poster/St.outputs:result>
+                float3 outputs:rgb
+            }
+        }
+
+        def Material "MtlxPoster"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/MtlxPoster/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color.connect = </World/Looks/MtlxPoster/Color.outputs:out>
+                float3 inputs:geometry_normal.connect = </World/Looks/MtlxPoster/Normal.outputs:out>
+                float inputs:specular_roughness = 0.35
+                token outputs:out
+            }
+
+            def Shader "Color"
+            {
+                uniform token info:id = "ND_tiledimage_color3"
+                asset inputs:file = @textures/grid.png@ (
+                    colorSpace = "srgb_texture"
+                )
+                float2 inputs:uvtiling = (2, 1)
+                color3f outputs:out
+            }
+
+            def Shader "BumpTexture"
+            {
+                uniform token info:id = "ND_image_vector3"
+                asset inputs:file = @textures/bumps.png@
+                float3 outputs:out
+            }
+
+            def Shader "Normal"
+            {
+                uniform token info:id = "ND_normalmap_float"
+                float3 inputs:in.connect = </World/Looks/MtlxPoster/BumpTexture.outputs:out>
+                float3 outputs:out
+            }
+        }
+
+        def Material "Checker"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Checker/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color.connect = </World/Looks/Checker/Pattern.outputs:out>
+                float inputs:specular_roughness = 0.6
+                token outputs:out
+            }
+
+            def Shader "Pattern"
+            {
+                uniform token info:id = "ND_checkerboard_color3"
+                color3f inputs:color1 = (0.8, 0.8, 0.8)
+                color3f inputs:color2 = (0.15, 0.15, 0.15)
+                float2 inputs:uvtiling = (10, 10)
+                color3f outputs:out
+            }
+        }
+
+        def Material "Glass"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Glass/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                float inputs:transmission_weight = 1
+                color3f inputs:transmission_color = (0.85, 0.95, 1.0)
+                float inputs:specular_roughness = 0
+                float inputs:specular_ior = 1.5
+                token outputs:out
+            }
+        }
+
+        def Material "Coated"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Coated/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                float inputs:base = 1
+                color3f inputs:base_color = (0.6, 0.05, 0.05)
+                float inputs:specular_roughness = 0.5
+                float inputs:coat = 1
+                float inputs:coat_roughness = 0.02
+                token outputs:out
+            }
+        }
+
+        def Material "Pattern"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Pattern/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color.connect = </World/Looks/Pattern/ToColor.outputs:out>
+                float inputs:specular_roughness = 0.35
+                token outputs:out
+            }
+
+            def Shader "Position"
+            {
+                uniform token info:id = "ND_position_vector3"
+                string inputs:space = "object"
+                float3 outputs:out
+            }
+
+            def Shader "Scale"
+            {
+                uniform token info:id = "ND_multiply_vector3FA"
+                float3 inputs:in1.connect = </World/Looks/Pattern/Position.outputs:out>
+                float inputs:in2 = 4
+                float3 outputs:out
+            }
+
+            def Shader "Wave"
+            {
+                uniform token info:id = "ND_sin_vector3"
+                float3 inputs:in.connect = </World/Looks/Pattern/Scale.outputs:out>
+                float3 outputs:out
+            }
+
+            def Shader "Fold"
+            {
+                uniform token info:id = "ND_absval_vector3"
+                float3 inputs:in.connect = </World/Looks/Pattern/Wave.outputs:out>
+                float3 outputs:out
+            }
+
+            def Shader "ToColor"
+            {
+                uniform token info:id = "ND_convert_vector3_color3"
+                float3 inputs:in.connect = </World/Looks/Pattern/Fold.outputs:out>
+                color3f outputs:out
+            }
+        }
+
+        def Material "Emitter"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Emitter/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color = (0, 0, 0)
+                float inputs:emission_luminance = 8
+                color3f inputs:emission_color = (1, 0.6, 0.2)
+                token outputs:out
+            }
+        }
+
+        def Material "Faces"
+        {
+            token outputs:surface.connect = </World/Looks/Faces/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </World/Looks/Faces/Color.outputs:result>
+                float inputs:roughness = 0.4
+                token outputs:surface
+            }
+
+            def Shader "Color"
+            {
+                uniform token info:id = "UsdPrimvarReader_float3"
+                string inputs:varname = "displayColor"
+                float3 inputs:fallback = (1, 0, 1)
+                float3 outputs:result
+            }
+        }
+
+        def Material "Leaf"
+        {
+            token outputs:surface.connect = </World/Looks/Leaf/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.2, 0.6, 0.1)
+                float inputs:opacity = 0.3
+                token outputs:surface
+            }
+        }
+    }
+
+    def DomeLight "Sky"
+    {
+        float inputs:intensity = 0.6
+        color3f inputs:color = (0.55, 0.7, 1.0)
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:intensity = 2.5
+        bool inputs:normalize = 1
+        float inputs:angle = 1
+        float3 xformOp:rotateXYZ = (-50, 35, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+}
