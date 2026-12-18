@@ -301,6 +301,25 @@ int main()
                "        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
            3.0 * offsetRect + rectIrradiance(1.0, 1.0, 0.5, H) + 0.5);
 
+    // Authored face-varying normals on a mesh of triangles only (Hydra reports their
+    // triangulation as unchanged): tilted 60 degrees, they halve a light from straight above.
+    {
+        std::string n = "(0.8660254, 0.5, 0)";
+        std::string normals;
+        for (int i = 0; i < 6; ++i)
+            normals += (i ? ", " : "") + n;
+        expect("face-varying normals on triangles",
+               "\n    def Mesh \"Tilted\" (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n    )\n    {\n"
+               "        rel material:binding = </World/White>\n"
+               "        int[] faceVertexCounts = [3, 3]\n        int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]\n"
+               "        point3f[] points = [(-20, 0.01, -20), (-20, 0.01, 20), (20, 0.01, 20), (20, 0.01, -20)]\n"
+               "        normal3f[] normals = [" + normals + "] (\n            interpolation = \"faceVarying\"\n        )\n    }\n"
+               "    def DistantLight \"Sun\"\n    {\n        float inputs:angle = 0.5\n        float inputs:intensity = 1\n"
+               "        bool inputs:normalize = 1\n        float xformOp:rotateX = -90\n"
+               "        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
+               0.5);
+    }
+
     // A black cut-out of opacity 0.3 between the plane and a rect light: shadow rays and BSDF
     // rays pass it 70% of the way, and so do camera rays (it shows black the rest), 0.49 in all.
     expect("rect behind a cut-out",

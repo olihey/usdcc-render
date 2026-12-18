@@ -1506,11 +1506,13 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
     }
     else if (!normals.empty() && interpolation == HdPrimvarSchemaTokens->faceVarying)
     {
+        // "Unchanged" means every face is a triangle already: the input is the result.
         VtValue triangulated;
-        if (util.ComputeTriangulatedFaceVaryingPrimvar(normals.cdata(), int(normals.size()),
-                                                       HdTypeFloatVec3, &triangulated) ==
-                HdMeshComputationResult::Success &&
-            triangulated.IsHolding<VtVec3fArray>())
+        const HdMeshComputationResult result = util.ComputeTriangulatedFaceVaryingPrimvar(
+            normals.cdata(), int(normals.size()), HdTypeFloatVec3, &triangulated);
+        if (result == HdMeshComputationResult::Unchanged)
+            triangulated = VtValue(normals);
+        if (result != HdMeshComputationResult::Error && triangulated.IsHolding<VtVec3fArray>())
         {
             const VtVec3fArray& corners = triangulated.UncheckedGet<VtVec3fArray>();
             if (corners.size() == triangles.size() * 3)
@@ -1587,14 +1589,17 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
             static const HdType types[] = {HdTypeFloat, HdTypeFloatVec2, HdTypeFloatVec3,
                                            HdTypeFloatVec4};
             VtValue triangulated;
-            if (util.ComputeTriangulatedFaceVaryingPrimvar(values.data(), int(count),
-                                                           types[pv.width - 1], &triangulated) !=
-                HdMeshComputationResult::Success)
+            const HdMeshComputationResult result = util.ComputeTriangulatedFaceVaryingPrimvar(
+                values.data(), int(count), types[pv.width - 1], &triangulated);
+            if (result == HdMeshComputationResult::Error)
                 continue;
             std::vector<float> corners;
-            uint32_t width = 0;
-            if (!ToFloats(triangulated, &width, &corners) || width != pv.width ||
-                corners.size() != triangles.size() * 3 * width)
+            uint32_t width = pv.width;
+            if (result == HdMeshComputationResult::Unchanged)
+                corners = values;  // every face is a triangle already
+            else if (!ToFloats(triangulated, &width, &corners))
+                continue;
+            if (width != pv.width || corners.size() != triangles.size() * 3 * width)
                 continue;
             pv.interpolation = UCR_PRIMVAR_CORNER;
             pv.data.reserve(kept.size() * 3 * width);
