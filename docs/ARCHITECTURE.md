@@ -426,16 +426,32 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   (`kernel/film/adaptive.h`): every second sample also goes, doubled, into a half buffer; a
   pixel's relative error is |full − half| / √|full| per sample (Cycles' measure, after Dammertz
   et al.). It is checked every fourth sample from `minSamples` on, in two passes over the film:
-  each pixel's own error, then a pixel stops only when its whole 3×3 neighbourhood is below the
-  threshold. Each pixel keeps its own sample count and is divided by it, and stopped pixels
-  return at the top of the path tracer. The image is converged at `maxSamples` or when every
+  each pixel's own error, then a pixel stops when the others of its 5×5 neighbourhood are all
+  below the threshold. Each pixel keeps its own sample count and is divided by it, and stopped
+  pixels return at the top of the path tracer. The image is converged at `maxSamples` or when every
   pixel has stopped. Render stats report `samples`/`maxSamples`, `percentDone`, `activePixels`.
-  Measured on `m2_materials` (600×437, against 8192 spp): at 0.01 and 1024 spp the sky stops
-  after 16 samples, 7-18% less time over three runs, same error; at 0.05 the mean darkens by 0.09 / 255
-  (0.03 without), so the stopping rule still needs the ordering that keeps it unbiased, and
-  at equal time loose thresholds lose to uniform sampling on this evenly noisy scene. To do:
-  the ordered stopping rule, stopped pixels compacted out of the dispatch (today they still
-  occupy SIMD lanes), and the threshold on the denoised image for the viewport.
+- **The stopping rule must not ask the pixel itself.** Samples that miss a bright light make a
+  pixel dark and its error small together, so a pixel that decides by its own samples stops more
+  often while too dark. Measured over 8 seeds at 320×234 and at most 1024 spp, on `m2_materials`
+  (relative error against 16384 spp; uniform sampling's own offset there is −0.003%):
+
+  | Rule | t=0.05: samples, MSE × samples, bias | t=0.02: the same |
+  |---|---|---|
+  | Uniform | 384, 0.150, −0.003% | 1024, 0.147, −0.004% |
+  | 3×3 with the pixel itself (until M5) | 277, 0.130, −0.048% | 642, 0.106, −0.017% |
+  | 3×3 without it | 203, 0.153, −0.025% | 562, 0.110, −0.012% |
+  | 5×5 with it | 421, 0.112, −0.020% | 770, 0.114, −0.007% |
+  | **5×5 without it** | 359, 0.126, −0.011% | 738, 0.112, −0.005% |
+  | The same, checked at counts 1.5× apart | 491, 0.122, −0.007% | 804, 0.118, −0.004% |
+
+  So it needs 16-24% fewer samples than uniform sampling for the same error there, 1-4% fewer on
+  `m3_lights` and `guiding_room`, where noise is even, and is no more biased than uniform sampling
+  at 0.02. The checks cost no measurable time.
+- **In time it gains less:** at 640×467 and 1024 spp `m2_materials` takes 4.2 s at 0.05 against 7.7 s
+  uniform, 55% of the time for about a third of the samples, as stopped pixels still occupy SIMD
+  lanes. At equal time uniform sampling is therefore still ahead at that threshold. To do:
+  compact stopped pixels out of the dispatch, and a threshold on the denoised image for the
+  viewport.
 
 ---
 
@@ -525,26 +541,43 @@ HdMaterialNetwork2
 
 ## 9. AOVs, LPEs, Cryptomatte
 
-- **Hydra AOVs**: `color` (premultiplied, float), `depth`, `cameraDepth`, `primId` (from
-  `HdsiPrimIdSceneIndex` on 26.11),
-  `instanceId`, `elementId`, `Neye`, `normal`, `Peye`, `primvars:*`, `lpe:*`, and our
-  denoising AOVs. The `color` buffer is an `MTLTexture` returned through `GetResource()`; other
-  buffers map on demand.
-- **LPEs**: RenderVars with `sourceType = lpe` (OSL-style syntax, e.g. `C<RD>.*L`). Each
-  expression is compiled on the host to a small finite automaton over event labels (reflection,
-  transmission, volume; diffuse, glossy, specular; light groups). The kernel steps every active
-  automaton at each path vertex and adds into that AOV's slot; one byte of path state per LPE.
-- **Denoising AOVs**: written at the first non-specular hit (or through primary surface
-  replacement): diffuse albedo, specular albedo, signed world normal, roughness, linear depth,
-  motion, specular hit distance. Per-lobe beauty (diffuse/specular × direct/indirect) for final
-  frames.
-- **Cryptomatte** (object, material, asset): MurmurHash3 of the USD path or name, as the spec
-  says. Accumulated as Cycles does: per pixel 8-16 (id, weight) slots, claimed with an atomic
-  compare-and-swap, weights added atomically, sorted by weight at resolve; 6 ranks written by
-  default. Only computed when asked for.
-- **Output**: multi-part EXR through OpenEXR 3.1: beauty, AOVs, one part per Cryptomatte layer
-  with float (never half) ids and the `cryptomatte/<hash>/…` metadata and manifest.
-  Check exact metadata strings against the spec PDF before release.
+As built in M5. All of it is behind one specialisation (`UCR_FEATURE_AOVS`), so an image of colour,
+depth and ids alone runs the same code as before: on the three milestone scenes the images are the
+earlier build's, two of them bit for bit, at the same speed.
+
+- **Hydra AOVs** (`core/aov.h`): `color` (premultiplied), `depth`, `primId`, `instanceId`,
+  `elementId`, `cameraDepth`, `normal`, `Neye`, `Peye`, `albedo`, `primvars:<name>`, `lpe:<expr>`
+  and the Cryptomatte ranks, up to 32 an image. Each channel is four floats a pixel in one shared
+  buffer. Averages are over the pixel's samples; positions, depths and primvars are the first
+  sample's, which goes through the pixel centre, as their averages would mean nothing at an edge.
+- **LPEs** (`core/lpe.h`): OSL's syntax. An image's expressions, at most 16, are compiled on the
+  host to one deterministic automaton over seven events (reflected or transmitted, each diffuse,
+  glossy or specular; volume). What ends a path, a light, a dome or glowing geometry, each of a
+  light group, is a bit mask per state. The kernel keeps a state per expression and steps it at
+  each vertex. Next event estimation asks for the state after both the diffuse and the glossy part
+  of the BSDF and splits its light between them, so passes add up to the image: to 1e-6 of it in
+  `aov_test`. Four passes cost 20% on `m2_materials`.
+- **Light groups:** `inputs:ucr:lightGroup` or `inputs:ri:light:lightGroup`, at most 14 and the
+  lights without one.
+- **Cryptomatte** (object, material, asset): MurmurHash3 of the path or name, changed where its
+  bits are no ordinary float, as the specification says. Each pixel keeps 8 ids with the samples
+  that hit each (a ninth is left out), sorted when read; three AOVs of two ranks are written. The sample counts are
+  exact, as the film is the only writer of its pixel, so no atomics are needed. Manifests go in
+  the render stats (`aovMetadata`), as Hydra has no place for an AOV's header.
+- **Denoising** (`output/denoiser.h`, `ucr:denoise`): Open Image Denoise 2 on the finished image,
+  guided by the first surface's albedo and normal. A mirror's are the mirror's own, so the edges it
+  shows are guided by nothing; following it to what it shows is left to do. The library is loaded
+  at run time, as it is large and optional. On
+  `aov_test`'s scene 16-19% of the squared error is left after 1.5 s.
+- **Regions:** a data window smaller than the image (a product's `dataWindowNDC`, an
+  application's tiles) is all the film holds and traces. Samples depend on a pixel's place in the
+  whole image, so tiles join without a seam.
+- **Output** (`output/exr_writer.h`, `tools/ucr`): a multi-part EXR file for each product, a part
+  for each render var and one for each Cryptomatte layer, whose ids stay 32 bit floats. The
+  manifest is in its part's header and the first part's, the only one some programs read. Light
+  passes and `half` types are written as half.
+
+Not built: motion vectors as an AOV, deep output, and Cryptomatte's manifest as a sidecar file.
 
 ---
 
@@ -769,7 +802,8 @@ cells), and a cheaper light-sampling MIS (the BSDF pdf alone where the guide is 
 | M3 | All lights (rect, disk, sphere, cylinder, IES, emissive meshes), light tree, light linking, ordered environment sampling, OpenQMC | Equal-noise comparison with Cycles Metal on the benchmark scenes. **Done, §13.1** |
 | M4 | Interactive: MetalFX denoised upscaler, resolution scaling, background specialisation, binary archives, edit latency budgets | Budgets in §11 met and in tests |
 | | **State 2026-12-19:** done as §11.1 describes, numbers in §11.2, checked by `latency_test` and `interactive_test`. Open: primary surface replacement, refitting deforming meshes, GPU handoff of the colour buffer (it is still copied) | |
-| M5 | Final frame: adaptive sampling (first version already in, §7.3: the ordered stopping rule remains), OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
+| M5 | Final frame: adaptive sampling with a stopping rule that does not darken the image, OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
+| | **State 2026-12-19:** done as §7.3 and §9 describe: light path expressions, light groups, Cryptomatte, OIDN, regions, the `ucr` command and multi-part EXR, checked by `lpe_test`, `aov_test` and `exr_test`. usdcc Final Render writes the same file through its own queue, whole or in tiles, with changes to usdcc that are not merged yet: its depth, normals and ids match `ucr`'s bit for bit. Open: compacting stopped pixels, denoising guides through mirrors, one denoise over a tiled image (each tile is denoised alone), a product's `dataWindowNDC` in usdcc | |
 | M6 | Curves, points, subdivision and displacement, motion blur, volumes (NanoVDB) | Feature parity with hdCycles for common production scenes |
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | — |
 | M8 | OptiX backend | — |

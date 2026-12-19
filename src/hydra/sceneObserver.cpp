@@ -1,5 +1,7 @@
 #include "hydra/sceneObserver.h"
 
+#include "core/aov.h"
+
 #include "hydra/textureLoader.h"
 #include "core/ies.h"
 #include "core/light_tree.h"
@@ -43,6 +45,7 @@
 #include <pxr/imaging/hd/instancerTopologySchema.h>
 #include <pxr/imaging/hd/lightSchema.h>
 #include <pxr/imaging/hd/materialBindingSchema.h>
+#include <pxr/imaging/hd/primOriginSchema.h>
 #include <pxr/imaging/hd/materialBindingsSchema.h>
 #include <pxr/imaging/hd/materialNetworkSchema.h>
 #include <pxr/imaging/hd/materialSchema.h>
@@ -921,9 +924,14 @@ VtDictionary HdUcrSceneObserver::GetActiveRenderSettings()
     return settings;
 }
 
-std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex* renderIndex)
+std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex* renderIndex, bool named)
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    if (named != _named)
+    {
+        _named = named;
+        _dirty = _dirty || named;  // names nobody asks for any more stay
+    }
     const bool edited = !_movedMeshes.empty() || !_movedInstancers.empty() || !_editedMaterials.empty() || _lightsEdited;
     if (_dirty || !_scene || (edited && !_Patch()))
         _Rebuild(renderIndex);
@@ -1016,6 +1024,7 @@ bool HdUcrSceneObserver::_Patch()
     {
         _building->lights.clear();
         _building->lightData.clear();
+        _building->lightGroups.clear();
         std::fill(_building->domeRadiance, _building->domeRadiance + 3, 0.0f);
         for (const SdfPath& path : _lightPrims)
             _ReadLight(path, _sceneIndex->GetPrim(path));
@@ -1035,6 +1044,80 @@ bool HdUcrSceneObserver::_Patch()
         _building->shadingVersion = ++_shadingVersion;
     _scene = std::move(_building);
     return true;
+}
+
+SdfPath HdUcrSceneObserver::_OriginPath(SdfPath const& path, HdContainerDataSourceHandle const& prim,
+                                        SdfPath const& instance) const
+{
+    // As HdxPrimOriginInfo puts paths together: inside a prototype they are relative.
+    const SdfPath origin =
+        HdPrimOriginSchema::GetFromParent(prim).GetOriginPath(HdPrimOriginSchemaTokens->scenePath);
+    if (origin.IsEmpty())
+        return instance.IsEmpty() ? path : instance;
+    if (origin.IsAbsolutePath() || instance.IsEmpty())
+        return origin;
+    return instance.AppendPath(origin);
+}
+
+const std::string& HdUcrSceneObserver::_AssetName(SdfPath const& path)
+{
+    const auto found = _assetNames.find(path);
+    if (found != _assetNames.end())
+        return found->second;
+    // usdImaging's model schema (UsdImagingModelSchema), without linking usdImaging.
+    static const HdDataSourceLocator nameLocator(TfToken("model"), TfToken("assetName"));
+    std::string name;
+    if (!path.IsEmpty() && !path.IsAbsoluteRootPath())
+    {
+        const HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
+        const VtValue value = SampledValue(HdContainerDataSource::Get(prim.dataSource, nameLocator));
+        if (value.IsHolding<std::string>())
+            name = value.UncheckedGet<std::string>();
+        if (name.empty())
+            name = _AssetName(path.GetParentPath());
+    }
+    return _assetNames.emplace(path, std::move(name)).first->second;
+}
+
+uint32_t HdUcrSceneObserver::_CryptoId(uint32_t layer, std::string const& name)
+{
+    if (name.empty())
+        return 0u;
+    const uint32_t id = ucr::cryptoHash(name);
+    _building->cryptoNames[layer].emplace(id, name);
+    return id;
+}
+
+uint32_t HdUcrSceneObserver::_LightGroup(HdContainerDataSourceHandle const& light)
+{
+    // Ours, or RenderMan's name for the same. A light gives parameters UsdLux does not know by
+    // their attribute's name.
+    static const TfToken names[] = {TfToken("inputs:ucr:lightGroup"), TfToken("inputs:ri:light:lightGroup")};
+    std::string group;
+    for (const TfToken& name : names)
+    {
+        const VtValue value = SampledValue(light->Get(name));
+        if (value.IsHolding<std::string>())
+            group = value.UncheckedGet<std::string>();
+        else if (value.IsHolding<TfToken>())
+            group = value.UncheckedGet<TfToken>().GetString();
+        if (!group.empty())
+            break;
+    }
+    if (group.empty())
+        return 0u;
+    std::vector<std::string>& groups = _building->lightGroups;
+    const auto found = std::find(groups.begin(), groups.end(), group);
+    if (found != groups.end())
+        return uint32_t(found - groups.begin()) + 1u;
+    if (groups.size() + 1 >= UCR_LPE_LIGHT_GROUPS)
+    {
+        TF_WARN("usdcc Render: more than %u light groups; lights of %s are in none",
+                UCR_LPE_LIGHT_GROUPS - 1u, group.c_str());
+        return 0u;
+    }
+    groups.push_back(group);
+    return uint32_t(groups.size());
 }
 
 uint32_t HdUcrSceneObserver::_LinkMask(HdContainerDataSourceHandle const& light, TfToken const& name)
@@ -1116,6 +1199,7 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
                 _building->domeRadiance[c] += emission[c];
         gpu.lightLinkMask = _LinkMask(light, HdTokens->lightLink);
         gpu.shadowLinkMask = _LinkMask(light, HdTokens->shadowLink);
+        gpu.group = _LightGroup(light);
         _building->lights.push_back(gpu);
         return true;
     }
@@ -1136,6 +1220,7 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
         {
             gpu.lightLinkMask = _LinkMask(light, HdTokens->lightLink);
             gpu.shadowLinkMask = _LinkMask(light, HdTokens->shadowLink);
+            gpu.group = _LightGroup(light);
             _building->lights.push_back(gpu);
         }
         return true;
@@ -1192,6 +1277,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _building = std::make_shared<ucr::SceneDesc>();
     _placements.clear();
     _instancers.clear();
+    _assetNames.clear();
     _materialIndices.clear();
     _meshIndices.clear();
     _building->version = ++_version;
@@ -1295,9 +1381,23 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         meshPrim.firstInstance = uint32_t(_building->instances.size());
         meshPrim.instanceCount = uint32_t(placements.size());
         meshPrim.instanced = placements.size() != 1 || placements[0].second != -1;
+        // A material the compiler cannot read still names its prims.
+        const uint32_t materialId =
+            _named && !materialPath.IsEmpty()
+                ? _CryptoId(1, _OriginPath(materialPath, _sceneIndex->GetPrim(materialPath).dataSource, SdfPath())
+                                   .GetString())
+                : 0u;
+        const std::string asset = _named ? _AssetName(path) : std::string();
         for (const Placement& placement : placements)
         {
             ucr::InstanceDesc inst;
+            if (_named)
+            {
+                const std::string object = _OriginPath(path, prim.dataSource, placement.origin).GetString();
+                inst.cryptoIds[0] = _CryptoId(0, object);
+                inst.cryptoIds[1] = materialId;
+                inst.cryptoIds[2] = _CryptoId(2, asset.empty() ? placement.asset : asset);
+            }
             inst.mesh = meshIndex;
             inst.material = material;
             inst.primId = primId;
@@ -1622,7 +1722,7 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth)
     if (!instancers.empty())
         _instancedBy[path].assign(instancers.begin(), instancers.end());
     if (instancers.empty())
-        result.emplace_back(xform, -1);
+        result.push_back({xform, -1, {}, {}});
     else if (depth < kMaxInstancingDepth)
     {
         for (size_t k = 0; k < instancers.size(); ++k)
@@ -1652,8 +1752,24 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth)
                     !instancer.mask[index])
                     continue;
                 const GfMatrix4d local = xform * instancer.instanceTransforms[index];
+                SdfPath location;
+                HdContainerDataSourceHandle instance;
+                if (_named && size_t(index) < instancer.locations.size())
+                {
+                    location = instancer.locations[index];
+                    instance = _sceneIndex->GetPrim(location).dataSource;
+                }
                 for (const Placement& outer : instancer.placements)
-                    result.emplace_back(local * outer.first, index);
+                {
+                    Placement placement{local * outer.first, index, outer.origin, outer.asset};
+                    if (instance)
+                    {
+                        placement.origin = _OriginPath(location, instance, outer.origin);
+                        if (const std::string& asset = _AssetName(location); !asset.empty())
+                            placement.asset = asset;
+                    }
+                    result.push_back(std::move(placement));
+                }
             }
         }
     }
@@ -1690,6 +1806,8 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
         }
         const VtBoolArray mask = TypedValue<VtBoolArray>(topology.GetMask(), {});
         data.mask.assign(mask.begin(), mask.end());
+        const VtArray<SdfPath> locations = TypedValue<VtArray<SdfPath>>(topology.GetInstanceLocations(), {});
+        data.locations.assign(locations.begin(), locations.end());
 
         // Instance transforms, in Hydra's order: transform * scale * rotate * translate.
         const VtValue transformsValue =

@@ -83,7 +83,9 @@
 // And the frames shown while something moves: one sample a pixel at a lower resolution, with
 // the guides the denoised upscaler reads instead of the film (device/metal/interactive.h).
 #define UCR_FEATURE_INTERACTIVE 0x200u
-#define UCR_FEATURE_COUNT 10u
+// Samples that also go to AOVs: guides, light path expressions, Cryptomatte (kernel/film/aov.h).
+#define UCR_FEATURE_AOVS 0x400u
+#define UCR_FEATURE_COUNT 11u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 
 struct UcrMaterialGpu

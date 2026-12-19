@@ -5,6 +5,7 @@
 
 #include "kernel/compat/compat.h"
 #include "kernel/film/adaptive.h"
+#include "kernel/film/aov.h"
 #include "kernel/film/film_fill.h"
 #include "kernel/integrator/path_trace.h"
 
@@ -164,6 +165,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device float* guideCounts [[buffer(24)]],
                                   device const float* guideModel [[buffer(25)]],
                                   device const UcrInstanceGpu* previousInstances [[buffer(26)]],
+                                  constant UcrAovFrame& aovFrame [[buffer(27)]],
                                   UCR_INTERACTIVE_TEXTURE(colorOut, 0),
                                   UCR_INTERACTIVE_TEXTURE(depthOut, 1),
                                   UCR_INTERACTIVE_TEXTURE(motionOut, 2),
@@ -206,6 +208,10 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     tracer.accel = accel;
     tracer.empty = params.instanceCount == 0;
 
+    UcrAovPixel aov;
+    aov.frame = &aovFrame;
+    aov.pixel = pixel;
+
     if (ucr_feature_interactive)
     {
         UcrRng rng = ucr_rng_init(gid.x, gid.y, params.sampleIndex, params.seed);
@@ -226,7 +232,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
         aovs.roughness = 1.0f;
         aovs.specularHitDistance = 0.0f;
         aovs.noiseFree = 1.0f;
-        float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, true, aovs);
+        float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, true, aovs, aov);
         if (!all(isfinite(l)))
             l = float3(0.0f);
 
@@ -271,9 +277,11 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     for (uint32_t s = 0; s < params.samplesPerPixel; ++s)
     {
         const uint32_t sample = params.sampleIndex + s;
-        UcrRng rng = ucr_rng_init(gid.x, gid.y, sample, params.seed);
+        UcrRng rng = ucr_rng_init(gid.x + params.pixelOffsetX, gid.y + params.pixelOffsetY, sample, params.seed);
         // The first sample goes through the pixel centre, so depth and ids are stable.
         const bool first = sample == 0;
+        if (ucr_feature_aovs && first)
+            aov.clear();
         float jx, jy;
         ucr_rng_next2(rng, jx, jy);
         if (first)
@@ -288,7 +296,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
         aovs.primId = -1;
         aovs.instanceId = -1;
         aovs.elementId = -1;
-        float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs);
+        float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs, aov);
         // A sample that is not finite would ruin the pixel for good.
         if (!all(isfinite(l)))
             l = float3(0.0f);
@@ -296,6 +304,8 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
         if ((sample & 1u) != 0u)
             halfSum += 2.0f * l;
         alpha += aovs.alpha;
+        if (ucr_feature_aovs)
+            aov.endPath(aovs.alpha);
         if (first)
         {
             depth[pixel] = aovs.depth;
@@ -367,8 +377,8 @@ kernel void ucr_adaptive_error_kernel(constant UcrFrameParams& params [[buffer(0
     below[pixel] = ok ? 1 : 0;
 }
 
-// Second pass: a pixel stops when its whole 3x3 neighbourhood is below the threshold; the
-// pixels still sampling are counted.
+// Second pass: a pixel stops when its neighbours are all below the threshold, whatever its own
+// error (kernel/film/adaptive.h says why); the pixels still sampling are counted.
 kernel void ucr_adaptive_stop_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                      device uint32_t* pixelCount [[buffer(16)]],
                                      device const uint8_t* below [[buffer(17)]],
@@ -380,12 +390,14 @@ kernel void ucr_adaptive_stop_kernel(constant UcrFrameParams& params [[buffer(0)
     const uint32_t pixel = gid.y * params.width + gid.x;
     if ((pixelCount[pixel] & UCR_PIXEL_STOPPED) != 0u)
         return;
-    bool stop = true;
-    for (int dy = -1; dy <= 1 && stop; ++dy)
-        for (int dx = -1; dx <= 1 && stop; ++dx)
+    // A film of one pixel has only its own to go by.
+    bool stop = params.width * params.height > 1u || below[pixel] != 0;
+    const int reach = UCR_ADAPTIVE_REACH;
+    for (int dy = -reach; dy <= reach && stop; ++dy)
+        for (int dx = -reach; dx <= reach && stop; ++dx)
         {
             const int x = int(gid.x) + dx, y = int(gid.y) + dy;
-            if (x >= 0 && y >= 0 && x < int(params.width) && y < int(params.height))
+            if ((dx != 0 || dy != 0) && x >= 0 && y >= 0 && x < int(params.width) && y < int(params.height))
                 stop = below[uint32_t(y) * params.width + uint32_t(x)] != 0;
         }
     if (stop)

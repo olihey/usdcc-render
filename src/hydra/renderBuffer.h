@@ -3,10 +3,13 @@
 #pragma once
 
 #include <pxr/pxr.h>
+#include <pxr/base/gf/rect2i.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <vector>
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -29,25 +32,35 @@ public:
     void Unmap() override;
     bool IsMapped() const override { return _mappers.load() > 0; }
 
-    void Resolve() override {}
+    void Resolve() override { _WritePending(); }
     bool IsConverged() const override { return _converged.load(); }
     void SetConverged(bool converged) { _converged.store(converged); }
 
-    // Writes width x height pixels of components floats each, converted to the buffer's format.
-    // Missing channels become 0, or 1 for alpha. Sizes must match the buffer's.
-    void WriteFloats(const float* source, int width, int height, int components);
-    void WriteInts(const int32_t* source, int width, int height);
+    // Writes a region's pixels of components floats each, converted to the buffer's format.
+    // Missing channels become 0, or 1 for alpha. The region (rows as the buffer's, from the
+    // bottom) must lie inside the buffer; the pixels around it stay.
+    void WriteFloats(const float* source, GfRect2i const& region, int components);
+    void WriteInts(const int32_t* source, GfRect2i const& region);
     // Fills every pixel with a Hydra clear value (float, int, GfVec3f or GfVec4f).
     void Fill(VtValue const& value);
 
+    // Leaves write() for when the buffer is read: most frames on the way to a finished image
+    // never are. A later one, or an empty one, replaces it; what it reads has to be there until
+    // then.
+    void SetPending(std::function<void()> write);
+
 private:
     void _Deallocate() override;
+    void _WritePending();
+    bool _Contains(GfRect2i const& region) const;
 
     unsigned int _width = 0;
     unsigned int _height = 0;
     HdFormat _format = HdFormatInvalid;
     bool _multiSampled = false;
     std::vector<uint8_t> _data;
+    std::mutex _pendingMutex;
+    std::function<void()> _pending;
     std::atomic<int> _mappers{0};
     std::atomic<bool> _converged{false};
 };

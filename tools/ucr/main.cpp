@@ -1,0 +1,704 @@
+// ucr: renders a stage's frames to OpenEXR files with usdcc Render (docs/ARCHITECTURE.md §9).
+// What to render comes from the stage's RenderSettings prim, its products and vars; options
+// say it for stages without one, and change it for those that have one.
+#include "core/aov.h"
+#include "output/exr_writer.h"
+
+#include <pxr/base/arch/systemInfo.h>
+#include <pxr/base/gf/half.h>
+#include <pxr/base/gf/range2f.h>
+#include <pxr/base/gf/rect2i.h>
+#include <pxr/base/gf/vec4f.h>
+#include <pxr/base/plug/plugin.h>
+#include <pxr/base/plug/registry.h>
+#include <pxr/base/tf/pathUtils.h>
+#include <pxr/base/tf/stringUtils.h>
+#include <pxr/base/tf/token.h>
+#include <pxr/imaging/cameraUtil/framing.h>
+#include <pxr/imaging/hd/renderBuffer.h>
+#include <pxr/imaging/hd/renderDelegate.h>
+#include <pxr/imaging/hd/tokens.h>
+#include <pxr/imaging/hdx/tokens.h>
+#include <pxr/usd/sdf/types.h>
+#include <pxr/usd/usd/attribute.h>
+#include <pxr/usd/usd/editContext.h>
+#include <pxr/usd/usd/primRange.h>
+#include <pxr/usd/usd/stage.h>
+#include <pxr/usd/usdGeom/camera.h>
+#include <pxr/usd/usdGeom/tokens.h>
+#include <pxr/usd/usdRender/product.h>
+#include <pxr/usd/usdRender/settings.h>
+#include <pxr/usd/usdRender/spec.h>
+#include <pxr/usd/usdRender/tokens.h>
+#include <pxr/usd/usdUtils/timeCodeRange.h>
+#include <pxr/usdImaging/usdImagingGL/engine.h>
+#include <pxr/usdImaging/usdImagingGL/renderParams.h>
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+PXR_NAMESPACE_USING_DIRECTIVE
+
+namespace {
+
+const char* const kUsage = R"(usage: ucr [options] stage.usd
+
+Renders the stage's RenderSettings prim: its products, each a file with a part for every
+render var. Without one, the image of one camera.
+
+  -s, --settings PATH     the RenderSettings prim (default: the stage's own)
+  -c, --camera PATH       the camera (default: the settings', else the stage's first)
+  -f, --frames SPEC       frames: 1, 1:10, 1:10x2, or several separated by commas
+  -o, --output FILE       the file to write; #### is the frame. Products without a name use it
+                          too (default: the stage's name with .exr)
+  -r, --resolution WxH    pixels
+  -a, --aov NAME          an AOV beside the image, once for each: normal, depth, albedo,
+                          lpe:C<RD>.*[LO], primvars:st, cryptoObject, ...
+  -n, --samples N         samples a pixel at most
+  -d, --denoise MODE      off, color or all (the light path AOVs too)
+      --set NAME=VALUE    any ucr: setting, with or without the prefix
+      --list              what the stage asks for, without rendering
+  -q, --quiet             no progress
+  -h, --help
+)";
+
+struct Options
+{
+    std::string stage, output;
+    SdfPath settings, camera;
+    std::vector<double> frames;
+    GfVec2i resolution{0, 0};
+    std::vector<std::string> aovs;
+    std::vector<std::pair<std::string, std::string>> set;
+    bool list = false, quiet = false;
+};
+
+// A layer of a file: one AOV, or all of a Cryptomatte layer's.
+struct Layer
+{
+    std::string name;
+    std::vector<std::string> aovs;
+    int components = 4;
+    bool half = false;
+    bool crypto = false;
+};
+
+struct Product
+{
+    std::string path;  // the file, with its frame still to be put in
+    std::vector<Layer> layers;
+};
+
+// Products that show the same pixels are rendered together.
+struct Pass
+{
+    SdfPath camera;
+    GfVec2i resolution{1920, 1080};
+    float pixelAspect = 1.0f;
+    CameraUtilConformWindowPolicy policy = CameraUtilFit;
+    GfRange2f dataWindowNDC{GfVec2f(0.0f), GfVec2f(1.0f)};
+    std::vector<Product> products;
+    bool sees(const Pass& other) const
+    {
+        return camera == other.camera && resolution == other.resolution && pixelAspect == other.pixelAspect &&
+               policy == other.policy && dataWindowNDC == other.dataWindowNDC;
+    }
+};
+
+[[noreturn]] void fail(const std::string& why) { throw std::runtime_error(why); }
+
+Options parse(int argc, char** argv)
+{
+    Options options;
+    const auto path = [](const std::string& text) {
+        if (!SdfPath::IsValidPathString(text) || !SdfPath(text).IsAbsolutePath())
+            fail("not a prim's path: " + text);
+        return SdfPath(text);
+    };
+    for (int i = 1; i < argc; ++i)
+    {
+        std::string arg = argv[i];
+        std::optional<std::string> joined;
+        if (arg.rfind("--", 0) == 0)
+            if (const size_t equals = arg.find('='); equals != std::string::npos)
+            {
+                joined = arg.substr(equals + 1);
+                arg.resize(equals);
+            }
+        const auto is = [&arg](const char* shortName, const char* longName) { return arg == shortName || arg == longName; };
+        const auto value = [&]() -> std::string {
+            if (joined)
+                return *joined;
+            if (i + 1 >= argc)
+                fail(arg + " needs a value");
+            return argv[++i];
+        };
+        if (is("-h", "--help"))
+        {
+            std::fputs(kUsage, stdout);
+            std::exit(0);
+        }
+        else if (is("-s", "--settings"))
+            options.settings = path(value());
+        else if (is("-c", "--camera"))
+            options.camera = path(value());
+        else if (is("-o", "--output"))
+            options.output = value();
+        else if (is("-a", "--aov"))
+            options.aovs.push_back(value());
+        else if (is("-n", "--samples"))
+            options.set.emplace_back("ucr:maxSamples", value());
+        else if (is("-d", "--denoise"))
+            options.set.emplace_back("ucr:denoise", value());
+        else if (arg == "--list")
+            options.list = true;
+        else if (is("-q", "--quiet"))
+            options.quiet = true;
+        else if (is("-r", "--resolution"))
+        {
+            const std::string text = value();
+            int used = 0;
+            if (std::sscanf(text.c_str(), "%dx%d%n", &options.resolution[0], &options.resolution[1], &used) != 2 ||
+                size_t(used) != text.size() || options.resolution[0] < 1 || options.resolution[1] < 1)
+                fail("a resolution is WIDTHxHEIGHT, not " + text);
+        }
+        else if (is("-f", "--frames"))
+            for (const std::string& part : TfStringSplit(value(), ","))
+            {
+                const UsdUtilsTimeCodeRange range = UsdUtilsTimeCodeRange::CreateFromFrameSpec(part);
+                if (!range.IsValid())
+                    fail("not frames: " + part);
+                for (const UsdTimeCode& time : range)
+                    options.frames.push_back(time.GetValue());
+            }
+        else if (arg == "--set")
+        {
+            const std::string text = value();
+            const size_t equals = text.find('=');
+            if (equals == std::string::npos || equals == 0)
+                fail("--set takes NAME=VALUE, not " + text);
+            const std::string name = text.substr(0, equals);
+            options.set.emplace_back(name.find(':') == std::string::npos ? "ucr:" + name : name, text.substr(equals + 1));
+        }
+        else if (arg.size() > 1 && arg[0] == '-')
+            fail("there is no option " + arg);
+        else if (options.stage.empty())
+            options.stage = arg;
+        else
+            fail("one stage at a time: " + arg);
+    }
+    if (options.stage.empty())
+        fail("which stage? (ucr --help)");
+    return options;
+}
+
+// The plugin of this build or install, unless PXR_PLUGINPATH_NAME has one already.
+void findPlugin(const char* program)
+{
+    PlugRegistry& registry = PlugRegistry::GetInstance();
+    if (registry.GetPluginWithName("hdUcr"))
+        return;
+    const std::filesystem::path own(TfRealPath(ArchGetExecutablePath()));
+    registry.RegisterPlugins((own.parent_path().parent_path() / "plugin" / "usd").string() + "/");
+    if (!registry.GetPluginWithName("hdUcr"))
+        fail(std::string("the hdUcr plugin is not in ../plugin/usd of ") + program + "; PXR_PLUGINPATH_NAME says where it is");
+}
+
+bool isHalf(const std::string& type)
+{
+    return type.rfind("half", 0) == 0 || (type.size() > 1 && type.back() == 'h');
+}
+
+// The Hydra AOV a render var asks for.
+std::string sourceAov(const std::string& name, const TfToken& type)
+{
+    const auto prefixed = [&name](const char* prefix) { return name.rfind(prefix, 0) == 0 ? name : prefix + name; };
+    if (type == UsdRenderTokens->lpe)
+        return prefixed("lpe:");
+    if (type == UsdRenderTokens->primvar)
+        return prefixed("primvars:");
+    // RenderMan's names for the image.
+    return name == "Ci" || name == "rgba" || name == "beauty" ? "color" : name;
+}
+
+// Adds a layer for an AOV; "cryptoObject" stands for all of its ranks.
+void addLayer(std::vector<Layer>* layers, std::string name, const std::string& aov, const std::string& dataType)
+{
+    for (uint32_t k = 0; k < UCR_CRYPTO_LAYERS; ++k)
+    {
+        const std::string crypto = ucr::cryptoLayerName(k);
+        if (aov != crypto && ucr::parseAovName(aov).kind != ucr::AovName::Kind::Crypto)
+            continue;
+        if (aov.rfind(crypto, 0) != 0)
+            continue;
+        if (std::any_of(layers->begin(), layers->end(), [&](const Layer& l) { return l.name == crypto; }))
+            return;
+        Layer layer{crypto, {}, 4, false, true};
+        for (uint32_t level = 0; level < ucr::kCryptoLevels; ++level)
+            layer.aovs.push_back(TfStringPrintf("%s%02u", crypto.c_str(), level));
+        layers->push_back(std::move(layer));
+        return;
+    }
+    const ucr::AovName parsed = ucr::parseAovName(aov);
+    if (parsed.kind == ucr::AovName::Kind::None)
+    {
+        std::fprintf(stderr, "ucr: there is no AOV %s; %s is left out\n", aov.c_str(), name.c_str());
+        return;
+    }
+    Layer layer{std::move(name), {aov}, parsed.components, false, false};
+    const bool light = parsed.kind == ucr::AovName::Kind::Color || parsed.type == UCR_AOV_LPE;
+    if (dataType.empty())
+        layer.half = light;
+    else
+    {
+        layer.half = isHalf(dataType);
+        // The channels the var's type has, where the AOV has more.
+        const TfType type = SdfSchema::GetInstance().FindType(TfToken(dataType)).GetType();
+        const SdfTupleDimensions shape = SdfSchema::GetInstance().FindType(TfToken(dataType)).GetDimensions();
+        if (type && shape.size <= 1)
+            layer.components = std::min(layer.components, shape.size == 1 ? int(shape.d[0]) : 1);
+    }
+    const std::string base = layer.name;
+    for (int i = 2; std::any_of(layers->begin(), layers->end(), [&](const Layer& l) { return l.name == layer.name; }); ++i)
+        layer.name = base + std::to_string(i);
+    layers->push_back(std::move(layer));
+}
+
+CameraUtilConformWindowPolicy windowPolicy(const TfToken& policy)
+{
+    if (policy == UsdRenderTokens->cropAperture)
+        return CameraUtilCrop;
+    if (policy == UsdRenderTokens->adjustApertureWidth)
+        return CameraUtilMatchVertically;
+    if (policy == UsdRenderTokens->adjustApertureHeight)
+        return CameraUtilMatchHorizontally;
+    if (policy == UsdRenderTokens->adjustPixelAspectRatio)
+        return CameraUtilDontConform;
+    return CameraUtilFit;
+}
+
+SdfPath firstCamera(const UsdStageRefPtr& stage)
+{
+    for (const UsdPrim& prim : stage->Traverse())
+        if (prim.IsA<UsdGeomCamera>())
+            return prim.GetPath();
+    return {};
+}
+
+// The file of a frame: #### is replaced, and added where there is none and several frames.
+std::string filePath(const std::string& pattern, double frame, bool several)
+{
+    std::string path = pattern;
+    size_t from = path.rfind('#');
+    if (from == std::string::npos)
+    {
+        if (!several)
+            return path;
+        const size_t name = path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1;
+        const size_t dot = path.rfind('.');
+        from = dot == std::string::npos || dot <= name ? path.size() : dot;
+        path.insert(from, ".####");
+        from += 4;
+    }
+    size_t to = from + 1;
+    while (from > 0 && path[from - 1] == '#')
+        --from;
+    const double whole = std::floor(frame);
+    std::string number = TfStringPrintf("%0*d", int(to - from), int(whole));
+    if (frame != whole)
+        number += TfStringPrintf("_%03d", int(std::lround((frame - whole) * 1000.0)));
+    return path.replace(from, to - from, number);
+}
+
+std::vector<Pass> readPasses(const UsdStageRefPtr& stage, const Options& options, const SdfPath& settingsPath,
+                             TfTokenVector* purposes)
+{
+    std::string output = options.output;
+    if (output.empty())
+        output = std::filesystem::path(options.stage).stem().string() + ".exr";
+    std::vector<Pass> passes;
+    const auto add = [&](Pass pass, Product product) {
+        if (!options.camera.IsEmpty())
+            pass.camera = options.camera;
+        if (pass.camera.IsEmpty())
+            pass.camera = firstCamera(stage);
+        if (!UsdGeomCamera(stage->GetPrimAtPath(pass.camera)))
+            fail(pass.camera.IsEmpty() ? "the stage has no camera" : "there is no camera " + pass.camera.GetString());
+        if (options.resolution[0] > 0)
+            pass.resolution = options.resolution;
+        if (pass.resolution[0] < 1 || pass.resolution[1] < 1)
+            pass.resolution = GfVec2i(1920, 1080);
+        for (const std::string& aov : options.aovs)
+            addLayer(&product.layers, ucr::parseAovName(aov).kind == ucr::AovName::Kind::Channel &&
+                                              ucr::parseAovName(aov).type == UCR_AOV_LPE
+                                          ? aov.substr(4)
+                                          : aov,
+                     aov, "");
+        if (product.layers.empty())
+            return;
+        auto same = std::find_if(passes.begin(), passes.end(), [&](const Pass& other) { return other.sees(pass); });
+        if (same == passes.end())
+            same = passes.insert(passes.end(), std::move(pass));
+        same->products.push_back(std::move(product));
+    };
+
+    const UsdRenderSettings settings(stage->GetPrimAtPath(settingsPath));
+    if (!settings || UsdRenderComputeSpec(settings, {TfToken("ucr")}).products.empty())
+    {
+        Pass pass;
+        if (settings)
+        {
+            SdfPathVector cameras;
+            settings.GetCameraRel().GetForwardedTargets(&cameras);
+            pass.camera = cameras.empty() ? SdfPath() : cameras.front();
+            settings.GetResolutionAttr().Get(&pass.resolution);
+            settings.GetPixelAspectRatioAttr().Get(&pass.pixelAspect);
+        }
+        Product product{output, {}};
+        addLayer(&product.layers, "color", "color", "");
+        add(std::move(pass), std::move(product));
+        return passes;
+    }
+
+    const UsdRenderSpec spec = UsdRenderComputeSpec(settings, {TfToken("ucr")});
+    purposes->assign(spec.includedPurposes.begin(), spec.includedPurposes.end());
+    std::set<std::string> files;
+    for (const UsdRenderSpec::Product& from : spec.products)
+    {
+        Pass pass;
+        pass.camera = from.cameraPath;
+        pass.resolution = from.resolution;
+        pass.pixelAspect = from.pixelAspectRatio;
+        pass.policy = windowPolicy(from.aspectRatioConformPolicy);
+        pass.dataWindowNDC = from.dataWindowNDC;
+        Product product;
+        product.path = from.name.GetString();
+        if (product.path.empty() || (!options.output.empty() && spec.products.size() == 1))
+            product.path = output;
+        if (std::filesystem::path(product.path).extension() != ".exr")
+            product.path += ".exr";
+        if (!files.insert(product.path).second)
+            fail("two products write " + product.path);
+        for (const size_t index : from.renderVarIndices)
+        {
+            const UsdRenderSpec::RenderVar& var = spec.renderVars[index];
+            const std::string name = var.renderVarPath.GetName();
+            addLayer(&product.layers, name, sourceAov(var.sourceName.empty() ? name : var.sourceName, var.sourceType),
+                     var.dataType.GetString());
+        }
+        if (from.renderVarIndices.empty())
+            addLayer(&product.layers, "color", "color", "");
+        add(std::move(pass), std::move(product));
+    }
+    return passes;
+}
+
+// A buffer's pixels as floats, the top row first.
+struct Image
+{
+    int width = 0, height = 0;
+    size_t components = 0;
+    std::vector<float> data;
+};
+
+Image readBuffer(HdRenderBuffer* buffer, const std::string& name)
+{
+    Image image;
+    if (!buffer)
+        fail("the renderer has no buffer for " + name);
+    buffer->Resolve();
+    const HdFormat format = buffer->GetFormat(), component = HdGetComponentFormat(format);
+    image.width = int(buffer->GetWidth());
+    image.height = int(buffer->GetHeight());
+    image.components = HdGetComponentCount(format);
+    image.data.resize(size_t(image.width) * size_t(image.height) * image.components);
+    const void* data = buffer->Map();
+    const size_t row = size_t(image.width) * image.components;
+    for (int y = 0; data && y < image.height; ++y)
+    {
+        float* to = image.data.data() + size_t(y) * row;
+        const size_t from = size_t(image.height - 1 - y) * row;
+        for (size_t i = 0; i < row; ++i)
+            if (component == HdFormatFloat32)
+                to[i] = static_cast<const float*>(data)[from + i];
+            else if (component == HdFormatFloat16)
+                to[i] = float(static_cast<const GfHalf*>(data)[from + i]);
+            else if (component == HdFormatInt32)
+                to[i] = float(static_cast<const int32_t*>(data)[from + i]);
+    }
+    buffer->Unmap();
+    if (!data)
+        fail("cannot read " + name);
+    return image;
+}
+
+class Renderer
+{
+public:
+    Renderer(UsdStageRefPtr stage, const Options& options, const SdfPath& settings, TfTokenVector purposes)
+        : _stage(std::move(stage)), _options(options), _purposes(std::move(purposes))
+    {
+        UsdImagingGLEngine::Parameters parameters;
+        parameters.rendererPluginId = TfToken("HdUcrRendererPlugin");
+        parameters.gpuEnabled = false;  // no GL or Hgi: the delegate has its own device
+        _engine = std::make_unique<UsdImagingGLEngine>(parameters);
+        if (_engine->GetCurrentRendererId() != parameters.rendererPluginId)
+            fail("the render delegate does not start");
+        _engine->SetEnablePresentation(false);
+        _engine->SetRendererSetting(HdRenderSettingsTokens->enableInteractive, VtValue(false));
+        _engine->SetRendererSetting(TfToken("ucr:frameBudgetMs"), VtValue(200));
+        if (!settings.IsEmpty())
+            _engine->SetActiveRenderSettingsPrimPath(settings);
+        applySettings(settings);
+    }
+
+    void render(const Pass& pass, double frame, bool timed, bool several)
+    {
+        // Data window, as RenderMan and the product's schema round it; y down.
+        const GfVec2f low = pass.dataWindowNDC.GetMin(), high = pass.dataWindowNDC.GetMax();
+        const float w = float(pass.resolution[0]), h = float(pass.resolution[1]);
+        const int x0 = int(std::ceil(w * low[0] - 0.5f)), x1 = int(std::ceil(w * high[0] - 0.5f));
+        const int y0 = int(std::ceil(h * (1.0f - high[1]) - 0.5f)), y1 = int(std::ceil(h * (1.0f - low[1]) - 0.5f));
+        if (x1 <= x0 || y1 <= y0)
+            fail("a product's data window is empty");
+        const GfVec2i size(x1 - x0, y1 - y0);
+
+        std::vector<std::string> aovs;
+        for (const Product& product : pass.products)
+            for (const Layer& layer : product.layers)
+                for (const std::string& aov : layer.aovs)
+                    if (std::find(aovs.begin(), aovs.end(), aov) == aovs.end())
+                        aovs.push_back(aov);
+        // The engine takes colour first; it is rendered anyway.
+        aovs.erase(std::remove(aovs.begin(), aovs.end(), "color"), aovs.end());
+        aovs.insert(aovs.begin(), "color");
+        _engine->SetRendererAovs(TfToTokenVector(aovs));
+        _engine->SetCameraPath(pass.camera);
+        _engine->SetOverrideWindowPolicy(pass.policy);
+        // Only the data window has pixels: the whole image's window lies around it.
+        _engine->SetRenderBufferSize(size);
+        _engine->SetFraming(CameraUtilFraming(GfRange2f(GfVec2f(float(-x0), float(-y0)), GfVec2f(w - float(x0), h - float(y0))),
+                                              GfRect2i(GfVec2i(0, 0), size[0], size[1]), pass.pixelAspect));
+
+        UsdImagingGLRenderParams params;
+        params.frame = timed ? UsdTimeCode(frame) : UsdTimeCode::Default();
+        params.enableLighting = true;
+        params.enableSceneLights = true;
+        params.enableSceneMaterials = true;
+        params.colorCorrectionMode = HdxColorCorrectionTokens->disabled;
+        params.clearColor = GfVec4f(0.0f);
+        params.highlight = false;
+        const auto shown = [this](const TfToken& purpose) {
+            return std::find(_purposes.begin(), _purposes.end(), purpose) != _purposes.end();
+        };
+        params.showGuides = shown(UsdGeomTokens->guide);
+        params.showProxy = shown(UsdGeomTokens->proxy);
+        params.showRender = _purposes.empty() || shown(UsdGeomTokens->render);
+
+        const auto start = std::chrono::steady_clock::now();
+        do
+        {
+            _engine->Render(_stage->GetPseudoRoot(), params);
+            progress(timed, frame);
+        } while (!_engine->IsConverged());
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+        std::map<std::string, Image> images;
+        for (const std::string& aov : aovs)
+            images[aov] = readBuffer(_engine->GetAovRenderBuffer(TfToken(aov)), aov);
+        for (const Product& product : pass.products)
+            write(pass, product, images, filePath(product.path, frame, several), x0, y0, seconds);
+    }
+
+private:
+    // Settings from the command line go over the prim's, on the session layer, as its values
+    // are what the renderer follows; without a prim the renderer takes them itself.
+    void applySettings(const SdfPath& settings)
+    {
+        std::map<std::string, VtValue> known;
+        for (const UsdImagingGLRendererSetting& setting : _engine->GetRendererSettingsList())
+            known[setting.key.GetString()] = setting.defValue;
+        for (const auto& [name, text] : _options.set)
+        {
+            const auto found = known.find(name);
+            if (found == known.end())
+                fail("there is no setting " + name);
+            const VtValue& like = found->second;
+            VtValue value;
+            char* end = nullptr;
+            if (like.IsHolding<bool>())
+            {
+                if (text != "0" && text != "1" && text != "true" && text != "false")
+                    fail(name + " is true or false, not " + text);
+                value = VtValue(text == "1" || text == "true");
+            }
+            else if (like.IsHolding<int>())
+                value = VtValue(int(std::strtol(text.c_str(), &end, 10)));
+            else if (like.IsHolding<float>())
+                value = VtValue(std::strtof(text.c_str(), &end));
+            else
+                value = VtValue(text);
+            if (end && (*end != '\0' || end == text.c_str()))
+                fail(name + " is a number, not " + text);
+            _engine->SetRendererSetting(TfToken(name), value);
+            if (const UsdPrim prim = settings.IsEmpty() ? UsdPrim() : _stage->GetPrimAtPath(settings))
+            {
+                const UsdEditContext session(_stage, _stage->GetSessionLayer());
+                prim.CreateAttribute(TfToken(name), SdfSchema::GetInstance().FindType(value)).Set(value);
+            }
+        }
+    }
+
+    void progress(bool timed, double frame)
+    {
+        static const bool terminal = isatty(fileno(stderr)) != 0;
+        if (_options.quiet || !terminal)
+            return;
+        const VtDictionary stats = _engine->GetRenderStats();
+        const std::string text = VtDictionaryGet<std::string>(stats, "progressText", VtDefault = std::string());
+        const double percent = VtDictionaryGet<double>(stats, "percentDone", VtDefault = 0.0);
+        std::fprintf(stderr, "\r%s%3.0f%%  %s samples ", timed ? TfStringPrintf("frame %g  ", frame).c_str() : "", percent,
+                     text.c_str());
+        if (_engine->IsConverged())
+            std::fprintf(stderr, "\r\033[K");
+        std::fflush(stderr);
+    }
+
+    void write(const Pass& pass, const Product& product, const std::map<std::string, Image>& images,
+               const std::string& path, int x, int y, double seconds)
+    {
+        const VtDictionary stats = _engine->GetRenderStats();
+        std::map<std::string, std::string> crypto;
+        if (const VtValue* found = TfMapLookupPtr(stats, "aovMetadata"); found && found->IsHolding<VtDictionary>())
+            for (const auto& [name, value] : found->UncheckedGet<VtDictionary>())
+                crypto[name] = value.Get<std::string>();
+
+        ucr::ExrImage exr;
+        exr.width = images.begin()->second.width;
+        exr.height = images.begin()->second.height;
+        exr.displayWidth = pass.resolution[0];
+        exr.displayHeight = pass.resolution[1];
+        exr.x = x;
+        exr.y = y;
+        exr.pixelAspect = pass.pixelAspect;
+        exr.metadata["software"] = "usdcc Render";
+        exr.metadata["ucr:samples"] = std::to_string(VtDictionaryGet<int>(stats, "samples", VtDefault = 0));
+        exr.metadata["ucr:seconds"] = TfStringPrintf("%.3f", seconds);
+        exr.metadata["ucr:camera"] = pass.camera.GetString();
+        for (const Layer& layer : product.layers)
+        {
+            ucr::ExrPart part;
+            part.name = layer.name;
+            for (const std::string& aov : layer.aovs)
+            {
+                const Image& image = images.at(aov);
+                const int count = std::min(layer.components, int(image.components));
+                // The image has the plain channels every reader shows first.
+                const std::string prefix = layer.crypto ? aov + "." : aov == "color" ? "" : layer.name + ".";
+                for (int c = 0; c < count; ++c)
+                    part.channels.push_back({prefix + (count == 1 ? "Y" : std::string(1, "RGBA"[c])),
+                                             image.data.data() + c, image.components, layer.half});
+            }
+            if (layer.crypto)
+                for (const auto& [name, value] : crypto)
+                    if (value == layer.name && TfStringEndsWith(name, "/name"))
+                    {
+                        const std::string prefix = name.substr(0, name.size() - 4);
+                        for (const auto& [key, text] : crypto)
+                            if (TfStringStartsWith(key, prefix))
+                            {
+                                part.metadata[key] = text;
+                                // Some readers look at the first part alone.
+                                exr.metadata[key] = text;
+                            }
+                    }
+            exr.parts.push_back(std::move(part));
+        }
+        const std::filesystem::path folder = std::filesystem::path(path).parent_path();
+        std::error_code ignored;
+        if (!folder.empty())
+            std::filesystem::create_directories(folder, ignored);
+        std::string error;
+        if (!ucr::writeExr(path, exr, &error))
+            fail("cannot write " + path + ": " + error);
+        if (!_options.quiet)
+            std::printf("%s  %dx%d, %zu parts, %s samples, %.2f s\n", path.c_str(), exr.width, exr.height,
+                        exr.parts.size(), exr.metadata["ucr:samples"].c_str(), seconds);
+        std::fflush(stdout);
+    }
+
+    UsdStageRefPtr _stage;
+    const Options& _options;
+    TfTokenVector _purposes;
+    std::unique_ptr<UsdImagingGLEngine> _engine;
+};
+
+int run(int argc, char** argv)
+{
+    const Options options = parse(argc, argv);
+    findPlugin(argv[0]);
+    const UsdStageRefPtr stage = UsdStage::Open(options.stage);
+    if (!stage)
+        fail("cannot open " + options.stage);
+
+    SdfPath settings = options.settings;
+    if (!settings.IsEmpty() && !UsdRenderSettings(stage->GetPrimAtPath(settings)))
+        fail("there is no RenderSettings prim " + settings.GetString());
+    if (settings.IsEmpty())
+        if (const UsdRenderSettings own = UsdRenderSettings::GetStageRenderSettings(stage))
+            settings = own.GetPath();
+
+    TfTokenVector purposes;
+    const std::vector<Pass> passes = readPasses(stage, options, settings, &purposes);
+    if (passes.empty())
+        fail("none of the products has an AOV to render");
+    if (options.list)
+    {
+        for (const Pass& pass : passes)
+            for (const Product& product : pass.products)
+            {
+                std::printf("%s  %s  %dx%d\n", product.path.c_str(), pass.camera.GetText(), pass.resolution[0], pass.resolution[1]);
+                for (const Layer& layer : product.layers)
+                    std::printf("  %s: %s\n", layer.name.c_str(), TfStringJoin(layer.aovs, " ").c_str());
+            }
+        return 0;
+    }
+
+    Renderer renderer(stage, options, settings, purposes);
+    std::vector<double> frames = options.frames;
+    // Without frames, the stage's first, if it has any; else what it is without time.
+    const bool timed = !frames.empty() || stage->HasAuthoredTimeCodeRange();
+    if (frames.empty())
+        frames.push_back(timed ? stage->GetStartTimeCode() : 0.0);
+    for (const double frame : frames)
+        for (const Pass& pass : passes)
+            renderer.render(pass, frame, timed, frames.size() > 1);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    try
+    {
+        return run(argc, argv);
+    }
+    catch (const std::exception& error)
+    {
+        std::fprintf(stderr, "ucr: %s\n", error.what());
+        return 1;
+    }
+}

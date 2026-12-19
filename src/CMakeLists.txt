@@ -6,6 +6,8 @@ target_include_directories(ucr_kernel INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 # Backends, behind one interface. No Hydra headers here.
 add_library(ucr_device STATIC
     core/scene.cpp
+    core/aov.cpp
+    core/lpe.cpp
     core/light_tree.cpp
     core/ies.cpp
     device/device.cpp
@@ -92,6 +94,20 @@ target_include_directories(ucr_material PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ucr_material PUBLIC ucr_kernel MaterialXCore MaterialXFormat)
 set_target_properties(ucr_material PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# What final frames need after the film: denoising, Cryptomatte's manifests. No Hydra headers here.
+add_library(ucr_output STATIC output/denoiser.cpp output/cryptomatte.cpp)
+target_link_libraries(ucr_output PUBLIC ucr_device ${CMAKE_DL_LIBS})
+set_target_properties(ucr_output PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set(UCR_OIDN_LIBRARY "" CACHE FILEPATH
+    "Open Image Denoise 2.x library for final frames, loaded when one asks for it (optional)")
+if(UCR_OIDN_LIBRARY)
+    target_compile_definitions(ucr_output PRIVATE "UCR_OIDN_LIBRARY_PATH=\"${UCR_OIDN_LIBRARY}\"")
+endif()
+
+# And the file writer, for the command line renderer and the tests.
+add_library(ucr_exr STATIC output/exr_writer.cpp)
+target_link_libraries(ucr_exr PUBLIC ucr_kernel OpenEXR::OpenEXR)
+
 # The Hydra render delegate, a USD plugin.
 add_library(hdUcr SHARED
     hydra/rendererPlugin.cpp
@@ -105,7 +121,7 @@ add_library(hdUcr SHARED
     hydra/implicitSurfaceSceneIndexPlugin.cpp
     hydra/lightLinkingSceneIndexPlugin.cpp
 )
-target_link_libraries(hdUcr PRIVATE ucr_device ucr_material hd hdsi hdMtlx hio hf tf gf vt sdf
+target_link_libraries(hdUcr PRIVATE ucr_device ucr_output ucr_material hd hdsi hdMtlx hio hf tf gf vt sdf
     plug pxOsd work cameraUtil usdLux ar)
 set_target_properties(hdUcr PROPERTIES
     PREFIX ""

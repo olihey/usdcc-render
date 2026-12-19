@@ -1,0 +1,223 @@
+#include "output/denoiser.h"
+
+#include <dlfcn.h>
+
+#include <cstddef>
+#include <cstdlib>
+#include <vector>
+
+namespace ucr {
+namespace {
+
+// The part of OIDN 2's C API used here, declared as oidn.h has it; the 2.x releases keep it.
+using Object = void*;
+constexpr int kFormatFloat3 = 3;
+constexpr int kQualityHigh = 6;
+
+struct Api
+{
+    Object (*newDevice)(int type);
+    void (*commitDevice)(Object device);
+    void (*releaseDevice)(Object device);
+    int (*getDeviceInt)(Object device, const char* name);
+    int (*getDeviceError)(Object device, const char** message);
+    Object (*newBuffer)(Object device, size_t size);
+    void (*releaseBuffer)(Object buffer);
+    void (*writeBuffer)(Object buffer, size_t offset, size_t size, const void* from);
+    void (*readBuffer)(Object buffer, size_t offset, size_t size, void* to);
+    Object (*newFilter)(Object device, const char* type);
+    void (*releaseFilter)(Object filter);
+    void (*setFilterImage)(Object filter, const char* name, Object buffer, int format, size_t width, size_t height,
+                           size_t offset, size_t pixelStride, size_t rowStride);
+    void (*setFilterBool)(Object filter, const char* name, bool value);
+    void (*setFilterInt)(Object filter, const char* name, int value);
+    void (*commitFilter)(Object filter);
+    void (*executeFilter)(Object filter);
+};
+
+template <class F>
+bool load(void* library, const char* name, F* function)
+{
+    *function = reinterpret_cast<F>(dlsym(library, name));
+    return *function != nullptr;
+}
+
+bool load(void* library, Api* api)
+{
+    return load(library, "oidnNewDevice", &api->newDevice) && load(library, "oidnCommitDevice", &api->commitDevice) &&
+           load(library, "oidnReleaseDevice", &api->releaseDevice) &&
+           load(library, "oidnGetDeviceInt", &api->getDeviceInt) &&
+           load(library, "oidnGetDeviceError", &api->getDeviceError) &&
+           load(library, "oidnNewBuffer", &api->newBuffer) && load(library, "oidnReleaseBuffer", &api->releaseBuffer) &&
+           load(library, "oidnWriteBuffer", &api->writeBuffer) && load(library, "oidnReadBuffer", &api->readBuffer) &&
+           load(library, "oidnNewFilter", &api->newFilter) && load(library, "oidnReleaseFilter", &api->releaseFilter) &&
+           load(library, "oidnSetFilterImage", &api->setFilterImage) &&
+           load(library, "oidnSetFilterBool", &api->setFilterBool) &&
+           load(library, "oidnSetFilterInt", &api->setFilterInt) &&
+           load(library, "oidnCommitFilter", &api->commitFilter) &&
+           load(library, "oidnExecuteFilter", &api->executeFilter);
+}
+
+class OidnDenoiser final : public Denoiser
+{
+public:
+    OidnDenoiser(const Api& api, Object device) : _api(api), _device(device) {}
+    ~OidnDenoiser() override
+    {
+        releaseBuffers();
+        _api.releaseDevice(_device);
+    }
+
+    std::string description() const override
+    {
+        const int version = _api.getDeviceInt(_device, "version");
+        return "Open Image Denoise " + std::to_string(version / 10000) + "." + std::to_string(version / 100 % 100) +
+               "." + std::to_string(version % 100);
+    }
+
+    bool setGuides(int width, int height, const float* albedo, const float* normal, std::string* why) override
+    {
+        const size_t bytes = size_t(width) * size_t(height) * kPixel;
+        if (width != _width || height != _height || !_color)
+        {
+            releaseBuffers();
+            _width = width;
+            _height = height;
+            _color = _api.newBuffer(_device, bytes);
+            _albedo = _api.newBuffer(_device, bytes);
+            _normal = _api.newBuffer(_device, bytes);
+            if (!_color || !_albedo || !_normal)
+            {
+                failed(why);
+                releaseBuffers();
+                return false;
+            }
+        }
+        _api.writeBuffer(_albedo, 0, bytes, albedo);
+        _api.writeBuffer(_normal, 0, bytes, normal);
+        // The guides are averages of the same samples: denoised first, they keep more detail.
+        return run("albedo", _albedo, why) && run("normal", _normal, why);
+    }
+
+    bool denoise(float* rgba, std::string* why) override
+    {
+        if (!_color)
+            return false;
+        const size_t pixels = size_t(_width) * size_t(_height);
+        _api.writeBuffer(_color, 0, pixels * kPixel, rgba);
+        if (!run("color", _color, why))
+            return false;
+        std::vector<float> out(pixels * 4);
+        _api.readBuffer(_color, 0, pixels * kPixel, out.data());
+        for (size_t p = 0; p < pixels; ++p)
+            for (size_t c = 0; c < 3; ++c)
+                rgba[p * 4 + c] = out[p * 4 + c];
+        return true;
+    }
+
+private:
+    static constexpr size_t kPixel = 4 * sizeof(float);
+
+    bool run(const char* name, Object image, std::string* why)
+    {
+        Object filter = _api.newFilter(_device, "RT");
+        if (!filter)
+        {
+            failed(why);
+            return false;
+        }
+        const auto set = [&](const char* input, Object buffer) {
+            _api.setFilterImage(filter, input, buffer, kFormatFloat3, size_t(_width), size_t(_height), 0, kPixel,
+                                kPixel * size_t(_width));
+        };
+        set(name, image);
+        set("output", image);
+        if (image == _color)
+        {
+            set("albedo", _albedo);
+            set("normal", _normal);
+            _api.setFilterBool(filter, "hdr", true);
+            _api.setFilterBool(filter, "cleanAux", true);
+        }
+        _api.setFilterInt(filter, "quality", kQualityHigh);
+        _api.commitFilter(filter);
+        _api.executeFilter(filter);
+        _api.releaseFilter(filter);
+        return !failed(why);
+    }
+
+    // True, with why, when the device has an error to tell of.
+    bool failed(std::string* why)
+    {
+        const char* message = nullptr;
+        if (_api.getDeviceError(_device, &message) == 0)
+            return false;
+        if (why)
+            *why = message ? message : "unknown error";
+        return true;
+    }
+
+    void releaseBuffers()
+    {
+        for (Object* buffer : {&_color, &_albedo, &_normal})
+            if (*buffer)
+            {
+                _api.releaseBuffer(*buffer);
+                *buffer = nullptr;
+            }
+    }
+
+    Api _api;
+    Object _device;
+    Object _color = nullptr, _albedo = nullptr, _normal = nullptr;
+    int _width = 0, _height = 0;
+};
+
+}  // namespace
+
+std::unique_ptr<Denoiser> Denoiser::create(const std::string& directory, std::string* why)
+{
+#ifdef __APPLE__
+    const std::string file = "libOpenImageDenoise.dylib";
+#else
+    const std::string file = "libOpenImageDenoise.so.2";
+#endif
+    std::vector<std::string> candidates;
+    if (const char* named = std::getenv("UCR_OIDN_LIBRARY"))
+        candidates.push_back(named);
+    if (!directory.empty())
+        candidates.push_back(directory + "/" + file);
+#ifdef UCR_OIDN_LIBRARY_PATH
+    candidates.push_back(UCR_OIDN_LIBRARY_PATH);
+#endif
+    candidates.push_back(file);
+
+    void* library = nullptr;
+    for (const std::string& candidate : candidates)
+        if (!candidate.empty() && (library = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL)))
+            break;
+    Api api{};
+    if (!library || !load(library, &api))
+    {
+        if (why)
+            *why = library ? "this Open Image Denoise is not a 2.x release"
+                           : "Open Image Denoise was not found (UCR_OIDN_LIBRARY names its library)";
+        return nullptr;
+    }
+    // The library stays loaded: its devices keep threads of their own.
+    Object device = api.newDevice(0);
+    if (device)
+        api.commitDevice(device);
+    const char* message = nullptr;
+    if (!device || api.getDeviceError(device, &message) != 0)
+    {
+        if (why)
+            *why = std::string("Open Image Denoise: ") + (message ? message : "no device");
+        if (device)
+            api.releaseDevice(device);
+        return nullptr;
+    }
+    return std::make_unique<OidnDenoiser>(api, device);
+}
+
+}  // namespace ucr

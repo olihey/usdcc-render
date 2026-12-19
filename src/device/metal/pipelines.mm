@@ -10,7 +10,7 @@ namespace {
 
 // Features a variant must have exactly as asked for: they change what the kernel writes, not
 // only which scenes it can render.
-constexpr uint32_t kModeFeatures = UCR_FEATURE_GUIDING | UCR_FEATURE_INTERACTIVE;
+constexpr uint32_t kModeFeatures = UCR_FEATURE_GUIDING | UCR_FEATURE_INTERACTIVE | UCR_FEATURE_AOVS;
 
 NSArray<NSString*>* plainKernels()
 {
@@ -172,7 +172,7 @@ int PipelineCache::pending() const
 bool PipelineCache::compileForArchive(id<MTL4Compiler> compiler, id<MTLLibrary> library)
 {
     NSMutableArray<MTL4ComputePipelineDescriptor*>* descriptors = [NSMutableArray new];
-    for (uint32_t mode : {0u, UCR_FEATURE_GUIDING, UCR_FEATURE_INTERACTIVE})
+    for (uint32_t mode : {0u, UCR_FEATURE_GUIDING, UCR_FEATURE_INTERACTIVE, UCR_FEATURE_AOVS})
         [descriptors addObject:pathTraceDescriptor(library, UCR_FEATURE_GENERIC | mode)];
     for (NSString* name in plainKernels())
         [descriptors addObject:plainDescriptor(library, name)];

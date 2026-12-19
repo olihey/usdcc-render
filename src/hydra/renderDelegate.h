@@ -4,6 +4,7 @@
 
 #include "device/device.h"
 #include "hydra/sceneObserver.h"
+#include "output/denoiser.h"
 
 #include <pxr/pxr.h>
 #include <pxr/base/tf/staticTokens.h>
@@ -31,6 +32,7 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
     ((interactiveDenoise, "ucr:interactiveDenoise")) \
     ((interactiveScale, "ucr:interactiveScale")) \
+    ((denoise, "ucr:denoise"))            \
     ((debugView, "ucr:debugView"))
 
 TF_DECLARE_PUBLIC_TOKENS(HdUcrSettingsTokens, HDUCR_SETTINGS_TOKENS);
@@ -57,7 +59,8 @@ public:
     // maxSamples) for an application to show as it is. Also sceneUpdateMs and deviceUpdateMs, what
     // the last call spent on changes of the scene, and backgroundWork, the pipelines and
     // upscalers still being made. meshes counts the distinct ones, geometryBytes is the memory
-    // they take with their acceleration structures.
+    // they take with their acceleration structures. aovMetadata, while Cryptomatte AOVs are
+    // rendered, is what belongs in an EXR's header with them, strings by attribute name.
     VtDictionary GetRenderStats() const override;
     HdAovDescriptor GetDefaultAovDescriptor(TfToken const& name) const override;
 
@@ -109,11 +112,16 @@ public:
         int backgroundWork = 0;  // pipelines and upscalers still being made
         int64_t meshes = 0;      // distinct ones: prims with the same geometry share one
         int64_t geometryBytes = 0;
+        std::shared_ptr<const VtDictionary> aovMetadata;  // null without any
+        double denoiseMs = 0.0;
     };
     void SetProgress(const Progress& progress);
 
     // The scene as of now, rebuilt if the scene index changed.
-    std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex);
+    std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex, bool named = false);
+
+    // The final frames' denoiser, made when first asked for; null when there is none, said once.
+    ucr::Denoiser* AcquireDenoiser();
 
 private:
     void _Initialize();
@@ -125,6 +133,9 @@ private:
     std::unique_ptr<ucr::Device> _device;
     ucr::Backend _deviceBackend = ucr::Backend::Auto;
     unsigned int _deviceSettingsVersion = ~0u;
+
+    std::unique_ptr<ucr::Denoiser> _denoiser;
+    bool _denoiserTried = false;
 
     std::unique_ptr<HdRenderParam> _renderParam;
 

@@ -130,6 +130,10 @@ struct UcrLightGpu
     float iesAngleScale;  // UsdLux shaping:ies:angleScale
     uint32_t lightLinkMask;   // the instances it lights (UCR_LINK_ALL, or one category's bit)
     uint32_t shadowLinkMask;  // the instances that shadow it
+    uint32_t group;  // its light group, for light path expressions; 0 is none
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
 };
 
 // The light tree (kernel/light/light_tree.h) over local lights and emissive triangles: a binary
@@ -235,4 +239,8 @@ struct UcrFrameParams
     float blend;  // the film's share of the image, against the last interactive frame
     float previousWorldToClip[16];
     float reactive;  // how far to distrust the frames before this one, 0 to 1
+
+    // Where the film is in the whole image: a region samples as the whole image does there.
+    uint32_t pixelOffsetX;
+    uint32_t pixelOffsetY;
 };

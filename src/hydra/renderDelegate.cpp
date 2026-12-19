@@ -1,10 +1,12 @@
 #include "hydra/renderDelegate.h"
 
+#include "core/aov.h"
 #include "hydra/mesh.h"
 #include "hydra/renderBuffer.h"
 #include "hydra/renderPass.h"
 #include "hydra/renderSettings.h"
 
+#include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/getenv.h>
@@ -111,6 +113,8 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Time per frame (ms)", HdUcrSettingsTokens->frameBudgetMs, VtValue(33)},
         {"Denoise while navigating", HdUcrSettingsTokens->interactiveDenoise, VtValue(true)},
         {"Resolution while navigating (0.5-1)", HdUcrSettingsTokens->interactiveScale, VtValue(0.5f)},
+        {"Denoise the finished image (off, color, all: light path AOVs too)", HdUcrSettingsTokens->denoise,
+         VtValue(std::string("off"))},
         {"Debug view (none, shadingNormal, geometricNormal, baseColor, sampleCount)",
          HdUcrSettingsTokens->debugView, VtValue(TfGetenv("UCR_DEBUG_VIEW", "none"))},
     };
@@ -145,6 +149,9 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     stats["backgroundWork"] = VtValue(progress.backgroundWork);
     stats["meshes"] = VtValue(progress.meshes);
     stats["geometryBytes"] = VtValue(progress.geometryBytes);
+    stats["denoiseMs"] = VtValue(progress.denoiseMs);
+    if (progress.aovMetadata)
+        stats["aovMetadata"] = VtValue(*progress.aovMetadata);
     // For an application to show as it is: samples taken of the most there will be.
     stats["progressText"] = VtValue(std::to_string(progress.samples) + "/" + std::to_string(progress.maxSamples));
     return stats;
@@ -159,7 +166,14 @@ HdAovDescriptor HdUcrRenderDelegate::GetDefaultAovDescriptor(TfToken const& name
     if (name == HdAovTokens->primId || name == HdAovTokens->instanceId ||
         name == HdAovTokens->elementId)
         return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
-    return HdAovDescriptor();
+    const ucr::AovName aov = ucr::parseAovName(name.GetString());
+    if (aov.kind == ucr::AovName::Kind::None)
+        return HdAovDescriptor();
+    if (aov.components == 1)
+        return HdAovDescriptor(HdFormatFloat32, false, VtValue(0.0f));
+    if (aov.components == 3)
+        return HdAovDescriptor(HdFormatFloat32Vec3, false, VtValue(GfVec3f(0.0f)));
+    return HdAovDescriptor(HdFormatFloat32Vec4, false, VtValue(GfVec4f(0.0f)));
 }
 
 HdRenderPassSharedPtr HdUcrRenderDelegate::CreateRenderPass(HdRenderIndex* index,
@@ -256,9 +270,23 @@ void HdUcrRenderDelegate::ApplySceneRenderSettings()
     }
 }
 
-std::shared_ptr<const ucr::SceneDesc> HdUcrRenderDelegate::GetScene(HdRenderIndex* renderIndex)
+std::shared_ptr<const ucr::SceneDesc> HdUcrRenderDelegate::GetScene(HdRenderIndex* renderIndex, bool named)
 {
-    return _sceneObserver.GetScene(renderIndex);
+    return _sceneObserver.GetScene(renderIndex, named);
+}
+
+ucr::Denoiser* HdUcrRenderDelegate::AcquireDenoiser()
+{
+    if (_denoiserTried)
+        return _denoiser.get();
+    _denoiserTried = true;
+    std::string why;
+    _denoiser = ucr::Denoiser::create(KernelDirectory(), &why);
+    if (_denoiser)
+        TF_STATUS("usdcc Render: final frames are denoised by %s", _denoiser->description().c_str());
+    else
+        TF_WARN("usdcc Render: ucr:denoise has no effect: %s", why.c_str());
+    return _denoiser.get();
 }
 
 ucr::Device* HdUcrRenderDelegate::AcquireDevice()

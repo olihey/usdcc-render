@@ -16,6 +16,7 @@ using namespace metal;
 
 // A pointer stored in a buffer: 8 bytes on every target.
 #define UCR_PTR(T) device const T*
+#define UCR_MUTABLE_PTR(T) device T*
 
 typedef float4 ucr_float4;
 typedef float3 ucr_float3;

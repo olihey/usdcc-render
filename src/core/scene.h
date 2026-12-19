@@ -6,10 +6,12 @@
 // geometry share one.
 #pragma once
 
+#include "kernel/film/aov_types.h"
 #include "kernel/scene/scene_types.h"
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -98,6 +100,7 @@ struct InstanceDesc
     int32_t instanceId = -1;
     uint32_t emitterOffset = UCR_NO_EMITTER;  // UcrInstanceGpu::emitterOffset
     uint32_t linkMask = UCR_LINK_EVERYONE;    // UcrInstanceGpu::linkMask
+    uint32_t cryptoIds[UCR_CRYPTO_LAYERS] = {0, 0, 0};  // cryptoHash of SceneDesc::cryptoNames
 };
 
 // Texels of a texture, RGBA, rows bottom to top: row 0 is t = 0 of the texture coordinates, as
@@ -202,6 +205,10 @@ struct SceneDesc
     uint32_t infiniteLightCount = 0;  // and of them, distant lights and textured domes first
     std::vector<UcrLightTreeNodeGpu> lightTree;
     std::vector<UcrEmitterGpu> emitters;
+    // The names of the light groups lights are in: group g (UcrLightGpu::group) is lightGroups[g - 1].
+    std::vector<std::string> lightGroups;
+    // Cryptomatte's manifests, each layer's names by their hash; empty until an image wants them.
+    std::map<uint32_t, std::string> cryptoNames[UCR_CRYPTO_LAYERS];
     float domeRadiance[3] = {0.0f, 0.0f, 0.0f};
     // The dome stands in for the lights of a scene that has none: it lights the scene but is
     // never seen by camera rays, so an application's own background shows through (alpha 0).

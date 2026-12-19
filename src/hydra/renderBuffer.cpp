@@ -70,8 +70,23 @@ bool HdUcrRenderBuffer::Allocate(GfVec3i const& dimensions, HdFormat format, boo
     return true;
 }
 
+void HdUcrRenderBuffer::SetPending(std::function<void()> write)
+{
+    std::lock_guard<std::mutex> lock(_pendingMutex);
+    _pending = std::move(write);
+}
+
+void HdUcrRenderBuffer::_WritePending()
+{
+    std::lock_guard<std::mutex> lock(_pendingMutex);
+    if (_pending)
+        _pending();
+    _pending = nullptr;
+}
+
 void HdUcrRenderBuffer::_Deallocate()
 {
+    SetPending(nullptr);
     _width = 0;
     _height = 0;
     _format = HdFormatInvalid;
@@ -83,6 +98,7 @@ void HdUcrRenderBuffer::_Deallocate()
 
 void* HdUcrRenderBuffer::Map()
 {
+    _WritePending();
     ++_mappers;
     return _data.data();
 }
@@ -92,40 +108,47 @@ void HdUcrRenderBuffer::Unmap()
     --_mappers;
 }
 
-void HdUcrRenderBuffer::WriteFloats(const float* source, int width, int height, int components)
+bool HdUcrRenderBuffer::_Contains(GfRect2i const& region) const
 {
-    if (!source || unsigned(width) != _width || unsigned(height) != _height)
+    return !region.IsEmpty() && region.GetMinX() >= 0 && region.GetMinY() >= 0 &&
+           region.GetMaxX() < int(_width) && region.GetMaxY() < int(_height);
+}
+
+void HdUcrRenderBuffer::WriteFloats(const float* source, GfRect2i const& region, int components)
+{
+    if (!source || !_Contains(region))
         return;
     const HdFormat componentFormat = HdGetComponentFormat(_format);
     const size_t componentCount = HdGetComponentCount(_format);
     const size_t componentSize = HdDataSizeOfFormat(componentFormat);
-    const size_t rowPixels = _width;
+    const size_t pixelSize = componentCount * componentSize;
+    const size_t width = size_t(region.GetWidth());
 
     // By rows, on all cores: this runs every frame.
-    WorkParallelForN(_height, [&](size_t begin, size_t end) {
-        if (componentFormat == HdFormatFloat32 && componentCount == size_t(components))
+    WorkParallelForN(size_t(region.GetHeight()), [&](size_t begin, size_t end) {
+        for (size_t row = begin; row < end; ++row)
         {
-            const size_t row = rowPixels * componentCount;
-            std::memcpy(_data.data() + begin * row * sizeof(float), source + begin * row,
-                        (end - begin) * row * sizeof(float));
-            return;
-        }
-        for (size_t p = begin * rowPixels; p < end * rowPixels; ++p)
-        {
-            uint8_t* dst = _data.data() + p * componentCount * componentSize;
-            const float* src = source + p * size_t(components);
-            for (size_t c = 0; c < componentCount; ++c)
+            const float* from = source + row * width * size_t(components);
+            uint8_t* to = _data.data() +
+                          ((size_t(region.GetMinY()) + row) * _width + size_t(region.GetMinX())) * pixelSize;
+            if (componentFormat == HdFormatFloat32 && componentCount == size_t(components))
             {
-                const float value = c < size_t(components) ? src[c] : (c == 3 ? 1.0f : 0.0f);
-                StoreComponent(dst + c * componentSize, componentFormat, value);
+                std::memcpy(to, from, width * pixelSize);
+                continue;
             }
+            for (size_t x = 0; x < width; ++x, from += components, to += pixelSize)
+                for (size_t c = 0; c < componentCount; ++c)
+                {
+                    const float value = c < size_t(components) ? from[c] : (c == 3 ? 1.0f : 0.0f);
+                    StoreComponent(to + c * componentSize, componentFormat, value);
+                }
         }
     });
 }
 
-void HdUcrRenderBuffer::WriteInts(const int32_t* source, int width, int height)
+void HdUcrRenderBuffer::WriteInts(const int32_t* source, GfRect2i const& region)
 {
-    if (!source || unsigned(width) != _width || unsigned(height) != _height)
+    if (!source || !_Contains(region))
         return;
     if (HdGetComponentFormat(_format) != HdFormatInt32)
     {
@@ -133,16 +156,15 @@ void HdUcrRenderBuffer::WriteInts(const int32_t* source, int width, int height)
         return;
     }
     const size_t componentCount = HdGetComponentCount(_format);
-    const size_t pixels = size_t(_width) * _height;
-    int32_t* dst = reinterpret_cast<int32_t*>(_data.data());
-    if (componentCount == 1)
+    const size_t width = size_t(region.GetWidth());
+    for (size_t row = 0; row < size_t(region.GetHeight()); ++row)
     {
-        std::memcpy(dst, source, pixels * sizeof(int32_t));
-        return;
+        int32_t* to = reinterpret_cast<int32_t*>(_data.data()) +
+                      ((size_t(region.GetMinY()) + row) * _width + size_t(region.GetMinX())) * componentCount;
+        for (size_t x = 0; x < width; ++x)
+            for (size_t c = 0; c < componentCount; ++c)
+                to[x * componentCount + c] = c == 0 ? source[row * width + x] : 0;
     }
-    for (size_t p = 0; p < pixels; ++p)
-        for (size_t c = 0; c < componentCount; ++c)
-            dst[p * componentCount + c] = c == 0 ? source[p] : 0;
 }
 
 void HdUcrRenderBuffer::Fill(VtValue const& value)

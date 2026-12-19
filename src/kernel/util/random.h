@@ -34,6 +34,15 @@ ucr_device_fn float ucr_rng_next(ucr_private UcrRng& rng)
     return v[0];
 }
 
+// A float in [0, 1) that leaves the draws after it as they were without it: for choices that must
+// not change the image. Once between two other draws.
+ucr_device_fn float ucr_rng_aside(ucr_private UcrRng& rng)
+{
+    float v[1];
+    rng.sampler.newDomain(int(0x40000000u + rng.dimension)).drawSample<1>(v);
+    return v[0];
+}
+
 ucr_device_fn void ucr_rng_next2(ucr_private UcrRng& rng, ucr_private float& a, ucr_private float& b)
 {
     float v[2];

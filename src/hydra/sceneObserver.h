@@ -39,7 +39,8 @@ public:
 
     // The current scene, rebuilt if anything changed since the last call. The render index
     // supplies primId values, so the primId AOV matches Hydra's picking.
-    std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex);
+    // named asks for Cryptomatte's ids and names too.
+    std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex, bool named = false);
 
     // The namespaced settings of the RenderSettings prim the scene globals name as active,
     // read straight from the scene index. Empty when there is none.
@@ -51,8 +52,16 @@ public:
     void PrimsRenamed(const HdSceneIndexBase& sender, const RenamedPrimEntries& entries) override;
 
 private:
-    // A world transform and the instance index it came from (-1 when not instanced).
-    using Placement = std::pair<GfMatrix4d, int>;
+    // A world transform and the instance index it came from (-1 when not instanced). For
+    // Cryptomatte, the instance's path in the stage and the asset it is of, where native
+    // instancing made it (point instancers' instances are named as their prototype).
+    struct Placement
+    {
+        GfMatrix4d first;
+        int second = -1;
+        SdfPath origin;
+        std::string asset;
+    };
 
     struct InstancerData
     {
@@ -61,6 +70,7 @@ private:
         std::vector<std::vector<int>> instanceIndices;  // per prototype
         std::vector<GfMatrix4d> instanceTransforms;     // per instance
         std::vector<bool> mask;                         // per instance; empty shows all
+        std::vector<SdfPath> locations;  // the scene index prims native instances were
         bool visible = true;
     };
 
@@ -75,6 +85,12 @@ private:
     // Once all lights and textures are in _building: the domes' importance maps, the default
     // lighting, the light tree.
     void _FinishLights();
+    // The name of a prim in the stage: its origin, under the instance it is in.
+    SdfPath _OriginPath(SdfPath const& path, HdContainerDataSourceHandle const& prim, SdfPath const& instance) const;
+    // The asset a prim is part of: the nearest model above it with a name. Empty without one.
+    const std::string& _AssetName(SdfPath const& path);
+    uint32_t _CryptoId(uint32_t layer, std::string const& name);
+    uint32_t _LightGroup(HdContainerDataSourceHandle const& light);
     uint32_t _LinkMask(HdContainerDataSourceHandle const& light, TfToken const& name);
     const std::vector<Placement>& _Placements(SdfPath const& path, int depth);
     const InstancerData& _Instancer(SdfPath const& path, int depth);
@@ -114,6 +130,7 @@ private:
     // The light linking categories lights name: a bit each, from 1 on.
     std::unordered_map<TfToken, uint32_t, TfToken::HashFunctor> _linkBits;
     bool _linkOverflow = false;
+    bool _named = false;  // the scene has Cryptomatte's names
     std::shared_ptr<const ucr::SceneDesc> _scene;
 
     // A hash of everything a mesh is made from, and the meshes in use by it: prims with the same
@@ -137,6 +154,7 @@ private:
     std::unordered_map<SdfPath, GeometryKey, SdfPath::Hash> _geometryKeys;
     std::unordered_map<SdfPath, std::vector<Placement>, SdfPath::Hash> _placements;
     std::unordered_map<SdfPath, InstancerData, SdfPath::Hash> _instancers;
+    std::unordered_map<SdfPath, std::string, SdfPath::Hash> _assetNames;
     std::unordered_map<std::string, uint32_t> _materialIndices;
     std::unordered_map<const ucr::MeshDesc*, uint32_t> _meshIndices;
     // Texture images by colour space and path, kept across rebuilds; null for files that

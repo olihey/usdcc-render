@@ -3,11 +3,12 @@
 A Hydra render delegate for OpenUSD: a path tracer with several backends, Metal first.
 The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Status: M3 done.** A progressive path tracer on Metal hardware ray tracing: meshes and
+**Status: M5, final frames.** A progressive path tracer on Metal hardware ray tracing: meshes and
 implicit surfaces, point instancers and native instances, all UsdLux lights (rect, disk,
 sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes, a light tree,
-light and shadow linking, OpenQMC sampling, and the
-`color`, `depth`, `primId`, `instanceId` and `elementId` AOVs. Materials go through our own
+light and shadow linking, OpenQMC sampling, denoised frames while navigating, and for final
+frames AOVs with light path expressions, Cryptomatte, denoising by Open Image Denoise and
+multi-part OpenEXR files from the `ucr` command. Materials go through our own
 compiler: UsdPreviewSurface, MaterialX `open_pbr_surface` and `standard_surface` networks with
 textures and the MaterialX standard library (668 of its 678 value nodes), shaded by Adobe's
 OpenPBR BSDF with volumes, thin walls and cut-outs. The CPU backend only shows the dome colour
@@ -55,6 +56,43 @@ export PXR_PLUGINPATH_NAME=$PWD/build/plugin/usd
 PYTHONPATH=$HOME/deps/usd-onetbb/lib/python3.13/site-packages $HOME/deps/usd-onetbb/bin/usdrecord -r "usdcc Render" --camera /World/Camera --imageWidth 800 tests/scenes/m1_features.usda out.png
 ```
 
+## Final frames
+
+`ucr` renders what a stage's RenderSettings prim asks for: each product is an OpenEXR file with a
+part for every render var. Options say it for stages without one (`ucr --help` lists them):
+
+```bash
+build/bin/ucr tests/scenes/m5_products.usda
+```
+
+```bash
+build/bin/ucr -c /World/Camera -r 1920x1080 -n 1024 -d color -a normal -a "lpe:C<RD>.*[LO]" -a cryptoObject -o frame.####.exr -f 1:10 scene.usda
+```
+
+It finds the plugin beside itself (`build/plugin/usd`) unless `PXR_PLUGINPATH_NAME` names one.
+Applications get the same AOVs through Hydra:
+
+| AOV | |
+|---|---|
+| `color` | The image, premultiplied, alpha is coverage |
+| `depth`, `cameraDepth` | Hydra's 0 to 1 depth, and the distance along the view axis |
+| `normal`, `Neye`, `albedo`, `primvars:<name>` | Of the first surface seen |
+| `primId`, `instanceId`, `elementId` | Hydra's ids |
+| `lpe:<expression>` | The light that came by paths the expression matches (a RenderVar with `sourceType = "lpe"`), in OSL's syntax: `C<RD>L` is direct diffuse light, `C<RD>.+L` indirect |
+| `cryptoObject00` to `02`, `cryptoMaterial00`..., `cryptoAsset00`... | Cryptomatte ranks, two an AOV. In `ucr`, `cryptoObject` stands for all three. The names behind the ids are in the render stats' `aovMetadata` |
+
+A light joins a light group with the attribute `inputs:ucr:lightGroup` (or RenderMan's
+`inputs:ri:light:lightGroup`); `<L.'key'>` in an expression is the light of group `key`.
+
+`ucr:denoise` uses Open Image Denoise 2, which is not part of this repository and is loaded when
+it is first needed. `UCR_OIDN_LIBRARY` names its library, as an environment variable or when
+configuring with CMake; a copy beside the plugin's kernels is found by itself. Without it images
+stay as rendered, with a warning.
+An application that renders an image in tiles gets each tile denoised alone,
+which may show at their edges: render whole frames with it.
+
+## Diagnostics
+
 `UCR_VERBOSE=1` logs the lights, materials and textures found, a summary of each scene rebuild
 and, once the image has all its samples, the time it took. `UCR_DUMP_MATERIALS=1` prints the
 bytecode of every compiled material.
@@ -75,6 +113,7 @@ bytecode of every compiled material.
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
 | `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX; the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Metal only |
 | `ucr:interactiveScale` | 0.5 | Resolution of those frames, 0.5 to 1. 0.67 is sharper and costs about 45% more per frame |
+| `ucr:denoise` | `off` | Denoise the finished image with Open Image Denoise: `color`, or `all` for light path AOVs too. Alpha and data AOVs stay as they are |
 | `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal`, `baseColor`, or `sampleCount` (samples taken as a fraction of `ucr:maxSamples`) in place of the image |
 
 Progress is in the render stats (`HdRenderDelegate::GetRenderStats`, `UsdImagingGLEngine::GetRenderStats`):
@@ -180,6 +219,14 @@ writes the images.
 The render stats carry `sceneUpdateMs`, `deviceUpdateMs` and `backgroundWork` (pipelines and
 upscalers still being made) for both.
 
+## Checking M5
+
+In `ctest`: `lpe_test` compiles light path expressions and steps them along paths;
+`aov_test` renders AOVs and checks that light passes add up to the image, that Cryptomatte's
+coverage is the alpha and its manifest has every name, that tiles are parts of the whole image,
+and what denoising gains (when Open Image Denoise is found); `exr_test` runs `ucr` on
+`tests/scenes/m5_products.usda` and reads its files back.
+
 ## Checking memory
 
 `mesh_sharing_test` (in `ctest`) checks that prims with the same geometry share one mesh without
@@ -196,9 +243,10 @@ src/third_party/openpbr/  Adobe's OpenPBR BSDF (Apache 2.0), unmodified
 src/third_party/oqmc/     OpenQMC's Sobol sampler (Apache 2.0), changed to compile as MSL
 src/device/    backends behind one interface: metal/, cpu/
 src/hydra/     the render delegate
+src/output/    final frames: denoising, Cryptomatte, OpenEXR files
 cmake/         build helpers
-tools/         checks and benchmarks
-tests/         material compiler and light tests
+tools/ucr/     the command that renders stages to files
+tests/         tests and benchmarks
 tests/scenes/  test stages
 tests/compare/ the comparison with Cycles, convergence.py (error against a converged reference over samples and time)
 docs/          architecture and research

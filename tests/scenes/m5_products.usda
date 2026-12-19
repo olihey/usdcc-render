@@ -1,0 +1,103 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+    renderSettingsPrimPath = "/Render/Settings"
+    subLayers = [@./m1_features.usda@]
+)
+
+# M5 coverage: a RenderSettings prim whose products are files with every kind of render var:
+# the image, guides, light path expressions, a primvar and Cryptomatte. "Crop" is the middle of
+# the same image, rendered on its own.
+
+def Scope "Render"
+{
+    def RenderSettings "Settings"
+    {
+        rel camera = </World/Camera>
+        rel products = [</Render/Products/Main>, </Render/Products/Crop>]
+        uniform int2 resolution = (320, 240)
+        custom int ucr:maxSamples = 16
+        custom float ucr:noiseThreshold = 0
+    }
+
+    def Scope "Products"
+    {
+        def RenderProduct "Main"
+        {
+            token productName = "main.####.exr"
+            rel orderedVars = [
+                </Render/Vars/color>,
+                </Render/Vars/depth>,
+                </Render/Vars/normal>,
+                </Render/Vars/direct>,
+                </Render/Vars/indirect>,
+                </Render/Vars/displayColor>,
+                </Render/Vars/cryptoObject>,
+                </Render/Vars/cryptoMaterial>
+            ]
+        }
+
+        def RenderProduct "Crop"
+        {
+            token productName = "crop.####.exr"
+            uniform float4 dataWindowNDC = (0.25, 0.5, 0.75, 1)
+            rel orderedVars = [</Render/Vars/color>, </Render/Vars/depth>]
+        }
+    }
+
+    def Scope "Vars"
+    {
+        def RenderVar "color"
+        {
+            uniform token dataType = "color4h"
+            uniform string sourceName = "color"
+        }
+
+        def RenderVar "depth"
+        {
+            uniform token dataType = "float"
+            uniform string sourceName = "cameraDepth"
+        }
+
+        def RenderVar "normal"
+        {
+            uniform token dataType = "normal3f"
+            uniform string sourceName = "normal"
+        }
+
+        def RenderVar "direct"
+        {
+            uniform token dataType = "color3h"
+            uniform string sourceName = "C.?[LO]"
+            uniform token sourceType = "lpe"
+        }
+
+        def RenderVar "indirect"
+        {
+            uniform token dataType = "color3h"
+            uniform string sourceName = "C..+[LO]"
+            uniform token sourceType = "lpe"
+        }
+
+        def RenderVar "displayColor"
+        {
+            uniform token dataType = "color3f"
+            uniform string sourceName = "displayColor"
+            uniform token sourceType = "primvar"
+        }
+
+        def RenderVar "cryptoObject"
+        {
+            uniform token dataType = "color4f"
+            uniform string sourceName = "cryptoObject"
+        }
+
+        def RenderVar "cryptoMaterial"
+        {
+            uniform token dataType = "color4f"
+            uniform string sourceName = "cryptoMaterial"
+        }
+    }
+}

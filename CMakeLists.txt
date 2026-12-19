@@ -21,6 +21,9 @@ find_package(OpenGL)
 find_package(pxr CONFIG REQUIRED PATHS "${UCR_PXR_ROOT}" NO_DEFAULT_PATH)
 message(STATUS "usdcc-render: OpenUSD ${PXR_VERSION} from ${UCR_PXR_ROOT}")
 
+# The final frames' files.
+find_package(OpenEXR CONFIG REQUIRED)
+
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 option(UCR_ENABLE_METAL "Build the Metal backend" ${APPLE})
@@ -28,9 +31,11 @@ option(UCR_ENABLE_METAL "Build the Metal backend" ${APPLE})
 if(UCR_ENABLE_METAL)
     # OFFLINE compiles kernels into a metallib at build time and needs the Metal toolchain
     # (xcodebuild -downloadComponent MetalToolchain); SOURCE compiles them at run time.
-    execute_process(COMMAND xcrun -sdk macosx -f metal OUTPUT_VARIABLE UCR_METAL
+    # Not from xcrun's cache: macOS mounts the toolchain when it is needed, and an answer kept
+    # from before that names a stand-in that only fails.
+    execute_process(COMMAND xcrun --no-cache -sdk macosx -f metal OUTPUT_VARIABLE UCR_METAL
                     OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    execute_process(COMMAND xcrun -sdk macosx -f metallib OUTPUT_VARIABLE UCR_METALLIB_TOOL
+    execute_process(COMMAND xcrun --no-cache -sdk macosx -f metallib OUTPUT_VARIABLE UCR_METALLIB_TOOL
                     OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
     set(_metal_works FALSE)
     if(UCR_METAL)
@@ -62,6 +67,7 @@ endif()
 set(UCR_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugin/usd")
 
 add_subdirectory(src)
+add_subdirectory(tools/ucr)
 
 include(CTest)
 if(BUILD_TESTING)

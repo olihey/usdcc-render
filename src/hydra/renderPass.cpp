@@ -1,11 +1,14 @@
 #include "hydra/renderPass.h"
 
+#include "core/aov.h"
 #include "hydra/renderBuffer.h"
 #include "hydra/renderDelegate.h"
+#include "output/cryptomatte.h"
 
 #include <pxr/base/gf/rect2i.h>
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/getenv.h>
+#include <pxr/base/work/loops.h>
 #include <pxr/imaging/cameraUtil/framing.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPassState.h>
@@ -13,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -21,6 +25,67 @@ namespace {
 // Interactive frames after the last change, and the film samples that fade in over them.
 constexpr int kSettleFrames = 8;
 constexpr uint32_t kFadeSamples = 32;
+
+bool IsAverage(uint32_t type)
+{
+    return !UCR_AOV_FIRST_SAMPLE_ONLY(type);
+}
+
+// One of the film's channels as an image, components floats a pixel.
+std::vector<float> ReadChannel(ucr::FilmView const& film, uint32_t channel, uint32_t type, int components)
+{
+    const size_t pixels = size_t(film.width) * size_t(film.height);
+    std::vector<float> image(pixels * size_t(components), 0.0f);
+    WorkParallelForN(pixels, [&](size_t begin, size_t end) {
+        for (size_t p = begin; p < end; ++p)
+        {
+            const float count = float(std::max(film.sampleCount(p), 1u));
+            if (type == UCR_AOV_SAMPLE_COUNT)
+            {
+                image[p * size_t(components)] = count;
+                continue;
+            }
+            const float scale = IsAverage(type) ? 1.0f / count : 1.0f;
+            const float* from = film.aovs + (p * film.aovCount + channel) * 4;
+            for (int c = 0; c < components; ++c)
+                image[p * size_t(components) + size_t(c)] = from[c] * scale;
+        }
+    }, 4096);
+    return image;
+}
+
+// Two ranks of a Cryptomatte layer: id and coverage, twice.
+std::vector<float> ReadCrypto(ucr::FilmView const& film, uint32_t layer, uint32_t rank)
+{
+    const size_t pixels = size_t(film.width) * size_t(film.height);
+    uint32_t layers = 0, place = 0;
+    for (uint32_t k = 0; k < UCR_CRYPTO_LAYERS; ++k)
+    {
+        if (k == layer)
+            place = layers;
+        layers += film.cryptoMask >> k & 1u;
+    }
+    std::vector<float> image(pixels * 4, 0.0f);
+    WorkParallelForN(pixels, [&](size_t begin, size_t end) {
+        for (size_t p = begin; p < end; ++p)
+        {
+            UcrCryptoSlot slots[UCR_CRYPTO_SLOTS];
+            const UcrCryptoSlot* from = film.crypto + (p * layers + place) * UCR_CRYPTO_SLOTS;
+            std::copy(from, from + UCR_CRYPTO_SLOTS, slots);
+            std::sort(slots, slots + UCR_CRYPTO_SLOTS, [](UcrCryptoSlot const& a, UcrCryptoSlot const& b) {
+                return a.weight != b.weight ? a.weight > b.weight : a.id < b.id;
+            });
+            const float scale = 1.0f / float(std::max(film.sampleCount(p), 1u));
+            for (uint32_t i = 0; i < 2u; ++i)
+            {
+                // An id is the float with the same bits.
+                std::memcpy(&image[p * 4 + i * 2], &slots[rank + i].id, sizeof(float));
+                image[p * 4 + i * 2 + 1] = slots[rank + i].weight * scale;
+            }
+        }
+    }, 4096);
+    return image;
+}
 
 }  // namespace
 
@@ -41,8 +106,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     HdRenderPassAovBindingVector const& bindings = renderPassState->GetAovBindings();
     std::vector<HdUcrRenderBuffer*> buffers;
     buffers.reserve(bindings.size());
-    int width = 0;
-    int height = 0;
+    int bufferWidth = 0;
+    int bufferHeight = 0;
     for (HdRenderPassAovBinding const& binding : bindings)
     {
         HdRenderBuffer* buffer = binding.renderBuffer;
@@ -51,19 +116,89 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
                 HdPrimTypeTokens->renderBuffer, binding.renderBufferId));
         auto* ours = dynamic_cast<HdUcrRenderBuffer*>(buffer);
         buffers.push_back(ours);
-        if (ours && width == 0)
+        if (ours && bufferWidth == 0)
         {
-            width = int(ours->GetWidth());
-            height = int(ours->GetHeight());
+            bufferWidth = int(ours->GetWidth());
+            bufferHeight = int(ours->GetHeight());
         }
     }
-    if (width <= 0 || height <= 0)
+    if (bufferWidth <= 0 || bufferHeight <= 0)
         return;
 
+    // The film is the data window (a tile, a crop), in rows from the bottom, as the buffers
+    // have them; the window counts its own from the top.
+    const GfRect2i wholeBuffer(GfVec2i(0, 0), bufferWidth, bufferHeight);
+    GfRect2i dataWindow = wholeBuffer;
+    if (const CameraUtilFraming& framing = renderPassState->GetFraming(); framing.IsValid())
+        dataWindow = GfRect2i(GfVec2i(framing.dataWindow.GetMinX(),
+                                      bufferHeight - 1 - framing.dataWindow.GetMaxY()),
+                              framing.dataWindow.GetWidth(), framing.dataWindow.GetHeight());
+    const GfRect2i region = dataWindow.GetIntersection(wholeBuffer);
+    if (region.IsEmpty())
+        return;
+    const int width = region.GetWidth();
+    const int height = region.GetHeight();
+
+    // What the last frame left to be read is gone once the film moves on.
+    for (HdUcrRenderBuffer* buffer : buffers)
+        if (buffer)
+            buffer->SetPending(nullptr);
+
     _renderDelegate->ApplySceneRenderSettings();
+    const std::string denoise =
+        _renderDelegate->GetRenderSetting<std::string>(HdUcrSettingsTokens->denoise, std::string("off"));
+    const bool denoising = denoise == "color" || denoise == "all";
+
+    // The AOVs the film has to gather, each once, and where each binding finds its own.
+    std::vector<ucr::AovName> names;
+    std::vector<std::string> filmAovs, expressions;
+    std::vector<UcrAovChannel> channels;
+    uint32_t cryptoMask = 0;
+    bool asked = false;  // for more than an interactive frame has
+    const auto channelOf = [&](ucr::AovName const& aov, std::string const& name) {
+        const auto found = std::find(filmAovs.begin(), filmAovs.end(), name);
+        if (found != filmAovs.end())
+            return size_t(found - filmAovs.begin());
+        if (channels.size() >= UCR_MAX_AOVS ||
+            (aov.type == UCR_AOV_LPE && expressions.size() >= UCR_MAX_LPES))
+            return size_t(UCR_MAX_AOVS);
+        uint32_t param = 0;
+        if (aov.type == UCR_AOV_PRIMVAR)
+            param = ucr::primvarNameId(aov.text);
+        else if (aov.type == UCR_AOV_LPE)
+        {
+            param = uint32_t(expressions.size());
+            expressions.push_back(aov.text);
+        }
+        filmAovs.push_back(name);
+        channels.push_back({aov.type, param});
+        return channels.size() - 1;
+    };
+    std::vector<size_t> bindingChannels(bindings.size(), UCR_MAX_AOVS);
+    for (size_t i = 0; i < bindings.size(); ++i)
+    {
+        const std::string& name = bindings[i].aovName.GetString();
+        names.push_back(buffers[i] ? ucr::parseAovName(name) : ucr::AovName());
+        if (names[i].kind == ucr::AovName::Kind::Channel)
+        {
+            bindingChannels[i] = channelOf(names[i], name);
+            asked = true;
+        }
+        else if (names[i].kind == ucr::AovName::Kind::Crypto)
+        {
+            cryptoMask |= 1u << names[i].layer;
+            asked = true;
+        }
+    }
+    const size_t albedoChannel = denoising ? channelOf(ucr::parseAovName("albedo"), "albedo") : UCR_MAX_AOVS;
+    const size_t normalChannel = denoising ? channelOf(ucr::parseAovName("normal"), "normal") : UCR_MAX_AOVS;
+    // Left out of the film's list, but a change of them starts the image again all the same.
+    std::vector<std::string> gathered = filmAovs;
+    gathered.push_back("cryptomatte " + std::to_string(cryptoMask));
+
     ucr::Device* device = _renderDelegate->AcquireDevice();
     const auto sceneStart = std::chrono::steady_clock::now();
-    std::shared_ptr<const ucr::SceneDesc> scene = _renderDelegate->GetScene(GetRenderIndex());
+    std::shared_ptr<const ucr::SceneDesc> scene = _renderDelegate->GetScene(GetRenderIndex(), cryptoMask != 0u);
     device->setScene(scene);
     const auto deviceStart = std::chrono::steady_clock::now();
     device->prepareScene();
@@ -71,27 +206,49 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const double deviceUpdateMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - deviceStart).count();
 
-    // The projection maps the data window to NDC [-1, 1], as Storm's viewport does; film rows
-    // run bottom-up, like the data window's.
-    const CameraUtilFraming& framing = renderPassState->GetFraming();
-    GfRect2i dataWindow(GfVec2i(0, 0), width, height);
-    if (framing.IsValid())
-        dataWindow = framing.dataWindow;
+    // The projection maps the data window to NDC [-1, 1], as Storm's viewport does.
     const float ndc[4] = {2.0f / float(dataWindow.GetWidth()), 2.0f / float(dataWindow.GetHeight()),
-                          -1.0f - 2.0f * float(dataWindow.GetMinX()) / float(dataWindow.GetWidth()),
-                          -1.0f - 2.0f * float(dataWindow.GetMinY()) / float(dataWindow.GetHeight())};
+                          2.0f * float(region.GetMinX() - dataWindow.GetMinX()) / float(dataWindow.GetWidth()) - 1.0f,
+                          2.0f * float(region.GetMinY() - dataWindow.GetMinY()) / float(dataWindow.GetHeight()) - 1.0f};
     const GfMatrix4d worldToClip =
         renderPassState->GetWorldToViewMatrix() * renderPassState->GetProjectionMatrix();
+
+    if (!_lpes || _filmAovs != gathered || _lightGroups != scene->lightGroups)
+    {
+        std::vector<std::string> errors;
+        _lpes = std::make_shared<const ucr::LpeSet>(ucr::compileLpes(expressions, scene->lightGroups, &errors));
+        _lightGroups = scene->lightGroups;
+        for (std::string const& error : errors)
+            TF_WARN("usdcc Render: %s", error.c_str());
+        for (size_t i = 0; i < bindings.size(); ++i)
+            if (names[i].kind == ucr::AovName::Kind::Channel && bindingChannels[i] >= UCR_MAX_AOVS)
+                TF_WARN("usdcc Render: %s is left empty: an image has at most %u AOVs, %u of them light path "
+                        "expressions",
+                        bindings[i].aovName.GetText(), UCR_MAX_AOVS, UCR_MAX_LPES);
+    }
+    if (cryptoMask == 0u)
+        _aovMetadata = nullptr;
+    else if (!_aovMetadata || _metadataVersion != scene->version || _filmAovs != gathered)
+    {
+        VtDictionary metadata;
+        for (uint32_t layer = 0; layer < UCR_CRYPTO_LAYERS; ++layer)
+            if (cryptoMask >> layer & 1u)
+                for (auto const& [key, value] :
+                     ucr::cryptoMetadata(ucr::cryptoLayerName(layer), scene->cryptoNames[layer]))
+                    metadata[key] = VtValue(value);
+        _aovMetadata = std::make_shared<const VtDictionary>(std::move(metadata));
+        _metadataVersion = scene->version;
+    }
 
     const unsigned int settingsVersion = _renderDelegate->GetRenderSettingsVersion();
     const bool restart = device != _device || scene->version != _sceneVersion ||
                          settingsVersion != _settingsVersion || worldToClip != _worldToClip ||
-                         width != _width || height != _height ||
+                         region != _region || _filmAovs != gathered ||
                          !std::equal(ndc, ndc + 4, _ndc);
     // What changed is the view or the scene of an image already on screen: someone is working
     // on it. (A new size or setting, or the first image, goes to the film at once.)
     const bool edited = restart && device == _device && settingsVersion == _settingsVersion &&
-                        width == _width && height == _height;
+                        region == _region && _filmAovs == gathered;
     if (restart)
     {
         _device = device;
@@ -99,8 +256,11 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _settingsVersion = settingsVersion;
         _worldToClip = worldToClip;
         std::copy(ndc, ndc + 4, _ndc);
-        _width = width;
-        _height = height;
+        _region = region;
+        _filmAovs = gathered;
+        _denoised.clear();
+        _denoisedAovs.clear();
+        _denoiseMs = 0.0;
         _samples = 0;
         _allStopped = false;
         _renderSeconds = 0.0;
@@ -128,6 +288,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.ndcScale[1] = ndc[1];
     request.ndcOffset[0] = ndc[2];
     request.ndcOffset[1] = ndc[3];
+    request.pixelOffset[0] = uint32_t(region.GetMinX());
+    request.pixelOffset[1] = uint32_t(region.GetMinY());
     request.maxBounces = maxBounces;
     request.clampIndirect = std::max(
         0.0f, _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->clampIndirect, 10.0f));
@@ -138,6 +300,11 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.noiseThreshold = noiseThreshold;
     request.minSamples = minSamples;
     request.maxSamples = maxSamples;
+    request.aovs = channels;
+    request.lpes = _lpes;
+    request.cryptoMask = cryptoMask;
+    const GfMatrix4d worldToView = renderPassState->GetWorldToViewMatrix();
+    std::copy(worldToView.data(), worldToView.data() + 16, request.worldToView);
     request.domeVisibleToCamera = _renderDelegate->GetRenderSetting<bool>(
         HdRenderSettingsTokens->domeLightCameraVisibility, true);
     const std::string debugView =
@@ -156,7 +323,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const float scale = std::clamp(
         _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->interactiveScale, 0.5f), 0.1f, 1.0f);
     const bool interactive =
-        request.debugView == UCR_DEBUG_VIEW_NONE &&
+        request.debugView == UCR_DEBUG_VIEW_NONE && !asked &&
         _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->interactiveDenoise, true) &&
         _renderDelegate->GetRenderSetting<bool>(HdRenderSettingsTokens->enableInteractive, true);
     request.interactiveScale = scale;
@@ -178,9 +345,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         // One frame a call: what moves next is a frame away.
         request.interactive = true;
         request.sampleIndex = _interactiveFrames++;
-        const GfMatrix4d worldToView = renderPassState->GetWorldToViewMatrix();
         const GfMatrix4d viewToClip = renderPassState->GetProjectionMatrix();
-        std::copy(worldToView.data(), worldToView.data() + 16, request.worldToView);
         std::copy(viewToClip.data(), viewToClip.data() + 16, request.viewToClip);
         if (!device->render(request))
         {
@@ -214,6 +379,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     }
     const bool wasConverged = _converged && !restart;
     _converged = _samples >= maxSamples || _allStopped;
+    const ucr::FilmView film = device->film();
+    if (denoising && _converged && _denoised.empty() && film.aovs && request.debugView == UCR_DEBUG_VIEW_NONE)
+        _Denoise(film, channels, albedoChannel, normalChannel, denoise == "all");
     {
         HdUcrRenderDelegate::Progress progress;
         progress.samples = _samples;
@@ -227,6 +395,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         progress.backgroundWork = device->backgroundWork();
         progress.meshes = scene ? int64_t(scene->meshes.size()) : 0;
         progress.geometryBytes = int64_t(device->geometryBytes());
+        progress.aovMetadata = _aovMetadata;
+        progress.denoiseMs = _denoiseMs;
         _renderDelegate->SetProgress(progress);
     }
     if (!interactiveFrame)
@@ -241,29 +411,86 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     if (!rendered && !restart)
         return;
 
-    const ucr::FilmView film = device->film();
     for (size_t i = 0; i < bindings.size(); ++i)
     {
         HdUcrRenderBuffer* buffer = buffers[i];
         if (!buffer)
             continue;
         TfToken const& aov = bindings[i].aovName;
-        const bool sameSize = int(buffer->GetWidth()) == film.width &&
-                              int(buffer->GetHeight()) == film.height;
+        const bool sameSize = int(buffer->GetWidth()) == bufferWidth && int(buffer->GetHeight()) == bufferHeight &&
+                              film.width == width && film.height == height;
+        if (restart && region != wholeBuffer)
+            buffer->Fill(bindings[i].clearValue);
         if (sameSize && aov == HdAovTokens->color)
-            buffer->WriteFloats(film.color, film.width, film.height, 4);
+            buffer->WriteFloats(_denoised.empty() ? film.color : _denoised.data(), region, 4);
         else if (sameSize && aov == HdAovTokens->depth)
-            buffer->WriteFloats(film.depth, film.width, film.height, 1);
+            buffer->WriteFloats(film.depth, region, 1);
         else if (sameSize && aov == HdAovTokens->primId)
-            buffer->WriteInts(film.primId, film.width, film.height);
+            buffer->WriteInts(film.primId, region);
         else if (sameSize && aov == HdAovTokens->instanceId)
-            buffer->WriteInts(film.instanceId, film.width, film.height);
+            buffer->WriteInts(film.instanceId, region);
         else if (sameSize && aov == HdAovTokens->elementId)
-            buffer->WriteInts(film.elementId, film.width, film.height);
+            buffer->WriteInts(film.elementId, region);
+        else if (sameSize && film.aovs && bindingChannels[i] < channels.size())
+        {
+            const size_t channel = bindingChannels[i];
+            const std::shared_ptr<const std::vector<float>> cleaned =
+                channel < _denoisedAovs.size() ? _denoisedAovs[channel] : nullptr;
+            const uint32_t type = channels[channel].type;
+            const int components = names[i].components;
+            buffer->SetPending([buffer, film, region, channel, type, components, cleaned] {
+                if (cleaned)
+                    buffer->WriteFloats(cleaned->data(), region, 4);
+                else
+                    buffer->WriteFloats(ReadChannel(film, uint32_t(channel), type, components).data(), region,
+                                        components);
+            });
+        }
+        else if (sameSize && film.crypto && names[i].kind == ucr::AovName::Kind::Crypto)
+        {
+            const uint32_t layer = names[i].layer, rank = names[i].rank;
+            buffer->SetPending([buffer, film, region, layer, rank] {
+                buffer->WriteFloats(ReadCrypto(film, layer, rank).data(), region, 4);
+            });
+        }
         else
             buffer->Fill(bindings[i].clearValue);
         buffer->SetConverged(_converged);
     }
+}
+
+void HdUcrRenderPass::_Denoise(ucr::FilmView const& film, std::vector<UcrAovChannel> const& channels,
+                               size_t albedo, size_t normal, bool all)
+{
+    ucr::Denoiser* denoiser = albedo < channels.size() && normal < channels.size()
+                                  ? _renderDelegate->AcquireDenoiser()
+                                  : nullptr;
+    if (!denoiser)
+        return;
+    const auto start = std::chrono::steady_clock::now();
+    const size_t values = size_t(film.width) * size_t(film.height) * 4;
+    std::string why;
+    bool ok = denoiser->setGuides(film.width, film.height,
+                                  ReadChannel(film, uint32_t(albedo), UCR_AOV_ALBEDO, 4).data(),
+                                  ReadChannel(film, uint32_t(normal), UCR_AOV_NORMAL, 4).data(), &why);
+    std::vector<float> color(film.color, film.color + values);
+    ok = ok && denoiser->denoise(color.data(), &why);
+    std::vector<std::shared_ptr<const std::vector<float>>> aovs(channels.size());
+    for (size_t c = 0; ok && all && c < channels.size(); ++c)
+        if (channels[c].type == UCR_AOV_LPE)
+        {
+            std::vector<float> image = ReadChannel(film, uint32_t(c), UCR_AOV_LPE, 4);
+            ok = denoiser->denoise(image.data(), &why);
+            aovs[c] = std::make_shared<const std::vector<float>>(std::move(image));
+        }
+    if (!ok)
+    {
+        TF_WARN("usdcc Render: the image is not denoised: %s", why.c_str());
+        return;
+    }
+    _denoised = std::move(color);
+    _denoisedAovs = std::move(aovs);
+    _denoiseMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE

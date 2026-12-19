@@ -17,6 +17,7 @@
 
 // A pointer stored in a buffer: 8 bytes on every target.
 #define UCR_PTR(T) const T*
+#define UCR_MUTABLE_PTR(T) T*
 
 struct ucr_float4
 {

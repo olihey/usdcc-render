@@ -1,11 +1,14 @@
 // The interface every backend implements (docs/ARCHITECTURE.md §5). It knows nothing of Hydra.
 #pragma once
 
+#include "core/lpe.h"
 #include "core/scene.h"
+#include "kernel/film/aov_types.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace ucr {
 
@@ -31,6 +34,7 @@ struct FrameRequest
     // Film pixel (x, y) maps to NDC as (x, y) * ndcScale + ndcOffset.
     float ndcScale[2] = {1.0f, 1.0f};
     float ndcOffset[2] = {0.0f, 0.0f};
+    uint32_t pixelOffset[2] = {0, 0};  // the film's place in the whole image
     // Samples already in the film; 0 starts the image again.
     uint32_t sampleIndex = 0;
     uint32_t samplesPerPixel = 1;
@@ -52,6 +56,12 @@ struct FrameRequest
     float noiseThreshold = 0.0f;
     uint32_t minSamples = 16;
     uint32_t maxSamples = 0;  // for the sample count debug view
+
+    // AOVs besides colour, depth and ids. They are gathered with the samples, so the film has
+    // to start again (sampleIndex 0) when they change. An expression's param is its place in lpes.
+    std::vector<UcrAovChannel> aovs;
+    std::shared_ptr<const LpeSet> lpes;
+    uint32_t cryptoMask = 0;  // bit k: Cryptomatte layer k
 
     // A frame while something moves, instead of samples in the film: one sample a pixel at
     // interactiveScale times the resolution, denoised and upscaled with what the frames before
@@ -77,6 +87,18 @@ struct FilmView
     const int32_t* primId = nullptr;
     const int32_t* instanceId = nullptr;
     const int32_t* elementId = nullptr;
+    // FrameRequest::aovs, four floats each, all of a pixel's side by side. Averages are sums
+    // still, over each pixel's own samples (sampleCount masks out the stopped bit).
+    const float* aovs = nullptr;
+    uint32_t aovCount = 0;
+    const uint32_t* pixelCount = nullptr;
+    uint32_t sampleCount(size_t pixel) const
+    {
+        return pixelCount ? pixelCount[pixel] & 0x7fffffffu : 1u;
+    }
+    // UCR_CRYPTO_SLOTS for each wanted layer of a pixel, in no order.
+    const UcrCryptoSlot* crypto = nullptr;
+    uint32_t cryptoMask = 0;
 };
 
 class Device

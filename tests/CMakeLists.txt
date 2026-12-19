@@ -45,7 +45,26 @@ target_link_libraries(mesh_sharing_test PRIVATE usdImagingGL usd usdGeom usdShad
 add_dependencies(mesh_sharing_test hdUcr)
 set_target_properties(mesh_sharing_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# Light path expressions, AOV names and Cryptomatte's hash by themselves.
+add_executable(lpe_test lpe_test.cpp)
+target_link_libraries(lpe_test PRIVATE ucr_output)
+add_test(NAME lpe_test COMMAND lpe_test)
+
+# AOVs of whole images: passes that add up, guides, Cryptomatte.
+add_executable(aov_test aov_test.cpp)
+target_link_libraries(aov_test PRIVATE ucr_device usdImagingGL usd kind)
+add_dependencies(aov_test hdUcr)
+set_target_properties(aov_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# The files of the command line renderer.
+add_executable(exr_test exr_test.cpp)
+target_link_libraries(exr_test PRIVATE OpenEXR::OpenEXR)
+add_dependencies(exr_test ucr)
+set_target_properties(exr_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 if(UCR_ENABLE_METAL)
+    add_test(NAME exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${CMAKE_CURRENT_SOURCE_DIR}/scenes/m5_products.usda")
+    add_test(NAME aov_test COMMAND aov_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
     add_test(NAME mesh_sharing_test COMMAND mesh_sharing_test)
     set(_scenes "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
     add_test(NAME latency_test COMMAND latency_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic --check)
@@ -53,7 +72,7 @@ if(UCR_ENABLE_METAL)
     add_test(NAME interactive_lights_test COMMAND interactive_test "${_scenes}/m3_lights.usda")
     add_test(NAME interactive_instancer_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
-    set_tests_properties(mesh_sharing_test latency_test interactive_test interactive_lights_test interactive_instancer_test PROPERTIES
+    set_tests_properties(exr_test aov_test mesh_sharing_test latency_test interactive_test interactive_lights_test interactive_instancer_test PROPERTIES
         ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
     # It measures time: nothing may run beside it.
     set_tests_properties(latency_test PROPERTIES RUN_SERIAL TRUE)

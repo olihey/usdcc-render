@@ -1,10 +1,18 @@
 #pragma once
 
+#include "core/lpe.h"
+#include "device/device.h"
+
 #include <pxr/pxr.h>
+#include <pxr/base/gf/rect2i.h>
+#include <pxr/base/vt/dictionary.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/imaging/hd/renderPass.h>
 
 #include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -25,6 +33,10 @@ protected:
                   TfTokenVector const& renderTags) override;
 
 private:
+    // Fills _denoised from the finished film, and with all its light path AOVs.
+    void _Denoise(ucr::FilmView const& film, std::vector<UcrAovChannel> const& channels, size_t albedo,
+                  size_t normal, bool all);
+
     HdUcrRenderDelegate* _renderDelegate;
     bool _converged = false;
 
@@ -34,8 +46,7 @@ private:
     unsigned int _settingsVersion = ~0u;
     GfMatrix4d _worldToClip;
     float _ndc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    int _width = 0;
-    int _height = 0;
+    GfRect2i _region;  // of the buffers, that the film is
     uint32_t _samples = 0;
     bool _allStopped = false;  // adaptive sampling stopped every pixel
     // Interactive frames: shown while something changes, and a few more after it stopped, for the
@@ -43,6 +54,17 @@ private:
     int _settleFrames = 0;  // still to come
     uint32_t _interactiveFrames = 0;  // so far, for their samples and jitter
     bool _fadeFromInteractive = false;
+    // The AOVs the film gathers besides colour, depth and ids, by name.
+    std::vector<std::string> _filmAovs;
+    std::vector<std::string> _lightGroups;  // the expressions were compiled for these
+    std::shared_ptr<const ucr::LpeSet> _lpes;
+    // Cryptomatte's manifests, of the scene version they were made from.
+    std::shared_ptr<const VtDictionary> _aovMetadata;
+    uint64_t _metadataVersion = 0;
+    // The finished image denoised: the colour, then each channel of the film that was.
+    std::vector<float> _denoised;
+    std::vector<std::shared_ptr<const std::vector<float>>> _denoisedAovs;
+    double _denoiseMs = 0.0;
     double _renderSeconds = 0.0;  // GPU-side time spent on the samples in the film
 };
 

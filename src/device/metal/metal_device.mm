@@ -63,7 +63,8 @@ enum : NSUInteger
     kSlotGuideCounts = 24,
     kSlotGuideModel = 25,
     kSlotPreviousInstances = 26,
-    kSlotCount = 27,
+    kSlotAovs = 27,
+    kSlotCount = 28,
 };
 
 // Threads per threadgroup: 8 x 8 = 64, what Cycles uses on M3 and later, where Dynamic Caching
@@ -146,6 +147,8 @@ private:
     bool buildInstances(const SceneDesc& scene);
     bool buildTextures(const SceneDesc& scene);
     bool resizeFilm(int width, int height);
+    // The buffers and tables of the frame's AOVs, made again when it asks for others.
+    bool prepareAovs(const FrameRequest& request);
     // Puts every allocation the device owns in the residency set; the caller commits it.
     void updateResidency();
     // Encodes work with encode, commits it and waits for it.
@@ -214,6 +217,16 @@ private:
     id<MTLBuffer> _belowThreshold = nil;
     id<MTLBuffer> _activeCounter = nil;
     int64_t _activePixels = -1;
+    // AOVs (kernel/film/aov_types.h): the kernels' table of them, and what it points to.
+    id<MTLBuffer> _aovFrame = nil;
+    id<MTLBuffer> _aovFilm = nil;
+    id<MTLBuffer> _aovCrypto = nil;
+    id<MTLBuffer> _aovLpeNext = nil;
+    id<MTLBuffer> _aovLpeAccept = nil;
+    id<MTLBuffer> _cryptoIds = nil;  // an instance's, in the scene's order
+    std::shared_ptr<const LpeSet> _aovLpes;
+    uint32_t _aovCount = 0;
+    uint32_t _aovCryptoMask = 0;
 
     // Interactive frames, and what the last one saw: its camera, and where the instances were.
     // The next ones are made in the background, one at a time.
@@ -306,7 +319,8 @@ bool MetalDevice::init(const DeviceOptions& options, std::string* reason)
     }
 
     _params = makeBuffer(nullptr, sizeof(UcrFrameParams), @"frame params");
-    if (!_params)
+    _aovFrame = makeBuffer(nullptr, sizeof(UcrAovFrame), @"frame AOVs");
+    if (!_params || !_aovFrame)
     {
         *reason = "could not allocate the parameter buffer";
         return false;
@@ -779,9 +793,15 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
                             @"light tree");
     _emitters = makeBuffer(scene.emitters.data(), scene.emitters.size() * sizeof(UcrEmitterGpu), @"emitters");
     _instanceCount = uint32_t(descriptors.size());
+    std::vector<uint32_t> cryptoIds;
+    cryptoIds.reserve(scene.instances.size() * UCR_CRYPTO_LAYERS);
+    for (const InstanceDesc& inst : scene.instances)
+        cryptoIds.insert(cryptoIds.end(), inst.cryptoIds, inst.cryptoIds + UCR_CRYPTO_LAYERS);
+    _cryptoIds = makeBuffer(cryptoIds.data(), cryptoIds.size() * sizeof(uint32_t), @"cryptomatte ids");
     _tlas = nil;
     _instanceDescriptors = nil;
     if (!_meshTable || !_instanceTable || !_materialTable || !_lightTable || !_lightData || !_lightTree || !_emitters ||
+        !_cryptoIds ||
         !_materialCode || !_materialConstants)
         return false;
     if (descriptors.empty())
@@ -874,6 +894,70 @@ bool MetalDevice::resizeFilm(int width, int height)
     return true;
 }
 
+bool MetalDevice::prepareAovs(const FrameRequest& request)
+{
+    const size_t pixels = size_t(_width) * size_t(_height);
+    uint32_t layers = 0;
+    for (uint32_t k = 0; k < UCR_CRYPTO_LAYERS; ++k)
+        layers += request.cryptoMask >> k & 1u;
+    const uint32_t count = uint32_t(std::min<size_t>(request.aovs.size(), UCR_MAX_AOVS));
+    const size_t filmBytes = pixels * count * 4 * sizeof(float);
+    const size_t cryptoBytes = pixels * layers * UCR_CRYPTO_SLOTS * sizeof(UcrCryptoSlot);
+    const size_t held = (_aovFilm ? _aovFilm.length : 0) + (_aovCrypto ? _aovCrypto.length : 0);
+    bool changed = false;
+    if (!_aovFilm || _aovFilm.length != std::max<size_t>(filmBytes, 16) || !_aovCrypto ||
+        _aovCrypto.length != std::max<size_t>(cryptoBytes, 16) || held == 0)
+    {
+        _aovFilm = _aovCrypto = nil;
+        _aovFilm = makeBuffer(nullptr, filmBytes, @"film AOVs");
+        _aovCrypto = makeBuffer(nullptr, cryptoBytes, @"film cryptomatte");
+        changed = true;
+    }
+    if (!_aovLpeNext || request.lpes != _aovLpes)
+    {
+        static const LpeSet none{std::vector<uint16_t>(UCR_LPE_EVENTS, 0), {0}, {}};
+        const LpeSet& set = request.lpes ? *request.lpes : none;
+        _aovLpeNext = makeBuffer(set.next.data(), set.next.size() * sizeof(uint16_t), @"light path states");
+        _aovLpeAccept = makeBuffer(set.accept.data(), set.accept.size() * sizeof(uint32_t), @"light path ends");
+        _aovLpes = request.lpes;
+        changed = true;
+    }
+    if (!_aovFilm || !_aovCrypto || !_aovLpeNext || !_aovLpeAccept)
+        return false;
+    if (changed)
+    {
+        updateResidency();
+        [_residency commit];
+    }
+
+    UcrAovFrame frame{};
+    const uint64_t addresses[] = {_aovFilm.gpuAddress, _aovCrypto.gpuAddress, _cryptoIds.gpuAddress,
+                                  _aovLpeNext.gpuAddress, _aovLpeAccept.gpuAddress};
+    std::memcpy(&frame.film, &addresses[0], sizeof(uint64_t));
+    std::memcpy(&frame.crypto, &addresses[1], sizeof(uint64_t));
+    std::memcpy(&frame.cryptoIds, &addresses[2], sizeof(uint64_t));
+    std::memcpy(&frame.lpeNext, &addresses[3], sizeof(uint64_t));
+    std::memcpy(&frame.lpeAccept, &addresses[4], sizeof(uint64_t));
+    frame.channelCount = count;
+    frame.cryptoMask = request.cryptoMask;
+    frame.cryptoLayers = layers;
+    for (int i = 0; i < 16; ++i)
+        frame.worldToView[i] = float(request.worldToView[i]);
+    for (uint32_t c = 0; c < count; ++c)
+    {
+        frame.channels[c] = request.aovs[c];
+        if (request.aovs[c].type != UCR_AOV_LPE || frame.lpeCount == UCR_MAX_LPES || !request.lpes ||
+            request.aovs[c].param >= request.lpes->start.size())
+            continue;
+        frame.lpeStart[frame.lpeCount] = request.lpes->start[request.aovs[c].param];
+        frame.lpeChannel[frame.lpeCount++] = c;
+    }
+    std::memcpy(_aovFrame.contents, &frame, sizeof(frame));
+    _aovCount = count;
+    _aovCryptoMask = request.cryptoMask;
+    return true;
+}
+
 void MetalDevice::updateResidency()
 {
     [_residency removeAllAllocations];
@@ -916,6 +1000,12 @@ void MetalDevice::updateResidency()
     add(_pixelCount);
     add(_belowThreshold);
     add(_activeCounter);
+    add(_aovFrame);
+    add(_aovFilm);
+    add(_aovCrypto);
+    add(_aovLpeNext);
+    add(_aovLpeAccept);
+    add(_cryptoIds);
     add(_previousInstances);
     std::vector<id<MTLAllocation>> interactive;
     _interactive->allocations(&interactive);
@@ -936,6 +1026,8 @@ UcrFrameParams MetalDevice::frameParams(const FrameRequest& request) const
         params.ndcScale[i] = request.ndcScale[i];
         params.ndcOffset[i] = request.ndcOffset[i];
     }
+    params.pixelOffsetX = request.pixelOffset[0];
+    params.pixelOffsetY = request.pixelOffset[1];
     params.sampledLightCount = _scene ? _scene->sampledLightCount : 0u;
     params.infiniteLightCount = _scene ? _scene->infiniteLightCount : 0u;
     params.emitterCount = _scene ? uint32_t(_scene->emitters.size()) : 0u;
@@ -963,6 +1055,7 @@ UcrFrameParams MetalDevice::frameParams(const FrameRequest& request) const
 void MetalDevice::bindScene()
 {
     [_arguments setAddress:_params.gpuAddress atIndex:kSlotParams];
+    [_arguments setAddress:_aovFrame.gpuAddress atIndex:kSlotAovs];
     [_arguments setAddress:_meshTable.gpuAddress atIndex:kSlotMeshes];
     [_arguments setAddress:_instanceTable.gpuAddress atIndex:kSlotInstances];
     [_arguments setAddress:_materialTable.gpuAddress atIndex:kSlotMaterials];
@@ -1105,6 +1198,21 @@ bool MetalDevice::render(const FrameRequest& request)
     if (request.interactive)
         return renderInteractive(request);
 
+    // An image without AOVs frees the memory of the one before that had some.
+    const bool gathering = !request.aovs.empty() || request.cryptoMask != 0u;
+    if (gathering)
+    {
+        if (!prepareAovs(request))
+            return false;
+    }
+    else if (_aovFilm)
+    {
+        _aovFilm = _aovCrypto = nil;
+        _aovCount = _aovCryptoMask = 0;
+        updateResidency();
+        [_residency commit];
+    }
+
     UcrFrameParams params = frameParams(request);
     const uint32_t lastSample = params.sampleIndex + params.samplesPerPixel;
     const uint32_t blendSamples = _interactiveHistory && _interactive->matches(_width, _height, request.interactiveScale)
@@ -1173,7 +1281,8 @@ bool MetalDevice::render(const FrameRequest& request)
     const MTLSize guideGrid = MTLSizeMake(UCR_GUIDE_CELLS, 1, 1);
 
     id<MTLComputePipelineState> pipeline =
-        _pipelines.pathTrace(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u));
+        _pipelines.pathTrace(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) |
+                             (gathering ? UCR_FEATURE_AOVS : 0u));
     if (!pipeline)
         return false;
     // Which pixels may stop: checked at even sample counts from minSamples on, every fourth
@@ -1252,6 +1361,11 @@ FilmView MetalDevice::film() const
     view.primId = _primId ? static_cast<const int32_t*>(_primId.contents) : nullptr;
     view.instanceId = _instanceId ? static_cast<const int32_t*>(_instanceId.contents) : nullptr;
     view.elementId = _elementId ? static_cast<const int32_t*>(_elementId.contents) : nullptr;
+    view.pixelCount = _pixelCount ? static_cast<const uint32_t*>(_pixelCount.contents) : nullptr;
+    view.aovs = _aovCount > 0 ? static_cast<const float*>(_aovFilm.contents) : nullptr;
+    view.aovCount = _aovCount;
+    view.crypto = _aovCryptoMask ? static_cast<const UcrCryptoSlot*>(_aovCrypto.contents) : nullptr;
+    view.cryptoMask = _aovCryptoMask;
     return view;
 }
 
