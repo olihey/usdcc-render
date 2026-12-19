@@ -32,12 +32,16 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
     ucr_float3 sum = ucr_make_float3(0.0f, 0.0f, 0.0f);
     ucr_float3 halfSum = ucr_make_float3(0.0f, 0.0f, 0.0f);
     float alpha = 0.0f;
-    for (uint32_t s = 0; s < params.samplesPerPixel; ++s)
+    // Depth and ids are those of the pixel's centre, through the lens's. With an open lens a path is
+    // traced for them alone: in the image it would be a sharp copy over the blurred one.
+    const bool lens = ucr_has_lens(params);
+    bool guided = false;
+    for (uint32_t s = 0; s < params.samplesPerPixel;)
     {
         const uint32_t sample = params.sampleIndex + s;
         UcrRng rng = ucr_rng_init(x + params.pixelOffsetX, y + params.pixelOffsetY, sample, params.seed);
         // The first sample goes through the pixel centre, so depth and ids are stable.
-        const bool first = sample == 0;
+        const bool first = sample == 0 && !guided;
         if (ucr_feature_aovs && first)
             aov.clear();
         float jx, jy;
@@ -49,7 +53,14 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         // That one also shows the frame's own moment.
         if (ucr_feature_motion || params.cameraKeys > 1u)
             scene.time = tracer.time = first ? params.frameTime : ucr_rng_time(rng);
-        ucr_camera_ray(params, float(x) + jx, float(y) + jy, scene.time, origin, direction);
+        float lx = 0.0f, ly = 0.0f;
+        if (lens && !first)
+        {
+            float u, v;
+            ucr_rng_lens(rng, u, v);
+            ucr_lens_point(u, v, lx, ly);
+        }
+        ucr_camera_ray(params, float(x) + jx, float(y) + jy, scene.time, lx, ly, origin, direction);
 
         UcrPrimaryAovs aovs;
         aovs.alpha = 0.0f;
@@ -58,6 +69,20 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         aovs.instanceId = -1;
         aovs.elementId = -1;
         ucr_float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs, aov);
+        if (first)
+        {
+            film.depth[pixel] = aovs.depth;
+            film.primId[pixel] = aovs.primId;
+            film.instanceId[pixel] = aovs.instanceId;
+            film.elementId[pixel] = aovs.elementId;
+        }
+        if (first && lens)
+        {
+            if (ucr_feature_aovs)
+                aov.clearAverages();
+            guided = true;
+            continue;
+        }
         // A sample that is not finite would ruin the pixel for good.
         if (!ucr_is_finite(l))
             l = ucr_make_float3(0.0f, 0.0f, 0.0f);
@@ -67,13 +92,7 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         alpha += aovs.alpha;
         if (ucr_feature_aovs)
             aov.endPath(aovs.alpha);
-        if (first)
-        {
-            film.depth[pixel] = aovs.depth;
-            film.primId[pixel] = aovs.primId;
-            film.instanceId[pixel] = aovs.instanceId;
-            film.elementId[pixel] = aovs.elementId;
-        }
+        ++s;
     }
 
     // The accumulator keeps alpha in w; each pixel is divided by its own sample count.

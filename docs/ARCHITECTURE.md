@@ -264,7 +264,7 @@ velocity motion scene index. Interactive frames and the guides show the frame's 
 - **Cost:** Kitchen Set with everything in it moving takes 30 ms per sample against 13.5 ms still.
   Where nothing moves the kernel has none of the code for it.
 - **Limits:** lights and volumes do not blur, primvars other than points and normals are the frame's,
-  and a mesh whose topology changes within the shutter stands still. There is no depth of field yet.
+  and a mesh whose topology changes within the shutter stands still.
 
 ### 4.7 Volumes
 
@@ -299,6 +299,29 @@ read by `geompropvalue`). Without a material, the field `density` scatters in th
   inside a transmissive object are not traced.
 
 Two clouds of 113 and 79 bricks on their stands take 12 ms per sample at 1280×934.
+
+### 4.8 Depth of field
+
+A thin lens of radius focalLength / (2 fStop), in focus at the camera's `focusDistance`; without either,
+for an orthographic camera, or with `ucr:depthOfField` off or `disableDepthOfField` on the render settings
+or product, the camera is a pinhole as before. At a distance d a ray through the lens's edge is
+r (1 − d/f) from the one through its centre, which is a fixed shift in NDC on the near and on the far
+plane. So a lens sample only moves the two points a camera ray is made from (`ucr_camera_ray`), and
+moving cameras, offset apertures and tiles need nothing of their own.
+
+- **AOVs:** depth, ids and positions are those of the pinhole. With an open lens a path is traced for them
+  alone, once a pixel, since in the image it would be a sharp copy over the blurred one. Averages (normals,
+  albedo, Cryptomatte, light path expressions) are of the image's samples.
+- **While navigating** frames are a pinhole's, and the blur comes with the film. With one lens sample a
+  pixel MetalFX left dark speckle (0.67 to 0.94 of the converged brightness), though its error against
+  the blurred image was lower (0.0016 against 0.0030 for `m1_features` at a moderate blur).
+- **Limits:** the aperture is a circle: USD has no blades, and Hydra's `dofAspect`, `focusOn` and split
+  diopters are not read. An application has to give Hydra the camera prim: view and projection matrices
+  alone carry no lens. usdcc's Final Render gives the prim, and its viewport lays the stage camera's lens
+  over the camera it makes from matrices (usdcc branch `viewport-lens`, not merged yet).
+
+`dof_test` compares how far a card out of focus spreads with what the lens gives: within 1% on both sides of
+the focus, on Metal and on the CPU.
 
 ---
 
@@ -971,7 +994,7 @@ cells), and a cheaper light-sampling MIS (the BSDF pdf alone where the guide is 
 | M5 | Final frame: adaptive sampling with a stopping rule that does not darken the image, OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
 | | **State 2026-12-19:** done as §7.3 and §9 describe: light path expressions, light groups, Cryptomatte, OIDN, regions, the `ucr` command and multi-part EXR, checked by `lpe_test`, `aov_test` and `exr_test`. usdcc Final Render writes the same file through its own queue, whole or in tiles, with changes to usdcc that are not merged yet: its depth, normals and ids match `ucr`'s bit for bit. Open: compacting stopped pixels, denoising guides through mirrors, one denoise over a tiled image (each tile is denoised alone), a product's `dataWindowNDC` in usdcc | |
 | M6 | Curves, points, displacement (subdivision is in, §4.4) and adaptive refinement, motion blur, volumes | Feature parity with hdCycles for common production scenes |
-| | **State 2026-12-19:** done as §4.4 to §4.7 describe, checked by `curves_test`, `displacement_test`, `motion_test` and `volume_test` on 26.08 and 26.11. Kitchen Set is as fast as before it (13.5 ms per sample). Not compared with hdCycles side by side. Open: depth of field, blur of lights and volumes, sampling glowing volumes as lights, displacement on the GPU | |
+| | **State 2026-12-19:** done as §4.4 to §4.8 describe, checked by `curves_test`, `displacement_test`, `motion_test`, `dof_test` and `volume_test` on 26.08 and 26.11. Kitchen Set is as fast as before it (13.5 ms per sample). Not compared with hdCycles side by side. Open: blur of lights and volumes, sampling glowing volumes as lights, displacement on the GPU | |
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | CPU and Metal images agree in tests; the other two measured |
 | | **State 2026-12-19:** done: §5.1, §7.2 and §11.3, §11.4, checked by `cpu_test`, the geometry, light, AOV and volume tests on the CPU backend, and `interactive_test` with reuse and with the cache. Reuse is on, the cache off | |
 | M8 | OptiX backend | — |

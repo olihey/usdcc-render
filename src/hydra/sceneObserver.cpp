@@ -1552,6 +1552,18 @@ bool HdUcrSceneObserver::IsMotionBlurDisabled()
                                       false);
 }
 
+bool HdUcrSceneObserver::IsDepthOfFieldDisabled()
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!_sceneIndex)
+        return false;
+    HdPathDataSourceHandle active = HdSceneGlobalsSchema::GetFromSceneIndex(_sceneIndex).GetActiveRenderSettingsPrim();
+    return active && TypedValue<bool>(HdRenderSettingsSchema::GetFromParent(
+                                          _sceneIndex->GetPrim(active->GetTypedValue(0.0f)).dataSource)
+                                          .GetDisableDepthOfField(),
+                                      false);
+}
+
 std::vector<GfMatrix4d> HdUcrSceneObserver::GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter)
 {
     std::lock_guard<std::mutex> lock(_mutex);

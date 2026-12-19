@@ -54,6 +54,11 @@ struct FrameRequest
     // when the camera stands still. The scene's meshes and instances have their own keys.
     float frameTime = 0.0f;
     std::vector<float> cameraMotion;
+    // Depth of field: how far a ray through the edge of the lens is from the one through its centre on
+    // the near and the far plane, in NDC, x and y each; 0 for a pinhole.
+    // Interactive frames are a pinhole's.
+    float lensNear[2] = {0.0f, 0.0f};
+    float lensFar[2] = {0.0f, 0.0f};
     uint32_t debugView = 0;  // UCR_DEBUG_VIEW_*
     bool domeVisibleToCamera = true;
     // Adaptive sampling: pixels whose relative error is below noiseThreshold stop taking

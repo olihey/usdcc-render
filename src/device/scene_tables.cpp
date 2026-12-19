@@ -164,6 +164,11 @@ UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, 
         params.ndcScale[i] = request.ndcScale[i];
         params.ndcOffset[i] = request.ndcOffset[i];
     }
+    for (int i = 0; i < 2; ++i)
+    {
+        params.lensNear[i] = request.lensNear[i];
+        params.lensFar[i] = request.lensFar[i];
+    }
     params.pixelOffsetX = request.pixelOffset[0];
     params.pixelOffsetY = request.pixelOffset[1];
     params.sampledLightCount = scene ? scene->sampledLightCount : 0u;

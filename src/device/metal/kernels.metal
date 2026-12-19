@@ -275,9 +275,10 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
         UcrRng rng = ucr_rng_init(gid.x, gid.y, params.sampleIndex, params.seed);
         float unused0, unused1;
         ucr_rng_next2(rng, unused0, unused1);  // the film's jitter: keeps the dimensions the same
+        // Through the lens's centre: one sample of a wide lens is more noise than MetalFX takes out.
         float3 origin, direction;
         ucr_camera_ray(params, float(gid.x) + 0.5f + params.jitter[0], float(gid.y) + 0.5f + params.jitter[1],
-                       params.frameTime, origin, direction);
+                       params.frameTime, 0.0f, 0.0f, origin, direction);
         UcrPrimaryAovs aovs;
         aovs.alpha = 0.0f;
         aovs.depth = 1.0f;

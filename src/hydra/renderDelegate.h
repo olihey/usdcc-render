@@ -32,6 +32,7 @@ class HdCamera;
     ((pathGuiding, "ucr:pathGuiding"))    \
     ((seed, "ucr:seed"))                  \
     ((motionBlur, "ucr:motionBlur"))      \
+    ((depthOfField, "ucr:depthOfField"))  \
     ((edgePixels, "ucr:edgePixels"))      \
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
     ((interactiveDenoise, "ucr:interactiveDenoise")) \
@@ -129,6 +130,8 @@ public:
     // When the camera's shutter is open; closed where motion blur is off.
     HdUcrShutter GetShutter(HdCamera const* camera);
     std::vector<GfMatrix4d> GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter);
+    // The radius of the camera's lens in world units; 0 for a pinhole, or where depth of field is off.
+    float GetLensRadius(HdCamera const* camera);
 
     // The final frames' denoiser, made when first asked for; null when there is none, said once.
     ucr::Denoiser* AcquireDenoiser();

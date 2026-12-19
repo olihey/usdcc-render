@@ -1753,23 +1753,48 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     return radiance;
 }
 
-// A camera ray through the film position (x + jx, y + jy), from the near to the far plane, at a time
-// of the shutter.
+// Whether the camera has a lens rather than a pinhole. (A focus on the near plane leaves only lensFar.)
+ucr_device_fn bool ucr_has_lens(ucr_constant UcrFrameParams& params)
+{
+    return params.lensNear[0] != 0.0f || params.lensFar[0] != 0.0f;
+}
+
+// A point of the unit disc, evenly, with neighbours staying neighbours (Shirley and Chiu 1997).
+ucr_device_fn void ucr_lens_point(float u, float v, ucr_private float& x, ucr_private float& y)
+{
+    const float a = 2.0f * u - 1.0f, b = 2.0f * v - 1.0f;
+    const float quarter = 0.78539816f;
+    x = y = 0.0f;
+    if (a == 0.0f && b == 0.0f)
+        return;
+    const bool wide = abs(a) > abs(b);
+    const float r = wide ? a : b;
+    const float angle = wide ? quarter * (b / a) : quarter * (2.0f - a / b);
+    x = r * cos(angle);
+    y = r * sin(angle);
+}
+
+// A camera ray through the film position (px, py) and the point (lx, ly) of the unit lens, from the
+// near to the far plane, at a time of the shutter.
 ucr_device_fn void ucr_camera_ray(ucr_constant UcrFrameParams& params,
                                   float px,
                                   float py,
                                   float time,
+                                  float lx,
+                                  float ly,
                                   ucr_private ucr_float3& origin,
                                   ucr_private ucr_float3& direction)
 {
     const float nx = px * params.ndcScale[0] + params.ndcOffset[0];
     const float ny = py * params.ndcScale[1] + params.ndcOffset[1];
+    const ucr_float3 atNear = ucr_make_float3(nx + lx * params.lensNear[0], ny + ly * params.lensNear[1], -1.0f);
+    const ucr_float3 atFar = ucr_make_float3(nx + lx * params.lensFar[0], ny + ly * params.lensFar[1], 1.0f);
     float w = 1.0f;
     ucr_float3 nearPoint, farPoint;
     if (params.cameraKeys < 2u)
     {
-        nearPoint = ucr_transform_point_rows(params.clipToWorld, ucr_make_float3(nx, ny, -1.0f), w);
-        farPoint = ucr_transform_point_rows(params.clipToWorld, ucr_make_float3(nx, ny, 1.0f), w);
+        nearPoint = ucr_transform_point_rows(params.clipToWorld, atNear, w);
+        farPoint = ucr_transform_point_rows(params.clipToWorld, atFar, w);
     }
     else
     {
@@ -1777,10 +1802,10 @@ ucr_device_fn void ucr_camera_ray(ucr_constant UcrFrameParams& params,
         const uint32_t k = ucr_motion_key(params.cameraKeys, time, f) * 16u;
         ucr_constant float* from = params.cameraMotion + k;
         ucr_constant float* to = from + 16u;
-        nearPoint = ucr_transform_point_rows(from, ucr_make_float3(nx, ny, -1.0f), w) * (1.0f - f) +
-                    ucr_transform_point_rows(to, ucr_make_float3(nx, ny, -1.0f), w) * f;
-        farPoint = ucr_transform_point_rows(from, ucr_make_float3(nx, ny, 1.0f), w) * (1.0f - f) +
-                   ucr_transform_point_rows(to, ucr_make_float3(nx, ny, 1.0f), w) * f;
+        nearPoint = ucr_transform_point_rows(from, atNear, w) * (1.0f - f) +
+                    ucr_transform_point_rows(to, atNear, w) * f;
+        farPoint = ucr_transform_point_rows(from, atFar, w) * (1.0f - f) +
+                   ucr_transform_point_rows(to, atFar, w) * f;
     }
     origin = nearPoint;
     direction = normalize(farPoint - nearPoint);

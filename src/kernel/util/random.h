@@ -51,6 +51,15 @@ ucr_device_fn float ucr_rng_time(ucr_private UcrRng& rng)
     return v[0];
 }
 
+// Where on the lens a path starts, in the unit square; it leaves the other draws as they were too.
+ucr_device_fn void ucr_rng_lens(ucr_private UcrRng& rng, ucr_private float& a, ucr_private float& b)
+{
+    float v[2];
+    rng.sampler.newDomain(0x60000001).drawSample<2>(v);
+    a = v[0];
+    b = v[1];
+}
+
 ucr_device_fn void ucr_rng_next2(ucr_private UcrRng& rng, ucr_private float& a, ucr_private float& b)
 {
     float v[2];

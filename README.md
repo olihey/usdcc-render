@@ -5,7 +5,7 @@ The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITE
 
 **Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes,
 subdivision surfaces with displacement, curves, points, OpenVDB volumes and
-implicit surfaces, point instancers and native instances, motion blur, all UsdLux lights (rect, disk,
+implicit surfaces, point instancers and native instances, motion blur, depth of field, all UsdLux lights (rect, disk,
 sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes, a light tree,
 light and shadow linking, OpenQMC sampling, denoised frames while navigating, and for final
 frames AOVs with light path expressions, Cryptomatte, denoising by Open Image Denoise and
@@ -117,6 +117,7 @@ bytecode of every compiled material.
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
 | `ucr:pathGuiding` | off | Learns where light comes from as the image renders and sends half of the rough bounces there. 20-30% faster to equal noise in interiors lit through small openings, as fast in open rooms, slower on objects under an HDRI (it costs 20-60% per sample), so off by default (design doc, §13.2) |
 | `ucr:motionBlur` | on | Motion blur while the camera's shutter is open (`shutter:open`, `shutter:close`) |
+| `ucr:depthOfField` | on | Depth of field from the camera's `fStop` and `focusDistance` (none while either is 0). Frames while navigating stay sharp. Applications that pass a view as matrices only give no lens |
 | `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |
 | `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
@@ -252,13 +253,13 @@ back gives the cage to the bit.
 
 In `ctest`, each against shapes or values worked out by hand, or against what a fresh scene gives after
 an edit: `curves_test`, `displacement_test` (also `ucr:edgePixels`), `motion_test` (against the average
-of still frames) and `volume_test`, which writes the OpenVDB files it reads. What is supported
-and what is not is in the design doc, §4.4 to §4.7.
+of still frames), `dof_test` (against a thin lens) and `volume_test`, which writes the OpenVDB files it reads. What is supported
+and what is not is in the design doc, §4.4 to §4.8.
 
 ## Checking M7
 
 In `ctest`: `cpu_test` renders the test scenes on the CPU and on Metal with the same random numbers
-and compares them pixel by pixel; `cpu_curves_test`, `cpu_motion_test`, `cpu_light_test`,
+and compares them pixel by pixel; `cpu_curves_test`, `cpu_motion_test`, `cpu_dof_test`, `cpu_light_test`,
 `cpu_aov_test` and `cpu_volume_test` are the tests above on the CPU backend. They need the Embree that
 OpenUSD installs when it is built with it; without one the CPU backend shows domes only.
 

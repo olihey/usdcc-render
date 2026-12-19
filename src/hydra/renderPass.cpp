@@ -233,6 +233,23 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
             cameraMotion.insert(cameraMotion.end(), there.data(), there.data() + 16);
         }
 
+    // A thin lens. At a distance d in front of it, a ray from its edge at radius r to the point in focus
+    // at distance f is r * (1 - d / f) from the one through its centre, which is that over d times the
+    // projection's scale in NDC.
+    float lens[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (const double radius = _renderDelegate->GetLensRadius(camera); radius > 0.0)
+    {
+        const GfMatrix4d& toClip = renderPassState->GetProjectionMatrix();
+        const GfMatrix4d fromClip = toClip.GetInverse();
+        for (int plane = 0; plane < 2; ++plane)
+        {
+            const double d = -fromClip.Transform(GfVec3d(0.0, 0.0, plane == 0 ? -1.0 : 1.0))[2];
+            for (int axis = 0; axis < 2; ++axis)
+                lens[plane * 2 + axis] =
+                    float(radius * toClip[axis][axis] * (1.0 / d - 1.0 / double(camera->GetFocusDistance())));
+        }
+    }
+
     if (!_lpes || _filmAovs != gathered || _lightGroups != scene->lightGroups)
     {
         std::vector<std::string> errors;
@@ -264,6 +281,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const bool restart = device != _device || scene->version != _sceneVersion ||
                          settingsVersion != _settingsVersion || worldToClip != _worldToClip ||
                          shutter != _shutter || cameraMotion != _cameraMotion ||
+                         !std::equal(lens, lens + 4, _lens) ||
                          region != _region || _filmAovs != gathered ||
                          !std::equal(ndc, ndc + 4, _ndc);
     // What changed is the view or the scene of an image already on screen: someone is working
@@ -278,6 +296,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _worldToClip = worldToClip;
         _shutter = shutter;
         _cameraMotion = cameraMotion;
+        std::copy(lens, lens + 4, _lens);
         std::copy(ndc, ndc + 4, _ndc);
         _region = region;
         _filmAovs = gathered;
@@ -308,6 +327,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     std::copy(clipToWorld.data(), clipToWorld.data() + 16, request.clipToWorld);
     request.frameTime = shutter.Frame();
     request.cameraMotion = cameraMotion;
+    std::copy(lens, lens + 2, request.lensNear);
+    std::copy(lens + 2, lens + 4, request.lensFar);
     request.ndcScale[0] = ndc[0];
     request.ndcScale[1] = ndc[1];
     request.ndcOffset[0] = ndc[2];

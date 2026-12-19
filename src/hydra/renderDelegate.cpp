@@ -112,6 +112,7 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Glossy filter (0 = off)", HdUcrSettingsTokens->glossyFilter, VtValue(1.0f)},
         {"Path guiding", HdUcrSettingsTokens->pathGuiding, VtValue(false)},
         {"Motion blur (as the camera's shutter)", HdUcrSettingsTokens->motionBlur, VtValue(true)},
+        {"Depth of field (as the camera's f-stop and focus distance)", HdUcrSettingsTokens->depthOfField, VtValue(true)},
         {"Edge length of refined surfaces in pixels (0 = as the complexity)", HdUcrSettingsTokens->edgePixels,
          VtValue(0.0f)},
         {"Sampling seed", HdUcrSettingsTokens->seed, VtValue(0)},
@@ -303,6 +304,19 @@ HdUcrShutter HdUcrRenderDelegate::GetShutter(HdCamera const* camera)
     shutter.open = float(camera->GetShutterOpen());
     shutter.close = float(camera->GetShutterClose());
     return shutter.Moves() ? shutter : HdUcrShutter();
+}
+
+float HdUcrRenderDelegate::GetLensRadius(HdCamera const* camera)
+{
+    if (!camera || !GetRenderSetting<bool>(HdUcrSettingsTokens->depthOfField, true))
+        return 0.0f;
+    const VtValue disabled = GetRenderSetting(HdRenderSettingsPrimTokens->disableDepthOfField);
+    if (disabled.IsHolding<bool>() ? disabled.UncheckedGet<bool>() : _sceneObserver.IsDepthOfFieldDisabled())
+        return 0.0f;
+    // UsdGeomCamera: an f-stop of 0 is no defocusing.
+    const bool opens = camera->GetProjection() == HdCamera::Perspective && camera->GetFStop() > 0.0f &&
+                       camera->GetFocusDistance() > 0.0f && camera->GetFocalLength() > 0.0f;
+    return opens ? camera->GetFocalLength() / (2.0f * camera->GetFStop()) : 0.0f;
 }
 
 std::vector<GfMatrix4d> HdUcrRenderDelegate::GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter)

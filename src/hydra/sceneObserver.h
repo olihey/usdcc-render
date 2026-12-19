@@ -71,6 +71,8 @@ public:
 
     // Whether the active RenderSettings prim turns motion blur off.
     bool IsMotionBlurDisabled();
+    // And depth of field.
+    bool IsDepthOfFieldDisabled();
 
     // The namespaced settings of the RenderSettings prim the scene globals name as active,
     // read straight from the scene index. Empty when there is none.

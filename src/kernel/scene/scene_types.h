@@ -296,4 +296,10 @@ struct UcrFrameParams
     uint32_t cameraKeys;
     uint32_t volumeCount;
     float cameraMotion[UCR_MAX_CAMERA_KEYS * 16u];
+
+    // Depth of field. A ray through a point of the lens meets the near and the far plane this far, in
+    // NDC, from where the one through its centre does, for the edge of the lens in x and in y; all 0
+    // for a pinhole.
+    float lensNear[2];
+    float lensFar[2];
 };

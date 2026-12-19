@@ -54,6 +54,21 @@ struct UcrAovPixel
         }
     }
 
+    // All but what only the first sample writes.
+    void clearAverages() ucr_method
+    {
+        for (uint32_t c = 0; c < frame->channelCount; ++c)
+            if (!UCR_AOV_FIRST_SAMPLE_ONLY(frame->channels[c].type))
+                for (uint32_t i = 0; i < 4u; ++i)
+                    channel(c)[i] = 0.0f;
+        ucr_global UcrCryptoSlot* slots = cryptoSlots(0);
+        for (uint32_t i = 0; i < frame->cryptoLayers * UCR_CRYPTO_SLOTS; ++i)
+        {
+            slots[i].id = 0u;
+            slots[i].weight = 0.0f;
+        }
+    }
+
     ucr_global UcrCryptoSlot* cryptoSlots(uint32_t layer) ucr_method
     {
         return frame->crypto + (size_t(pixel) * frame->cryptoLayers + layer) * UCR_CRYPTO_SLOTS;
