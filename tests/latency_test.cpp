@@ -1,5 +1,6 @@
 // How long an interactive edit takes to show, through UsdImagingGL as an application renders:
-// the first image, moving the camera, moving a prim, editing a material parameter. Prints the
+// the first image, moving the camera, moving a prim, editing a material parameter, and playing the
+// timeline with --play first:last. Prints the
 // median and worst time of each; with --check, fails when one is over its budget
 // (docs/ARCHITECTURE.md §11).
 //
@@ -75,6 +76,7 @@ int main(int argc, char** argv)
     std::string stagePath, camera = "/World/Camera", primPath;
     int width = 1280, height = 720, frames = 20;
     bool check = false;
+    double playFirst = 0.0, playLast = -1.0;
     double scale = 0.0;  // ucr:interactiveScale, 0 its default
     for (int i = 1; i < argc; ++i)
     {
@@ -87,6 +89,8 @@ int main(int argc, char** argv)
             frames = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--prim" && i + 1 < argc)
             primPath = argv[++i];
+        else if (arg == "--play" && i + 1 < argc)
+            std::sscanf(argv[++i], "%lf:%lf", &playFirst, &playLast);
         else if (arg == "--scale" && i + 1 < argc)
             scale = std::atof(argv[++i]);
         else if (arg == "--check")
@@ -97,7 +101,7 @@ int main(int argc, char** argv)
     UsdStageRefPtr stage = stagePath.empty() ? nullptr : UsdStage::Open(stagePath);
     if (!stage)
     {
-        std::fprintf(stderr, "usage: latency_test <stage> [--camera path] [--prim path] [--size WxH] [--scale s] [--frames n] [--check]\n");
+        std::fprintf(stderr, "usage: latency_test <stage> [--camera path] [--prim path] [--size WxH] [--scale s] [--frames n] [--play first:last] [--check]\n");
         return 2;
     }
     // Edits go to the session layer; nothing is saved.
@@ -234,5 +238,17 @@ int main(int argc, char** argv)
     }
     else
         std::printf("     material       no unconnected surface colour in this stage\n");
+    if (playLast > playFirst)
+    {
+        params.frame = playFirst;
+        frame(nullptr);
+        Times t;
+        for (double time = playFirst + 1.0; time <= playLast; time += 1.0)
+        {
+            params.frame = time;
+            frame(&t);
+        }
+        report("playback", t, 50.0, 5.0);
+    }
     return failures ? 1 : 0;
 }

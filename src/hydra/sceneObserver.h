@@ -108,7 +108,7 @@ private:
     void _Rebuild(HdRenderIndex* renderIndex);
     // Applies the pending edits to a copy of the scene, without reading the rest of it. False
     // when they need more than that (a texture to load, say); nothing is changed then.
-    bool _Patch();
+    bool _Patch(HdRenderIndex* renderIndex);
     void _ClearPending();
     // Adds a light prim to _building; false when the prim is not a light.
     bool _ReadLight(SdfPath const& path, HdSceneIndexPrim const& prim);
@@ -137,9 +137,10 @@ private:
     bool _RefinesOtherwise();
     struct Displacement;
     std::shared_ptr<const Displacement> _ReadDisplacement(SdfPath const& materialPath);
-    // Adds a volume prim's instances to _building, their linkMask its place among the prims until the
-    // lights' categories are known.
-    void _ReadVolume(HdRenderIndex* renderIndex, SdfPath const& path, HdSceneIndexPrim const& prim, uint32_t place);
+    // Reads the volumes of _volumePaths into _building, in place of those in it. After the lights, whose
+    // categories their masks are of. Files already read for the same volume are not read again.
+    void _ReadVolumes(HdRenderIndex* renderIndex);
+    void _ReadVolume(HdRenderIndex* renderIndex, SdfPath const& path, HdSceneIndexPrim const& prim);
     // Reads the files of textures, new ones in parallel.
     void _LoadTextures(std::vector<ucr::TextureDesc>* textures);
     std::shared_ptr<const ucr::MeshDesc> _Mesh(SdfPath const& path,
@@ -159,6 +160,7 @@ private:
     std::unordered_set<SdfPath, SdfPath::Hash> _movedInstancers;
     std::unordered_set<SdfPath, SdfPath::Hash> _editedMaterials;
     bool _lightsEdited = false;
+    bool _volumesEdited = false;
 
     // What the current scene was read from. A dirtied prim that is not here is not in it.
     struct MeshPrim
@@ -174,7 +176,8 @@ private:
     bool _InstancerMoved(SdfPath const& path, int depth) const;
     std::unordered_set<SdfPath, SdfPath::Hash> _materialPrims;
     std::vector<SdfPath> _lightPrims;  // in the order they were read
-    // Volumes, their fields and materials: a change of any reads the scene again.
+    std::vector<SdfPath> _volumePaths;  // in the order they were read
+    // Volumes, their fields and materials: a change of any reads the volumes again.
     std::unordered_set<SdfPath, SdfPath::Hash> _volumePrims;
     size_t _rebuiltCodeSize = 0;  // of the material programs after the last rebuild
     // The light linking categories lights name: a bit each, from 1 on.

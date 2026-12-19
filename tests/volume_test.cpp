@@ -3,11 +3,14 @@
 //    gaps, through placed, scaled and overlapping volumes, and towards lights, surfaces and shadows;
 //  - a medium that only scatters, in light of 1 from everywhere, is 1 everywhere;
 //  - what is scattered once, and what glows, is the integral over the ray;
-//  - edits of fields, files and materials give what a fresh scene does.
+//  - edits of fields, files and materials give what a fresh scene does, without reading the rest of the
+//    scene again, and a frame whose volumes are the same as before goes on with its image.
 #include "viewport.h"
 
 #include <openvdb/openvdb.h>
 
+#include <pxr/base/tf/diagnosticMgr.h>
+#include <pxr/usd/usdGeom/pointInstancer.h>
 #include <pxr/usd/usdGeom/xformCommonAPI.h>
 #include <pxr/usd/usdLux/distantLight.h>
 #include <pxr/usd/usdLux/domeLight.h>
@@ -372,6 +375,70 @@ void glow(const std::string& file)
     }
 }
 
+// Counts the times the whole scene is read, which the renderer says with UCR_VERBOSE.
+class Reads : public TfDiagnosticMgr::Delegate
+{
+public:
+    Reads() { TfDiagnosticMgr::GetInstance().AddDelegate(this); }
+    ~Reads() override { TfDiagnosticMgr::GetInstance().RemoveDelegate(this); }
+    void IssueStatus(const TfStatus& status) override { count += status.GetCommentary().find("Render: scene ") != std::string::npos; }
+    void IssueWarning(const TfWarning&) override {}
+    void IssueError(const TfError&) override {}
+    void IssueFatalError(const TfCallContext&, const std::string&) override {}
+    int count = 0;
+};
+
+// A volume over time before a wall, and one that an instancer places twice.
+void partialEdits(const std::string& file)
+{
+    const std::string denser = cube("denser", 2.0f);
+    UsdStageRefPtr stage = lit();
+    UsdVolVolume v = volume(stage, "/Cloud", file);
+    fill(stage, v, {GfVec3f(0.5f)});
+    UsdGeomXformCommonAPI(v).SetTranslate(GfVec3d(-1.5, 0, 0));
+    UsdGeomXformCommonAPI(v).SetScale(GfVec3f(0.5f));
+    quad(stage, "/Wall", {GfVec3f(-4, -4, -3), GfVec3f(4, -4, -3), GfVec3f(4, 4, -3), GfVec3f(-4, 4, -3)}, 0.0f);
+    UsdGeomPointInstancer instancer = UsdGeomPointInstancer::Define(stage, SdfPath("/Instancer"));
+    UsdVolVolume proto = volume(stage, "/Instancer/Proto", file);
+    UsdGeomXformCommonAPI(proto).SetScale(GfVec3f(0.4f));
+    instancer.CreatePrototypesRel().AddTarget(proto.GetPath());
+    instancer.CreateProtoIndicesAttr().Set(VtIntArray{0, 0});
+    instancer.CreatePositionsAttr().Set(VtVec3fArray{GfVec3f(1.5f, 1.5f, 0), GfVec3f(1.5f, -1.5f, 0)});
+    UsdAttribute path = UsdVolOpenVDBAsset::Get(stage, SdfPath("/Cloud/density")).GetFilePathAttr();
+    path.Set(SdfAssetPath(file), 1.0);
+    path.Set(SdfAssetPath(file), 2.0);
+    path.Set(SdfAssetPath(denser), 3.0);
+
+    Viewport viewport(stage, kFront, 32);
+    Image before = viewport.at(0, 1.0).at("color");
+    const auto same = [&](const std::string& what, double time, bool changes) {
+        int reads;
+        Image after;
+        {
+            Reads counter;
+            after = viewport.at(0, time).at("color");
+            reads = counter.count;
+        }
+        Viewport fresh(stage, kFront, 32);
+        check((distance(after, before) > 0.02f) == changes, what + (changes ? " is seen" : " changes nothing"));
+        check(distance(after, fresh.at(0, time).at("color")) == 0.0f, what + " gives what a fresh scene does");
+        check(reads == 0, what + " reads only what changed");
+        before = std::move(after);
+    };
+    same("a frame with the same files", 2.0, false);
+    same("a frame with another file", 3.0, true);
+    same("a frame back", 1.0, true);
+    instancer.GetPositionsAttr().Set(VtVec3fArray{GfVec3f(1.5f, 0.5f, 0), GfVec3f(0.2f, -1.5f, 0)});
+    same("a moved instancer of volumes", 1.0, true);
+    UsdGeomXformCommonAPI(v).SetTranslate(GfVec3d(-1.0, 0.5, 0));
+    same("a moved volume", 1.0, true);
+    fill(stage, v, {GfVec3f(2.0f, 0.5f, 0.1f)});
+    before = viewport.at(0, 1.0).at("color");
+    fill(stage, v, {GfVec3f(0.1f, 0.5f, 2.0f)});
+    UsdLuxDomeLight::Get(stage, SdfPath("/Dome")).GetIntensityAttr().Set(0.7f);
+    same("a medium and a light together", 1.0, true);
+}
+
 void edits(const std::string& file)
 {
     const std::string denser = cube("denser", 2.0f);
@@ -413,12 +480,14 @@ void edits(const std::string& file)
 int main()
 {
     openvdb::initialize();
+    setenv("UCR_VERBOSE", "1", 1);  // before the renderer first asks
     const std::string file = cube("cube");
     absorption(file);
     surfacesAndLights(file);
     scattering(file);
     glow(file);
     edits(file);
+    partialEdits(file);
     for (const char* name : {"cube", "denser", "gaps"})
         std::remove((std::string(name) + "." + std::to_string(getpid()) + ".vdb").c_str());
     std::printf("%d failures\n", failures);

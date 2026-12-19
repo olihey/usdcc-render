@@ -220,6 +220,8 @@ material over 5 ms of scene update. On any stage:
 PXR_PLUGINPATH_NAME=$PWD/build/plugin/usd build/tests/latency_test scene.usda --camera /World/Camera --prim /World/Thing --size 1920x1080
 ```
 
+`--play 1:96` also plays those frames of the timeline.
+
 `interactive_test` (in `ctest` on three cases) moves the camera, a prim, a material and a light.
 It checks that the frames shown meanwhile are closer to the converged image than plain samples,
 and that the image converges to what a fresh render of the edited stage gives. `--dump prefix`

@@ -1425,6 +1425,7 @@ void HdUcrSceneObserver::_ClearPending()
     _movedInstancers.clear();
     _editedMaterials.clear();
     _lightsEdited = false;
+    _volumesEdited = false;
 }
 
 void HdUcrSceneObserver::PrimsAdded(const HdSceneIndexBase&, const AddedPrimEntries& entries)
@@ -1477,7 +1478,7 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
         if (_dirty)
             continue;
         if (_volumePrims.count(entry.primPath))
-            _dirty = true;
+            _volumesEdited = true;
         // Prims the scene was not read from change nothing in it: cameras, render buffers,
         // selections, materials nothing is bound to.
         if (auto mesh = _meshPrims.find(entry.primPath); mesh != _meshPrims.end())
@@ -1597,13 +1598,14 @@ std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex
         _named = named;
         _dirty = _dirty || named;  // names nobody asks for any more stay
     }
-    const bool edited = !_movedMeshes.empty() || !_movedInstancers.empty() || !_editedMaterials.empty() || _lightsEdited;
+    const bool edited = !_movedMeshes.empty() || !_movedInstancers.empty() || !_editedMaterials.empty() ||
+                        _lightsEdited || _volumesEdited;
     if (!_dirty && _scene && !edited && _viewChanged)
     {
         _dirty = _RefinesOtherwise();
         _viewChanged = false;
     }
-    if (_dirty || !_scene || (edited && !_Patch()))
+    if (_dirty || !_scene || (edited && !_Patch(renderIndex)))
         _Rebuild(renderIndex);
     else if (edited && _view.edgePixels > 0.0f)
         _viewChanged = true;  // things may have come closer: looked at once nothing moves
@@ -1622,7 +1624,7 @@ bool HdUcrSceneObserver::_InstancerMoved(SdfPath const& path, int depth) const
     return false;
 }
 
-bool HdUcrSceneObserver::_Patch()
+bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
 {
     // Devices keep the scene they were given, so edits go to a copy.
     _building = std::make_shared<ucr::SceneDesc>(*_scene);
@@ -1720,8 +1722,24 @@ bool HdUcrSceneObserver::_Patch()
     else if (emittersChanged)
         _BuildLightTree(_building.get());
 
+    const bool volumes = _volumesEdited || (!_movedInstancers.empty() &&
+                                            std::any_of(_volumePaths.begin(), _volumePaths.end(),
+                                                        [&](SdfPath const& path) { return _InstancerMoved(path, 0); }));
+    if (volumes)
+    {
+        _ReadVolumes(renderIndex);
+        // While the timeline plays, fields that may change are dirty in every frame. An image of the
+        // same volumes goes on.
+        if (_movedMeshes.empty() && _movedInstancers.empty() && _editedMaterials.empty() && !_lightsEdited &&
+            _building->volumes == _scene->volumes && _building->volumeInstances == _scene->volumeInstances)
+        {
+            _building.reset();
+            return true;
+        }
+    }
+
     _building->version = ++_version;
-    if (_lightsEdited || !_editedMaterials.empty())
+    if (_lightsEdited || volumes || !_editedMaterials.empty())
         _building->shadingVersion = ++_shadingVersion;
     _scene = std::move(_building);
     return true;
@@ -1966,6 +1984,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _instancerPrims.clear();
     _instancedBy.clear();
     _materialPrims.clear();
+    _volumePaths.clear();
     _volumePrims.clear();
     _lightPrims.clear();
     _linkBits.clear();
@@ -2070,16 +2089,15 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     for (size_t i = 0; i < toBuild.size(); ++i)
         _sharedMeshes[keys[toBuild[i]]] = built[i];
 
-    for (size_t p = 0; p < prims.size(); ++p)
+    for (const auto& [path, prim] : prims)
     {
-        const auto& [path, prim] = prims[p];
         if (_ReadLight(path, prim))
         {
             _lightPrims.push_back(path);
             continue;
         }
         if (prim.primType == HdPrimTypeTokens->volume)
-            _ReadVolume(renderIndex, path, prim, uint32_t(p));
+            _volumePaths.push_back(path);
         if (!IsGeometry(prim.primType))
             continue;
         MeshPrim& meshPrim = _meshPrims[path];
@@ -2148,13 +2166,6 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         _SetMotion(path, meshPrim.firstInstance, meshPrim.instanceCount);
     }
 
-    // Volumes nobody reads any more go.
-    for (auto it = _volumes.begin(); it != _volumes.end();)
-        it = it->second && std::find(_building->volumes.begin(), _building->volumes.end(), it->second) ==
-                               _building->volumes.end()
-                 ? _volumes.erase(it)
-                 : std::next(it);
-
     if (_linkOverflow)
         TF_WARN("usdcc Render: more than 31 light linking collections; the rest light everything");
     if (!_linkBits.empty())
@@ -2165,16 +2176,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                 if (found != _linkBits.end())
                     _building->instances[i].linkMask |= found->second;
             }
-    for (ucr::VolumeInstanceDesc& inst : _building->volumeInstances)
-    {
-        // Until here the prim's place among the prims read.
-        const HdCategoriesSchema schema = HdCategoriesSchema::GetFromParent(prims[inst.linkMask].second.dataSource);
-        inst.linkMask = UCR_LINK_EVERYONE;
-        if (schema && !_linkBits.empty())
-            for (const TfToken& category : HdCategoriesSchema(schema).GetIncludedCategoryNames())
-                if (const auto found = _linkBits.find(category); found != _linkBits.end())
-                    inst.linkMask |= found->second;
-    }
+    _ReadVolumes(renderIndex);
 
     _LoadTextures(&_building->textures);
 
@@ -2302,8 +2304,22 @@ std::shared_ptr<const HdUcrSceneObserver::Displacement> HdUcrSceneObserver::_Rea
     return result;
 }
 
-void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& path, HdSceneIndexPrim const& prim,
-                                     uint32_t place)
+void HdUcrSceneObserver::_ReadVolumes(HdRenderIndex* renderIndex)
+{
+    _building->volumes.clear();
+    _building->volumeInstances.clear();
+    _volumePrims.clear();
+    for (const SdfPath& path : _volumePaths)
+        _ReadVolume(renderIndex, path, _sceneIndex->GetPrim(path));
+    // Volumes nobody reads any more go.
+    for (auto it = _volumes.begin(); it != _volumes.end();)
+        it = it->second && std::find(_building->volumes.begin(), _building->volumes.end(), it->second) ==
+                               _building->volumes.end()
+                 ? _volumes.erase(it)
+                 : std::next(it);
+}
+
+void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& path, HdSceneIndexPrim const& prim)
 {
     _volumePrims.insert(path);
     if (!PrimRenderable(prim.dataSource))
@@ -2436,6 +2452,11 @@ void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& 
     if (renderIndex)
         if (HdRprim const* rprim = renderIndex->GetRprim(path))
             primId = rprim->GetPrimId();
+    uint32_t linkMask = UCR_LINK_EVERYONE;
+    if (HdCategoriesSchema schema = HdCategoriesSchema::GetFromParent(prim.dataSource); schema && !_linkBits.empty())
+        for (const TfToken& category : schema.GetIncludedCategoryNames())
+            if (const auto found = _linkBits.find(category); found != _linkBits.end())
+                linkMask |= found->second;
     for (const Placement& placement : _Placements(path, 0))
     {
         ucr::VolumeInstanceDesc inst;
@@ -2443,7 +2464,7 @@ void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& 
         std::copy_n(placement.first.data(), 16, inst.volumeToWorld);
         inst.primId = primId;
         inst.instanceId = placement.second;
-        inst.linkMask = place;
+        inst.linkMask = linkMask;
         _building->volumeInstances.push_back(inst);
     }
 }

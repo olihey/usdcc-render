@@ -9,6 +9,7 @@
 #include "kernel/film/aov_types.h"
 #include "kernel/scene/scene_types.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -165,6 +166,12 @@ struct VolumeInstanceDesc
     int32_t primId = -1;
     int32_t instanceId = -1;
     uint32_t linkMask = UCR_LINK_EVERYONE;
+
+    bool operator==(const VolumeInstanceDesc& o) const
+    {
+        return volume == o.volume && std::equal(volumeToWorld, volumeToWorld + 16, o.volumeToWorld) &&
+               primId == o.primId && instanceId == o.instanceId && linkMask == o.linkMask;
+    }
 };
 
 // Texels of a texture, RGBA, rows bottom to top: row 0 is t = 0 of the texture coordinates, as
