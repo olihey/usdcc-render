@@ -161,6 +161,9 @@ private:
     std::unordered_set<SdfPath, SdfPath::Hash> _editedMaterials;
     bool _lightsEdited = false;
     bool _volumesEdited = false;
+    // Meshes that may be shown or hidden otherwise than before. Those whose visibility changes over
+    // time come here in every frame of playback; the scene is read again only when one did change.
+    std::unordered_set<SdfPath, SdfPath::Hash> _toggledMeshes;
 
     // What the current scene was read from. A dirtied prim that is not here is not in it.
     struct MeshPrim
@@ -168,6 +171,7 @@ private:
         uint32_t firstInstance = 0;
         uint32_t instanceCount = 0;
         bool instanced = false;  // by an instancer
+        bool shown = false;  // by its visibility and purpose
     };
     std::unordered_map<SdfPath, MeshPrim, SdfPath::Hash> _meshPrims;
     std::unordered_set<SdfPath, SdfPath::Hash> _instancerPrims;

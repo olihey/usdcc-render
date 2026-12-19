@@ -290,7 +290,8 @@ read by `geompropvalue`). Without a material, the field `density` scatters in th
   only files not in use already. While the timeline plays, Hydra calls fields that may change dirty in
   every frame; one whose volumes come out the same keeps its image. Playing a cloud of 13 files in
   Kitchen Set at 1280×720 takes 12 ms a frame, where reading the whole scene took 24
-  (`latency_test --play 1:96`).
+  (`latency_test --play 1:96`). Likewise a mesh whose visibility changes over time has the scene read
+  again only in the frames where it appears or goes.
 - **AOVs:** a sample that scatters in a volume has its ids and depth, and counts for alpha.
 - **Limits:** four volumes may overlap at one place, more are left out there. A glow lights other
   things only by paths that happen to meet it. One anisotropy serves a whole volume, that of its

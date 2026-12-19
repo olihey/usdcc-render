@@ -1426,6 +1426,7 @@ void HdUcrSceneObserver::_ClearPending()
     _editedMaterials.clear();
     _lightsEdited = false;
     _volumesEdited = false;
+    _toggledMeshes.clear();
 }
 
 void HdUcrSceneObserver::PrimsAdded(const HdSceneIndexBase&, const AddedPrimEntries& entries)
@@ -1455,9 +1456,10 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
         HdMeshSchema::GetDefaultLocator(), HdBasisCurvesSchema::GetDefaultLocator(),
         HdPrimvarsSchema::GetDefaultLocator()};
     static const HdDataSourceLocatorSet refineLocators = {HdLegacyDisplayStyleSchema::GetRefineLevelLocator()};
+    static const HdDataSourceLocatorSet shownLocators = {HdVisibilitySchema::GetDefaultLocator(),
+                                                         HdPurposeSchema::GetDefaultLocator()};
     // Everything else a mesh prim is read for, but its place.
     static const HdDataSourceLocatorSet otherMeshLocators = {
-        HdVisibilitySchema::GetDefaultLocator(), HdPurposeSchema::GetDefaultLocator(),
         HdMaterialBindingsSchema::GetDefaultLocator(), HdCategoriesSchema::GetDefaultLocator(),
         HdInstancedBySchema::GetDefaultLocator()};
     static const HdDataSourceLocatorSet instancerLocators = {
@@ -1483,6 +1485,8 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
         // selections, materials nothing is bound to.
         if (auto mesh = _meshPrims.find(entry.primPath); mesh != _meshPrims.end())
         {
+            if (entry.dirtyLocators.Intersects(shownLocators))
+                _toggledMeshes.insert(entry.primPath);
             if (geometry || refined || entry.dirtyLocators.Intersects(otherMeshLocators))
                 _dirty = true;
             else if (entry.dirtyLocators.Intersects(xformLocators))
@@ -1598,6 +1602,8 @@ std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex
         _named = named;
         _dirty = _dirty || named;  // names nobody asks for any more stay
     }
+    for (auto it = _toggledMeshes.begin(); !_dirty && it != _toggledMeshes.end(); ++it)
+        _dirty = PrimRenderable(_sceneIndex->GetPrim(*it).dataSource) != _meshPrims.at(*it).shown;
     const bool edited = !_movedMeshes.empty() || !_movedInstancers.empty() || !_editedMaterials.empty() ||
                         _lightsEdited || _volumesEdited;
     if (!_dirty && _scene && !edited && _viewChanged)
@@ -2101,7 +2107,8 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         if (!IsGeometry(prim.primType))
             continue;
         MeshPrim& meshPrim = _meshPrims[path];
-        if (!PrimRenderable(prim.dataSource))
+        meshPrim.shown = PrimRenderable(prim.dataSource);
+        if (!meshPrim.shown)
             continue;
 
         std::shared_ptr<const ucr::MeshDesc> mesh = _Mesh(path, prim);

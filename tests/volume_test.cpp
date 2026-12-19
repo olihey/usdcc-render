@@ -388,7 +388,7 @@ public:
     int count = 0;
 };
 
-// A volume over time before a wall, and one that an instancer places twice.
+// A volume over time before a wall, a card that appears later, and one that an instancer places twice.
 void partialEdits(const std::string& file)
 {
     const std::string denser = cube("denser", 2.0f);
@@ -398,6 +398,10 @@ void partialEdits(const std::string& file)
     UsdGeomXformCommonAPI(v).SetTranslate(GfVec3d(-1.5, 0, 0));
     UsdGeomXformCommonAPI(v).SetScale(GfVec3f(0.5f));
     quad(stage, "/Wall", {GfVec3f(-4, -4, -3), GfVec3f(4, -4, -3), GfVec3f(4, 4, -3), GfVec3f(-4, 4, -3)}, 0.0f);
+    quad(stage, "/Card", {GfVec3f(-1, -2, 1), GfVec3f(1, -2, 1), GfVec3f(1, -1, 1), GfVec3f(-1, -1, 1)}, 0.0f);
+    UsdAttribute visibility = UsdGeomImageable(stage->GetPrimAtPath(SdfPath("/Card"))).CreateVisibilityAttr();
+    visibility.Set(UsdGeomTokens->invisible, 1.0);
+    visibility.Set(UsdGeomTokens->inherited, 5.0);
     UsdGeomPointInstancer instancer = UsdGeomPointInstancer::Define(stage, SdfPath("/Instancer"));
     UsdVolVolume proto = volume(stage, "/Instancer/Proto", file);
     UsdGeomXformCommonAPI(proto).SetScale(GfVec3f(0.4f));
@@ -411,7 +415,7 @@ void partialEdits(const std::string& file)
 
     Viewport viewport(stage, kFront, 32);
     Image before = viewport.at(0, 1.0).at("color");
-    const auto same = [&](const std::string& what, double time, bool changes) {
+    const auto same = [&](const std::string& what, double time, bool changes, int wanted = 0) {
         int reads;
         Image after;
         {
@@ -422,11 +426,14 @@ void partialEdits(const std::string& file)
         Viewport fresh(stage, kFront, 32);
         check((distance(after, before) > 0.02f) == changes, what + (changes ? " is seen" : " changes nothing"));
         check(distance(after, fresh.at(0, time).at("color")) == 0.0f, what + " gives what a fresh scene does");
-        check(reads == 0, what + " reads only what changed");
+        check(reads == wanted, what + (wanted ? " reads the scene once" : " reads only what changed"));
         before = std::move(after);
     };
     same("a frame with the same files", 2.0, false);
     same("a frame with another file", 3.0, true);
+    same("a frame where a card appears", 5.0, true, 1);
+    same("a later frame with the card", 6.0, false);
+    same("a frame where it is gone", 3.0, true, 1);
     same("a frame back", 1.0, true);
     instancer.GetPositionsAttr().Set(VtVec3fArray{GfVec3f(1.5f, 0.5f, 0), GfVec3f(0.2f, -1.5f, 0)});
     same("a moved instancer of volumes", 1.0, true);
