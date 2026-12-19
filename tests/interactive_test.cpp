@@ -6,10 +6,16 @@
 //
 //   interactive_test <stage> [--camera path] [--size WxH] [--prim path] [--dump prefix]
 //                    [--set name=number]... [--measure frames [--references prefix]]
+//                    [--settle seconds [--references prefix] [--lens] [--time code]]
+//                    [--denoised | --no-denoiser]
 //
 // --set is a render setting of the moving viewport (ucr:<name>). --measure checks nothing: it prints
 // how far the last of that many frames of an orbit are from converged images, and their time. The
-// converged images are kept in files that start with the prefix, for the next run.
+// converged images are kept in files that start with the prefix, for the next run. --settle does not check
+// either: it prints how far the image is from the converged one, over the time since an orbit stopped.
+// With --lens the camera prim itself moves, as only that has a lens and a shutter.
+// --denoised checks the viewport that is denoised while it converges, --no-denoiser that it is the plain one
+// where there is nothing to denoise with.
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/rotation.h>
@@ -43,6 +49,7 @@ namespace {
 int failures = 0;
 int width = 640, height = 360;
 std::string dump;
+UsdTimeCode timeCode = UsdTimeCode::Default();
 std::vector<std::pair<std::string, float>> settings;
 
 struct Image
@@ -95,6 +102,7 @@ public:
         _engine.SetRendererSetting(TfToken("ucr:noiseThreshold"), VtValue(0.0f));
         _engine.SetRendererSetting(TfToken("ucr:interactiveDenoise"), VtValue(interactive));
         _engine.SetRendererSetting(TfToken("ucr:frameBudgetMs"), VtValue(0));
+        _engine.SetRendererSetting(TfToken("ucr:viewportDenoise"), VtValue(false));
         _engine.SetRenderViewport(GfVec4d(0, 0, width, height));
     }
     void set(const std::string& name, float value)
@@ -106,7 +114,13 @@ public:
                                                                : VtValue(value));
     }
     void camera(const GfMatrix4d& view, const GfMatrix4d& projection) { _engine.SetCameraState(view, projection); }
-    void frame() { _engine.Render(_stage->GetPseudoRoot(), UsdImagingGLRenderParams()); }
+    void cameraPrim(const SdfPath& path) { _engine.SetCameraPath(path); }
+    void frame()
+    {
+        UsdImagingGLRenderParams params;
+        params.frame = timeCode;
+        _engine.Render(_stage->GetPseudoRoot(), params);
+    }
     // Renders until everything made in the background (the upscaler, pipelines) is there.
     void waitUntilReady()
     {
@@ -122,6 +136,15 @@ public:
         std::printf("FAIL background work does not end\n");
         ++failures;
     }
+    // What the statistics call name; -1 where they do not.
+    int stat(const char* name) const
+    {
+        const VtDictionary stats = _engine.GetRenderStats();
+        const auto found = stats.find(name);
+        return found != stats.end() && found->second.IsHolding<int>() ? found->second.UncheckedGet<int>() : -1;
+    }
+    void setInteractive(bool on) { _engine.SetRendererSetting(HdRenderSettingsTokens->enableInteractive, VtValue(on)); }
+    bool converged() const { return _engine.IsConverged(); }
     void converge()
     {
         for (int i = 0; i < 100000; ++i)
@@ -160,6 +183,8 @@ int main(int argc, char** argv)
 {
     std::string stagePath, camera = "/World/Camera", primPath, references;
     int measured = 0;
+    double settled = 0.0;
+    bool denoised = false, noDenoiser = false, lens = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -173,6 +198,16 @@ int main(int argc, char** argv)
             dump = argv[++i];
         else if (arg == "--measure" && i + 1 < argc)
             measured = std::atoi(argv[++i]);
+        else if (arg == "--settle" && i + 1 < argc)
+            settled = std::atof(argv[++i]);
+        else if (arg == "--denoised")
+            denoised = true;
+        else if (arg == "--lens")
+            lens = true;
+        else if (arg == "--time" && i + 1 < argc)
+            timeCode = UsdTimeCode(std::atof(argv[++i]));
+        else if (arg == "--no-denoiser")
+            noDenoiser = true;
         else if (arg == "--references" && i + 1 < argc)
             references = argv[++i];
         else if (arg == "--set" && i + 1 < argc)
@@ -189,7 +224,9 @@ int main(int argc, char** argv)
     if (!cam)
     {
         std::fprintf(stderr, "usage: interactive_test <stage> [--camera path] [--size WxH] [--prim path] [--dump prefix]\n"
-                             "                        [--set name=number]... [--measure frames [--references prefix]]\n");
+                             "                        [--set name=number]... [--measure frames [--references prefix]]\n"
+                             "                        [--settle seconds [--references prefix] [--lens] [--time code]]\n"
+                             "                        [--denoised | --no-denoiser]\n");
         return 2;
     }
     stage->SetEditTarget(stage->GetSessionLayer());
@@ -234,6 +271,76 @@ int main(int argc, char** argv)
         return (forth * GfMatrix4d().SetRotate(GfRotation(GfVec3d(0, 1, 0), 0.4 * t)) * back * toWorld).GetInverse();
     };
 
+    if (denoised || noDenoiser)
+    {
+        const auto check = [](bool ok, const std::string& what) {
+            std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+            failures += ok ? 0 : 1;
+        };
+        constexpr int kFew = 16;
+        const GfMatrix4d there = orbit(12);
+        const auto still = [&](int samples, bool denoise, bool interactive = true) {
+            Viewport viewport(stage, samples, false);
+            viewport.set("viewportDenoise", denoise ? 1.0f : 0.0f);
+            viewport.setInteractive(interactive);
+            viewport.camera(there, projection);
+            viewport.converge();
+            return std::make_pair(viewport.image(), viewport.stat("denoisedSamples"));
+        };
+        const auto [raw, rawSamples] = still(kFew, false);
+        const auto [clean, cleanSamples] = still(kFew, true);
+        check(rawSamples == 0, "nothing is denoised when the setting is off");
+        if (noDenoiser)
+        {
+            std::printf("     %.2e from the plain one, %d samples denoised\n", error(clean, raw), cleanSamples);
+            // Gathering the guides for it rounds a few pixels differently.
+            check(cleanSamples == 0 && error(clean, raw) < 1e-12, "without a denoiser the image is the plain one");
+            return failures ? 1 : 0;
+        }
+        const Image reference = still(2048, false).first;
+        const double before = error(raw, reference), after = error(clean, reference);
+        std::printf("     %d samples: error %.2e, denoised %.2e\n", kFew, before, after);
+        check(cleanSamples == kFew, "the finished image is denoised from all samples");
+        check(after < 0.5 * before, "denoised it is closer to the converged one");
+        bool sameAlpha = clean.rgba.size() == raw.rgba.size();
+        for (size_t i = 3; sameAlpha && i < raw.rgba.size(); i += 4)
+            sameAlpha = clean.rgba[i] == raw.rgba[i];
+        check(sameAlpha, "its alpha is untouched");
+        check(still(kFew, true, false).first.rgba == raw.rgba, "a final render is not denoised");
+
+        // An orbit that stops now and then, a few frames each time, so that images are still being
+        // denoised when the camera goes on: none may turn up later.
+        Viewport live(stage, kFew, true);
+        live.set("viewportDenoise", 1.0f);
+        live.camera(view, projection);
+        live.waitUntilReady();
+        live.converge();
+        for (int i = 0; i <= 12; ++i)
+        {
+            live.camera(orbit(i), projection);
+            for (int k = 0; k < (i % 3 == 0 && i < 12 ? 9 + i : 1); ++k)
+                live.frame();
+        }
+        // From the first denoised image on, none is worse than a plain one of all the samples.
+        double worst = 0.0;
+        int images = 0;
+        for (int i = 0; i < 100000 && !live.converged(); ++i)
+        {
+            live.frame();
+            if (live.stat("denoisedSamples") <= 0)
+                continue;
+            worst = std::max(worst, error(live.image(), reference));
+            ++images;
+        }
+        std::printf("     %d images after the orbit, error at most %.2e\n", images, worst);
+        check(images > 0 && worst < before, "every denoised image after an orbit is of the new view");
+        const double late = error(live.image(), clean);
+        std::printf("     finished after the orbit: %.2e from the one without\n", late);
+        check(late < 1e-7, "the finished image does not depend on what was shown before");
+        std::printf("%s\n", failures ? "denoised viewport: FAILED" : "denoised viewport: all passed");
+        return failures ? 1 : 0;
+    }
+
     constexpr int kFrames = 24, kSamples = 64, kReferenceSamples = 1024;
     Viewport live(stage, kSamples, true);
     for (const auto& [name, value] : settings)
@@ -241,6 +348,76 @@ int main(int argc, char** argv)
     live.camera(view, projection);
     live.waitUntilReady();
     live.converge();
+
+    if (settled > 0.0)
+    {
+        constexpr int kBefore = 12;
+        const UsdGeomXformable cameraPrim(cam);
+        const GfMatrix4d toParent =
+            cameraPrim.ComputeParentToWorldTransform(UsdTimeCode::Default()).GetInverse();
+        const UsdGeomXformOp cameraPlace = lens ? cameraPrim.MakeMatrixXform() : UsdGeomXformOp();
+        const auto look = [&](Viewport& viewport, int i) {
+            if (!lens)
+                return viewport.camera(orbit(i), projection);
+            cameraPlace.Set(orbit(i).GetInverse() * toParent);
+            viewport.cameraPrim(cam.GetPath());
+        };
+        for (int i = 1; i <= kBefore; ++i)
+        {
+            look(live, i);
+            live.frame();
+        }
+        // Reading an image does not count as time.
+        std::vector<std::pair<double, Image>> shown;
+        std::vector<double> times;
+        double now = 0.0, next = 0.025;
+        bool done = false;
+        while (!done)
+        {
+            const auto start = std::chrono::steady_clock::now();
+            live.frame();
+            times.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+            now += times.back();
+            done = live.converged() || now >= settled;
+            if (now >= next || done)
+            {
+                shown.emplace_back(now, live.image());
+                while (next <= now)
+                    next *= 2.0;
+            }
+        }
+        Image reference;
+        reference.rgba.resize(shown.back().second.rgba.size());
+        const std::string file = references + "settle.raw";
+        FILE* kept = references.empty() ? nullptr : std::fopen(file.c_str(), "rb");
+        const bool have =
+            kept && std::fread(reference.rgba.data(), sizeof(float), reference.rgba.size(), kept) == reference.rgba.size();
+        if (kept)
+            std::fclose(kept);
+        if (!have)
+        {
+            Viewport fine(stage, 8192, false);
+            fine.set("seed", 1);
+            look(fine, kBefore);
+            fine.converge();
+            reference = fine.image();
+            if (FILE* keep = references.empty() ? nullptr : std::fopen(file.c_str(), "wb"))
+            {
+                std::fwrite(reference.rgba.data(), sizeof(float), reference.rgba.size(), keep);
+                std::fclose(keep);
+            }
+        }
+        for (size_t i = 0; i < shown.size(); ++i)
+        {
+            std::printf("%7.0f ms  error %.3f e-4\n", shown[i].first * 1e3, 1e4 * error(shown[i].second, reference));
+            write(shown[i].second, "settle" + std::to_string(i));
+        }
+        write(reference, "settle_reference");
+        std::sort(times.begin(), times.end());
+        std::printf("frames: median %.1f ms, longest %.1f ms, %s\n", times[times.size() / 2] * 1e3, times.back() * 1e3,
+                    live.converged() ? "converged" : "still converging");
+        return 0;
+    }
 
     if (measured > 0)
     {

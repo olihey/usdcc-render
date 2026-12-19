@@ -135,7 +135,8 @@ int main()
 
     // Off in every way there is, to the bit.
     const auto same = [&](const std::string& what, const UsdStageRefPtr& stage, const std::function<void(Viewport&)>& settings) {
-        check(most(render(stage, kSamples, settings).at("color"), pinhole.at("color")) == 0.0, what + " is a pinhole");
+        const double apart = most(render(stage, kSamples, settings).at("color"), pinhole.at("color"));
+        check(apart == 0.0, what + " is a pinhole" + (apart == 0.0 ? std::string() : TfStringPrintf(", %.2e from it", apart)));
     };
     same("a focus without an f-stop", card(8.0, {0.0f, 5.0f}), {});
     same("an f-stop without a focus", card(8.0, {6.0f, 0.0f}), {});

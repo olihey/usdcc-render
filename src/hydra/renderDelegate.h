@@ -39,6 +39,7 @@ class HdCamera;
     ((interactiveScale, "ucr:interactiveScale")) \
     ((interactiveReuse, "ucr:interactiveReuse")) \
     ((interactiveCache, "ucr:interactiveCache")) \
+    ((viewportDenoise, "ucr:viewportDenoise")) \
     ((denoise, "ucr:denoise"))            \
     ((debugView, "ucr:debugView"))
 
@@ -90,6 +91,11 @@ public:
 
     void CommitResources(HdChangeTracker* tracker) override;
 
+    // An application that shows frames hands its graphics device over; one that renders final frames
+    // (usdrecord, ucr, usdcc's Final Render) has none or says so with enableInteractive.
+    void SetDrivers(HdDriverVector const& drivers) override;
+    bool IsForViewport() const;
+
     // Hydra 2.0 hooks: the scene is read from the terminal scene index, not from the Prims.
     void SetTerminalSceneIndex(HdSceneIndexBaseRefPtr const& terminalSceneIndex) override;
     void Update() override;
@@ -121,6 +127,7 @@ public:
         int64_t geometryBytes = 0;
         std::shared_ptr<const VtDictionary> aovMetadata;  // null without any
         double denoiseMs = 0.0;
+        uint32_t denoisedSamples = 0;  // of the denoised image that is shown; 0 without one
     };
     void SetProgress(const Progress& progress);
 
@@ -135,6 +142,8 @@ public:
 
     // The final frames' denoiser, made when first asked for; null when there is none, said once.
     ucr::Denoiser* AcquireDenoiser();
+    // Where the renderer's own files are.
+    static std::string GetResourceDirectory();
 
 private:
     void _Initialize();
@@ -149,6 +158,7 @@ private:
 
     std::unique_ptr<ucr::Denoiser> _denoiser;
     bool _denoiserTried = false;
+    bool _hasDrivers = false;
 
     std::unique_ptr<HdRenderParam> _renderParam;
 

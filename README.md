@@ -91,10 +91,10 @@ Applications get the same AOVs through Hydra:
 A light joins a light group with the attribute `inputs:ucr:lightGroup` (or RenderMan's
 `inputs:ri:light:lightGroup`); `<L.'key'>` in an expression is the light of group `key`.
 
-`ucr:denoise` uses Open Image Denoise 2, which is not part of this repository and is loaded when
+`ucr:viewportDenoise` and `ucr:denoise` use Open Image Denoise 2, which is not part of this repository and is loaded when
 it is first needed. `UCR_OIDN_LIBRARY` names its library, as an environment variable or when
 configuring with CMake; a copy beside the plugin's kernels is found by itself. Without it images
-stay as rendered, with a warning.
+stay as rendered, with a warning if `ucr:denoise` asked for it.
 An application that renders an image in tiles gets each tile denoised alone,
 which may show at their edges: render whole frames with it.
 
@@ -125,6 +125,7 @@ bytecode of every compiled material.
 | `ucr:interactiveScale` | 0.5 | Resolution of those frames, 0.5 to 1. 0.67 is sharper and costs about 45% more per frame |
 | `ucr:interactiveReuse` | on | Those frames choose their light samples among the last frame's too (ReSTIR): 26-67% less error where lights are sampled, for about 1 ms |
 | `ucr:interactiveCache` | off | Experiment: those frames' paths end at a small neural network that learns the light as you move. Better in some scenes, worse in others (design doc, §11.4) |
+| `ucr:viewportDenoise` | on | A still viewport shows the image denoised by Open Image Denoise while it converges, and at the end. Final renders are not touched: those of applications that give no graphics device or set Hydra's `enableInteractive` to false. Only colour changes. `UCR_VIEWPORT_DENOISE=0` in the environment makes off the default (usdcc remembers the defaults a plugin had, so switch it off in its render settings) |
 | `ucr:denoise` | `off` | Denoise the finished image with Open Image Denoise: `color`, or `all` for light path AOVs too. Alpha and data AOVs stay as they are |
 | `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal`, `baseColor`, or `sampleCount` (samples taken as a fraction of `ucr:maxSamples`) in place of the image |
 
@@ -241,6 +242,13 @@ In `ctest`: `lpe_test` compiles light path expressions and steps them along path
 coverage is the alpha and its manifest has every name, that tiles are parts of the whole image,
 and what denoising gains (when Open Image Denoise is found); `exr_test` runs `ucr` on
 `tests/scenes/m5_products.usda` and reads its files back.
+
+## Checking the denoised viewport
+
+`viewport_denoise_test` (in `ctest`) checks that the finished image is nearer to the converged one, that
+alpha and final renders are untouched, and that no denoised image of an earlier view turns up after the
+camera has moved; it needs Open Image Denoise. `viewport_without_denoiser_test` checks that nothing
+changes without it. `tests/compare/settle.py` prints the error over time once the camera stops.
 
 ## Checking subdivision
 

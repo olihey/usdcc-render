@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdlib>
+#include <utility>
 #include <vector>
 
 namespace ucr {
@@ -12,6 +13,7 @@ namespace {
 // The part of OIDN 2's C API used here, declared as oidn.h has it; the 2.x releases keep it.
 using Object = void*;
 constexpr int kFormatFloat3 = 3;
+constexpr int kQualityBalanced = 5;
 constexpr int kQualityHigh = 6;
 
 struct Api
@@ -23,6 +25,7 @@ struct Api
     int (*getDeviceError)(Object device, const char** message);
     Object (*newBuffer)(Object device, size_t size);
     void (*releaseBuffer)(Object buffer);
+    void* (*getBufferData)(Object buffer);
     void (*writeBuffer)(Object buffer, size_t offset, size_t size, const void* from);
     void (*readBuffer)(Object buffer, size_t offset, size_t size, void* to);
     Object (*newFilter)(Object device, const char* type);
@@ -49,6 +52,7 @@ bool load(void* library, Api* api)
            load(library, "oidnGetDeviceInt", &api->getDeviceInt) &&
            load(library, "oidnGetDeviceError", &api->getDeviceError) &&
            load(library, "oidnNewBuffer", &api->newBuffer) && load(library, "oidnReleaseBuffer", &api->releaseBuffer) &&
+           load(library, "oidnGetBufferData", &api->getBufferData) &&
            load(library, "oidnWriteBuffer", &api->writeBuffer) && load(library, "oidnReadBuffer", &api->readBuffer) &&
            load(library, "oidnNewFilter", &api->newFilter) && load(library, "oidnReleaseFilter", &api->releaseFilter) &&
            load(library, "oidnSetFilterImage", &api->setFilterImage) &&
@@ -65,6 +69,7 @@ public:
     ~OidnDenoiser() override
     {
         releaseBuffers();
+        releaseImages();
         _api.releaseDevice(_device);
     }
 
@@ -115,7 +120,106 @@ public:
         return true;
     }
 
+    bool images(int width, int height, Images* images, std::string* why) override
+    {
+        if (width != _images.width || height != _images.height)
+        {
+            releaseImages();
+            const size_t bytes = size_t(width) * size_t(height) * kPixel;
+            for (Object& buffer : _imageBuffers)
+            {
+                buffer = _api.newBuffer(_device, bytes);
+                if (failed(why) || !buffer || !_api.getBufferData(buffer))
+                {
+                    if (why && why->empty())
+                        *why = "no memory the CPU can write for the images";
+                    releaseImages();
+                    return false;
+                }
+            }
+            _images.width = width;
+            _images.height = height;
+            _images.color = data(0);
+            _images.albedo = data(1);
+            _images.normal = data(2);
+        }
+        _images.output = data(kOutput + _next);
+        *images = _images;
+        return true;
+    }
+
+    void prepareImages(Care care) override
+    {
+        const int first = int(care) * kFilters;
+        if (_filters[first + 2])
+            return;
+        const bool cleaned = care != Care::Quick;
+        const int quality = care == Care::Finished ? kQualityHigh : kQualityBalanced;
+        const auto make = [&](const char* name, int in, int out) {
+            const Object filter = _api.newFilter(_device, "RT");
+            if (!filter)
+                return filter;
+            const auto set = [&](const char* input, Object buffer) {
+                _api.setFilterImage(filter, input, buffer, kFormatFloat3, size_t(_images.width),
+                                    size_t(_images.height), 0, kPixel, kPixel * size_t(_images.width));
+            };
+            set(name, _imageBuffers[in]);
+            set("output", _imageBuffers[out]);
+            if (in == 0)
+            {
+                set("albedo", _imageBuffers[1]);
+                set("normal", _imageBuffers[2]);
+                _api.setFilterBool(filter, "hdr", true);
+                _api.setFilterBool(filter, "cleanAux", cleaned);
+            }
+            _api.setFilterInt(filter, "quality", quality);
+            _api.commitFilter(filter);
+            return filter;
+        };
+        if (cleaned)
+        {
+            _filters[first] = make("albedo", 1, 1);
+            _filters[first + 1] = make("normal", 2, 2);
+        }
+        _filters[first + 2] = make("color", 0, kOutput);
+        _filters[first + 3] = make("color", 0, kOutput + 1);
+    }
+
+    bool denoiseImages(Care care, std::string* why) override
+    {
+        prepareImages(care);
+        const int first = int(care) * kFilters;
+        for (const Object filter : {_filters[first], _filters[first + 1], _filters[first + 2 + _next]})
+            if (filter)
+                _api.executeFilter(filter);
+        return !failed(why);
+    }
+
+    const float* takeImage() override
+    {
+        const float* image = data(kOutput + _next);
+        _next = 1 - _next;
+        return image;
+    }
+
 private:
+    static constexpr int kFilters = 4;  // of each Care: albedo, normal, colour to either output
+    static constexpr int kOutput = 3;   // the first of two outputs: one is shown while the other is written
+
+    float* data(int buffer) const { return static_cast<float*>(_api.getBufferData(_imageBuffers[buffer])); }
+
+    void releaseImages()
+    {
+        for (Object& filter : _filters)
+            if (filter)
+                _api.releaseFilter(std::exchange(filter, nullptr));
+        for (Object& buffer : _imageBuffers)
+            if (buffer)
+                _api.releaseBuffer(std::exchange(buffer, nullptr));
+        _images = {};
+        _next = 0;
+    }
+
     static constexpr size_t kPixel = 4 * sizeof(float);
 
     bool run(const char* name, Object image, std::string* why)
@@ -171,6 +275,10 @@ private:
     Object _device;
     Object _color = nullptr, _albedo = nullptr, _normal = nullptr;
     int _width = 0, _height = 0;
+    Images _images;
+    Object _imageBuffers[5] = {};  // colour, albedo, normal, two outputs
+    Object _filters[3 * kFilters] = {};  // kept, as to prepare one costs more than to run it
+    int _next = 0;                 // the output written next
 };
 
 }  // namespace

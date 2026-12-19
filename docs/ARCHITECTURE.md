@@ -21,7 +21,7 @@ confirmed.
 | BSDF | **OpenPBR 1.1** for every surface model, through Adobe's open-source implementation (already in our deps) | UsdPreviewSurface, standard_surface and glTF PBR map onto it; one closure to optimise |
 | Sampling | Owen-scrambled Sobol and blue-noise variants from **OpenQMC** (already in our deps) | Progressive, low-discrepancy, a known library |
 | Lights | Light tree (Conty-Kulla) everywhere, ordered environment sampling (§12), ReSTIR DI in interactive frames | Unbiased for final frames; ReSTIR only where its correlation is acceptable |
-| Denoisers | Viewport: **MetalFX temporal denoised upscaler**. Final frame: **OIDN 2.5+** (Metal device) | 2.5.0 fixed wrong output on the M5 Pro/Max |
+| Denoisers | Viewport: **MetalFX temporal denoised upscaler** while moving, **OIDN** when still (§11.5). Final frame: **OIDN 2.5+** (Metal device) | 2.5.0 fixed wrong output on the M5 Pro/Max |
 | AOVs | Light path expressions compiled to a small automaton; Cryptomatte as Cycles accumulates it; multi-part EXR | Production compatibility |
 | Colour | Render in the RenderSettings' `renderingColorSpace` (ACEScg by default, lin_rec709 fallback); textures converted once at load; display transform left to the host | Hydra expects scene-linear AOVs; usdcc already applies OCIO |
 
@@ -715,8 +715,9 @@ earlier build's, two of them bit for bit, at the same speed.
   exact, as the film is the only writer of its pixel, so no atomics are needed. Manifests go in
   the render stats (`aovMetadata`), as Hydra has no place for an AOV's header.
 - **Denoising** (`output/denoiser.h`, `ucr:denoise`): Open Image Denoise 2 on the finished image,
-  guided by the first surface's albedo and normal. A mirror's are the mirror's own, so the edges it
-  shows are guided by nothing; following it to what it shows is left to do. The library is loaded
+  guided by the first surface's albedo and normal, or those of what a mirror or clear glass shows
+  (`ucr_follow_guides`; internal channels, so the AOVs `albedo` and `normal` stay the first surface's).
+  That gives 2-6% less error at 4 samples where there are mirrors. The library is loaded
   at run time, as it is large and optional. On
   `aov_test`'s scene 16-19% of the squared error is left after 1.5 s.
 - **Regions:** a data window smaller than the image (a product's `dataWindowNDC`, an
@@ -756,7 +757,7 @@ Not built: motion vectors as an AOV, deep output, and Cryptomatte's manifest as 
 |---|---|---|
 | Resolution | 50-67% while navigating, full when still | Full |
 | Samples | 1 spp per frame, accumulating when still; adaptive (`ucr:noiseThreshold`) | Adaptive, to a noise threshold (`ucr:noiseThreshold`, `ucr:minSamples`) |
-| Denoiser | MetalFX denoised upscaler | OIDN 2.5+ (Metal), per lobe optionally |
+| Denoiser | MetalFX denoised upscaler while moving, OIDN when still | OIDN 2.5+ (Metal), per lobe optionally |
 | Lights | Light tree + ReSTIR DI | Light tree, MIS |
 | Kernels | Generic → scene-specialised, hot-swapped | Fully specialised before the first sample |
 | Acceleration structures | Fast build and refit | Compacted, fast intersection |
@@ -861,7 +862,39 @@ It does not make frames faster. Paths cut at two bounces save 1.7 ms of 10 in Ki
 only 32 frames of training `m1_features` is worse, 0.237), and it loses light in small detail. Worth
 another look when interactive frames trace more than one sample, or on the Neural Accelerators.
 
-### 11.5 Known limits
+### 11.5 The still image, denoised
+
+`ucr:viewportDenoise`, on (`output/viewport_denoiser.h`, `HdUcrRenderPass::_DenoiseViewport`). OIDN denoises the
+film from its first sample on, on a thread of its own, and the viewport shows the last image that came out
+until the next one. It takes over from the last interactive frame, so nothing fades in over noise.
+
+- **No copies beyond one:** the pass writes colour and guides straight into memory the denoiser reads.
+  Filters are kept, as preparing one costs more than running it. Two outputs: one is shown, one written.
+- **When:** at 1.5 times the samples of the last one, or after a second. Alone it takes 14 ms at 1280×934 on
+  an M5 Pro, but 90 beside the path tracer, whose commands it queues behind, so it may take half the time
+  early on and a fifth later. The first and the last image are worth a wait of 30 ms a frame.
+- **Guides:** with a lens, things that move or a volume they are noisy and leave grain. They are then denoised
+  first, from 8 samples on: that takes three times as long, so earlier more images gain more. The last
+  image always has them cleaned, and OIDN's best quality.
+- **Not final frames.** Hydra does not say what a render is for. Applications that show frames hand the
+  delegate a graphics device (`SetDrivers`); usdrecord, `ucr` and usdcc's Final Render do not.
+- An image of an earlier view is dropped when it comes out late.
+
+The error of what is shown, after an orbit stops (as §11.3, × 10⁻⁴, 1280×934, 256 samples at most):
+
+| | 0.4 s: raw | Denoised | 1.6 s: raw | Denoised | Finished: raw | Denoised |
+|---|---|---|---|---|---|---|
+| `guiding_room` | 4.756 | **0.049** | 0.994 | **0.015** | 0.258 in 5.5 s | **0.009** in 6.6 s |
+| `m3_lights` | 30.716 | **0.315** | 4.502 | **0.116** | 1.232 in 4.4 s | **0.059** in 5.4 s |
+| `m2_materials` | 1.987 | **0.406** | 0.531 | **0.105** | 0.125 in 6.4 s | **0.041** in 7.3 s |
+| Shaderballs | 1.564 | **0.275** | 0.462 | **0.125** | 0.156 in 5.0 s | **0.060** in 5.6 s |
+| Kitchen Set (instanced) | 2.478 | **0.249** | 0.490 | **0.103** | 0.343 in 2.2 s | **0.057** in 2.8 s |
+| `denoise_hard` and a volume | 1.104 | **0.293** | 0.203 | **0.095** | 0.064 in 4.5 s | **0.019** in 5.7 s |
+
+The price: all samples take 11-29% longer, and the longest frame is 11-45 ms longer, once or twice an
+image. `denoise_hard`'s first image, of one sample with noisy guides, is the weakest.
+
+### 11.6 Known limits
 
 One sample per pixel leaves noise where normals turn within a pixel or two (the
 bevels of Kitchen Set), sharp reflections are blurred while moving (primary surface replacement

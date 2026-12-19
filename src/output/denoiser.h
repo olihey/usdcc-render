@@ -21,6 +21,30 @@ public:
     virtual bool setGuides(int width, int height, const float* albedo, const float* normal, std::string* why) = 0;
     // Denoises scene-linear RGBA in place; alpha stays.
     virtual bool denoise(float* rgba, std::string* why) = 0;
+
+    // The same for an image that is denoised again and again while it converges, in memory the
+    // denoiser reads as it is. Four floats a pixel; output's alpha is the caller's to write.
+    struct Images
+    {
+        int width = 0, height = 0;
+        float* color = nullptr;
+        float* albedo = nullptr;
+        float* normal = nullptr;
+        float* output = nullptr;
+    };
+    // Valid until another size is asked for, output until takeImage().
+    virtual bool images(int width, int height, Images* images, std::string* why) = 0;
+    enum class Care
+    {
+        Quick,
+        NoisyGuides,  // cleans the guides first, which are lost
+        Finished,     // and takes the best quality
+    };
+    // Makes what the first denoiseImages() of a size and care needs, which can take longer than it.
+    virtual void prepareImages(Care care) = 0;
+    virtual bool denoiseImages(Care care, std::string* why) = 0;
+    // The output of the last denoiseImages(), which the one after the next writes over.
+    virtual const float* takeImage() = 0;
 };
 
 }  // namespace ucr

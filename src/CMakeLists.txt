@@ -107,8 +107,8 @@ target_include_directories(ucr_material PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ucr_material PUBLIC ucr_kernel MaterialXCore MaterialXFormat)
 set_target_properties(ucr_material PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# What final frames need after the film: denoising, Cryptomatte's manifests. No Hydra headers here.
-add_library(ucr_output STATIC output/denoiser.cpp output/cryptomatte.cpp)
+# What images need after the film: denoising, Cryptomatte's manifests. No Hydra headers here.
+add_library(ucr_output STATIC output/denoiser.cpp output/viewport_denoiser.cpp output/cryptomatte.cpp)
 target_link_libraries(ucr_output PUBLIC ucr_device ${CMAKE_DL_LIBS})
 set_target_properties(ucr_output PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set(UCR_OIDN_LIBRARY "" CACHE FILEPATH

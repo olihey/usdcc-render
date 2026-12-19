@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -26,6 +27,16 @@ namespace {
 // Interactive frames after the last change, and the film samples that fade in over them.
 constexpr int kSettleFrames = 8;
 constexpr uint32_t kFadeSamples = 32;
+
+// The denoised viewport: how long a frame may wait for its first and its last image, and when another
+// is worth it: at so many times the samples, or so late. Either way denoising may take only a share of
+// the time. Most of what it takes is waiting for the GPU: 14 ms alone are 90 beside the path tracer.
+constexpr std::chrono::milliseconds kDenoiseWait(30);
+constexpr double kDenoiseGrowth = 1.5, kDenoiseGrowthShare = 0.5;
+constexpr double kDenoiseSeconds = 1.0, kDenoiseSecondsShare = 0.2;
+// From so many samples on, and for images so far apart, noisy guides are cleaned first.
+constexpr uint32_t kCarefulSamples = 8;
+constexpr double kCarefulSeconds = 0.3;
 
 bool IsAverage(uint32_t type)
 {
@@ -191,8 +202,22 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
             asked = true;
         }
     }
-    const size_t albedoChannel = denoising ? channelOf(ucr::parseAovName("albedo"), "albedo") : UCR_MAX_AOVS;
-    const size_t normalChannel = denoising ? channelOf(ucr::parseAovName("normal"), "normal") : UCR_MAX_AOVS;
+    const std::string debugView =
+        _renderDelegate->GetRenderSetting<std::string>(HdUcrSettingsTokens->debugView, "none");
+    bool viewportDenoise =
+        _renderDelegate->IsForViewport() && region == wholeBuffer && debugView == "none" &&
+        _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->viewportDenoise, true) &&
+        (!_viewportDenoiser || _viewportDenoiser->state() != ucr::ViewportDenoiser::State::Failed);
+    if (!viewportDenoise)
+        _viewport = nullptr;
+    else if (!_viewportDenoiser)
+        _viewportDenoiser = std::make_unique<ucr::ViewportDenoiser>(HdUcrRenderDelegate::GetResourceDirectory());
+    const bool guided = denoising || viewportDenoise;
+    const size_t albedoChannel = guided ? channelOf(ucr::parseAovName("denoiseAlbedo"), "denoiseAlbedo") : UCR_MAX_AOVS;
+    const size_t normalChannel = guided ? channelOf(ucr::parseAovName("denoiseNormal"), "denoiseNormal") : UCR_MAX_AOVS;
+    // No room for the guides among so many AOVs.
+    if (std::max(albedoChannel, normalChannel) >= UCR_MAX_AOVS)
+        viewportDenoise = false;
     // Left out of the film's list, but a change of them starts the image again all the same.
     std::vector<std::string> gathered = filmAovs;
     gathered.push_back("cryptomatte " + std::to_string(cryptoMask));
@@ -303,6 +328,10 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _denoised.clear();
         _denoisedAovs.clear();
         _denoiseMs = 0.0;
+        ++_image;
+        _viewport = nullptr;
+        _viewportSamples = _submittedSamples = 0;
+        _submittedFinished = false;
         _samples = 0;
         _allStopped = false;
         _renderSeconds = 0.0;
@@ -352,8 +381,6 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     std::copy(worldToView.data(), worldToView.data() + 16, request.worldToView);
     request.domeVisibleToCamera = _renderDelegate->GetRenderSetting<bool>(
         HdRenderSettingsTokens->domeLightCameraVisibility, true);
-    const std::string debugView =
-        _renderDelegate->GetRenderSetting<std::string>(HdUcrSettingsTokens->debugView, "none");
     if (debugView == "shadingNormal")
         request.debugView = UCR_DEBUG_VIEW_SHADING_NORMAL;
     else if (debugView == "geometricNormal")
@@ -404,9 +431,12 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         --_settleFrames;
         _fadeFromInteractive = true;
     }
-    // The fade ends before any pixel can stop: the finished image is the film's alone.
+    // Where the film is denoised from its first sample on, that image takes over at once. Else the film
+    // fades in. The fade ends before any pixel can stop: the finished image is the film's alone.
+    if (_samples == 0)
+        _fades = _fadeFromInteractive && !(viewportDenoise && _viewportDenoiser->state() == ucr::ViewportDenoiser::State::Ready);
     request.blendSamples =
-        _fadeFromInteractive ? std::min({kFadeSamples, maxSamples, noiseThreshold > 0.0f ? minSamples : maxSamples}) : 0u;
+        _fades ? std::min({kFadeSamples, maxSamples, noiseThreshold > 0.0f ? minSamples : maxSamples}) : 0u;
     while (!interactiveFrame && _samples < maxSamples && !_allStopped)
     {
         request.sampleIndex = _samples;
@@ -425,8 +455,19 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
             break;
     }
     const bool wasConverged = _converged && !restart;
-    _converged = (_samples >= maxSamples || _allStopped) && _refinedView == _lastView;
+    const bool sampled = _samples >= maxSamples || _allStopped;
+    _converged = sampled && _refinedView == _lastView;
     const ucr::FilmView film = device->film();
+    bool newlyDenoised = false;
+    if (viewportDenoise && !interactiveFrame && _samples >= request.blendSamples)
+    {
+        const bool noisyGuides = std::any_of(lens, lens + 4, [](float axis) { return axis != 0.0f; }) ||
+                                 !scene->motion.empty() || !cameraMotion.empty() || !scene->volumeInstances.empty();
+        newlyDenoised = _DenoiseViewport(film, albedoChannel, normalChannel, noisyGuides, _converged && !denoising);
+        // The image is not finished before it has been denoised for good.
+        if (!denoising && _viewportDenoiser->state() != ucr::ViewportDenoiser::State::Failed)
+            _converged = _converged && _submittedFinished && _viewport && _viewportSamples == _samples;
+    }
     if (denoising && _converged && _denoised.empty() && film.aovs && request.debugView == UCR_DEBUG_VIEW_NONE)
         _Denoise(film, channels, albedoChannel, normalChannel, denoise == "all");
     {
@@ -443,7 +484,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         progress.meshes = scene ? int64_t(scene->meshes.size()) : 0;
         progress.geometryBytes = int64_t(device->geometryBytes());
         progress.aovMetadata = _aovMetadata;
-        progress.denoiseMs = _denoiseMs;
+        progress.denoiseMs = _viewport && _denoiseMs == 0.0 ? _viewportDenoiser->milliseconds() : _denoiseMs;
+        progress.denoisedSamples = !_denoised.empty() ? _samples : _viewport ? _viewportSamples : 0u;
         _renderDelegate->SetProgress(progress);
     }
     if (!interactiveFrame)
@@ -455,8 +497,11 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
                   unsigned(width), unsigned(height), _samples, _renderSeconds,
                   1000.0 * _renderSeconds / _samples,
                   (long long)(device->activePixels() < 0 ? int64_t(width) * height : device->activePixels()));
-    if (!rendered && !restart)
+    if (!rendered && !restart && !newlyDenoised)
         return;
+    // Before the first denoised image the one of the last interactive frame stays.
+    const bool hold = viewportDenoise && !interactiveFrame && _fadeFromInteractive && !_fades && !_viewport &&
+                      _viewportDenoiser->state() == ucr::ViewportDenoiser::State::Ready;
 
     for (size_t i = 0; i < bindings.size(); ++i)
     {
@@ -469,7 +514,10 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         if (restart && region != wholeBuffer)
             buffer->Fill(bindings[i].clearValue);
         if (sameSize && aov == HdAovTokens->color)
-            buffer->WriteFloats(_denoised.empty() ? film.color : _denoised.data(), region, 4);
+        {
+            if (!hold)
+                buffer->WriteFloats(!_denoised.empty() ? _denoised.data() : _viewport ? _viewport : film.color, region, 4);
+        }
         else if (sameSize && aov == HdAovTokens->depth)
             buffer->WriteFloats(film.depth, region, 1);
         else if (sameSize && aov == HdAovTokens->primId)
@@ -504,6 +552,70 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
             buffer->Fill(bindings[i].clearValue);
         buffer->SetConverged(_converged);
     }
+}
+
+bool HdUcrRenderPass::_DenoiseViewport(ucr::FilmView const& film, size_t albedo, size_t normal, bool noisyGuides,
+                                        bool finished)
+{
+    using State = ucr::ViewportDenoiser::State;
+    ucr::ViewportDenoiser& denoiser = *_viewportDenoiser;
+    bool fresh = false;
+    const auto take = [&] {
+        const float* image = denoiser.take(_image);
+        if (!image || image == _viewport)
+            return;
+        _viewport = image;
+        _viewportSamples = _submittedSamples;
+        fresh = true;
+    };
+    // The first image is worth a short wait, and so is the last: there is nothing else to do then.
+    const auto wait = [&] { return !_viewport || finished ? kDenoiseWait : std::chrono::milliseconds(0); };
+    if (!film.aovs || std::max(albedo, normal) >= film.aovCount || !denoiser.idle(wait()))
+        return false;
+    take();
+    if (denoiser.state() != State::Ready)
+    {
+        static bool said = false;
+        if (!std::exchange(said, true))
+            TF_STATUS("usdcc Render: the viewport is not denoised: %s", denoiser.why().c_str());
+        return fresh;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const double since = std::chrono::duration<double>(now - _submitted).count();
+    const double took = denoiser.milliseconds() * 1e-3;
+    const bool grown = double(_samples) >= kDenoiseGrowth * double(_submittedSamples) && since * kDenoiseGrowthShare >= took;
+    const bool late = _samples > _submittedSamples && since >= kDenoiseSeconds && since * kDenoiseSecondsShare >= took;
+    const bool due = _submittedSamples == 0 || grown || late;
+    // To clean the guides takes three times as long, so at first more samples gain more.
+    const bool careful = _submittedSamples >= kCarefulSamples && since >= kCarefulSeconds;
+    if (finished ? _submittedFinished : !due)
+        return fresh;
+    const ucr::Denoiser::Images* images = denoiser.begin(film.width, film.height);
+    if (!images)
+        return fresh;
+    WorkParallelForN(size_t(film.width) * size_t(film.height), [&](size_t begin, size_t end) {
+        for (size_t p = begin; p < end; ++p)
+        {
+            const float scale = 1.0f / float(std::max(film.sampleCount(p), 1u));
+            const float* aovs = film.aovs + p * film.aovCount * 4;
+            for (size_t c = 0; c < 3; ++c)
+            {
+                images->color[p * 4 + c] = film.color[p * 4 + c];
+                images->albedo[p * 4 + c] = aovs[albedo * 4 + c] * scale;
+                images->normal[p * 4 + c] = aovs[normal * 4 + c] * scale;
+            }
+            images->output[p * 4 + 3] = film.color[p * 4 + 3];
+        }
+    }, 4096);
+    _submittedSamples = _samples;
+    _submittedFinished = finished;
+    _submitted = now;
+    using Care = ucr::Denoiser::Care;
+    denoiser.submit(_image, finished ? Care::Finished : noisyGuides && careful ? Care::NoisyGuides : Care::Quick);
+    if (denoiser.idle(wait()))
+        take();
+    return fresh;
 }
 
 void HdUcrRenderPass::_Denoise(ucr::FilmView const& film, std::vector<UcrAovChannel> const& channels,

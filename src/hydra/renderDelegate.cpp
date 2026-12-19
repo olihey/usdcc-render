@@ -100,7 +100,8 @@ HdResourceRegistrySharedPtr HdUcrRenderDelegate::GetResourceRegistry() const
 
 HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors() const
 {
-    // UCR_BACKEND sets the default backend, for tests and machines without a usable GPU.
+    // UCR_BACKEND sets the default backend, for tests and machines without a usable GPU, and
+    // UCR_VIEWPORT_DENOISE=0 leaves viewports as rendered, for tests that compare pixels.
     const std::string backend = TfGetenv("UCR_BACKEND", "auto");
     return {
         {"Backend (auto, metal, cpu)", HdUcrSettingsTokens->backend, VtValue(backend)},
@@ -121,6 +122,8 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Resolution while navigating (0.5-1)", HdUcrSettingsTokens->interactiveScale, VtValue(0.5f)},
         {"Reuse light samples while navigating (ReSTIR)", HdUcrSettingsTokens->interactiveReuse, VtValue(true)},
         {"Neural radiance cache while navigating (experiment)", HdUcrSettingsTokens->interactiveCache, VtValue(false)},
+        {"Denoise the viewport while it converges", HdUcrSettingsTokens->viewportDenoise,
+         VtValue(TfGetenvBool("UCR_VIEWPORT_DENOISE", true))},
         {"Denoise the finished image (off, color, all: light path AOVs too)", HdUcrSettingsTokens->denoise,
          VtValue(std::string("off"))},
         {"Debug view (none, shadingNormal, geometricNormal, baseColor, sampleCount)",
@@ -158,6 +161,7 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     stats["meshes"] = VtValue(progress.meshes);
     stats["geometryBytes"] = VtValue(progress.geometryBytes);
     stats["denoiseMs"] = VtValue(progress.denoiseMs);
+    stats["denoisedSamples"] = VtValue(int(progress.denoisedSamples));
     if (progress.aovMetadata)
         stats["aovMetadata"] = VtValue(*progress.aovMetadata);
     // For an application to show as it is: samples taken of the most there will be.
@@ -322,6 +326,21 @@ float HdUcrRenderDelegate::GetLensRadius(HdCamera const* camera)
 std::vector<GfMatrix4d> HdUcrRenderDelegate::GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter)
 {
     return _sceneObserver.GetCameraMotion(camera, shutter);
+}
+
+void HdUcrRenderDelegate::SetDrivers(HdDriverVector const& drivers)
+{
+    _hasDrivers = !drivers.empty();
+}
+
+bool HdUcrRenderDelegate::IsForViewport() const
+{
+    return _hasDrivers && GetRenderSetting<bool>(HdRenderSettingsTokens->enableInteractive, true);
+}
+
+std::string HdUcrRenderDelegate::GetResourceDirectory()
+{
+    return KernelDirectory();
 }
 
 ucr::Denoiser* HdUcrRenderDelegate::AcquireDenoiser()

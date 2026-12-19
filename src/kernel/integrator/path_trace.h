@@ -737,6 +737,50 @@ ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& param
     return carried * scale;
 }
 
+// What a denoiser is told of a surface: its normal, albedos and roughness. Returns the diffuse albedo
+// alone; that of aovs has what the surface glows with too, as the denoisers want it.
+ucr_device_fn ucr_float3 ucr_surface_guides(ucr_private const OpenPBR_ResolvedInputs& inputs, ucr_float3 n, ucr_float3 wo,
+                                            ucr_private UcrPrimaryAovs& aovs)
+{
+    aovs.noiseFree = 0.0f;
+    aovs.normal = n;
+    const float dielectric = (inputs.specular_ior - 1.0f) / (inputs.specular_ior + 1.0f);
+    const ucr_float3 f0 = inputs.specular_color * (inputs.specular_weight * dielectric * dielectric) *
+                              (1.0f - inputs.base_metalness) +
+                          inputs.base_color * (inputs.base_weight * inputs.base_metalness);
+    const float opaque = (1.0f - inputs.base_metalness) * (1.0f - inputs.transmission_weight);
+    aovs.diffuseAlbedo = (inputs.base_color * (inputs.base_weight * (1.0f - inputs.subsurface_weight)) +
+                          inputs.subsurface_color * inputs.subsurface_weight) *
+                         opaque;
+    aovs.specularAlbedo = ucr_specular_albedo(f0, inputs.specular_roughness, max(dot(n, wo), 0.0f));
+    aovs.roughness = inputs.specular_roughness;
+    // What glass lets through is as sharp as what it reflects: it counts as specular.
+    aovs.specularAlbedo += inputs.transmission_color *
+                           ((1.0f - inputs.base_metalness) * inputs.transmission_weight);
+    // A glossy coat's reflections are the sharp ones.
+    if (inputs.coat_weight > 0.0f)
+    {
+        const float coat = (inputs.coat_ior - 1.0f) / (inputs.coat_ior + 1.0f);
+        aovs.specularAlbedo += ucr_specular_albedo(ucr_make_float3(coat * coat, coat * coat, coat * coat),
+                                                   inputs.coat_roughness, max(dot(n, wo), 0.0f)) *
+                               inputs.coat_weight;
+        if (inputs.base_metalness < 0.5f)
+            aovs.roughness = mix(aovs.roughness, min(aovs.roughness, inputs.coat_roughness), inputs.coat_weight);
+    }
+    const ucr_float3 diffuseAlbedo = aovs.diffuseAlbedo;
+    // What a surface glows with is not noise to smooth away: its pattern goes with the
+    // colours, and where there is next to nothing else the denoiser keeps off.
+    const ucr_float3 glow = inputs.emission_color * inputs.emission_luminance;
+    const float brightest = max(max(glow.x, glow.y), glow.z);
+    if (brightest > 0.0f)
+    {
+        const float reflected = ucr_luminance(aovs.diffuseAlbedo + aovs.specularAlbedo);
+        aovs.noiseFree = reflected < 0.05f * brightest ? 1.0f : 0.0f;
+        aovs.diffuseAlbedo += glow / (1.0f + brightest);
+    }
+    return diffuseAlbedo;
+}
+
 // The first surface's AOVs (kernel/film/aov_types.h). albedo is the diffuse albedo and what the
 // surface glows with, as the denoisers want it.
 ucr_device_fn void ucr_write_surface_aovs(UcrSceneView scene, UcrSurface surface, UcrPrimaryAovs aovs,
@@ -751,7 +795,7 @@ ucr_device_fn void ucr_write_surface_aovs(UcrSceneView scene, UcrSurface surface
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float w = 1.0f;
         const ucr_float3 n = aovs.normal, p = surface.position;
-        if (type == UCR_AOV_NORMAL)
+        if (type == UCR_AOV_NORMAL || type == UCR_AOV_DENOISE_NORMAL)
             ucr_put_float3(n, v);
         else if (type == UCR_AOV_NEYE)
             ucr_put_float3(normalize(ucr_make_float3(n.x * view[0] + n.y * view[4] + n.z * view[8],
@@ -761,7 +805,7 @@ ucr_device_fn void ucr_write_surface_aovs(UcrSceneView scene, UcrSurface surface
             ucr_put_float3(ucr_transform_point_rows(view, p, w), v);
         else if (type == UCR_AOV_CAMERA_DEPTH)
             v[0] = -ucr_transform_point_rows(view, p, w).z;
-        else if (type == UCR_AOV_ALBEDO)
+        else if (type == UCR_AOV_ALBEDO || type == UCR_AOV_DENOISE_ALBEDO)
         {
             const ucr_float3 all = aovs.diffuseAlbedo + aovs.specularAlbedo;
             ucr_put_float3(ucr_make_float3(min(all.x, 1.0f), min(all.y, 1.0f), min(all.z, 1.0f)), v);
@@ -783,11 +827,42 @@ ucr_device_fn void ucr_write_surface_aovs(UcrSceneView scene, UcrSurface surface
         aov.addCrypto(surface.instance);
 }
 
+// The guides of what a mirror or clear glass shows, in place of those written before for this sample.
+struct UcrFollowedGuides
+{
+    bool on;
+    ucr_float3 tint;  // what the mirrors so far leave of a colour
+    ucr_float3 albedo, normal;
+};
+
+ucr_device_fn void ucr_follow_guides(ucr_private UcrFollowedGuides& guides, UcrPrimaryAovs seen, bool first,
+                                     ucr_private UcrAovPixel& aov)
+{
+    const ucr_float3 one = ucr_make_float3(1.0f, 1.0f, 1.0f);
+    const ucr_float3 albedo = min(seen.diffuseAlbedo + seen.specularAlbedo, one) * guides.tint;
+    for (uint32_t c = 0; c < aov.frame->channelCount && !first; ++c)
+    {
+        const uint32_t type = aov.frame->channels[c].type;
+        if (type != UCR_AOV_DENOISE_ALBEDO && type != UCR_AOV_DENOISE_NORMAL)
+            continue;
+        const ucr_float3 more = type == UCR_AOV_DENOISE_ALBEDO ? albedo - guides.albedo : seen.normal - guides.normal;
+        ucr_global float* film = aov.channel(c);
+        film[0] += more.x;
+        film[1] += more.y;
+        film[2] += more.z;
+    }
+    guides.albedo = albedo;
+    guides.normal = seen.normal;
+    const float specular = ucr_luminance(seen.specularAlbedo);
+    guides.on = seen.roughness <= 0.1f && specular > 0.0f && ucr_luminance(seen.diffuseAlbedo) < 0.1f * specular;
+    guides.tint *= min(seen.specularAlbedo, one);
+}
+
 // And where the camera sees a dome: its colour, for the denoiser to keep its detail.
 ucr_device_fn void ucr_write_dome_aovs(ucr_float3 c, ucr_private UcrAovPixel& aov)
 {
     for (uint32_t i = 0; i < aov.frame->channelCount; ++i)
-        if (aov.frame->channels[i].type == UCR_AOV_ALBEDO)
+        if (aov.frame->channels[i].type == UCR_AOV_ALBEDO || aov.frame->channels[i].type == UCR_AOV_DENOISE_ALBEDO)
         {
             ucr_global float* film = aov.channel(i);
             film[0] += min(c.x, 1.0f);
@@ -1123,6 +1198,10 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     float guideGathered[UCR_GUIDE_VERTICES];
     float guideScale[UCR_GUIDE_VERTICES];
 
+    UcrFollowedGuides guides;
+    guides.on = false;
+    guides.tint = ucr_make_float3(1.0f, 1.0f, 1.0f);
+
     const bool volumes = ucr_feature_volumes && params.volumeCount > 0u &&
                          (params.debugView == UCR_DEBUG_VIEW_NONE || params.debugView == UCR_DEBUG_VIEW_SAMPLE_COUNT);
     UcrVolumeRng volumeRng;
@@ -1192,6 +1271,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 if (ucr_feature_aovs)
                     ucr_write_dome_aovs(throughput, aov);
             }
+            guides.on = false;
             if (ucr_feature_aovs)
                 aov.scatterInVolume();
             if (bounce == params.maxBounces || !(ucr_max3(throughput) > 0.0f))
@@ -1258,6 +1338,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 float r0, r1;
                 ucr_rng_next2(rng, r0, r1);
                 direction = openpbr_sample_anisotropic_phase_function(volume, -direction, vec2(r0, r1));
+                guides.on = false;
                 if (ucr_feature_aovs)
                     aov.scatterInVolume();
                 scatterPoint = origin;
@@ -1274,6 +1355,14 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
 
         if (!hit.hit)
         {
+            // Nothing but the sky in the mirror: no edge to keep, white of the mirror's colour.
+            if (ucr_feature_aovs && guides.on)
+            {
+                UcrPrimaryAovs seen = aovs;
+                seen.diffuseAlbedo = ucr_make_float3(1.0f, 1.0f, 1.0f);
+                seen.specularAlbedo = seen.normal = ucr_make_float3(0.0f, 0.0f, 0.0f);
+                ucr_follow_guides(guides, seen, false, aov);
+            }
             // Camera rays see the domes as they are (other rays added them above).
             if (primary && (params.flags & UCR_FRAME_DOME_VISIBLE_TO_CAMERA) != 0u)
                 for (uint32_t l = 0; l < params.lightCount; ++l)
@@ -1393,44 +1482,18 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             aovs.position = surface.position;
             aovs.objectPosition = surface.objectPosition;
             aovs.instance = surface.instance;
-            aovs.noiseFree = 0.0f;
-            aovs.normal = n;
-            const float dielectric = (inputs.specular_ior - 1.0f) / (inputs.specular_ior + 1.0f);
-            const ucr_float3 f0 = inputs.specular_color * (inputs.specular_weight * dielectric * dielectric) *
-                                      (1.0f - inputs.base_metalness) +
-                                  inputs.base_color * (inputs.base_weight * inputs.base_metalness);
-            const float opaque = (1.0f - inputs.base_metalness) * (1.0f - inputs.transmission_weight);
-            aovs.diffuseAlbedo = (inputs.base_color * (inputs.base_weight * (1.0f - inputs.subsurface_weight)) +
-                                  inputs.subsurface_color * inputs.subsurface_weight) *
-                                 opaque;
-            aovs.specularAlbedo = ucr_specular_albedo(f0, inputs.specular_roughness, max(dot(n, wo), 0.0f));
-            aovs.roughness = inputs.specular_roughness;
-            // What glass lets through is as sharp as what it reflects: it counts as specular.
-            aovs.specularAlbedo += inputs.transmission_color *
-                                   ((1.0f - inputs.base_metalness) * inputs.transmission_weight);
-            // A glossy coat's reflections are the sharp ones.
-            if (inputs.coat_weight > 0.0f)
-            {
-                const float coat = (inputs.coat_ior - 1.0f) / (inputs.coat_ior + 1.0f);
-                aovs.specularAlbedo += ucr_specular_albedo(ucr_make_float3(coat * coat, coat * coat, coat * coat),
-                                                           inputs.coat_roughness, max(dot(n, wo), 0.0f)) *
-                                       inputs.coat_weight;
-                if (inputs.base_metalness < 0.5f)
-                    aovs.roughness = mix(aovs.roughness, min(aovs.roughness, inputs.coat_roughness), inputs.coat_weight);
-            }
-            const ucr_float3 diffuseAlbedo = aovs.diffuseAlbedo;
-            // What a surface glows with is not noise to smooth away: its pattern goes with the
-            // colours, and where there is next to nothing else the denoiser keeps off.
-            const ucr_float3 glow = inputs.emission_color * inputs.emission_luminance;
-            const float brightest = max(max(glow.x, glow.y), glow.z);
-            if (brightest > 0.0f)
-            {
-                const float reflected = ucr_luminance(aovs.diffuseAlbedo + aovs.specularAlbedo);
-                aovs.noiseFree = reflected < 0.05f * brightest ? 1.0f : 0.0f;
-                aovs.diffuseAlbedo += glow / (1.0f + brightest);
-            }
+            const ucr_float3 diffuseAlbedo = ucr_surface_guides(inputs, n, wo, aovs);
             if (ucr_feature_aovs)
+            {
                 ucr_write_surface_aovs(scene, surface, aovs, diffuseAlbedo, writeAovs, aov);
+                ucr_follow_guides(guides, aovs, true, aov);
+            }
+        }
+        else if (ucr_feature_aovs && guides.on)
+        {
+            UcrPrimaryAovs seen = aovs;
+            ucr_surface_guides(inputs, n, wo, seen);
+            ucr_follow_guides(guides, seen, false, aov);
         }
 
         const OpenPBR_PreparedBsdf prepared = openpbr_prepare(

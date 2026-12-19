@@ -4,6 +4,7 @@
 #include "device/device.h"
 #include "hydra/sceneObserver.h"
 #include "hydra/shutter.h"
+#include "output/viewport_denoiser.h"
 
 #include <pxr/pxr.h>
 #include <pxr/base/gf/rect2i.h>
@@ -11,6 +12,7 @@
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/imaging/hd/renderPass.h>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -39,6 +41,11 @@ private:
     void _Denoise(ucr::FilmView const& film, std::vector<UcrAovChannel> const& channels, size_t albedo,
                   size_t normal, bool all);
 
+    // Hands the film to the viewport's denoiser when it is time to, and takes what came out of it. True
+    // when that is an image not shown yet.
+    bool _DenoiseViewport(ucr::FilmView const& film, size_t albedo, size_t normal, bool noisyGuides,
+                          bool finished);
+
     HdUcrRenderDelegate* _renderDelegate;
     bool _converged = false;
     HdUcrView _lastView, _refinedView;  // of the last frame, and what surfaces are refined for
@@ -60,6 +67,7 @@ private:
     int _settleFrames = 0;  // still to come
     uint32_t _interactiveFrames = 0;  // so far, for their samples and jitter
     bool _fadeFromInteractive = false;
+    bool _fades = false;  // the film does, over it
     // The AOVs the film gathers besides colour, depth and ids, by name.
     std::vector<std::string> _filmAovs;
     std::vector<std::string> _lightGroups;  // the expressions were compiled for these
@@ -71,6 +79,14 @@ private:
     std::vector<float> _denoised;
     std::vector<std::shared_ptr<const std::vector<float>>> _denoisedAovs;
     double _denoiseMs = 0.0;
+    // The image denoised while it converges (docs/ARCHITECTURE.md §11.5).
+    std::unique_ptr<ucr::ViewportDenoiser> _viewportDenoiser;  // once a viewport wants one
+    uint64_t _image = 0;                // counts restarts, to tell their denoised images apart
+    const float* _viewport = nullptr;   // the last that came out, null before the first
+    uint32_t _viewportSamples = 0;      // it was made from
+    uint32_t _submittedSamples = 0;     // handed over last
+    bool _submittedFinished = false;
+    std::chrono::steady_clock::time_point _submitted;
     double _renderSeconds = 0.0;  // GPU-side time spent on the samples in the film
 };
 

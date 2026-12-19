@@ -79,6 +79,8 @@ AovName parseAovName(const std::string& name)
         {"specularAlbedo", UCR_AOV_SPECULAR_ALBEDO, 3},
         {"roughness", UCR_AOV_ROUGHNESS, 1},
         {"sampleCount", UCR_AOV_SAMPLE_COUNT, 1},
+        {"denoiseAlbedo", UCR_AOV_DENOISE_ALBEDO, 3},
+        {"denoiseNormal", UCR_AOV_DENOISE_NORMAL, 3},
     };
     for (const auto& channel : channels)
         if (is(channel.name))

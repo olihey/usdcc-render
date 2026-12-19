@@ -1,0 +1,169 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    endTimeCode = 2
+    metersPerUnit = 1
+    startTimeCode = 0
+    timeCodesPerSecond = 24
+    upAxis = "Y"
+)
+
+# What a denoiser has a hard time with, as its guides are noisy or fine: a texture down to pixels, a lens,
+# things that move while the shutter is open, a mirror and glass.
+# interactive_test --settle 6 --lens --time 1
+
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float focalLength = 50
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        float2 clippingRange = (0.1, 1000)
+        float fStop = 32
+        float focusDistance = 9
+        double shutter:open = -0.25
+        double shutter:close = 0.25
+        double3 xformOp:translate = (0, 2.4, 9)
+        float xformOp:rotateX = -10
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+    def Mesh "Ground" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Fine>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-20, 0, -20), (-20, 0, 20), (20, 0, 20), (20, 0, -20)]
+        texCoord2f[] primvars:st = [(0, 0), (0, 30), (30, 30), (30, 0)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+    }
+
+    def Sphere "Passing" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Red>
+        double radius = 0.8
+        double3 xformOp:translate.timeSamples = {
+            0: (-3.6, 0.8, 0),
+            2: (-1.6, 0.8, 0),
+        }
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Sphere "Mirror" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Mirror>
+        double radius = 1
+        double3 xformOp:translate = (0.2, 1, -1.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Sphere "Glass" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/Glass>
+        double radius = 0.8
+        double3 xformOp:translate = (2.4, 0.8, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def DomeLight "Sky"
+    {
+        color3f inputs:color = (0.5, 0.65, 1)
+        float inputs:intensity = 0.4
+    }
+
+    def RectLight "Key"
+    {
+        float inputs:height = 2
+        float inputs:intensity = 30
+        float inputs:width = 2
+        double3 xformOp:translate = (3, 6, 3)
+        float3 xformOp:rotateXYZ = (-60, 30, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Fine"
+        {
+            token outputs:surface.connect = </World/Looks/Fine/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </World/Looks/Fine/Image.outputs:rgb>
+                float inputs:roughness = 0.6
+                token outputs:surface
+            }
+
+            def Shader "Image"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./textures/grid.png@
+                float2 inputs:st.connect = </World/Looks/Fine/Coordinates.outputs:result>
+                token inputs:wrapS = "repeat"
+                token inputs:wrapT = "repeat"
+                float3 outputs:rgb
+            }
+
+            def Shader "Coordinates"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+        }
+
+        def Material "Red"
+        {
+            token outputs:surface.connect = </World/Looks/Red/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.7, 0.08, 0.05)
+                float inputs:roughness = 0.3
+                token outputs:surface
+            }
+        }
+
+        def Material "Mirror"
+        {
+            token outputs:surface.connect = </World/Looks/Mirror/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.95, 0.95, 0.95)
+                float inputs:metallic = 1
+                float inputs:roughness = 0.02
+                token outputs:surface
+            }
+        }
+
+        def Material "Glass"
+        {
+            token outputs:surface.connect = </World/Looks/Glass/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (1, 1, 1)
+                float inputs:ior = 1.5
+                float inputs:opacity = 0
+                float inputs:roughness = 0
+                token outputs:surface
+            }
+        }
+    }
+}

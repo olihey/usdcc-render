@@ -175,7 +175,8 @@ bool PipelineCache::compileForArchive(id<MTL4Compiler> compiler, id<MTLLibrary> 
 {
     NSMutableArray<MTL4ComputePipelineDescriptor*>* descriptors = [NSMutableArray new];
     for (uint32_t mode : {0u, UCR_FEATURE_GUIDING, UCR_FEATURE_INTERACTIVE,
-                          UCR_FEATURE_INTERACTIVE | UCR_FEATURE_REUSE, UCR_FEATURE_AOVS, UCR_FEATURE_MOTION})
+                          UCR_FEATURE_INTERACTIVE | UCR_FEATURE_REUSE, UCR_FEATURE_AOVS, UCR_FEATURE_MOTION,
+                          UCR_FEATURE_AOVS | UCR_FEATURE_MOTION, UCR_FEATURE_AOVS | UCR_FEATURE_GUIDING})
         [descriptors addObject:pathTraceDescriptor(library, UCR_FEATURE_GENERIC | mode)];
     for (NSString* name in plainKernels())
         [descriptors addObject:plainDescriptor(library, name)];

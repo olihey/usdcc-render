@@ -18,6 +18,9 @@
 #define UCR_AOV_PRIMVAR 8u          // param: its name id
 #define UCR_AOV_LPE 9u              // param: the light path expression's index; average
 #define UCR_AOV_SAMPLE_COUNT 10u    // made when the film is read
+// What denoisers are guided by: albedo and normal, but a mirror's or clear glass' are of what it shows.
+#define UCR_AOV_DENOISE_ALBEDO 11u  // average
+#define UCR_AOV_DENOISE_NORMAL 12u  // average
 #define UCR_AOV_FIRST_SAMPLE_ONLY(type) \
     ((type) == UCR_AOV_PEYE || (type) == UCR_AOV_CAMERA_DEPTH || (type) == UCR_AOV_PRIMVAR)
 

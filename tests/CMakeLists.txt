@@ -15,7 +15,7 @@ add_dependencies(render_stats_test hdUcr)
 add_test(NAME render_stats_test
          COMMAND render_stats_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes/m2_patterns.usda")
 set_tests_properties(render_stats_test PROPERTIES
-    ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+    ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
 set_target_properties(render_stats_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # UsdLux lights against irradiance computed by hand, direct lighting only.
@@ -24,7 +24,7 @@ target_link_libraries(light_test PRIVATE usdImagingGL usd)
 add_dependencies(light_test hdUcr)
 add_test(NAME light_test COMMAND light_test)
 set_tests_properties(light_test PROPERTIES
-    ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+    ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
 set_target_properties(light_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # Interactive latencies against the budgets of docs/ARCHITECTURE.md §11.
@@ -124,9 +124,9 @@ if(UCR_ENABLE_METAL)
             list(APPEND _cpu_tests cpu_volume_test)
         endif()
         set_tests_properties(cpu_test PROPERTIES
-            ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+            ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
         set_tests_properties(${_cpu_tests} PROPERTIES ENVIRONMENT
-            "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_BACKEND=cpu")
+            "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0;UCR_BACKEND=cpu")
     endif()
     add_test(NAME subdivision_test COMMAND subdivision_test)
     add_test(NAME displacement_test COMMAND displacement_test)
@@ -136,7 +136,7 @@ if(UCR_ENABLE_METAL)
     if(TARGET volume_test)
         add_test(NAME volume_test COMMAND volume_test)
         set_tests_properties(volume_test PROPERTIES
-            ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+            ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
     endif()
     set(_scenes "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
     add_test(NAME latency_test COMMAND latency_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic --check)
@@ -147,7 +147,14 @@ if(UCR_ENABLE_METAL)
     add_test(NAME interactive_instancer_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
     set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test dof_test latency_test interactive_test interactive_lights_test interactive_instancer_test interactive_cache_test PROPERTIES
-        ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+        ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
+    add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
+    add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)
+    set(_denoise_env "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib" "PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+    set_tests_properties(viewport_denoise_test PROPERTIES ENVIRONMENT "${_denoise_env}")
+    # A library that is there but is no denoiser.
+    set_tests_properties(viewport_without_denoiser_test PROPERTIES
+        ENVIRONMENT "${_denoise_env};UCR_OIDN_LIBRARY=${UCR_PXR_ROOT}/lib/libusd_tf.dylib")
     # It measures time: nothing may run beside it.
     set_tests_properties(latency_test PROPERTIES RUN_SERIAL TRUE)
 endif()

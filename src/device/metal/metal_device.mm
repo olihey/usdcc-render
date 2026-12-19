@@ -294,6 +294,7 @@ private:
     id<MTLLibrary> _library = nil;
     PipelineCache _pipelines;
     uint32_t _sceneFeatures = UCR_FEATURE_GENERIC;
+    bool _gathers = false;  // the last image had AOVs beside its colour: so will the next
     bool _sceneHasCutouts = false;
 
     // The scene: what setScene gave, and what was built from it.
@@ -998,7 +999,7 @@ bool MetalDevice::buildScene()
             return false;
     }
     _builtVersion = _scene->version;
-    _pipelines.requestPathTrace(_sceneFeatures);
+    _pipelines.requestPathTrace(_sceneFeatures | (_gathers ? UCR_FEATURE_AOVS : 0u));
     return true;
 }
 
@@ -1533,6 +1534,7 @@ bool MetalDevice::render(const FrameRequest& request)
     }
     const MTLSize guideGrid = MTLSizeMake(UCR_GUIDE_CELLS, 1, 1);
 
+    _gathers = gathering;
     id<MTLComputePipelineState> pipeline =
         _pipelines.pathTrace(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) |
                              (gathering ? UCR_FEATURE_AOVS : 0u));
