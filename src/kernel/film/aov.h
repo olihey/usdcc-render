@@ -18,7 +18,8 @@ constant bool ucr_feature_aovs_fc [[function_constant(10)]];
 constant bool ucr_feature_aovs =
     is_function_constant_defined(ucr_feature_aovs_fc) ? ucr_feature_aovs_fc : false;
 #else
-#define ucr_feature_aovs false
+// Every function that asks has the pixel's; a frame without AOVs has no table.
+#define ucr_feature_aovs (aov.frame != nullptr)
 #endif
 
 struct UcrLpePaths

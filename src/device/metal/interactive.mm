@@ -133,7 +133,8 @@ void InteractiveFrame::allocations(std::vector<id<MTLAllocation>>* out) const
                                 (id<MTLAllocation>)_diffuse, (id<MTLAllocation>)_specular, (id<MTLAllocation>)_normal,
                                 (id<MTLAllocation>)_roughness, (id<MTLAllocation>)_hitDistance,
                                 (id<MTLAllocation>)_reactive, (id<MTLAllocation>)_noiseFree, (id<MTLAllocation>)_output, (id<MTLAllocation>)depth, (id<MTLAllocation>)primId,
-                                (id<MTLAllocation>)instanceId, (id<MTLAllocation>)elementId, (id<MTLAllocation>)shown})
+                                (id<MTLAllocation>)instanceId, (id<MTLAllocation>)elementId, (id<MTLAllocation>)shown,
+                                (id<MTLAllocation>)reservoirs[0], (id<MTLAllocation>)reservoirs[1]})
         if (a)
             out->push_back(a);
 }

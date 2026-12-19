@@ -13,7 +13,9 @@
 #include "kernel/closure/openpbr.h"
 #include "kernel/compat/compat.h"
 #include "kernel/film/aov.h"
+#include "kernel/integrator/cache.h"
 #include "kernel/integrator/guiding.h"
+#include "kernel/integrator/reuse.h"
 #include "kernel/light/dome.h"
 #include "kernel/light/light.h"
 #include "kernel/light/light_tree.h"
@@ -48,6 +50,8 @@ struct UcrSceneView
     ucr_global const UcrInstr* materialCode;
     ucr_global const float* materialConstants;
     UcrGuideView guide;  // path guiding, with the UCR_FEATURE_GUIDING variant
+    UcrCacheView cache;  // with the UCR_FEATURE_CACHE variant
+    UcrReuseView reuse;  // light samples of the frame before, with the UCR_FEATURE_REUSE variant
     // With the UCR_FEATURE_MOTION variant: the places of moving instances (SceneDesc::motion), and
     // when in the shutter the path is, 0 to 1.
     ucr_global const float* motion;
@@ -844,8 +848,41 @@ ucr_device_fn float ucr_shadow_transmittance(ucr_constant UcrFrameParams& params
     return 0.0f;
 }
 
-// One light for next event estimation at p, and a point on it: pdf 0 when there is none. The
-// probability of the light goes to pickPdf, what shadows it and what it is in a light path too.
+// The point u0, u1 on a light, by its index in the scene or that of an emitter, as a sample from p;
+// pdf 0 when there is none. What shadows the light and what it is in a light path go to shadowMask
+// and lightEnd.
+template <typename Textures>
+ucr_device_fn UcrLightSample ucr_sample_light(UcrSceneView scene, ucr_private Textures& textures, uint32_t l,
+                                              uint32_t emitter, ucr_float3 p, uint32_t receiverMask, float u0,
+                                              float u1, ucr_private uint32_t& shadowMask,
+                                              ucr_private uint32_t& lightEnd)
+{
+    UcrLightSample ls;
+    ls.pdf = 0.0f;
+    ls.delta = false;
+    ls.distance = UCR_LIGHT_INFINITE;
+    ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
+    ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
+    if (l == UCR_NO_EMITTER)
+    {
+        if (ucr_feature_emitters)
+            ls = ucr_triangle_sample(scene, scene.emitters[emitter], p, u0, u1);
+        return ls;
+    }
+    const UcrLightGpu light = scene.lights[l];
+    if ((light.lightLinkMask & receiverMask) == 0u)
+        ls.pdf = 0.0f;  // not linked to this surface
+    else if (light.type == UCR_LIGHT_DOME)
+        ls = ucr_dome_sample(light, scene.lightData, textures, u0, u1);
+    else
+        ls = ucr_light_sample(light, scene.lightData, p, u0, u1);
+    shadowMask = light.shadowLinkMask;
+    lightEnd = ucr_light_end(light);
+    return ls;
+}
+
+// One light for next event estimation at p, and a point on it. The probability of the light goes to
+// pickPdf.
 template <typename Textures>
 ucr_device_fn UcrLightSample ucr_sample_a_light(ucr_constant UcrFrameParams& params, UcrSceneView scene,
                                                 ucr_private Textures& textures, UcrLightPicker picker, ucr_float3 p,
@@ -858,30 +895,180 @@ ucr_device_fn UcrLightSample ucr_sample_a_light(ucr_constant UcrFrameParams& par
     ucr_rng_next3(rng, uPick, u0, u1);
     const UcrLightPick pick = ucr_pick_light(picker, p, n, twoSided, uPick);
     pickPdf = pick.pdf;
+    if (pick.pdf > 0.0f)
+        return ucr_sample_light(scene, textures, pick.light, pick.emitter, p, receiverMask, u0, u1, shadowMask, lightEnd);
     UcrLightSample ls;
     ls.pdf = 0.0f;
     ls.delta = false;
     ls.distance = UCR_LIGHT_INFINITE;
     ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
     ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
-    if (!(pick.pdf > 0.0f))
-        return ls;
-    if (pick.light == UCR_NO_EMITTER)
-    {
-        if (ucr_feature_emitters)
-            ls = ucr_triangle_sample(scene, scene.emitters[pick.emitter], p, u0, u1);
-        return ls;
-    }
-    const UcrLightGpu light = scene.lights[pick.light];
-    if ((light.lightLinkMask & receiverMask) == 0u)
-        ls.pdf = 0.0f;  // not linked to this surface
-    else if (light.type == UCR_LIGHT_DOME)
-        ls = ucr_dome_sample(light, scene.lightData, textures, u0, u1);
-    else
-        ls = ucr_light_sample(light, scene.lightData, p, u0, u1);
-    shadowMask = light.shadowLinkMask;
-    lightEnd = ucr_light_end(light);
     return ls;
+}
+
+// A reservoir's sample at a point that need not be its own.
+template <typename Textures>
+ucr_device_fn UcrLightSample ucr_reused_light(UcrSceneView scene, ucr_private Textures& textures, uint32_t light,
+                                              float u0, float u1, ucr_float3 p, uint32_t receiverMask,
+                                              ucr_private uint32_t& shadowMask, ucr_private uint32_t& lightEnd)
+{
+    const bool infinite = (light & UCR_REUSE_INFINITE) != 0u;
+    const uint32_t l = infinite ? light & ~UCR_REUSE_INFINITE : scene.emitters[light].light;
+    return ucr_sample_light(scene, textures, l, light, p, receiverMask, u0, u1, shadowMask, lightEnd);
+}
+
+template <typename Textures>
+ucr_device_fn float ucr_reused_target(UcrSceneView scene, ucr_private Textures& textures, UcrReusePoint at,
+                                      uint32_t light, float u0, float u1)
+{
+    uint32_t mask, end;
+    return ucr_reuse_target(at, ucr_reused_light(scene, textures, light, u0, u1, at.position, at.linkMask, mask, end));
+}
+
+// The light sample a pixel takes, of new ones and those of the frame before (kernel/integrator/reuse.h),
+// kept for the next frame as well. objectPosition is the point in its instance, which may have moved.
+template <typename Textures>
+ucr_device_fn UcrReuseChoice ucr_choose_light(ucr_constant UcrFrameParams& params, UcrSceneView scene,
+                                              ucr_private Textures& textures, UcrLightPicker picker, UcrReusePoint at,
+                                              ucr_float3 objectPosition, uint32_t instance, ucr_private UcrRng& rng)
+{
+    const UcrReuseView reuse = scene.reuse;
+    uint32_t state = (reuse.x + reuse.y * params.width) * 2654435761u ^ params.sampleIndex * 3266489917u ^ params.seed;
+    ucr_reuse_random(state);
+
+    UcrReuseChoice chosen;
+    chosen.light = UCR_REUSE_NO_LIGHT;
+    chosen.u0 = chosen.u1 = chosen.weight = 0.0f;
+    float target = 0.0f, sum = 0.0f;
+    // New ones. Their picks are stratified over [0, 1) together.
+    float uPick, u0, u1;
+    ucr_rng_next3(rng, uPick, u0, u1);
+    for (uint32_t i = 0; i < reuse.candidates; ++i)
+    {
+        if (i > 0u)
+        {
+            u0 = ucr_reuse_random(state);
+            u1 = ucr_reuse_random(state);
+        }
+        const float pickAt = min((float(i) + uPick) / float(reuse.candidates), 0.99999994f);
+        const UcrLightPick pick = ucr_pick_light(picker, at.position, at.normal, false, pickAt);
+        if (!(pick.pdf > 0.0f))
+            continue;
+        const uint32_t light = pick.emitter != UCR_NO_EMITTER ? pick.emitter : pick.light | UCR_REUSE_INFINITE;
+        const float t = ucr_reused_target(scene, textures, at, light, u0, u1);
+        const float w = t / (pick.pdf * float(reuse.candidates));
+        sum += w;
+        if (w > 0.0f && ucr_reuse_random(state) * sum < w)
+        {
+            chosen.light = light;
+            chosen.u0 = u0;
+            chosen.u1 = u1;
+            target = t;
+        }
+    }
+    float count = 1.0f;
+
+    if (reuse.history != 0u)
+    {
+        // Where this point was in the frame before.
+        ucr_float3 before = at.position;
+        if (instance < params.previousInstanceCount)
+        {
+            const UcrInstanceGpu now = scene.instances[instance], then = reuse.previousInstances[instance];
+            if (now.primId == then.primId && now.instanceId == then.instanceId)
+                before = ucr_instance_point(then, objectPosition);
+        }
+        float clipW = 1.0f;
+        const ucr_float3 clip = ucr_transform_point_rows(params.previousWorldToClip, before, clipW);
+        const float px = (clip.x - params.ndcOffset[0]) / params.ndcScale[0];
+        const float py = (clip.y - params.ndcOffset[1]) / params.ndcScale[1];
+
+        // First who takes part, as every weight depends on the counts of all.
+        UcrReservoir others[UCR_REUSE_MOST];
+        uint32_t found = 0;
+        float total = 0.0f;
+        const float turn = ucr_reuse_random(state) * 2.0f * UCR_PI;
+        const float nearby = 0.02f * length(at.position - at.eye);
+        for (uint32_t k = 0; k < min(reuse.neighbours + 1u, UCR_REUSE_MOST) && clipW > 0.0f; ++k)
+        {
+            float dx = 0.0f, dy = 0.0f;
+            if (k > 0u)
+            {
+                const float a = turn + 2.399963f * float(k);
+                const float r = reuse.radius * sqrt((float(k) - ucr_reuse_random(state)) / float(reuse.neighbours));
+                dx = r * cos(a);
+                dy = r * sin(a);
+            }
+            const int x = int(floor(px + dx)), y = int(floor(py + dy));
+            if (x < 0 || y < 0 || x >= int(params.width) || y >= int(params.height))
+                continue;
+            const UcrReservoir other = reuse.before[uint32_t(y) * params.width + uint32_t(x)];
+            if (!(other.count > 0.0f))
+                continue;
+            // Of a surface that is much like this one; whatever sample it has plays no part in that.
+            const ucr_float3 apart = ucr_make_float3(other.position[0], other.position[1], other.position[2]) - before;
+            if (dot(ucr_unpack_direction(other.normal), at.normal) < 0.9f || fabs(dot(apart, at.normal)) > nearby ||
+                fabs(other.roughness - at.roughness) > 0.2f)
+                continue;
+            others[found] = other;
+            others[found].count = min(other.count, reuse.countLimit);
+            total += others[found].count;
+            ++found;
+        }
+
+        if (found > 0u)
+        {
+            const float all = total + count;
+            // The new sample's share, where each of the others could have found it as well.
+            float share = count / all;
+            if (target > 0.0f)
+                for (uint32_t k = 0; k < found; ++k)
+                {
+                    const float there = ucr_reused_target(scene, textures, ucr_reuse_point(others[k]), chosen.light,
+                                                          chosen.u0, chosen.u1);
+                    share += others[k].count / all * count * target / (total * there + count * target);
+                }
+            sum *= share;
+            for (uint32_t k = 0; k < found; ++k)
+            {
+                const UcrReservoir other = others[k];
+                if (!(other.weight > 0.0f))
+                    continue;
+                const float here = ucr_reused_target(scene, textures, at, other.light, other.u0, other.u1);
+                const float part = other.count / all * total * other.target / (total * other.target + count * here);
+                const float w = part * here * other.weight;
+                sum += w;
+                if (w > 0.0f && ucr_reuse_random(state) * sum < w)
+                {
+                    chosen.light = other.light;
+                    chosen.u0 = other.u0;
+                    chosen.u1 = other.u1;
+                    target = here;
+                }
+            }
+            count = min(all, reuse.countLimit);
+        }
+    }
+    chosen.weight = target > 0.0f && isfinite(sum) ? sum / target : 0.0f;
+
+    UcrReservoir keep;
+    for (int k = 0; k < 3; ++k)
+        keep.position[k] = at.position[k];
+    keep.normal = ucr_pack_direction(at.normal);
+    keep.view = ucr_pack_direction(at.view);
+    keep.diffuse = at.diffuse;
+    keep.specular = at.specular;
+    keep.roughness = at.roughness;
+    keep.linkMask = at.linkMask;
+    keep.light = chosen.light;
+    keep.u0 = chosen.u0;
+    keep.u1 = chosen.u1;
+    keep.weight = chosen.weight;
+    keep.target = target;
+    keep.count = count;
+    keep.pad = 0.0f;
+    reuse.now[reuse.y * params.width + reuse.x] = keep;
+    return chosen;
 }
 
 template <typename Tracer, typename Textures>
@@ -905,6 +1092,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     bool inVolume = false;
     OpenPBR_HomogeneousVolume volume = openpbr_make_empty_volume();
     uint32_t passThrough = 0;
+    // The radiance cache's vertex, where this path trains it.
+    bool cached = false;
+    ucr_float3 cacheBefore = radiance, cacheScale = radiance;
     bool primary = true;  // nothing scattered the path yet (cut-outs pass it on unchanged)
     // Where the path was last scattered and the normal lights were picked by there, how far
     // along the ray this segment starts (cut-outs pass the ray on), and the pdf of the BSDF
@@ -1282,6 +1472,41 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         if (bounce == params.maxBounces)
             break;
 
+        // The second surface, where the first one scattered widely and this one does: the cache knows
+        // what is still to come, about.
+        if (ucr_feature_cache && bounce == 1u && !transmissive && !inVolume && rough && minRoughness >= 0.25f)
+        {
+            const ucr_float3 dark = ucr_make_float3(0.02f, 0.02f, 0.02f);
+            const float dielectric = (inputs.specular_ior - 1.0f) / (inputs.specular_ior + 1.0f);
+            const ucr_float3 f0 = inputs.specular_color * (inputs.specular_weight * dielectric * dielectric) *
+                                      (1.0f - inputs.base_metalness) +
+                                  inputs.base_color * (inputs.base_weight * inputs.base_metalness);
+            const ucr_float3 albedo =
+                max(inputs.base_color * diffuseShare + ucr_specular_albedo(f0, inputs.specular_roughness, max(dot(n, wo), 0.0f)), dark);
+            if (scene.cache.trains)
+            {
+                cached = true;
+                cacheBefore = radiance;
+                cacheScale = throughput * albedo;
+                ucr_global UcrCacheSample* keep = scene.cache.samples + scene.cache.sample;
+                for (int k = 0; k < 3; ++k)
+                {
+                    keep->position[k] = surface.position[k];
+                    keep->normal[k] = n[k];
+                    keep->view[k] = wo[k];
+                }
+                keep->roughness = inputs.specular_roughness;
+            }
+            else if (scene.cache.use != 0u)
+            {
+                radiance += ucr_clamp_indirect(throughput * albedo *
+                                                   ucr_cache_read(scene.cache.parameters, surface.position, n, wo,
+                                                                  inputs.specular_roughness, scene.cache.eye),
+                                               params.clampIndirect);
+                break;
+            }
+        }
+
         // Next event estimation for one light. Only its contribution is kept: the shadow ray is
         // traced once the BSDF is no longer needed, so its large state is not live across a
         // ray query.
@@ -1295,9 +1520,43 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         float guideLight = 0.0f;  // what the light sample teaches the grid, before its shadow
         if (params.infiniteLightCount + params.emitterCount > 0u)
         {
-            float pickPdf;
-            const UcrLightSample ls = ucr_sample_a_light(params, scene, textures, picker, surface.position, n, transmissive,
-                                                         receiverMask, rng, pickPdf, shadowMask, lightEnd);
+            float pickPdf, reciprocal;  // of the light for the weight against BSDF rays, and of the sample
+            UcrLightSample ls;
+            if (ucr_feature_reuse && primary && !transmissive)
+            {
+                UcrReusePoint at;
+                at.position = surface.position;
+                at.eye = origin;
+                at.normal = n;
+                at.view = wo;
+                at.diffuse = ucr_luminance(inputs.base_color) * inputs.base_weight * (1.0f - inputs.base_metalness);
+                at.specular = ucr_luminance(aovs.specularAlbedo);
+                at.roughness = aovs.roughness;
+                at.linkMask = receiverMask;
+                const UcrReuseChoice chosen = ucr_choose_light(params, scene, textures, picker, at, surface.objectPosition,
+                                                               surface.instance, rng);
+                ls.pdf = 0.0f;
+                ls.delta = false;
+                ls.distance = UCR_LIGHT_INFINITE;
+                ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
+                ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
+                pickPdf = 0.0f;
+                if (chosen.weight > 0.0f)
+                {
+                    ls = ucr_reused_light(scene, textures, chosen.light, chosen.u0, chosen.u1, surface.position,
+                                          receiverMask, shadowMask, lightEnd);
+                    pickPdf = (chosen.light & UCR_REUSE_INFINITE) != 0u
+                                  ? ucr_infinite_pick_pdf(picker, chosen.light & ~UCR_REUSE_INFINITE, surface.position, n, false)
+                                  : ucr_emitter_pick_pdf(picker, chosen.light, surface.position, n, false);
+                }
+                reciprocal = chosen.weight / ls.pdf;
+            }
+            else
+            {
+                ls = ucr_sample_a_light(params, scene, textures, picker, surface.position, n, transmissive, receiverMask,
+                                        rng, pickPdf, shadowMask, lightEnd);
+                reciprocal = 1.0f / (pickPdf * ls.pdf);
+            }
             toLight = ls.direction;
             lightDistance = ls.distance;
             if (ls.pdf > 0.0f && (transmissive || dot(toLight, surface.geometricNormal) > 0.0f))
@@ -1315,11 +1574,11 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                     const float w = ls.delta || shadowMask != UCR_LINK_ALL
                                         ? 1.0f
                                         : ucr_power_heuristic(pickPdf * ls.pdf, scatterPdfToLight);
-                    lightContribution = throughput * f * ls.radiance * (w / (pickPdf * ls.pdf));
+                    lightContribution = throughput * f * ls.radiance * (w * reciprocal);
                     if (ucr_feature_aovs)
-                        lightDiffuse = throughput * lobes.diffuse * ls.radiance * (w / (pickPdf * ls.pdf));
+                        lightDiffuse = throughput * lobes.diffuse * ls.radiance * (w * reciprocal);
                     if (!ls.delta)
-                        guideLight = ucr_luminance(ls.radiance) * (w / (pickPdf * ls.pdf));
+                        guideLight = ucr_luminance(ls.radiance) * (w * reciprocal);
                 }
             }
         }
@@ -1469,6 +1728,18 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         direction = wi;
         primary = false;
         ++bounce;
+    }
+
+    if (ucr_feature_cache && cached)
+    {
+        const ucr_float3 light = (radiance - cacheBefore) / max(cacheScale, ucr_make_float3(1e-6f, 1e-6f, 1e-6f));
+        if (ucr_is_finite(light))
+        {
+            ucr_global UcrCacheSample* keep = scene.cache.samples + scene.cache.sample;
+            for (int k = 0; k < 3; ++k)
+                keep->light[k] = light[k];
+            keep->valid = 1.0f;
+        }
     }
 
     // What came back along each training vertex's direction: the radiance gathered after it,

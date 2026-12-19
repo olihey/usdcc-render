@@ -31,6 +31,11 @@ ucr_device_fn ucr_float4 ucr_make_float4(float x, float y, float z, float w)
     return float4(x, y, z, w);
 }
 
+ucr_device_fn bool ucr_is_finite(ucr_float3 v)
+{
+    return all(isfinite(v));
+}
+
 // A 16-bit float as it is in a buffer.
 ucr_device_fn float ucr_half(uint16_t h)
 {

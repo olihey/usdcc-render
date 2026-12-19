@@ -144,8 +144,13 @@ int main()
     {
         // A ring of Catmull-Rom segments, and the same points pinned: from the first to the last.
         VtVec3fArray points;
+        // Turned a little: Embree lets rays through that run exactly in the plane between two
+        // segments, as those of the pixels on the image's diagonals would.
         for (int i = 0; i < 8; ++i)
-            points.push_back(GfVec3f(float(2.0 * std::cos(i * M_PI / 4)), float(2.0 * std::sin(i * M_PI / 4)), 0.0f));
+        {
+            const double at = i * M_PI / 4 + 0.1;
+            points.push_back(GfVec3f(float(2.0 * std::cos(at)), float(2.0 * std::sin(at)), 0.0f));
+        }
         UsdStageRefPtr stage = newStage();
         UsdGeomBasisCurves c = curves(stage, points, {8}, cubic, UsdGeomTokens->catmullRom, periodic, {0.4f}, constant);
         Viewport view(stage, eye, 1, along);

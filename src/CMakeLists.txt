@@ -11,11 +11,24 @@ add_library(ucr_device STATIC
     core/light_tree.cpp
     core/ies.cpp
     device/device.cpp
+    device/scene_tables.cpp
     device/cpu/cpu_device.cpp
+    device/cpu/embree_scene.cpp
 )
 target_include_directories(ucr_device PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ucr_device PUBLIC ucr_kernel TBB::tbb)
 set_target_properties(ucr_device PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# The CPU backend traces with the Embree that OpenUSD was built with.
+find_path(UCR_EMBREE_INCLUDE embree4/rtcore.h PATHS "${UCR_PXR_ROOT}/include" NO_DEFAULT_PATH)
+find_library(UCR_EMBREE_LIBRARY embree4 PATHS "${UCR_PXR_ROOT}/lib" NO_DEFAULT_PATH)
+if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
+    message(STATUS "usdcc-render: Embree from ${UCR_EMBREE_LIBRARY}")
+    set_source_files_properties(device/cpu/cpu_device.cpp device/cpu/embree_scene.cpp PROPERTIES
+        COMPILE_DEFINITIONS UCR_HAS_EMBREE=1 COMPILE_OPTIONS "-isystem${UCR_EMBREE_INCLUDE}")
+    target_link_libraries(ucr_device PUBLIC "${UCR_EMBREE_LIBRARY}")
+else()
+    message(STATUS "usdcc-render: no Embree beside OpenUSD: the CPU backend shows domes only")
+endif()
 
 if(UCR_ENABLE_METAL)
     set(_kernel_entry "${CMAKE_CURRENT_SOURCE_DIR}/device/metal/kernels.metal")

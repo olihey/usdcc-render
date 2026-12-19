@@ -1,32 +1,14 @@
-// The CPU backend: the shared kernel headers compiled as C++, run over rows with TBB. It becomes
-// the reference the GPU backends are tested against once it traces rays (milestone M7, with
-// Embree); until then it fills the film with the dome colour.
+// The CPU backend: the kernels compiled as C++, run over tiles of the film with TBB, rays traced by
+// Embree. It is the reference the GPU backends are tested against (tests/cpu_test.cpp), so it runs
+// the same code on the same random numbers; it has no interactive frames.
 #pragma once
 
 #include "device/device.h"
 
-#include <vector>
+#include <memory>
 
 namespace ucr {
 
-class CpuDevice final : public Device
-{
-public:
-    Backend backend() const override { return Backend::Cpu; }
-    std::string description() const override;
-
-    void setScene(std::shared_ptr<const SceneDesc> scene) override { _scene = std::move(scene); }
-    bool render(const FrameRequest& request) override;
-    FilmView film() const override;
-
-private:
-    std::shared_ptr<const SceneDesc> _scene;
-    int _width = 0;
-    int _height = 0;
-    std::vector<float> _color;
-    std::vector<float> _depth;
-    std::vector<int32_t> _primId;
-    std::vector<int32_t> _ids;  // instanceId and elementId, all -1
-};
+std::unique_ptr<Device> createCpuDevice();
 
 }  // namespace ucr

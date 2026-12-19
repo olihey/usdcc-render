@@ -4,21 +4,10 @@
 #include <metal_raytracing>
 
 #include "kernel/compat/compat.h"
-#include "kernel/film/adaptive.h"
-#include "kernel/film/aov.h"
-#include "kernel/film/film_fill.h"
-#include "kernel/integrator/path_trace.h"
+#include "kernel/film/film.h"
+#include "kernel/scene/texture_lookup.h"
 
 using namespace metal::raytracing;
-
-kernel void ucr_film_fill(constant UcrFilmFillParams& params [[buffer(0)]],
-                          device float* color [[buffer(1)]],
-                          device float* depth [[buffer(2)]],
-                          device int32_t* primId [[buffer(3)]],
-                          uint2 gid [[thread_position_in_grid]])
-{
-    ucr_film_fill_pixel(params, gid.x, gid.y, color, depth, primId);
-}
 
 // Hardware ray tracing through the instance acceleration structure. The intersector object,
 // not an intersection query, keeps the GPU's reordering of hits (docs/ARCHITECTURE.md §6).
@@ -134,18 +123,6 @@ struct UcrTextureMetal
     uint32_t pad0;
 };
 
-ucr_device_fn float ucr_wrap(float x, uint32_t mode)
-{
-    if (mode == UCR_ADDRESS_PERIODIC)
-        return x - floor(x);
-    if (mode == UCR_ADDRESS_MIRROR)
-    {
-        const float t = x - 2.0f * floor(0.5f * x);
-        return t > 1.0f ? 2.0f - t : t;
-    }
-    return clamp(x, 0.0f, 1.0f);
-}
-
 // Texture lookups with MaterialX's address modes. Without ray differentials yet, the finest
 // level is sampled; the samples of a pixel filter it.
 struct UcrMetalTextures
@@ -155,29 +132,7 @@ struct UcrMetalTextures
 
     bool sample(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV, thread float* out) thread
     {
-        if (id >= count)
-            return false;
-        // A UDIM set: the tile under (u, v), sampled at the fraction, edges clamped.
-        if ((table[id].flags & UCR_TEXTURE_UDIM) != 0u)
-        {
-            const float fu = floor(u), fv = floor(v);
-            if (fu < 0.0f || fv < 0.0f || fu >= 10.0f)
-                return false;
-            const uint32_t tile = uint32_t(fu) + 10u * uint32_t(fv);
-            if (tile >= table[id].udimCount)
-                return false;
-            id = table[id].udimFirst + tile;
-            u -= fu;
-            v -= fv;
-            addrU = addrV = UCR_ADDRESS_CLAMP;
-            if (id >= count)
-                return false;
-        }
-        if ((table[id].flags & UCR_TEXTURE_LOADED) == 0u)
-            return false;
-        // Constant: the default value outside the image.
-        if ((addrU == UCR_ADDRESS_CONSTANT && (u < 0.0f || u > 1.0f)) ||
-            (addrV == UCR_ADDRESS_CONSTANT && (v < 0.0f || v > 1.0f)))
+        if (!ucr_find_texels(table, count, id, u, v, addrU, addrV))
             return false;
         constexpr sampler repeat(filter::linear, address::repeat);
         constexpr sampler mirror(filter::linear, address::mirrored_repeat);
@@ -231,6 +186,8 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   constant UcrAovFrame& aovFrame [[buffer(27)]],
                                   device const float* motionKeys [[buffer(28)]],
                                   device const UcrVolumeGpu* volumes [[buffer(29)]],
+                                  constant UcrCacheFrame& cacheFrame [[buffer(17), function_constant(ucr_feature_cache)]],
+                                  constant UcrReuseFrame& reuseFrame [[buffer(30), function_constant(ucr_feature_reuse)]],
                                   UCR_INTERACTIVE_TEXTURE(colorOut, 0),
                                   UCR_INTERACTIVE_TEXTURE(depthOut, 1),
                                   UCR_INTERACTIVE_TEXTURE(motionOut, 2),
@@ -246,9 +203,8 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     if (gid.x >= params.width || gid.y >= params.height)
         return;
     const uint32_t pixel = gid.y * params.width + gid.x;
-    // A pixel adaptive sampling has stopped keeps its value.
-    const uint32_t counted = ucr_feature_interactive || params.sampleIndex == 0 ? 0u : pixelCount[pixel];
-    if ((counted & UCR_PIXEL_STOPPED) != 0u)
+    // Already looked at here, before anything is set up for a pixel that has stopped.
+    if (!ucr_feature_interactive && params.sampleIndex != 0 && (pixelCount[pixel] & UCR_PIXEL_STOPPED) != 0u)
         return;
 
     UcrSceneView scene;
@@ -278,6 +234,37 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     scene.volumes = volumes;
     scene.time = tracer.time = params.frameTime;
     tracer.empty = params.instanceCount == 0;
+
+    if (ucr_feature_cache)
+    {
+        scene.cache.parameters = cacheFrame.parameters;
+        scene.cache.samples = cacheFrame.samples;
+        scene.cache.eye = float3(cacheFrame.eye[0], cacheFrame.eye[1], cacheFrame.eye[2]);
+        scene.cache.use = cacheFrame.use;
+        // Another pixel of each block every frame.
+        const uint2 block = gid / UCR_CACHE_BLOCK;
+        scene.cache.sample = block.y * (params.width / UCR_CACHE_BLOCK) + block.x;
+        const uint32_t turn = ucr_cache_mix(scene.cache.sample * 7919u + params.sampleIndex) % (UCR_CACHE_BLOCK * UCR_CACHE_BLOCK);
+        const uint2 in = gid % UCR_CACHE_BLOCK;
+        scene.cache.trains = in.y * UCR_CACHE_BLOCK + in.x == turn && block.x < params.width / UCR_CACHE_BLOCK &&
+                             block.y < params.height / UCR_CACHE_BLOCK;
+        if (scene.cache.trains)
+            cacheFrame.samples[scene.cache.sample].valid = 0.0f;
+    }
+    if (ucr_feature_reuse)
+    {
+        scene.reuse.now = reuseFrame.now;
+        scene.reuse.before = reuseFrame.before;
+        scene.reuse.previousInstances = previousInstances;
+        scene.reuse.history = reuseFrame.history;
+        scene.reuse.candidates = reuseFrame.candidates;
+        scene.reuse.neighbours = reuseFrame.neighbours;
+        scene.reuse.radius = reuseFrame.radius;
+        scene.reuse.countLimit = reuseFrame.countLimit;
+        scene.reuse.x = gid.x;
+        scene.reuse.y = gid.y;
+        reuseFrame.now[pixel].count = 0.0f;  // until a surface has one
+    }
 
     UcrAovPixel aov;
     aov.frame = &aovFrame;
@@ -342,64 +329,16 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
         return;
     }
 
-    float3 sum = float3(0.0f);
-    float3 halfSum = float3(0.0f);
-    float alpha = 0.0f;
-    for (uint32_t s = 0; s < params.samplesPerPixel; ++s)
-    {
-        const uint32_t sample = params.sampleIndex + s;
-        UcrRng rng = ucr_rng_init(gid.x + params.pixelOffsetX, gid.y + params.pixelOffsetY, sample, params.seed);
-        // The first sample goes through the pixel centre, so depth and ids are stable.
-        const bool first = sample == 0;
-        if (ucr_feature_aovs && first)
-            aov.clear();
-        float jx, jy;
-        ucr_rng_next2(rng, jx, jy);
-        if (first)
-            jx = jy = 0.5f;
-        float3 origin;
-        float3 direction;
-        // That one also shows the frame's own moment.
-        if (ucr_feature_motion || params.cameraKeys > 1u)
-            scene.time = tracer.time = first ? params.frameTime : ucr_rng_time(rng);
-        ucr_camera_ray(params, float(gid.x) + jx, float(gid.y) + jy, scene.time, origin, direction);
-
-        UcrPrimaryAovs aovs;
-        aovs.alpha = 0.0f;
-        aovs.depth = 1.0f;
-        aovs.primId = -1;
-        aovs.instanceId = -1;
-        aovs.elementId = -1;
-        float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs, aov);
-        // A sample that is not finite would ruin the pixel for good.
-        if (!all(isfinite(l)))
-            l = float3(0.0f);
-        sum += l;
-        if ((sample & 1u) != 0u)
-            halfSum += 2.0f * l;
-        alpha += aovs.alpha;
-        if (ucr_feature_aovs)
-            aov.endPath(aovs.alpha);
-        if (first)
-        {
-            depth[pixel] = aovs.depth;
-            primId[pixel] = aovs.primId;
-            instanceId[pixel] = aovs.instanceId;
-            elementId[pixel] = aovs.elementId;
-        }
-    }
-
-    // The accumulator keeps alpha in w; each pixel is divided by its own sample count.
-    const bool restart = params.sampleIndex == 0;
-    const float4 total = (restart ? float4(0.0f) : accum[pixel]) + float4(sum, alpha);
-    accum[pixel] = total;
-    if (params.noiseThreshold > 0.0f)
-        accumHalf[pixel] = (restart ? float4(0.0f) : accumHalf[pixel]) + float4(halfSum, 0.0f);
-    const uint32_t samples = (counted & UCR_PIXEL_COUNT_MASK) + params.samplesPerPixel;
-    pixelCount[pixel] = samples;
-    color[pixel] = total / float(samples);
-    if (params.debugView == UCR_DEBUG_VIEW_SAMPLE_COUNT)
-        color[pixel] = float4(float3(float(samples) / float(max(params.maxSamples, 1u))), 1.0f);
+    UcrFilm film;
+    film.accum = accum;
+    film.accumHalf = accumHalf;
+    film.color = color;
+    film.depth = depth;
+    film.primId = primId;
+    film.instanceId = instanceId;
+    film.elementId = elementId;
+    film.pixelCount = pixelCount;
+    ucr_film_pixel(params, scene, tracer, textures, aov, film, gid.x, gid.y);
 }
 
 // Path guiding (kernel/integrator/guiding.h): the grid emptied when the image starts again,
@@ -442,13 +381,7 @@ kernel void ucr_adaptive_error_kernel(constant UcrFrameParams& params [[buffer(0
     if (gid.x >= params.width || gid.y >= params.height)
         return;
     const uint32_t pixel = gid.y * params.width + gid.x;
-    const uint32_t counted = pixelCount[pixel];
-    const uint32_t samples = counted & UCR_PIXEL_COUNT_MASK;
-    bool ok = (counted & UCR_PIXEL_STOPPED) != 0u;
-    if (!ok && samples >= params.minSamples && (samples & 1u) == 0u)
-        ok = ucr_adaptive_error(accum[pixel].xyz, accumHalf[pixel].xyz, float(samples)) <
-             params.noiseThreshold;
-    below[pixel] = ok ? 1 : 0;
+    below[pixel] = ucr_pixel_below(params, accum[pixel], accumHalf[pixel], pixelCount[pixel]) ? 1 : 0;
 }
 
 // Second pass: a pixel stops when its neighbours are all below the threshold, whatever its own
@@ -464,17 +397,7 @@ kernel void ucr_adaptive_stop_kernel(constant UcrFrameParams& params [[buffer(0)
     const uint32_t pixel = gid.y * params.width + gid.x;
     if ((pixelCount[pixel] & UCR_PIXEL_STOPPED) != 0u)
         return;
-    // A film of one pixel has only its own to go by.
-    bool stop = params.width * params.height > 1u || below[pixel] != 0;
-    const int reach = UCR_ADAPTIVE_REACH;
-    for (int dy = -reach; dy <= reach && stop; ++dy)
-        for (int dx = -reach; dx <= reach && stop; ++dx)
-        {
-            const int x = int(gid.x) + dx, y = int(gid.y) + dy;
-            if ((dx != 0 || dy != 0) && x >= 0 && y >= 0 && x < int(params.width) && y < int(params.height))
-                stop = below[uint32_t(y) * params.width + uint32_t(x)] != 0;
-        }
-    if (stop)
+    if (ucr_pixel_stops(params, below, gid.x, gid.y))
         pixelCount[pixel] |= UCR_PIXEL_STOPPED;
     else
         atomic_fetch_add_explicit(active, 1u, memory_order_relaxed);
@@ -531,4 +454,108 @@ kernel void ucr_blend_kernel(constant UcrFrameParams& params [[buffer(0)]],
     const uint32_t pixel = gid.y * params.width + gid.x;
     const float samples = float(max(pixelCount[pixel] & UCR_PIXEL_COUNT_MASK, 1u));
     color[pixel] = mix(shown[pixel], accum[pixel] / samples, params.blend);
+}
+
+// The radiance cache learns (kernel/integrator/cache.h). Each thread takes one sample through the
+// network and back; a SIMD group adds its threads' gradients up before they go to memory.
+kernel void ucr_cache_gradient_kernel(constant UcrCacheFrame& cache [[buffer(17)]],
+                                      uint id [[thread_position_in_grid]])
+{
+    constexpr uint W = UCR_CACHE_WIDTH, R = W + 1u;
+    device const UcrCacheSample& sample = cache.samples[min(id, cache.sampleCount - 1u)];
+    const bool valid = id < cache.sampleCount && sample.valid > 0.0f;
+    const float count = simd_sum(valid ? 1.0f : 0.0f);
+    if (count == 0.0f)
+        return;
+    const float3 p(sample.position[0], sample.position[1], sample.position[2]);
+    const float3 n(sample.normal[0], sample.normal[1], sample.normal[2]);
+    const float3 v(sample.view[0], sample.view[1], sample.view[2]);
+    const float3 eye(cache.eye[0], cache.eye[1], cache.eye[2]);
+    float a[W], b[W], c[W], o[3];
+    for (uint i = 0; i < W; ++i)
+        a[i] = 0.0f;
+    if (valid)
+        ucr_cache_inputs(cache.parameters, p, n, v, sample.roughness, eye, a);
+    device const float* w = cache.parameters + UCR_CACHE_GRID;
+    device atomic_float* g = reinterpret_cast<device atomic_float*>(cache.gradients);
+    device atomic_float* gw = g + UCR_CACHE_GRID;
+    ucr_cache_layer(w, a, W, true, b);
+    ucr_cache_layer(w + UCR_CACHE_LAYER, b, W, true, c);
+    ucr_cache_layer(w + 2u * UCR_CACHE_LAYER, c, 3u, false, o);
+
+    // Squared error relative to the answer itself, which is right on average.
+    float d3[3], d2[W], d1[W];
+    for (uint k = 0; k < 3u; ++k)
+    {
+        const float y = exp(clamp(o[k], -12.0f, 8.0f));
+        const float e = (y - sample.light[k]) * y / ((y + 0.01f) * (y + 0.01f));
+        d3[k] = valid ? clamp(e, -16.0f, 1.0f) : 0.0f;
+    }
+    for (uint i = 0; i < W; ++i)
+    {
+        float sum = 0.0f;
+        for (uint k = 0; k < 3u; ++k)
+            sum += w[2u * UCR_CACHE_LAYER + k * R + i] * d3[k];
+        d2[i] = sum * (c[i] < 0.0f ? 0.01f : 1.0f);
+    }
+    for (uint i = 0; i < W; ++i)
+    {
+        float sum = 0.0f;
+        for (uint k = 0; k < W; ++k)
+            sum += w[UCR_CACHE_LAYER + k * R + i] * d2[k];
+        d1[i] = sum * (b[i] < 0.0f ? 0.01f : 1.0f);
+    }
+    // The grid first: after the sums below, behind a return, the compiler left these additions out.
+    if (valid)
+        for (uint level = 0; level < UCR_CACHE_LEVELS; ++level)
+        {
+            uint32_t cells[8];
+            float weights[8];
+            ucr_cache_cells(p, eye, level, cells, weights);
+            for (uint f = 0; f < UCR_CACHE_FEATURES; ++f)
+            {
+                float sum = 0.0f;
+                for (uint k = 0; k < W; ++k)
+                    sum += w[k * R + level * UCR_CACHE_FEATURES + f] * d1[k];
+                for (uint k = 0; k < 8u; ++k)
+                    atomic_fetch_add_explicit(g + cells[k] * UCR_CACHE_FEATURES + f, sum * weights[k], memory_order_relaxed);
+            }
+        }
+    const bool first = simd_is_first();
+    for (uint k = 0; k < 3u; ++k)
+        for (uint i = 0; i < R; ++i)
+        {
+            const float sum = simd_sum(d3[k] * (i < W ? c[min(i, W - 1u)] : 1.0f));
+            if (first)
+                atomic_fetch_add_explicit(gw + 2u * UCR_CACHE_LAYER + k * R + i, sum, memory_order_relaxed);
+        }
+    for (uint k = 0; k < W; ++k)
+        for (uint i = 0; i < R; ++i)
+        {
+            const float outer = simd_sum(d2[k] * (i < W ? b[min(i, W - 1u)] : 1.0f));
+            const float inner = simd_sum(d1[k] * (i < W ? a[min(i, W - 1u)] : 1.0f));
+            if (first)
+            {
+                atomic_fetch_add_explicit(gw + UCR_CACHE_LAYER + k * R + i, outer, memory_order_relaxed);
+                atomic_fetch_add_explicit(gw + k * R + i, inner, memory_order_relaxed);
+            }
+        }
+}
+
+// One step of Adam for each parameter; cells no sample was near stay as they are.
+kernel void ucr_cache_update_kernel(constant UcrCacheFrame& cache [[buffer(17)]],
+                                    uint id [[thread_position_in_grid]])
+{
+    const float g = cache.gradients[id];
+    if (id >= UCR_CACHE_PARAMETERS || g == 0.0f)
+        return;
+    cache.gradients[id] = 0.0f;
+    if (!isfinite(g))
+        return;
+    const float m = mix(cache.moments[id * 2u], g, 0.1f), s = mix(cache.moments[id * 2u + 1u], g * g, 0.01f);
+    cache.moments[id * 2u] = m;
+    cache.moments[id * 2u + 1u] = s;
+    const float t = float(cache.step + 1u);
+    const float rate = id < UCR_CACHE_GRID ? cache.gridRate : cache.networkRate;
+    cache.parameters[id] -= rate * (m / (1.0f - pow(0.9f, t))) / (sqrt(s / (1.0f - pow(0.99f, t))) + 1e-8f);
 }

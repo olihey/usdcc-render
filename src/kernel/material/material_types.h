@@ -92,7 +92,11 @@
 #define UCR_FEATURE_MOTION 0x1000u
 // Volumes, a scene feature as well.
 #define UCR_FEATURE_VOLUMES 0x2000u
-#define UCR_FEATURE_COUNT 14u
+// Interactive frames that reuse light samples (kernel/integrator/reuse.h): ucr:interactiveReuse.
+#define UCR_FEATURE_REUSE 0x4000u
+// Interactive frames whose paths end at the radiance cache (kernel/integrator/cache.h).
+#define UCR_FEATURE_CACHE 0x8000u
+#define UCR_FEATURE_COUNT 16u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 
 // What a volume's program writes instead of a surface's slots (MaterialCompiler::compileVolume).

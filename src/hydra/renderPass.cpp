@@ -351,6 +351,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->interactiveDenoise, true) &&
         _renderDelegate->GetRenderSetting<bool>(HdRenderSettingsTokens->enableInteractive, true);
     request.interactiveScale = scale;
+    request.interactiveReuse = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->interactiveReuse, true);
+    request.interactiveCache = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->interactiveCache, false);
     // Asked for every time, so that they are ready before the first change comes. Until then
     // changes go to the film.
     const bool ready = interactive && device->prepareInteractive(width, height, scale);

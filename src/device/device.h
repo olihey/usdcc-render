@@ -73,6 +73,10 @@ struct FrameRequest
     // it showed. sampleIndex then counts interactive frames.
     bool interactive = false;
     float interactiveScale = 0.5f;
+    // Whether they choose light samples from those of the frame before too (kernel/integrator/reuse.h).
+    bool interactiveReuse = true;
+    // Whether their paths end at the neural radiance cache (kernel/integrator/cache.h).
+    bool interactiveCache = false;
     double worldToView[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     double viewToClip[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     // Samples over which the film fades in over the last interactive frame; 0 shows the film

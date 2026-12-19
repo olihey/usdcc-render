@@ -3,7 +3,7 @@
 A Hydra render delegate for OpenUSD: a path tracer with several backends, Metal first.
 The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Status: M6, production geometry.** A progressive path tracer on Metal hardware ray tracing: meshes,
+**Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes,
 subdivision surfaces with displacement, curves, points, OpenVDB volumes and
 implicit surfaces, point instancers and native instances, motion blur, all UsdLux lights (rect, disk,
 sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes, a light tree,
@@ -12,8 +12,8 @@ frames AOVs with light path expressions, Cryptomatte, denoising by Open Image De
 multi-part OpenEXR files from the `ucr` command. Materials go through our own
 compiler: UsdPreviewSurface, MaterialX `open_pbr_surface` and `standard_surface` networks with
 textures and the MaterialX standard library (668 of its 678 value nodes), shaded by Adobe's
-OpenPBR BSDF with volumes, thin walls and cut-outs. The CPU backend only shows the dome colour
-until M7.
+OpenPBR BSDF with volumes, thin walls and cut-outs. The CPU backend runs the same code on Embree
+and is the reference for the others.
 
 ## Build
 
@@ -108,7 +108,7 @@ bytecode of every compiled material.
 
 | Key | Default | |
 |---|---|---|
-| `ucr:backend` | `auto` | `auto` (Metal where available), `metal` or `cpu` |
+| `ucr:backend` | `auto` | `auto` (Metal where available), `metal` or `cpu` (Embree; final quality only, no frames while navigating) |
 | `ucr:maxSamples` | 256 | Samples per pixel; the image is converged after these |
 | `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off). Lower is cleaner and slower; 0.01 is a final-frame level |
 | `ucr:minSamples` | 16 | Samples every pixel takes before adaptive sampling may stop it |
@@ -122,6 +122,8 @@ bytecode of every compiled material.
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
 | `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX; the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Metal only |
 | `ucr:interactiveScale` | 0.5 | Resolution of those frames, 0.5 to 1. 0.67 is sharper and costs about 45% more per frame |
+| `ucr:interactiveReuse` | on | Those frames choose their light samples among the last frame's too (ReSTIR): 26-67% less error where lights are sampled, for about 1 ms |
+| `ucr:interactiveCache` | off | Experiment: those frames' paths end at a small neural network that learns the light as you move. Better in some scenes, worse in others (design doc, §11.4) |
 | `ucr:denoise` | `off` | Denoise the finished image with Open Image Denoise: `color`, or `all` for light path AOVs too. Alpha and data AOVs stay as they are |
 | `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal`, `baseColor`, or `sampleCount` (samples taken as a fraction of `ucr:maxSamples`) in place of the image |
 
@@ -223,6 +225,7 @@ PXR_PLUGINPATH_NAME=$PWD/build/plugin/usd build/tests/latency_test scene.usda --
 `--play 1:96` also plays those frames of the timeline.
 
 `interactive_test` (in `ctest` on three cases) moves the camera, a prim, a material and a light.
+`--measure` prints the error and time of the frames of an orbit, with `--set name=number` for settings.
 It checks that the frames shown meanwhile are closer to the converged image than plain samples,
 and that the image converges to what a fresh render of the edited stage gives. `--dump prefix`
 writes the images.
@@ -251,6 +254,13 @@ In `ctest`, each against shapes or values worked out by hand, or against what a 
 an edit: `curves_test`, `displacement_test` (also `ucr:edgePixels`), `motion_test` (against the average
 of still frames) and `volume_test`, which writes the OpenVDB files it reads. What is supported
 and what is not is in the design doc, §4.4 to §4.7.
+
+## Checking M7
+
+In `ctest`: `cpu_test` renders the test scenes on the CPU and on Metal with the same random numbers
+and compares them pixel by pixel; `cpu_curves_test`, `cpu_motion_test`, `cpu_light_test`,
+`cpu_aov_test` and `cpu_volume_test` are the tests above on the CPU backend. They need the Embree that
+OpenUSD installs when it is built with it; without one the CPU backend shows domes only.
 
 ## Checking memory
 

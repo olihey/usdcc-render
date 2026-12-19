@@ -118,6 +118,8 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Time per frame (ms)", HdUcrSettingsTokens->frameBudgetMs, VtValue(33)},
         {"Denoise while navigating", HdUcrSettingsTokens->interactiveDenoise, VtValue(true)},
         {"Resolution while navigating (0.5-1)", HdUcrSettingsTokens->interactiveScale, VtValue(0.5f)},
+        {"Reuse light samples while navigating (ReSTIR)", HdUcrSettingsTokens->interactiveReuse, VtValue(true)},
+        {"Neural radiance cache while navigating (experiment)", HdUcrSettingsTokens->interactiveCache, VtValue(false)},
         {"Denoise the finished image (off, color, all: light path AOVs too)", HdUcrSettingsTokens->denoise,
          VtValue(std::string("off"))},
         {"Debug view (none, shadingNormal, geometricNormal, baseColor, sampleCount)",

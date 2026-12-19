@@ -5,6 +5,11 @@
 //    the interactive frames or of the scene's incremental updates is left in it.
 //
 //   interactive_test <stage> [--camera path] [--size WxH] [--prim path] [--dump prefix]
+//                    [--set name=number]... [--measure frames [--references prefix]]
+//
+// --set is a render setting of the moving viewport (ucr:<name>). --measure checks nothing: it prints
+// how far the last of that many frames of an orbit are from converged images, and their time. The
+// converged images are kept in files that start with the prefix, for the next run.
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/rotation.h>
@@ -38,6 +43,7 @@ namespace {
 int failures = 0;
 int width = 640, height = 360;
 std::string dump;
+std::vector<std::pair<std::string, float>> settings;
 
 struct Image
 {
@@ -90,6 +96,14 @@ public:
         _engine.SetRendererSetting(TfToken("ucr:interactiveDenoise"), VtValue(interactive));
         _engine.SetRendererSetting(TfToken("ucr:frameBudgetMs"), VtValue(0));
         _engine.SetRenderViewport(GfVec4d(0, 0, width, height));
+    }
+    void set(const std::string& name, float value)
+    {
+        const TfToken key("ucr:" + name);
+        const VtValue now = _engine.GetRendererSetting(key);
+        _engine.SetRendererSetting(key, now.IsHolding<bool>()  ? VtValue(value != 0.0f)
+                                        : now.IsHolding<int>() ? VtValue(int(value))
+                                                               : VtValue(value));
     }
     void camera(const GfMatrix4d& view, const GfMatrix4d& projection) { _engine.SetCameraState(view, projection); }
     void frame() { _engine.Render(_stage->GetPseudoRoot(), UsdImagingGLRenderParams()); }
@@ -144,7 +158,8 @@ private:
 
 int main(int argc, char** argv)
 {
-    std::string stagePath, camera = "/World/Camera", primPath;
+    std::string stagePath, camera = "/World/Camera", primPath, references;
+    int measured = 0;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -156,6 +171,16 @@ int main(int argc, char** argv)
             primPath = argv[++i];
         else if (arg == "--dump" && i + 1 < argc)
             dump = argv[++i];
+        else if (arg == "--measure" && i + 1 < argc)
+            measured = std::atoi(argv[++i]);
+        else if (arg == "--references" && i + 1 < argc)
+            references = argv[++i];
+        else if (arg == "--set" && i + 1 < argc)
+        {
+            const std::string setting = argv[++i];
+            const size_t equals = setting.find('=');
+            settings.emplace_back(setting.substr(0, equals), float(std::atof(setting.c_str() + equals + 1)));
+        }
         else
             stagePath = arg;
     }
@@ -163,7 +188,8 @@ int main(int argc, char** argv)
     const UsdGeomCamera cam(stage ? stage->GetPrimAtPath(SdfPath(camera)) : UsdPrim());
     if (!cam)
     {
-        std::fprintf(stderr, "usage: interactive_test <stage> [--camera path] [--size WxH] [--prim path] [--dump prefix]\n");
+        std::fprintf(stderr, "usage: interactive_test <stage> [--camera path] [--size WxH] [--prim path] [--dump prefix]\n"
+                             "                        [--set name=number]... [--measure frames [--references prefix]]\n");
         return 2;
     }
     stage->SetEditTarget(stage->GetSessionLayer());
@@ -210,9 +236,70 @@ int main(int argc, char** argv)
 
     constexpr int kFrames = 24, kSamples = 64, kReferenceSamples = 1024;
     Viewport live(stage, kSamples, true);
+    for (const auto& [name, value] : settings)
+        live.set(name, value);
     live.camera(view, projection);
     live.waitUntilReady();
     live.converge();
+
+    if (measured > 0)
+    {
+        // One frame first that asks for what only these settings need.
+        live.camera(orbit(0.01), projection);
+        live.frame();
+        live.waitUntilReady();
+        std::vector<double> times;
+        std::vector<std::pair<int, Image>> shown;
+        for (int i = 1; i <= measured; ++i)
+        {
+            live.camera(orbit(i), projection);
+            const auto start = std::chrono::steady_clock::now();
+            live.frame();
+            times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            if (i > measured / 2 && i % 4 == 0)
+                shown.emplace_back(i, live.image());
+        }
+        Viewport converged(stage, kReferenceSamples, false);
+        double sum = 0.0, light = 0.0, expected = 0.0;
+        for (const auto& [i, image] : shown)
+        {
+            const std::string file = references + std::to_string(i) + ".raw";
+            Image reference;
+            reference.rgba.resize(image.rgba.size());
+            FILE* kept = references.empty() ? nullptr : std::fopen(file.c_str(), "rb");
+            const bool have =
+                kept && std::fread(reference.rgba.data(), sizeof(float), reference.rgba.size(), kept) == reference.rgba.size();
+            if (kept)
+                std::fclose(kept);
+            if (!have)
+            {
+                converged.camera(orbit(i), projection);
+                converged.converge();
+                reference = converged.image();
+                if (FILE* keep = references.empty() ? nullptr : std::fopen(file.c_str(), "wb"))
+                {
+                    std::fwrite(reference.rgba.data(), sizeof(float), reference.rgba.size(), keep);
+                    std::fclose(keep);
+                }
+            }
+            sum += error(image, reference);
+            for (size_t k = 0; k < image.rgba.size(); ++k)
+                if (k % 4 != 3)
+                {
+                    light += image.rgba[k];
+                    expected += reference.rgba[k];
+                }
+            if (i == shown.back().first)
+            {
+                write(image, "measure");
+                write(reference, "measure_reference");
+            }
+        }
+        std::sort(times.begin(), times.end());
+        std::printf("error %.6f over %zu frames, brightness %.4f of the converged, %.2f ms a frame\n",
+                    sum / double(shown.size()), shown.size(), light / expected, times[times.size() / 2]);
+        return 0;
+    }
 
     const auto compare = [&](const std::string& name, const GfMatrix4d& atView, const std::function<void(int)>& move) {
         for (int i = 1; i <= kFrames; ++i)

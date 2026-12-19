@@ -24,7 +24,8 @@ constant bool ucr_feature_guiding_fc [[function_constant(8)]];
 constant bool ucr_feature_guiding =
     is_function_constant_defined(ucr_feature_guiding_fc) ? ucr_feature_guiding_fc : true;
 #else
-#define ucr_feature_guiding true
+// Every function that asks has the scene; a frame without guiding has no grid.
+#define ucr_feature_guiding (scene.guide.keys != nullptr)
 #endif
 
 #define UCR_GUIDE_PROBES 8u

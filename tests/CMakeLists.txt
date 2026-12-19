@@ -89,6 +89,12 @@ target_link_libraries(aov_test PRIVATE ucr_device usdImagingGL usd kind)
 add_dependencies(aov_test hdUcr)
 set_target_properties(aov_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# The CPU backend against the Metal one.
+add_executable(cpu_test cpu_test.cpp)
+target_link_libraries(cpu_test PRIVATE usdImagingGL usd usdGeom)
+add_dependencies(cpu_test hdUcr)
+set_target_properties(cpu_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # The files of the command line renderer.
 add_executable(exr_test exr_test.cpp)
 target_link_libraries(exr_test PRIVATE OpenEXR::OpenEXR)
@@ -99,6 +105,23 @@ if(UCR_ENABLE_METAL)
     add_test(NAME exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${CMAKE_CURRENT_SOURCE_DIR}/scenes/m5_products.usda")
     add_test(NAME aov_test COMMAND aov_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
     add_test(NAME mesh_sharing_test COMMAND mesh_sharing_test)
+    # The CPU backend against Metal, and against what is worked out by hand.
+    if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
+        add_test(NAME cpu_test COMMAND cpu_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
+        add_test(NAME cpu_curves_test COMMAND curves_test)
+        add_test(NAME cpu_motion_test COMMAND motion_test)
+        add_test(NAME cpu_light_test COMMAND light_test)
+        add_test(NAME cpu_aov_test COMMAND aov_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
+        set(_cpu_tests cpu_curves_test cpu_motion_test cpu_light_test cpu_aov_test)
+        if(TARGET volume_test)
+            add_test(NAME cpu_volume_test COMMAND volume_test)
+            list(APPEND _cpu_tests cpu_volume_test)
+        endif()
+        set_tests_properties(cpu_test PROPERTIES
+            ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+        set_tests_properties(${_cpu_tests} PROPERTIES ENVIRONMENT
+            "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_BACKEND=cpu")
+    endif()
     add_test(NAME subdivision_test COMMAND subdivision_test)
     add_test(NAME displacement_test COMMAND displacement_test)
     add_test(NAME curves_test COMMAND curves_test)
@@ -112,9 +135,11 @@ if(UCR_ENABLE_METAL)
     add_test(NAME latency_test COMMAND latency_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic --check)
     add_test(NAME interactive_test COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic)
     add_test(NAME interactive_lights_test COMMAND interactive_test "${_scenes}/m3_lights.usda")
+    add_test(NAME interactive_cache_test COMMAND interactive_test "${_scenes}/m1_features.usda"
+             --prim /World/RedPlastic --set interactiveCache=1)
     add_test(NAME interactive_instancer_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
-    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test latency_test interactive_test interactive_lights_test interactive_instancer_test PROPERTIES
+    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test latency_test interactive_test interactive_lights_test interactive_instancer_test interactive_cache_test PROPERTIES
         ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
     # It measures time: nothing may run beside it.
     set_tests_properties(latency_test PROPERTIES RUN_SERIAL TRUE)

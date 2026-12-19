@@ -46,7 +46,7 @@ std::unique_ptr<Device> createDevice(const DeviceOptions& options, std::string* 
     if (preferred == Backend::Metal && log)
         *log = "this build has no Metal backend, using the CPU";
 #endif
-    return std::make_unique<CpuDevice>();
+    return createCpuDevice();
 }
 
 }  // namespace ucr

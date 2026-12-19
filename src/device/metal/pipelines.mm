@@ -11,13 +11,14 @@ namespace {
 // Features a variant must have exactly as asked for: they change what the kernel writes or is bound
 // to, not only which scenes it can render.
 constexpr uint32_t kModeFeatures =
-    UCR_FEATURE_GUIDING | UCR_FEATURE_INTERACTIVE | UCR_FEATURE_AOVS | UCR_FEATURE_MOTION;
+    UCR_FEATURE_GUIDING | UCR_FEATURE_INTERACTIVE | UCR_FEATURE_AOVS | UCR_FEATURE_MOTION | UCR_FEATURE_REUSE |
+    UCR_FEATURE_CACHE;
 
 NSArray<NSString*>* plainKernels()
 {
     return @[
         @"ucr_guide_clear_kernel", @"ucr_guide_build_kernel", @"ucr_adaptive_error_kernel",
-        @"ucr_adaptive_stop_kernel", @"ucr_present_kernel", @"ucr_blend_kernel"
+        @"ucr_adaptive_stop_kernel", @"ucr_present_kernel", @"ucr_blend_kernel", @"ucr_cache_gradient_kernel", @"ucr_cache_update_kernel"
     ];
 }
 
@@ -173,7 +174,8 @@ int PipelineCache::pending() const
 bool PipelineCache::compileForArchive(id<MTL4Compiler> compiler, id<MTLLibrary> library)
 {
     NSMutableArray<MTL4ComputePipelineDescriptor*>* descriptors = [NSMutableArray new];
-    for (uint32_t mode : {0u, UCR_FEATURE_GUIDING, UCR_FEATURE_INTERACTIVE, UCR_FEATURE_AOVS, UCR_FEATURE_MOTION})
+    for (uint32_t mode : {0u, UCR_FEATURE_GUIDING, UCR_FEATURE_INTERACTIVE,
+                          UCR_FEATURE_INTERACTIVE | UCR_FEATURE_REUSE, UCR_FEATURE_AOVS, UCR_FEATURE_MOTION})
         [descriptors addObject:pathTraceDescriptor(library, UCR_FEATURE_GENERIC | mode)];
     for (NSString* name in plainKernels())
         [descriptors addObject:plainDescriptor(library, name)];

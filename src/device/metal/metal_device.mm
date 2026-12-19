@@ -11,8 +11,10 @@
 
 #include "device/metal/interactive.h"
 #include "device/metal/pipelines.h"
+#include "device/scene_tables.h"
+#include "kernel/integrator/cache_types.h"
+#include "kernel/integrator/reuse_types.h"
 
-#include "kernel/film/film_types.h"
 #include "kernel/scene/scene_types.h"
 
 #if UCR_METAL_KERNELS_SOURCE
@@ -28,6 +30,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
+#include <random>
 #include <vector>
 
 namespace ucr {
@@ -54,6 +57,7 @@ enum : NSUInteger
     kSlotAccumHalf = 15,
     kSlotPixelCount = 16,
     kSlotBelowThreshold = 17,
+    kSlotCache = 17,  // in interactive frames
     kSlotActivePixels = 18,
     kSlotLightData = 19,
     kSlotLightTree = 20,
@@ -66,7 +70,8 @@ enum : NSUInteger
     kSlotAovs = 27,
     kSlotMotion = 28,
     kSlotVolumes = 29,
-    kSlotCount = 30,
+    kSlotReuse = 30,
+    kSlotCount = 31,
 };
 
 // Threads per threadgroup: 8 x 8 = 64, what Cycles uses on M3 and later, where Dynamic Caching
@@ -259,9 +264,21 @@ private:
     bool submit(void (^encode)(id<MTL4ComputeCommandEncoder> encoder));
     bool submitCommands(void (^encode)(id<MTL4CommandBuffer> commands));
     // The part of the frame's parameters and bindings every path tracer variant takes.
-    UcrFrameParams frameParams(const FrameRequest& request) const;
+    UcrFrameParams frameParams(const FrameRequest& request) const
+    {
+        return ucr::frameParams(request, _scene.get(),
+                                {_instanceCount, _volumeCount, _textureCount, _sceneHasCutouts});
+    }
     void bindScene();
     bool renderInteractive(const FrameRequest& request);
+    bool prepareReuse();
+    bool prepareCache();
+    // Whether the scene has lights that next event estimation samples: domes of one colour are left to
+    // BSDF rays, and with nothing else there are no light samples to reuse.
+    bool samplesLights() const
+    {
+        return _scene && (_scene->infiniteLightCount > 0 || !_scene->emitters.empty());
+    }
 
     id<MTLDevice> _device = nil;
     id<MTL4CommandQueue> _queue = nil;
@@ -309,7 +326,6 @@ private:
     uint32_t _volumeCount = 0;
     id<MTLAccelerationStructure> _tlas = nil;
     uint32_t _instanceCount = 0;
-    uint32_t _lightCount = 0;
 
     // The film. Shared storage: the CPU reads the finished images in place.
     id<MTLBuffer> _params = nil;
@@ -352,6 +368,15 @@ private:
     id<MTLBuffer> _previousInstances = nil;
     uint32_t _previousInstanceCount = 0;
     uint64_t _previousShadingVersion = 0;
+    id<MTLBuffer> _reuseFrame = nil;  // UcrReuseFrame
+    // The neural radiance cache: what the kernels share, its parameters, gradients, moments and samples.
+    id<MTLBuffer> _cacheFrame = nil;
+    id<MTLBuffer> _cacheParameters = nil;
+    id<MTLBuffer> _cacheGradients = nil;
+    id<MTLBuffer> _cacheMoments = nil;
+    id<MTLBuffer> _cacheSamples = nil;
+    uint32_t _cacheStep = 0;
+    bool _reuseHistory = false;       // whether the last interactive frame left reservoirs
     int _width = 0;
     int _height = 0;
 };
@@ -598,28 +623,11 @@ bool MetalDevice::buildTextures(const SceneDesc& scene)
         return entry;
     };
 
-    // The scene's textures first, as the programs number them; the tiles of UDIM sets after.
-    std::vector<UcrTextureGpu> table(scene.textures.size());
-    for (size_t i = 0; i < scene.textures.size(); ++i)
-    {
-        const TextureDesc& t = scene.textures[i];
-        if (t.tiles.empty())
-        {
-            table[i] = entryFor(t.image.get());
-            continue;
-        }
-        int count = 0;
-        for (const TextureDesc::Tile& tile : t.tiles)
-            count = std::max(count, tile.index + 1);
-        table[i] = UcrTextureGpu{};
-        table[i].flags = UCR_TEXTURE_UDIM;
-        table[i].udimFirst = uint32_t(table.size());
-        table[i].udimCount = uint32_t(count);
-        const size_t first = table.size();
-        table.resize(first + size_t(count), UcrTextureGpu{});
-        for (const TextureDesc::Tile& tile : t.tiles)
-            table[first + size_t(tile.index)] = entryFor(tile.image.get());
-    }
+    std::vector<const TextureImage*> images;
+    std::vector<UcrTextureGpu> table = textureTable(scene, &images);
+    for (size_t i = 0; i < table.size(); ++i)
+        if (images[i])
+            table[i] = entryFor(images[i]);
     _textureTable = makeBuffer(table.data(), std::max<size_t>(table.size(), 1) * sizeof(UcrTextureGpu),
                                @"texture table");
     _textureCount = uint32_t(table.size());
@@ -798,27 +806,14 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     {
         const MeshEntry& entry = _meshes.at(scene.meshes[i].get());
         UcrMeshGpu& gpu = meshTable[i];
-        gpu = UcrMeshGpu{};
+        gpu = meshRecord(*entry.desc);
         gpu.positions = reinterpret_cast<const float*>(entry.address(entry.desc->positions));
         gpu.normals = reinterpret_cast<const float*>(entry.address(entry.desc->normals));
         gpu.triangles = reinterpret_cast<const uint32_t*>(entry.address(entry.desc->triangles));
         gpu.faceIds = reinterpret_cast<const int32_t*>(entry.address(entry.desc->faceIds));
         gpu.primvars = reinterpret_cast<const UcrPrimvarGpu*>(entry.primvarTable.gpuAddress);
-        gpu.primvarCount = uint32_t(entry.desc->primvars.size());
-        gpu.triangleCount = uint32_t(entry.desc->triangleCount());
         gpu.segments = reinterpret_cast<const uint32_t*>(entry.address(entry.desc->segments));
         gpu.controls = reinterpret_cast<const float*>(entry.address(entry.desc->controls));
-        if (entry.desc->isCurves())
-            gpu.flags |= UCR_MESH_CURVES | (entry.desc->spheres ? UCR_MESH_SPHERES : 0u) |
-                         (entry.desc->segmentControls == 2 ? UCR_MESH_STRAIGHT : 0u);
-        gpu.keys = entry.desc->keys;
-        gpu.keyPositions = uint32_t(entry.desc->vertexCount());
-        gpu.keyNormals = uint32_t(entry.desc->normals.size() / 3 / gpu.keys);
-        gpu.keyControls = uint32_t(entry.desc->controls.size() / 4 / gpu.keys);
-        if (!entry.desc->normals.empty())
-            gpu.flags |= UCR_MESH_HAS_NORMALS;
-        if (entry.desc->normalsPerCorner)
-            gpu.flags |= UCR_MESH_NORMALS_PER_CORNER;
     }
 
     std::vector<UcrInstanceGpu> instanceTable;
@@ -826,9 +821,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     // Where anything moves every instance has a motion descriptor and at least one key.
     std::vector<MTLIndirectAccelerationStructureMotionInstanceDescriptor> movingDescriptors;
     std::vector<float> motion;
-    bool moving = !scene.motion.empty();
-    for (const auto& mesh : scene.meshes)
-        moving = moving || mesh->keys > 1;
+    const bool moving = sceneMoves(scene);
+    const std::vector<UcrMaterialGpu> materials = materialTable(scene);
     instanceTable.reserve(scene.instances.size());
     (moving ? movingDescriptors.reserve(scene.instances.size()) : descriptors.reserve(scene.instances.size()));
     if (moving)
@@ -841,32 +835,7 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         if (inst.mesh >= scene.meshes.size())
             continue;
         const double* m = inst.objectToWorld;
-        UcrInstanceGpu gpu{};
-        // Row vectors to column vectors: row r of the 3x4 matrix is column r of Hydra's.
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 4; ++c)
-                gpu.objectToWorld[r * 4 + c] = float(m[c * 4 + r]);
-        // For column vectors the normal matrix is inverse(A)^T with A = transpose(L), L being
-        // Hydra's 3x3 part; that is inverse(L), read row by row.
-        const double a = m[0], b = m[1], c = m[2];
-        const double d = m[4], e = m[5], f = m[6];
-        const double g = m[8], h = m[9], k = m[10];
-        const double det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g);
-        const double inv = std::abs(det) > 1e-30 ? 1.0 / det : 0.0;
-        const double n[9] = {(e * k - f * h) * inv, (c * h - b * k) * inv, (b * f - c * e) * inv,
-                             (f * g - d * k) * inv, (a * k - c * g) * inv, (c * d - a * f) * inv,
-                             (d * h - e * g) * inv, (b * g - a * h) * inv, (a * e - b * d) * inv};
-        for (int i = 0; i < 9; ++i)
-            gpu.normalToWorld[i] = float(n[i]);
-        gpu.mesh = inst.mesh;
-        gpu.material = inst.material < scene.materials.size() ? inst.material : 0;
-        gpu.primId = inst.primId;
-        gpu.instanceId = inst.instanceId;
-        gpu.emitterOffset = inst.emitterOffset;
-        gpu.linkMask = inst.linkMask;
-        gpu.motionKeys = inst.motionKeys;
-        gpu.motionOffset = inst.motionOffset;
-        instanceTable.push_back(gpu);
+        instanceTable.push_back(instanceRecord(inst, materials.size()));
 
         if (moving)
         {
@@ -906,16 +875,10 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         descriptors.push_back(desc);
     }
 
-    std::vector<UcrMaterialGpu> materials = scene.materials;
-    if (materials.empty())
-        materials.push_back(defaultMaterial());
     _sceneFeatures = 0;
-    _sceneHasCutouts = false;
+    _sceneHasCutouts = sceneHasCutouts(materials);
     for (const UcrMaterialGpu& m : materials)
-    {
         _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_MATERIAL_ALL;
-        _sceneHasCutouts = _sceneHasCutouts || (m.flags & UCR_MATERIAL_HAS_OPACITY) != 0u;
-    }
     if (_sceneHasCutouts)
         _sceneFeatures |= UCR_FEATURE_CUTOUTS;
     if (moving)
@@ -954,7 +917,6 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     _lightTable =
         makeBuffer(scene.lights.data(),
                    scene.lights.size() * sizeof(UcrLightGpu), @"lights");
-    _lightCount = uint32_t(scene.lights.size());
     _lightData = makeBuffer(scene.lightData.data(), scene.lightData.size() * sizeof(float), @"light data");
     _lightTree = makeBuffer(scene.lightTree.data(), scene.lightTree.size() * sizeof(UcrLightTreeNodeGpu),
                             @"light tree");
@@ -1076,10 +1038,8 @@ bool MetalDevice::resizeFilm(int width, int height)
 bool MetalDevice::prepareAovs(const FrameRequest& request)
 {
     const size_t pixels = size_t(_width) * size_t(_height);
-    uint32_t layers = 0;
-    for (uint32_t k = 0; k < UCR_CRYPTO_LAYERS; ++k)
-        layers += request.cryptoMask >> k & 1u;
-    const uint32_t count = uint32_t(std::min<size_t>(request.aovs.size(), UCR_MAX_AOVS));
+    UcrAovFrame frame = aovFrame(request);
+    const uint32_t layers = frame.cryptoLayers, count = frame.channelCount;
     const size_t filmBytes = pixels * count * 4 * sizeof(float);
     const size_t cryptoBytes = pixels * layers * UCR_CRYPTO_SLOTS * sizeof(UcrCryptoSlot);
     const size_t held = (_aovFilm ? _aovFilm.length : 0) + (_aovCrypto ? _aovCrypto.length : 0);
@@ -1109,7 +1069,6 @@ bool MetalDevice::prepareAovs(const FrameRequest& request)
         [_residency commit];
     }
 
-    UcrAovFrame frame{};
     const uint64_t addresses[] = {_aovFilm.gpuAddress, _aovCrypto.gpuAddress, _cryptoIds.gpuAddress,
                                   _aovLpeNext.gpuAddress, _aovLpeAccept.gpuAddress};
     std::memcpy(&frame.film, &addresses[0], sizeof(uint64_t));
@@ -1117,20 +1076,6 @@ bool MetalDevice::prepareAovs(const FrameRequest& request)
     std::memcpy(&frame.cryptoIds, &addresses[2], sizeof(uint64_t));
     std::memcpy(&frame.lpeNext, &addresses[3], sizeof(uint64_t));
     std::memcpy(&frame.lpeAccept, &addresses[4], sizeof(uint64_t));
-    frame.channelCount = count;
-    frame.cryptoMask = request.cryptoMask;
-    frame.cryptoLayers = layers;
-    for (int i = 0; i < 16; ++i)
-        frame.worldToView[i] = float(request.worldToView[i]);
-    for (uint32_t c = 0; c < count; ++c)
-    {
-        frame.channels[c] = request.aovs[c];
-        if (request.aovs[c].type != UCR_AOV_LPE || frame.lpeCount == UCR_MAX_LPES || !request.lpes ||
-            request.aovs[c].param >= request.lpes->start.size())
-            continue;
-        frame.lpeStart[frame.lpeCount] = request.lpes->start[request.aovs[c].param];
-        frame.lpeChannel[frame.lpeCount++] = c;
-    }
     std::memcpy(_aovFrame.contents, &frame, sizeof(frame));
     _aovCount = count;
     _aovCryptoMask = request.cryptoMask;
@@ -1164,48 +1109,12 @@ bool MetalDevice::buildVolumes(const SceneDesc& scene)
         const VolumeDesc& volume = *scene.volumes[inst.volume];
         const uint64_t base = _volumes.at(&volume).gpuAddress;
         const auto at = [&](const void* p) { return base + uint64_t(static_cast<const char*>(p) - static_cast<const char*>(volume.block)); };
-        UcrVolumeGpu gpu{};
+        UcrVolumeGpu gpu;
+        if (!volumeRecord(volume, inst, &gpu))
+            continue;
         gpu.index = reinterpret_cast<const uint32_t*>(at(volume.index));
         gpu.majorants = reinterpret_cast<const float*>(at(volume.majorants));
         gpu.data = reinterpret_cast<const uint16_t*>(at(volume.data));
-        // Voxels to the world, whose inverse the kernels need; rows of m are for row vectors.
-        double m[4][4] = {};
-        for (int r = 0; r < 4; ++r)
-            for (int c = 0; c < 4; ++c)
-                for (int k = 0; k < 4; ++k)
-                    m[r][c] += volume.gridToVolume[r * 4 + k] * inst.volumeToWorld[k * 4 + c];
-        const double det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
-                           m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-        if (!(std::abs(det) > 1e-300))
-            continue;
-        for (int r = 0; r < 3; ++r)
-        {
-            double offset = 0.0;
-            for (int c = 0; c < 3; ++c)
-            {
-                // The inverse's element (c, r), which for column vectors is at row r, column c.
-                const int a = (r + 1) % 3, b = (r + 2) % 3, d = (c + 1) % 3, e = (c + 2) % 3;
-                const double inverse = (m[a][d] * m[b][e] - m[a][e] * m[b][d]) / det;
-                gpu.worldToGrid[r * 4 + c] = float(inverse);
-                offset -= m[3][c] * inverse;
-            }
-            gpu.worldToGrid[r * 4 + 3] = float(offset);
-        }
-        for (int k = 0; k < 3; ++k)
-        {
-            gpu.bricks[k] = volume.bricks[k];
-            gpu.extinction[k] = volume.extinction[k];
-            gpu.albedo[k] = volume.albedo[k];
-            gpu.emission[k] = volume.emission[k];
-        }
-        gpu.channels = volume.channels();
-        gpu.extinctionChannels = volume.extinctionChannels;
-        gpu.scatteringChannels = volume.scatteringChannels;
-        gpu.emissionChannels = volume.emissionChannels;
-        gpu.anisotropy = volume.anisotropy;
-        gpu.primId = inst.primId;
-        gpu.instanceId = inst.instanceId;
-        gpu.linkMask = inst.linkMask;
         table.push_back(gpu);
     }
     _volumeCount = uint32_t(table.size());
@@ -1266,53 +1175,16 @@ void MetalDevice::updateResidency()
     add(_aovLpeAccept);
     add(_cryptoIds);
     add(_previousInstances);
+    add(_reuseFrame);
+    add(_cacheFrame);
+    add(_cacheParameters);
+    add(_cacheGradients);
+    add(_cacheMoments);
+    add(_cacheSamples);
     std::vector<id<MTLAllocation>> interactive;
     _interactive->allocations(&interactive);
     for (id<MTLAllocation> allocation : interactive)
         add(allocation);
-}
-
-UcrFrameParams MetalDevice::frameParams(const FrameRequest& request) const
-{
-    UcrFrameParams params{};
-    for (int i = 0; i < 16; ++i)
-    {
-        params.clipToWorld[i] = float(request.clipToWorld[i]);
-        params.worldToClip[i] = float(request.worldToClip[i]);
-    }
-    for (int i = 0; i < 2; ++i)
-    {
-        params.ndcScale[i] = request.ndcScale[i];
-        params.ndcOffset[i] = request.ndcOffset[i];
-    }
-    params.pixelOffsetX = request.pixelOffset[0];
-    params.pixelOffsetY = request.pixelOffset[1];
-    params.sampledLightCount = _scene ? _scene->sampledLightCount : 0u;
-    params.infiniteLightCount = _scene ? _scene->infiniteLightCount : 0u;
-    params.emitterCount = _scene ? uint32_t(_scene->emitters.size()) : 0u;
-    params.lightCount = _lightCount;
-    params.width = params.outputWidth = uint32_t(_width);
-    params.height = params.outputHeight = uint32_t(_height);
-    params.blend = 1.0f;
-    params.sampleIndex = request.sampleIndex;
-    params.samplesPerPixel = std::max<uint32_t>(request.samplesPerPixel, 1);
-    params.maxBounces = request.maxBounces;
-    params.clampIndirect = request.clampIndirect;
-    params.glossyFilter = request.glossyFilter;
-    params.seed = request.seed;
-    params.instanceCount = _instanceCount;
-    params.volumeCount = _volumeCount;
-    params.debugView = request.debugView;
-    const bool domeSeen = request.domeVisibleToCamera && !(_scene && _scene->domeIsDefault);
-    params.flags = (domeSeen ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u) | (_sceneHasCutouts ? UCR_FRAME_HAS_CUTOUTS : 0u);
-    params.textureCount = _textureCount;
-    params.noiseThreshold = std::max(request.noiseThreshold, 0.0f);
-    params.minSamples = std::max<uint32_t>(request.minSamples, 2);
-    params.maxSamples = request.maxSamples;
-    params.frameTime = request.frameTime;
-    params.cameraKeys = uint32_t(std::min<size_t>(request.cameraMotion.size() / 16, UCR_MAX_CAMERA_KEYS));
-    std::copy_n(request.cameraMotion.begin(), params.cameraKeys * 16, params.cameraMotion);
-    return params;
 }
 
 void MetalDevice::bindScene()
@@ -1338,6 +1210,11 @@ bool MetalDevice::prepareInteractive(int width, int height, float scale)
 {
     _pipelines.requestPathTrace(UCR_FEATURE_GENERIC | UCR_FEATURE_INTERACTIVE);
     _pipelines.requestPathTrace(_sceneFeatures | UCR_FEATURE_INTERACTIVE);
+    if (samplesLights())
+    {
+        _pipelines.requestPathTrace(UCR_FEATURE_GENERIC | UCR_FEATURE_INTERACTIVE | UCR_FEATURE_REUSE);
+        _pipelines.requestPathTrace(_sceneFeatures | UCR_FEATURE_INTERACTIVE | UCR_FEATURE_REUSE);
+    }
     if (_pendingInteractive && _pendingInteractive->done)
     {
         _interactive = _pendingInteractive->frame;
@@ -1366,11 +1243,70 @@ bool MetalDevice::prepareInteractive(int width, int height, float scale)
 }
 
 
+// Reservoirs for the interactive frame's size, and the kernel's table of them.
+bool MetalDevice::prepareReuse()
+{
+    if (_reuseFrame && _interactive->reservoirs[0])
+        return true;
+    const size_t bytes = _interactive->inputWidth() * _interactive->inputHeight() * sizeof(UcrReservoir);
+    if (!_reuseFrame)
+        _reuseFrame = makeBuffer(nullptr, sizeof(UcrReuseFrame), @"light sample reuse");
+    for (id<MTLBuffer> __strong& buffer : _interactive->reservoirs)
+    {
+        buffer = [_device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        buffer.label = @"reservoirs";
+    }
+    _reuseHistory = false;
+    updateResidency();
+    [_residency commit];
+    return _reuseFrame && _interactive->reservoirs[0] && _interactive->reservoirs[1];
+}
+
+bool MetalDevice::prepareCache()
+{
+    const size_t samples = _interactive->inputWidth() / UCR_CACHE_BLOCK * (_interactive->inputHeight() / UCR_CACHE_BLOCK);
+    if (samples == 0)
+        return false;
+    if (_cacheSamples.length >= samples * sizeof(UcrCacheSample))
+        return true;
+    if (!_cacheFrame)
+    {
+        std::vector<float> parameters(UCR_CACHE_PARAMETERS);
+        std::mt19937 random(1);
+        std::uniform_real_distribution<float> small(-1e-2f, 1e-2f), even(-1.0f, 1.0f);
+        for (size_t i = 0; i < parameters.size(); ++i)
+        {
+            const size_t w = i - std::min<size_t>(i, UCR_CACHE_GRID);
+            const bool bias = w % (UCR_CACHE_WIDTH + 1) == UCR_CACHE_WIDTH;
+            parameters[i] = i < UCR_CACHE_GRID ? small(random) : bias ? 0.0f : even(random) * std::sqrt(6.0f / float(UCR_CACHE_WIDTH));
+            if (w >= 2 * UCR_CACHE_LAYER)
+                parameters[i] = bias ? -1.0f : parameters[i] * 0.1f;
+        }
+        const std::vector<float> zero(UCR_CACHE_PARAMETERS * 2, 0.0f);
+        const size_t bytes = parameters.size() * sizeof(float);
+        _cacheParameters = makeBuffer(parameters.data(), bytes, @"radiance cache");
+        _cacheGradients = makeBuffer(zero.data(), bytes, @"radiance cache gradients");
+        _cacheMoments = makeBuffer(zero.data(), bytes * 2, @"radiance cache moments");
+        _cacheFrame = makeBuffer(nullptr, sizeof(UcrCacheFrame), @"radiance cache frame");
+        _cacheStep = 0;
+    }
+    _cacheSamples = makeBuffer(nullptr, samples * sizeof(UcrCacheSample), @"radiance cache samples");
+    updateResidency();
+    [_residency commit];
+    return _cacheFrame && _cacheParameters && _cacheGradients && _cacheMoments && _cacheSamples;
+}
+
 bool MetalDevice::renderInteractive(const FrameRequest& request)
 {
     if (!prepareInteractive(request.width, request.height, request.interactiveScale))
         return false;
-    id<MTLComputePipelineState> pipeline = _pipelines.pathTrace(_sceneFeatures | UCR_FEATURE_INTERACTIVE);
+    const bool reuse = request.interactiveReuse && samplesLights() && prepareReuse();
+    const bool cache = request.interactiveCache && prepareCache();
+    id<MTLComputePipelineState> pipeline =
+        _pipelines.pathTrace(_sceneFeatures | UCR_FEATURE_INTERACTIVE | (reuse ? UCR_FEATURE_REUSE : 0u) |
+                             (cache ? UCR_FEATURE_CACHE : 0u));
+    id<MTLComputePipelineState> gradient = cache ? _pipelines.plain(@"ucr_cache_gradient_kernel") : nil;
+    id<MTLComputePipelineState> update = cache ? _pipelines.plain(@"ucr_cache_update_kernel") : nil;
     id<MTLComputePipelineState> present = _pipelines.plain(@"ucr_present_kernel");
     if (!pipeline || !present)
         return false;
@@ -1400,8 +1336,50 @@ bool MetalDevice::renderInteractive(const FrameRequest& request)
     else if (_previousInstances != _instanceTable)
         params.reactive = 0.3f;
     std::memcpy(_params.contents, &params, sizeof(params));
+    if (reuse)
+    {
+        UcrReuseFrame frame{};
+        const uint64_t now = _interactive->reservoirs[0].gpuAddress, before = _interactive->reservoirs[1].gpuAddress;
+        std::memcpy(&frame.now, &now, sizeof(now));
+        std::memcpy(&frame.before, &before, sizeof(before));
+        // Samples name lights by their place in the scene, and their weights are for the lights as they were.
+        frame.history = _reuseHistory && _interactiveHistory && _scene->shadingVersion == _previousShadingVersion;
+        // Measured (docs/ARCHITECTURE.md §11.3): more of either costs time and brings little.
+        frame.candidates = 4;
+        frame.neighbours = 1;
+        frame.radius = 16.0f;
+        frame.countLimit = 20.0f;
+        std::memcpy(_reuseFrame.contents, &frame, sizeof(frame));
+    }
+
+    const NSUInteger cacheSamples =
+        NSUInteger(params.width / UCR_CACHE_BLOCK) * NSUInteger(params.height / UCR_CACHE_BLOCK);
+    if (cache)
+    {
+        UcrCacheFrame frame{};
+        const uint64_t addresses[] = {_cacheParameters.gpuAddress, _cacheGradients.gpuAddress, _cacheMoments.gpuAddress,
+                                      _cacheSamples.gpuAddress};
+        static_assert(offsetof(UcrCacheFrame, samples) == 3 * sizeof(uint64_t), "four pointers first");
+        std::memcpy(&frame, addresses, sizeof(addresses));
+        // The eye: where the rays of the near plane's middle start.
+        const float* m = params.clipToWorld;
+        const float w = -m[11] + m[15];
+        for (int k = 0; k < 3; ++k)
+            frame.eye[k] = (-m[8 + k] + m[12 + k]) / w;
+        frame.step = _cacheStep;
+        frame.sampleCount = uint32_t(cacheSamples);
+        frame.use = _cacheStep >= 16;
+        frame.gridRate = 0.02f;
+        frame.networkRate = 0.003f;
+        std::memcpy(_cacheFrame.contents, &frame, sizeof(frame));
+        ++_cacheStep;
+    }
 
     bindScene();
+    if (cache)
+        [_arguments setAddress:_cacheFrame.gpuAddress atIndex:kSlotCache];
+    if (reuse)
+        [_arguments setAddress:_reuseFrame.gpuAddress atIndex:kSlotReuse];
     [_arguments setAddress:_interactive->depth.gpuAddress atIndex:kSlotDepth];
     [_arguments setAddress:_interactive->primId.gpuAddress atIndex:kSlotPrimId];
     [_arguments setAddress:_interactive->instanceId.gpuAddress atIndex:kSlotInstanceId];
@@ -1427,6 +1405,18 @@ bool MetalDevice::renderInteractive(const FrameRequest& request)
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:_arguments];
         [encoder dispatchThreads:traced threadsPerThreadgroup:group];
+        if (gradient && update)
+        {
+            for (id<MTLComputePipelineState> pass : {gradient, update})
+            {
+                [encoder barrierAfterEncoderStages:MTLStageDispatch
+                               beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                [encoder setComputePipelineState:pass];
+                const NSUInteger threads = pass == gradient ? (cacheSamples + 31) / 32 * 32 : UCR_CACHE_PARAMETERS;
+                [encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+        }
         [encoder updateFence:_interactive->fence() afterEncoderStages:MTLStageDispatch];
         [encoder endEncoding];
         _interactive->encodeScaler(commands, request, jitter, reset);
@@ -1439,6 +1429,9 @@ bool MetalDevice::renderInteractive(const FrameRequest& request)
     });
     if (!ok)
         return false;
+    if (reuse)
+        std::swap(_interactive->reservoirs[0], _interactive->reservoirs[1]);
+    _reuseHistory = reuse;
     _interactiveHistory = true;
     _previousShadingVersion = _scene->shadingVersion;
     std::memcpy(_previousWorldToClip, params.worldToClip, sizeof(_previousWorldToClip));
@@ -1532,17 +1525,11 @@ bool MetalDevice::render(const FrameRequest& request)
         [_arguments setAddress:_guideTrain.gpuAddress atIndex:kSlotGuideTrain];
         [_arguments setAddress:_guideCounts.gpuAddress atIndex:kSlotGuideCounts];
         [_arguments setAddress:_guideModel.gpuAddress atIndex:kSlotGuideModel];
-        // The distributions change most in the first samples; later they are rebuilt every
-        // eighth sample (the pass reads the whole grid), and once training ends
-        // (UCR_GUIDE_TRAIN_SAMPLES) no more. Between rebuilds samples keep using the last ones,
-        // which keeps each sample's pdfs consistent.
-        const uint32_t s = params.sampleIndex, previous = s - std::min(s, params.samplesPerPixel);
-        const bool clear = s == 0u;
-        const bool build = s <= 32u || (previous < UCR_GUIDE_TRAIN_SAMPLES && s / 8u != previous / 8u);
-        guidePipeline = clear ? _pipelines.plain(@"ucr_guide_clear_kernel")
-                        : build ? _pipelines.plain(@"ucr_guide_build_kernel")
-                                : nil;
-        guiding = !(clear || build) || guidePipeline != nil;
+        const GuideStep step = guideStep(params);
+        guidePipeline = step == GuideStep::Clear   ? _pipelines.plain(@"ucr_guide_clear_kernel")
+                        : step == GuideStep::Build ? _pipelines.plain(@"ucr_guide_build_kernel")
+                                                   : nil;
+        guiding = step == GuideStep::None || guidePipeline != nil;
     }
     const MTLSize guideGrid = MTLSizeMake(UCR_GUIDE_CELLS, 1, 1);
 
@@ -1551,11 +1538,7 @@ bool MetalDevice::render(const FrameRequest& request)
                              (gathering ? UCR_FEATURE_AOVS : 0u));
     if (!pipeline)
         return false;
-    // Which pixels may stop: checked at even sample counts from minSamples on, every fourth
-    // sample, as the check costs two passes over the film.
-    const uint32_t samplesAfter = params.sampleIndex + params.samplesPerPixel;
-    const bool check = params.noiseThreshold > 0.0f && samplesAfter >= params.minSamples &&
-                       samplesAfter % 4u == 0u;
+    const bool check = checksNoise(params);
     id<MTLComputePipelineState> errorPipeline = check ? _pipelines.plain(@"ucr_adaptive_error_kernel") : nil;
     id<MTLComputePipelineState> stopPipeline = check ? _pipelines.plain(@"ucr_adaptive_stop_kernel") : nil;
     const bool checking = errorPipeline && stopPipeline;

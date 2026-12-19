@@ -36,6 +36,8 @@ class HdCamera;
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
     ((interactiveDenoise, "ucr:interactiveDenoise")) \
     ((interactiveScale, "ucr:interactiveScale")) \
+    ((interactiveReuse, "ucr:interactiveReuse")) \
+    ((interactiveCache, "ucr:interactiveCache")) \
     ((denoise, "ucr:denoise"))            \
     ((debugView, "ucr:debugView"))
 

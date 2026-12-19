@@ -35,8 +35,9 @@ constant bool ucr_feature_translucency =
 constant bool ucr_feature_metallic =
     is_function_constant_defined(ucr_feature_metallic_fc) ? ucr_feature_metallic_fc : true;
 #else
-// The C++ backend works on GLM types (the CPU device traces from M7 on).
-#include <glm/glm.hpp>
+// Instead of GLM's types, which OpenPBR's C++ side would take, ours (compat/vec.h).
+#define GLM_VERSION 0
+#define OPENPBR_USE_CUSTOM_VEC_TYPES 1
 #define ucr_feature_coat_fuzz true
 #define ucr_feature_dispersion true
 #define ucr_feature_translucency true

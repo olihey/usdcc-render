@@ -47,6 +47,8 @@ public:
     id<MTLBuffer> primId = nil;
     id<MTLBuffer> instanceId = nil;
     id<MTLBuffer> elementId = nil;
+    // Reservoirs of light samples, this frame's and the last one's by turns; made when first asked for.
+    id<MTLBuffer> reservoirs[2] = {nil, nil};
     id<MTLBuffer> shown = nil;  // the last presented image, which the film fades in over
 
 private:

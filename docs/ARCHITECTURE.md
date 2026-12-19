@@ -20,7 +20,7 @@ confirmed.
 | Materials | **Our own compiler**: Hydra network → flattened MaterialX → our IR → (a) bytecode at once, (b) specialised MSL compiled in the background and swapped in | No compile wait on the first pixel or on an edit; full speed once compiled |
 | BSDF | **OpenPBR 1.1** for every surface model, through Adobe's open-source implementation (already in our deps) | UsdPreviewSurface, standard_surface and glTF PBR map onto it; one closure to optimise |
 | Sampling | Owen-scrambled Sobol and blue-noise variants from **OpenQMC** (already in our deps) | Progressive, low-discrepancy, a known library |
-| Lights | Light tree (Conty-Kulla) everywhere, ordered environment sampling (§12), ReSTIR DI optional in the viewport | Unbiased for final frames; ReSTIR only where its correlation is acceptable |
+| Lights | Light tree (Conty-Kulla) everywhere, ordered environment sampling (§12), ReSTIR DI in interactive frames | Unbiased for final frames; ReSTIR only where its correlation is acceptable |
 | Denoisers | Viewport: **MetalFX temporal denoised upscaler**. Final frame: **OIDN 2.5+** (Metal device) | 2.5.0 fixed wrong output on the M5 Pro/Max |
 | AOVs | Light path expressions compiled to a small automaton; Cryptomatte as Cycles accumulates it; multi-part EXR | Production compatibility |
 | Colour | Render in the RenderSettings' `renderingColorSpace` (ACEScg by default, lin_rec709 fallback); textures converted once at load; display transform left to the host | Hydra expects scene-linear AOVs; usdcc already applies OCIO |
@@ -87,8 +87,8 @@ roughly in order of impact for the viewport:
 6. **No copies.** Unified memory: CPU-written scene data is shared storage. The `color` AOV is
    an `MTLTexture` handed to Hydra through `HdRenderBuffer::GetResource()` as an
    `HgiTextureHandle`, so presenting needs no read-back (usdcc's Hgi is Metal).
-7. **Later: neural caches.** An NRC-style radiance cache on the M5 Neural Accelerators, to end
-   paths early in the viewport. Octane ships NRC on Metal, so it is practical.
+7. **Neural caches.** An NRC-style radiance cache that ends paths early in the viewport: tried, and
+   kept as an option that is off (§11.4).
 
 For final frames: unbiased light tree and MIS, adaptive sampling that does not darken (§7.3), OIDN with clean auxiliary
 AOVs, full specialisation, compacted acceleration structures, and later GPU path guiding.
@@ -320,13 +320,31 @@ class Device {
   argument table, queue residency sets updated off the main thread, `MTL4Compiler` on background
   QoS threads.
 - **CPU**: the same kernel headers compiled as C++, Embree 4 for traversal, TBB over tiles.
-  It is the correctness reference for tests and runs on CI machines without a GPU.
+  It is the correctness reference for tests and runs on CI machines without a GPU. §5.1.
 - **OptiX** (later): the same kernels as CUDA, OptiX for traversal, OptiX shader execution
   reordering, DLSS Ray Reconstruction for the viewport.
 
 The single-source rule: kernel code uses only what the three targets share (no virtual
 functions, no exceptions, no dynamic allocation, explicit address-space macros). The Adobe
 OpenPBR library is written this way already.
+
+### 5.1 The CPU backend
+
+`device/cpu/cpu_device.cpp` runs the kernels over 16×16 tiles with TBB and fills the same film: guiding,
+adaptive sampling, AOVs, Cryptomatte and motion blur included. What a backend makes of a scene before
+that (tables of meshes, instances, volumes and textures, a frame's parameters) is shared in
+`device/scene_tables.cpp`, and a pixel's samples in `kernel/film/film.h`. `kernel/compat/vec.h` has the
+vector types, so that neither our kernels nor OpenPBR's need GLM, which not every OpenUSD install has.
+Rays go through the Embree of the OpenUSD install (`device/cpu/embree_scene.cpp`): a scene for each mesh,
+kept while it is in use. Round Bezier curves are open at their ends in Embree, so discs close them.
+
+With the same random numbers the test scenes differ from Metal in at most 0.13% of the pixels
+(`cpu_test`). In Kitchen Set rounding sends more paths another way (18% of the pixels are over 5% apart at
+32 samples), but the difference falls as noise does, fourfold for 16 times the samples, and the averages
+are the same to four digits. It takes 200 ms per sample there (1280×934, 18 threads) to Metal's 15-18.
+
+Known limits: no interactive frames; a ray that runs exactly in the plane between two segments of a
+curve can pass between them.
 
 ---
 
@@ -469,7 +487,14 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   masks share a bit; shadow rays of a shadow-linked light only see its collection, and such a
   light is left to next event estimation alone (BSDF rays would see other occluders). Emissive
   triangles are not linked.
-- **ReSTIR DI** (viewport option): unbiased weights, confidence caps, boiling filter.
+- **ReSTIR DI, as built** (`kernel/integrator/reuse.h`, `ucr:interactiveReuse`, on): the first surface of
+  interactive frames chooses its light sample among 4 new ones from the light tree and what the last
+  frame kept for the same point and one near it (16 pixels, similar normal, plane and roughness), in one
+  pass. A sample is a light and two random numbers rather than a point on the light: that space is the
+  same for every pixel and kind of light, so there is no Jacobian, and the weight against BSDF rays stays
+  as it was. Pairwise balance weights (Lin et al. 2022) with counts capped at 20. The mean of 2048 frames
+  is as bright as without reuse to 0.1%. Not used on transmissive surfaces, nor for a frame after
+  materials or lights change. Dropped: forgetting shadowed samples (13% too dark). Numbers in §11.3.
   **ReSTIR PT Enhanced** and reservoir splatting are a later real-time GI mode; they are kept out
   of final frames because their noise is correlated across pixels and frames.
 - Russian roulette relative to throughput, no upper cap.
@@ -709,10 +734,10 @@ Not built: motion vectors as an AOV, deep output, and Cryptomatte's manifest as 
 | Resolution | 50-67% while navigating, full when still | Full |
 | Samples | 1 spp per frame, accumulating when still; adaptive (`ucr:noiseThreshold`) | Adaptive, to a noise threshold (`ucr:noiseThreshold`, `ucr:minSamples`) |
 | Denoiser | MetalFX denoised upscaler | OIDN 2.5+ (Metal), per lobe optionally |
-| Lights | Light tree + optional ReSTIR DI | Light tree, MIS |
+| Lights | Light tree + ReSTIR DI | Light tree, MIS |
 | Kernels | Generic → scene-specialised, hot-swapped | Fully specialised before the first sample |
 | Acceleration structures | Fast build and refit | Compacted, fast intersection |
-| Later | Neural radiance cache, ReSTIR PT | GPU path guiding, spectral |
+| Later | ReSTIR PT | GPU path guiding, spectral |
 
 Interactive budgets on the M5 Pro, to be checked in milestone 1 and turned into regression tests:
 first pixel of a loaded scene under 0.5 s with no kernel compiled; a parameter edit visible in the
@@ -776,7 +801,46 @@ before, at the same speed within 1.3%.
 In usdcc's viewport (1476×1304, `m3_lights`) an orbit shows denoised frames; its HUD gave 29.8 ms for
 one, of which the renderer takes 14 ms at that size (`latency_test`).
 
-Known limits: one sample per pixel leaves noise where normals turn within a pixel or two (the
+### 11.3 Light sample reuse, measured
+
+The error of frames of an orbit against converged images (1280×720 at half resolution, mean squared
+after a tone curve, × 10⁻³; `interactive_test --measure 32`), and the least time of a frame:
+
+| | Error without | With | Frame without | With |
+|---|---|---|---|---|
+| `m3_lights` | 1.200 | **0.394** | 7.5 ms | 8.6 ms |
+| A room with 400 sphere lights | 1.255 | **0.685** | 23.6 ms | 22.6 ms (noisy) |
+| `m1_features` | 0.332 | **0.167** | 6.7 ms | 7.6 ms |
+| `m5_products` | 0.577 | **0.425** | 9.2 ms | 9.1 ms (one run) |
+| `m2_materials` | 0.252 | 0.251 | | |
+| Kitchen Set (a dome of one colour: nothing to reuse) | 0.226 | 0.226 | 7.1 ms | 7.2 ms |
+
+1, 2 or 8 new samples, 3 or 5 neighbours, 8 or 32 pixels, and counts of 8 or 40 changed the error by a few
+percent either way.
+
+### 11.4 The neural radiance cache experiment
+
+`ucr:interactiveCache` (`kernel/integrator/cache.h`), off. Paths of interactive frames end at their second
+surface, where both it and the first scatter widely, with what a network says leaves it; one pixel of
+every 4×4 block goes on to the end, and the network learns from those each frame. Inputs are a hashed grid
+of 2^16 cells with 8 features at three sizes, normal, view and roughness; two hidden layers of 32; trained
+with Adam on squared relative error, so that it is right on average. It runs in ordinary compute
+kernels, not on the Neural Accelerators. After 300 frames of training, with light reuse on in both:
+
+| | Error without | With | Frame without | With |
+|---|---|---|---|---|
+| `m3_lights` | 0.394 | **0.291** | 8.6 ms | 8.6 ms |
+| `m1_features` | 0.174 | 0.158 | 7.6 ms | 7.7 ms |
+| Kitchen Set | **0.222** | 0.244 | 7.2 ms | 7.7 ms |
+
+It does not make frames faster. Paths cut at two bounces save 1.7 ms of 10 in Kitchen Set and 3.5 of 12 in
+`m3_lights` and so bound what a cache can save; reading and training use that up. It starts poorly (with
+only 32 frames of training `m1_features` is worse, 0.237), and it loses light in small detail. Worth
+another look when interactive frames trace more than one sample, or on the Neural Accelerators.
+
+### 11.5 Known limits
+
+One sample per pixel leaves noise where normals turn within a pixel or two (the
 bevels of Kitchen Set), sharp reflections are blurred while moving (primary surface replacement
 for mirrors and glass is not in yet), and deforming meshes rebuild their acceleration structure
 rather than refit it.
@@ -908,7 +972,8 @@ cells), and a cheaper light-sampling MIS (the BSDF pdf alone where the guide is 
 | | **State 2026-12-19:** done as §7.3 and §9 describe: light path expressions, light groups, Cryptomatte, OIDN, regions, the `ucr` command and multi-part EXR, checked by `lpe_test`, `aov_test` and `exr_test`. usdcc Final Render writes the same file through its own queue, whole or in tiles, with changes to usdcc that are not merged yet: its depth, normals and ids match `ucr`'s bit for bit. Open: compacting stopped pixels, denoising guides through mirrors, one denoise over a tiled image (each tile is denoised alone), a product's `dataWindowNDC` in usdcc | |
 | M6 | Curves, points, displacement (subdivision is in, §4.4) and adaptive refinement, motion blur, volumes | Feature parity with hdCycles for common production scenes |
 | | **State 2026-12-19:** done as §4.4 to §4.7 describe, checked by `curves_test`, `displacement_test`, `motion_test` and `volume_test` on 26.08 and 26.11. Kitchen Set is as fast as before it (13.5 ms per sample). Not compared with hdCycles side by side. Open: depth of field, blur of lights and volumes, sampling glowing volumes as lights, displacement on the GPU | |
-| M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | — |
+| M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | CPU and Metal images agree in tests; the other two measured |
+| | **State 2026-12-19:** done: §5.1, §7.2 and §11.3, §11.4, checked by `cpu_test`, the geometry, light, AOV and volume tests on the CPU backend, and `interactive_test` with reuse and with the cache. Reuse is on, the cache off | |
 | M8 | OptiX backend | — |
 
 ---

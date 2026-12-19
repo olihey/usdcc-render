@@ -196,6 +196,10 @@ GfVec3f through(const GfVec3f& extinction, float length)
     return GfVec3f(std::exp(-extinction[0] * length), std::exp(-extinction[1] * length), std::exp(-extinction[2] * length));
 }
 
+// Two renders of one scene may differ by this much: a frame can start with the generic pipeline while
+// the specialised one still compiles, and the two round differently. Real changes are above 0.02.
+constexpr float kRounding = 1e-5f;
+
 float distance(const Image& a, const Image& b)
 {
     float most = 0.0f;
@@ -425,7 +429,8 @@ void partialEdits(const std::string& file)
         }
         Viewport fresh(stage, kFront, 32);
         check((distance(after, before) > 0.02f) == changes, what + (changes ? " is seen" : " changes nothing"));
-        check(distance(after, fresh.at(0, time).at("color")) == 0.0f, what + " gives what a fresh scene does");
+        const float apart = distance(after, fresh.at(0, time).at("color"));
+        check(apart <= kRounding, what + " gives what a fresh scene does (" + std::to_string(apart) + " apart)");
         check(reads == wanted, what + (wanted ? " reads the scene once" : " reads only what changed"));
         before = std::move(after);
     };
@@ -458,7 +463,8 @@ void edits(const std::string& file)
         const Image after = viewport.at(0, time).at("color");
         Viewport fresh(stage, kFront, 64);
         check(distance(after, before) > 0.05f, what + " is seen");
-        check(distance(after, fresh.at(0, time).at("color")) == 0.0f, what + " gives what a fresh scene does");
+        const float apart = distance(after, fresh.at(0, time).at("color"));
+        check(apart <= kRounding, what + " gives what a fresh scene does (" + std::to_string(apart) + " apart)");
     };
     fill(stage, v, {GfVec3f(1.5f)});
     same("another absorption");
