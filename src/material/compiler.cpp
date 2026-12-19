@@ -197,8 +197,18 @@ public:
     }
 
     bool run();
+    bool runDisplacement();
+    bool runVolume();
 
 private:
+    // What a node of type VDF or EDF comes to: absorption and scattering, or emission.
+    struct Medium
+    {
+        Val first, second, anisotropy;
+    };
+    bool medium(const std::string& nodeName, Medium* result);
+    // Reads the inputs of one of the network's own nodes.
+    InputFn inputsOf(const NetworkNode& node, const mx::ConstNodeDefPtr& def);
     // Emission
     Val emit(uint32_t op, int width, std::initializer_list<Val> args, uint32_t imm = 0,
              uint32_t extraArgs = 0);
@@ -1297,6 +1307,168 @@ void Compilation::surfaceUsdPreview(const InputFn& in,
     }
 }
 
+InputFn Compilation::inputsOf(const NetworkNode& node, const mx::ConstNodeDefPtr& def)
+{
+    return [this, &node, def](const std::string& name) -> Val {
+        auto i = node.inputs.find(name);
+        if (i == node.inputs.end())
+            return inputDefault(def, name);
+        mx::InputPtr decl = def->getActiveInput(name);
+        const int width = decl ? typeWidth(decl->getType()) : 0;
+        if (i->second.connected())
+        {
+            Val v = networkOutput(i->second.upstreamNode, i->second.upstreamOutput);
+            return v.valid ? resize(v, width ? width : v.width) : inputDefault(def, name);
+        }
+        if (i->second.value.kind == ParamValue::Kind::Floats)
+        {
+            float v[4] = {0, 0, 0, 0};
+            for (size_t k = 0; k < i->second.value.floats.size() && k < 4; ++k)
+                v[k] = i->second.value.floats[k];
+            return Val::constant(width ? width : 1, v);
+        }
+        return inputDefault(def, name);
+    };
+}
+
+bool Compilation::runDisplacement()
+{
+    std::fill(_result->slots, _result->slots + UCR_SLOT_STORAGE, 0.0f);
+    const auto found = _network.nodes.find(_network.displacementNode);
+    if (found == _network.nodes.end())
+        return false;
+    const mx::ConstNodeDefPtr def = _library->getNodeDef(found->second.nodeDef);
+    if (!def)
+    {
+        warn("unknown displacement " + found->second.nodeDef);
+        return false;
+    }
+    const InputFn in = inputsOf(found->second, def);
+    if (def->getNodeString() != "displacement" && def->getNodeString() != "UsdPreviewSurface")
+    {
+        warn("unsupported displacement " + def->getNodeString());
+        return false;
+    }
+    Val amount = in("displacement");
+    if (def->getNodeString() == "displacement")
+        amount = emit(UCR_OP_MUL, amount.width, {amount, broadcast(in("scale"), amount.width)});
+    if (amount.width == 1)
+        store(2, amount, 1);  // along the normal
+    else
+        store(0, amount, 3);
+    allocateRegisters();
+    return !_result->code.empty() || _result->slots[0] != 0.0f || _result->slots[1] != 0.0f ||
+           _result->slots[2] != 0.0f;
+}
+
+bool Compilation::medium(const std::string& nodeName, Medium* result)
+{
+    const Val zero = constant(3, {0.0f});
+    result->first = result->second = zero;
+    result->anisotropy = Val::scalar(0.0f);
+    const auto found = _network.nodes.find(nodeName);
+    if (found == _network.nodes.end() || ++_depth > 64)
+        return false;
+    const NetworkNode& node = found->second;
+    const mx::ConstNodeDefPtr def = _library->getNodeDef(node.nodeDef);
+    bool known = def != nullptr;
+    if (known)
+    {
+        const std::string cat = def->getNodeString();
+        const InputFn in = inputsOf(node, def);
+        const auto operand = [&](const char* name) {
+            Medium m;
+            const auto i = node.inputs.find(name);
+            if (i != node.inputs.end() && i->second.connected())
+                known = medium(i->second.upstreamNode, &m) && known;
+            else
+            {
+                m.first = m.second = zero;
+                m.anisotropy = Val::scalar(0.0f);
+            }
+            return m;
+        };
+        if (cat == "absorption_vdf")
+            result->first = in("absorption");
+        else if (cat == "anisotropic_vdf")
+        {
+            result->first = in("absorption");
+            result->second = in("scattering");
+            result->anisotropy = in("anisotropy");
+        }
+        else if (cat == "uniform_edf")
+            result->first = in("color");
+        else if (cat == "add" || cat == "mix")
+        {
+            Medium a = operand(cat == "add" ? "in1" : "fg"), b = operand(cat == "add" ? "in2" : "bg");
+            if (cat == "mix")
+            {
+                const Val w = broadcast(in("mix"), 3);
+                const Val rest = emit(UCR_OP_SUB, 3, {constant(3, {1.0f}), w});
+                for (Val* v : {&a.first, &a.second})
+                    *v = emit(UCR_OP_MUL, 3, {*v, w});
+                for (Val* v : {&b.first, &b.second})
+                    *v = emit(UCR_OP_MUL, 3, {*v, rest});
+            }
+            result->first = emit(UCR_OP_ADD, 3, {a.first, b.first});
+            result->second = emit(UCR_OP_ADD, 3, {a.second, b.second});
+            // One phase function stands for both: each as much as it scatters.
+            const Val third = constant(3, {1.0f / 3.0f});
+            const Val wa = emit(UCR_OP_DOT, 3, {a.second, third}), wb = emit(UCR_OP_DOT, 3, {b.second, third});
+            const Val sum = emit(UCR_OP_MAX, 1, {emit(UCR_OP_ADD, 1, {wa, wb}), Val::scalar(1e-20f)});
+            result->anisotropy =
+                emit(UCR_OP_DIV, 1, {emit(UCR_OP_ADD, 1, {emit(UCR_OP_MUL, 1, {a.anisotropy, wa}),
+                                                          emit(UCR_OP_MUL, 1, {b.anisotropy, wb})}), sum});
+        }
+        else if (cat == "multiply")
+        {
+            *result = operand("in1");
+            const Val w = broadcast(in("in2"), 3);
+            result->first = emit(UCR_OP_MUL, 3, {result->first, w});
+            result->second = emit(UCR_OP_MUL, 3, {result->second, w});
+        }
+        else
+            known = false;
+    }
+    if (!known)
+        warn("unsupported medium " + node.nodeDef);
+    --_depth;
+    return known;
+}
+
+bool Compilation::runVolume()
+{
+    std::fill(_result->slots, _result->slots + UCR_SLOT_STORAGE, 0.0f);
+    const auto found = _network.nodes.find(_network.volumeNode);
+    if (found == _network.nodes.end())
+        return false;
+    const mx::ConstNodeDefPtr def = _library->getNodeDef(found->second.nodeDef);
+    if (!def || def->getNodeString() != "volume")
+    {
+        warn("unsupported volume " + found->second.nodeDef);
+        return false;
+    }
+    bool known = true;
+    for (const char* input : {"vdf", "edf"})
+    {
+        const auto i = found->second.inputs.find(input);
+        if (i == found->second.inputs.end() || !i->second.connected())
+            continue;
+        Medium m;
+        known = medium(i->second.upstreamNode, &m) && known;
+        if (std::string(input) == "edf")
+        {
+            store(UCR_VOLUME_SLOT_EMISSION, m.first, 3);
+            continue;
+        }
+        store(UCR_VOLUME_SLOT_ABSORPTION, m.first, 3);
+        store(UCR_VOLUME_SLOT_SCATTERING, m.second, 3);
+        store(UCR_VOLUME_SLOT_ANISOTROPY, m.anisotropy, 1);
+    }
+    allocateRegisters();
+    return known;
+}
+
 bool Compilation::run()
 {
     defaultSlots(_result->slots);
@@ -1316,26 +1488,7 @@ bool Compilation::run()
         auto i = surface.inputs.find(name);
         return i != surface.inputs.end() && i->second.connected();
     };
-    InputFn in = [this, &surface, def](const std::string& name) -> Val {
-        auto i = surface.inputs.find(name);
-        if (i == surface.inputs.end())
-            return inputDefault(def, name);
-        mx::InputPtr decl = def->getActiveInput(name);
-        const int width = decl ? typeWidth(decl->getType()) : 0;
-        if (i->second.connected())
-        {
-            Val v = networkOutput(i->second.upstreamNode, i->second.upstreamOutput);
-            return v.valid ? resize(v, width ? width : v.width) : inputDefault(def, name);
-        }
-        if (i->second.value.kind == ParamValue::Kind::Floats)
-        {
-            float v[4] = {0, 0, 0, 0};
-            for (size_t k = 0; k < i->second.value.floats.size() && k < 4; ++k)
-                v[k] = i->second.value.floats[k];
-            return Val::constant(width ? width : 1, v);
-        }
-        return inputDefault(def, name);
-    };
+    const InputFn in = inputsOf(surface, def);
 
     bool known = true;
     if (cat == "open_pbr_surface")
@@ -1479,6 +1632,24 @@ bool MaterialCompiler::compile(const NetworkDesc& network, MaterialResources& re
     *result = CompiledMaterial();
     Compilation compilation(_library, network, resources, result);
     return compilation.run();
+}
+
+bool MaterialCompiler::compileDisplacement(const NetworkDesc& network, MaterialResources& resources,
+                                           CompiledMaterial* result) const
+{
+    *result = CompiledMaterial();
+    if (network.displacementNode.empty())
+        return false;
+    Compilation compilation(_library, network, resources, result);
+    return compilation.runDisplacement();
+}
+
+bool MaterialCompiler::compileVolume(const NetworkDesc& network, MaterialResources& resources,
+                                     CompiledMaterial* result) const
+{
+    *result = CompiledMaterial();
+    Compilation compilation(_library, network, resources, result);
+    return compilation.runVolume();
 }
 
 std::string MaterialCompiler::nodeDefForShaderId(const std::string& id)

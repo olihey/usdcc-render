@@ -17,6 +17,8 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
+class HdCamera;
+
 // Settings keys carry the delegate's namespace, so the same names work as attributes on a
 // UsdRenderSettings prim (usdcc FINAL_RENDER.md §2.2).
 #define HDUCR_SETTINGS_TOKENS             \
@@ -29,6 +31,8 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((glossyFilter, "ucr:glossyFilter"))  \
     ((pathGuiding, "ucr:pathGuiding"))    \
     ((seed, "ucr:seed"))                  \
+    ((motionBlur, "ucr:motionBlur"))      \
+    ((edgePixels, "ucr:edgePixels"))      \
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
     ((interactiveDenoise, "ucr:interactiveDenoise")) \
     ((interactiveScale, "ucr:interactiveScale")) \
@@ -118,7 +122,11 @@ public:
     void SetProgress(const Progress& progress);
 
     // The scene as of now, rebuilt if the scene index changed.
-    std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex, bool named = false);
+    std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex, bool named = false,
+                                                   HdUcrShutter const& shutter = {}, HdUcrView const& view = {});
+    // When the camera's shutter is open; closed where motion blur is off.
+    HdUcrShutter GetShutter(HdCamera const* camera);
+    std::vector<GfMatrix4d> GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter);
 
     // The final frames' denoiser, made when first asked for; null when there is none, said once.
     ucr::Denoiser* AcquireDenoiser();

@@ -9,14 +9,20 @@
 #pragma once
 
 #include "core/scene.h"
+#include "hydra/displacement.h"
+#include "hydra/shutter.h"
+#include "hydra/subdivision.h"
 
 #include <pxr/pxr.h>
 #include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/gf/range3f.h>
+#include <pxr/base/gf/vec2f.h>
 #include <pxr/base/vt/dictionary.h>
 #include <pxr/imaging/hd/sceneIndex.h>
 #include <pxr/imaging/hd/sceneIndexObserver.h>
 #include <pxr/usd/sdf/path.h>
 
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -27,6 +33,21 @@
 PXR_NAMESPACE_OPEN_SCOPE
 
 class HdRenderIndex;
+
+// The view surfaces are refined for (docs/ARCHITECTURE.md §4.4).
+struct HdUcrView
+{
+    GfMatrix4d worldToClip = GfMatrix4d(1.0);
+    GfVec2f ndcPerPixel = GfVec2f(0.0f);
+    float edgePixels = 0.0f;  // the edges' length on screen; 0 leaves refinement to the complexity
+
+    bool operator==(HdUcrView const& o) const
+    {
+        return edgePixels == o.edgePixels &&
+               (edgePixels <= 0.0f || (worldToClip == o.worldToClip && ndcPerPixel == o.ndcPerPixel));
+    }
+    bool operator!=(HdUcrView const& o) const { return !(*this == o); }
+};
 
 class HdUcrSceneObserver final : public HdSceneIndexObserver
 {
@@ -40,7 +61,16 @@ public:
     // The current scene, rebuilt if anything changed since the last call. The render index
     // supplies primId values, so the primId AOV matches Hydra's picking.
     // named asks for Cryptomatte's ids and names too.
-    std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex, bool named = false);
+    // Things that move while the shutter is open have their places and shapes over that time.
+    std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex, bool named = false,
+                                                   HdUcrShutter const& shutter = {}, HdUcrView const& view = {});
+
+    // Where a camera prim goes while the shutter is open, as what takes its place at the frame to
+    // the one at even times, at most UCR_MAX_CAMERA_KEYS. Empty when it stands still.
+    std::vector<GfMatrix4d> GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter);
+
+    // Whether the active RenderSettings prim turns motion blur off.
+    bool IsMotionBlurDisabled();
 
     // The namespaced settings of the RenderSettings prim the scene globals name as active,
     // read straight from the scene index. Empty when there is none.
@@ -92,10 +122,28 @@ private:
     uint32_t _CryptoId(uint32_t layer, std::string const& name);
     uint32_t _LightGroup(HdContainerDataSourceHandle const& light);
     uint32_t _LinkMask(HdContainerDataSourceHandle const& light, TfToken const& name);
-    const std::vector<Placement>& _Placements(SdfPath const& path, int depth);
-    const InstancerData& _Instancer(SdfPath const& path, int depth);
+    // At a time from the frame on: only transforms are read at other times than 0.
+    const std::vector<Placement>& _Placements(SdfPath const& path, int depth, float time = 0.0f);
+    const InstancerData& _Instancer(SdfPath const& path, int depth, float time);
+    void _ClearPlacements();
+    // The times at which what places a prim has samples round the shutter.
+    const std::vector<float>& _PlacementTimes(SdfPath const& path, int depth);
+    // Gives the count instances from first on, a prim's, their places over the shutter.
+    void _SetMotion(SdfPath const& path, uint32_t first, uint32_t count);
+    // What is done to a mesh besides reading it.
+    struct Recipe;
+    Recipe _Recipe(SdfPath const& path, HdSceneIndexPrim const& prim);
+    // Whether another view or places want any mesh refined otherwise than it is.
+    bool _RefinesOtherwise();
+    struct Displacement;
+    std::shared_ptr<const Displacement> _ReadDisplacement(SdfPath const& materialPath);
+    // Adds a volume prim's instances to _building, their linkMask its place among the prims until the
+    // lights' categories are known.
+    void _ReadVolume(HdRenderIndex* renderIndex, SdfPath const& path, HdSceneIndexPrim const& prim, uint32_t place);
+    // Reads the files of textures, new ones in parallel.
+    void _LoadTextures(std::vector<ucr::TextureDesc>* textures);
     std::shared_ptr<const ucr::MeshDesc> _Mesh(SdfPath const& path,
-                                               HdContainerDataSourceHandle const& prim);
+                                               HdSceneIndexPrim const& prim);
     uint32_t _Material(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim);
     // Compiles a material prim's network, its program appended to _building's.
     bool _CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material);
@@ -126,11 +174,14 @@ private:
     bool _InstancerMoved(SdfPath const& path, int depth) const;
     std::unordered_set<SdfPath, SdfPath::Hash> _materialPrims;
     std::vector<SdfPath> _lightPrims;  // in the order they were read
+    // Volumes, their fields and materials: a change of any reads the scene again.
+    std::unordered_set<SdfPath, SdfPath::Hash> _volumePrims;
     size_t _rebuiltCodeSize = 0;  // of the material programs after the last rebuild
     // The light linking categories lights name: a bit each, from 1 on.
     std::unordered_map<TfToken, uint32_t, TfToken::HashFunctor> _linkBits;
     bool _linkOverflow = false;
     bool _named = false;  // the scene has Cryptomatte's names
+    HdUcrShutter _shutter;
     std::shared_ptr<const ucr::SceneDesc> _scene;
 
     // A hash of everything a mesh is made from, and the meshes in use by it: prims with the same
@@ -149,11 +200,28 @@ private:
     // Kept across rebuilds until the prim's geometry changes.
     std::unordered_map<SdfPath, std::shared_ptr<const ucr::MeshDesc>, SdfPath::Hash> _meshCache;
 
+    // The volumes in use, by everything they are made from; null for those with nothing to show.
+    std::unordered_map<GeometryKey, std::shared_ptr<const ucr::VolumeDesc>, GeometryKey::Hash> _volumes;
+
+    HdUcrView _view;
+    bool _viewChanged = false;  // or something moved, since meshes were refined
+    std::unordered_map<SdfPath, GeometryKey, SdfPath::Hash> _recipeKeys;  // of the meshes in the cache
+    std::unordered_map<SdfPath, GfRange3f, SdfPath::Hash> _bounds;  // of meshes refined by size
+    // Of the materials meshes are bound to; null for those without.
+    std::unordered_map<SdfPath, std::shared_ptr<const Displacement>, SdfPath::Hash> _displacements;
+    uint64_t _displacedTriangles = 0;  // a displaced mesh may have, where no size on screen decides
+
     // Valid during one rebuild.
     std::shared_ptr<ucr::SceneDesc> _building;
+    std::unordered_map<SdfPath, Recipe, SdfPath::Hash> _recipes;
     std::unordered_map<SdfPath, GeometryKey, SdfPath::Hash> _geometryKeys;
-    std::unordered_map<SdfPath, std::vector<Placement>, SdfPath::Hash> _placements;
-    std::unordered_map<SdfPath, InstancerData, SdfPath::Hash> _instancers;
+    struct PlacementsAt
+    {
+        std::unordered_map<SdfPath, std::vector<Placement>, SdfPath::Hash> placements;
+        std::unordered_map<SdfPath, InstancerData, SdfPath::Hash> instancers;
+    };
+    std::map<float, PlacementsAt> _placements;  // by time
+    std::unordered_map<SdfPath, std::vector<float>, SdfPath::Hash> _placementTimes;
     std::unordered_map<SdfPath, std::string, SdfPath::Hash> _assetNames;
     std::unordered_map<std::string, uint32_t> _materialIndices;
     std::unordered_map<const ucr::MeshDesc*, uint32_t> _meshIndices;

@@ -29,6 +29,9 @@ std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays)
     auto mesh = std::make_shared<MeshDesc>();
     mesh->normalsPerCorner = arrays.normalsPerCorner;
     mesh->doubleSided = arrays.doubleSided;
+    mesh->keys = arrays.keys;
+    mesh->spheres = arrays.spheres;
+    mesh->segmentControls = arrays.segmentControls;
     mesh->primvars.resize(arrays.primvars.size());
 
     // Twice over the arrays: to add up their sizes, and to copy them.
@@ -51,6 +54,8 @@ std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays)
         place(arrays.normals, &mesh->normals);
         place(arrays.triangles, &mesh->triangles);
         place(arrays.faceIds, &mesh->faceIds);
+        place(arrays.controls, &mesh->controls);
+        place(arrays.segments, &mesh->segments);
         for (size_t i = 0; i < arrays.primvars.size(); ++i)
         {
             const MeshArrays::Primvar& from = arrays.primvars[i];
@@ -72,6 +77,28 @@ std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays)
     }
     placeAll();
     return mesh;
+}
+
+VolumeDesc::~VolumeDesc()
+{
+    std::free(block);
+}
+
+bool VolumeDesc::allocate()
+{
+    const size_t cells = size_t(bricks[0]) * bricks[1] * bricks[2];
+    const size_t values = brickCount * channels() * UCR_VOLUME_BRICK_VALUES;
+    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    blockSize = (cells * (sizeof(uint32_t) + sizeof(float)) + values * sizeof(uint16_t) + 16 + page - 1) / page * page;
+    if (posix_memalign(&block, page, blockSize) != 0)
+    {
+        block = nullptr;
+        return false;
+    }
+    index = static_cast<uint32_t*>(block);
+    majorants = reinterpret_cast<float*>(index + cells);
+    data = reinterpret_cast<uint16_t*>(majorants + cells);
+    return true;
 }
 
 uint32_t primvarNameId(const std::string& name)

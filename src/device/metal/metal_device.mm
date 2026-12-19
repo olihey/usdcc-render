@@ -64,7 +64,9 @@ enum : NSUInteger
     kSlotGuideModel = 25,
     kSlotPreviousInstances = 26,
     kSlotAovs = 27,
-    kSlotCount = 28,
+    kSlotMotion = 28,
+    kSlotVolumes = 29,
+    kSlotCount = 30,
 };
 
 // Threads per threadgroup: 8 x 8 = 64, what Cycles uses on M3 and later, where Dynamic Caching
@@ -88,6 +90,8 @@ struct MeshEntry
     std::shared_ptr<const MeshDesc> desc;
     id<MTLBuffer> data = nil;          // the mesh's block, in place
     id<MTLBuffer> primvarTable = nil;  // UcrPrimvarGpu per primvar, pointing into data
+    // Of a mesh that changes shape, where each key's vertices or control points are, then its radii.
+    id<MTLBuffer> keyTable = nil;
 
     // Where the GPU finds an array of the mesh.
     template <class T>
@@ -98,6 +102,102 @@ struct MeshEntry
     }
     id<MTLAccelerationStructure> blas = nil;
 };
+
+MTL4AccelerationStructureGeometryDescriptor* triangleGeometry(const MeshEntry& entry)
+{
+    const MeshDesc& mesh = *entry.desc;
+    MTL4AccelerationStructureTriangleGeometryDescriptor* geometry =
+        [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+    geometry.vertexBuffer =
+        MTL4BufferRangeMake(entry.address(mesh.positions), mesh.positions.size() * sizeof(float));
+    geometry.vertexFormat = MTLAttributeFormatFloat3;
+    geometry.vertexStride = 3 * sizeof(float);
+    geometry.indexBuffer =
+        MTL4BufferRangeMake(entry.address(mesh.triangles), mesh.triangles.size() * sizeof(uint32_t));
+    geometry.indexType = MTLIndexTypeUInt32;
+    geometry.triangleCount = mesh.triangleCount();
+    geometry.opaque = YES;
+    return geometry;
+}
+
+// The buffers of every key of count elements, stride bytes each, from address on: a run of entry.keyTable.
+MTL4BufferRange keyRanges(const MeshEntry& entry, size_t run, uint64_t address, size_t count, size_t stride)
+{
+    const size_t keys = entry.desc->keys;
+    MTL4BufferRange* ranges = static_cast<MTL4BufferRange*>(entry.keyTable.contents) + run * keys;
+    for (size_t k = 0; k < keys; ++k)
+        ranges[k] = MTL4BufferRangeMake(address + k * count * stride, count * stride);
+    return MTL4BufferRangeMake(entry.keyTable.gpuAddress + run * keys * sizeof(MTL4BufferRange),
+                               keys * sizeof(MTL4BufferRange));
+}
+
+MTL4AccelerationStructureGeometryDescriptor* movingTriangleGeometry(const MeshEntry& entry)
+{
+    const MeshDesc& mesh = *entry.desc;
+    MTL4AccelerationStructureMotionTriangleGeometryDescriptor* geometry =
+        [MTL4AccelerationStructureMotionTriangleGeometryDescriptor new];
+    geometry.vertexBuffers = keyRanges(entry, 0, entry.address(mesh.positions), mesh.vertexCount(), 3 * sizeof(float));
+    geometry.vertexFormat = MTLAttributeFormatFloat3;
+    geometry.vertexStride = 3 * sizeof(float);
+    geometry.indexBuffer =
+        MTL4BufferRangeMake(entry.address(mesh.triangles), mesh.triangles.size() * sizeof(uint32_t));
+    geometry.indexType = MTLIndexTypeUInt32;
+    geometry.triangleCount = mesh.triangleCount();
+    geometry.opaque = YES;
+    return geometry;
+}
+
+MTL4AccelerationStructureGeometryDescriptor* movingCurveGeometry(const MeshEntry& entry)
+{
+    const MeshDesc& mesh = *entry.desc;
+    MTL4AccelerationStructureMotionCurveGeometryDescriptor* geometry =
+        [MTL4AccelerationStructureMotionCurveGeometryDescriptor new];
+    const size_t stride = 4 * sizeof(float), count = mesh.controls.size() / 4 / mesh.keys;
+    const uint64_t controls = entry.address(mesh.controls);
+    geometry.controlPointBuffers = keyRanges(entry, 0, controls, count, stride);
+    geometry.controlPointCount = count;
+    geometry.controlPointStride = stride;
+    geometry.controlPointFormat = MTLAttributeFormatFloat3;
+    geometry.radiusBuffers = keyRanges(entry, 1, controls + 3 * sizeof(float), count, stride);
+    geometry.radiusFormat = MTLAttributeFormatFloat;
+    geometry.radiusStride = stride;
+    geometry.indexBuffer =
+        MTL4BufferRangeMake(entry.address(mesh.segments), mesh.segments.size() * sizeof(uint32_t));
+    geometry.indexType = MTLIndexTypeUInt32;
+    geometry.segmentCount = mesh.segments.size();
+    geometry.segmentControlPointCount = mesh.segmentControls;
+    geometry.curveType = MTLCurveTypeRound;
+    geometry.curveBasis = mesh.segmentControls == 2 ? MTLCurveBasisLinear : MTLCurveBasisBezier;
+    geometry.curveEndCaps = mesh.spheres ? MTLCurveEndCapsSphere : MTLCurveEndCapsDisk;
+    geometry.opaque = YES;
+    return geometry;
+}
+
+MTL4AccelerationStructureGeometryDescriptor* curveGeometry(const MeshEntry& entry)
+{
+    const MeshDesc& mesh = *entry.desc;
+    MTL4AccelerationStructureCurveGeometryDescriptor* geometry =
+        [MTL4AccelerationStructureCurveGeometryDescriptor new];
+    const uint64_t controls = entry.address(mesh.controls);
+    const size_t bytes = mesh.controls.size() * sizeof(float);
+    geometry.controlPointBuffer = MTL4BufferRangeMake(controls, bytes);
+    geometry.controlPointCount = mesh.controls.size() / 4;
+    geometry.controlPointStride = 4 * sizeof(float);
+    geometry.controlPointFormat = MTLAttributeFormatFloat3;
+    geometry.radiusBuffer = MTL4BufferRangeMake(controls + 3 * sizeof(float), bytes - 3 * sizeof(float));
+    geometry.radiusFormat = MTLAttributeFormatFloat;
+    geometry.radiusStride = 4 * sizeof(float);
+    geometry.indexBuffer =
+        MTL4BufferRangeMake(entry.address(mesh.segments), mesh.segments.size() * sizeof(uint32_t));
+    geometry.indexType = MTLIndexTypeUInt32;
+    geometry.segmentCount = mesh.segments.size();
+    geometry.segmentControlPointCount = mesh.segmentControls;
+    geometry.curveType = MTLCurveTypeRound;
+    geometry.curveBasis = mesh.segmentControls == 2 ? MTLCurveBasisLinear : MTLCurveBasisBezier;
+    geometry.curveEndCaps = mesh.spheres ? MTLCurveEndCapsSphere : MTLCurveEndCapsDisk;
+    geometry.opaque = YES;
+    return geometry;
+}
 
 // A mesh whose acceleration structure is still to be built.
 struct MeshBuild
@@ -149,6 +249,7 @@ private:
     bool buildBatch(std::vector<MeshBuild>& batch);
     bool buildInstances(const SceneDesc& scene);
     bool buildTextures(const SceneDesc& scene);
+    bool buildVolumes(const SceneDesc& scene);
     bool resizeFilm(int width, int height);
     // The buffers and tables of the frame's AOVs, made again when it asks for others.
     bool prepareAovs(const FrameRequest& request);
@@ -201,6 +302,11 @@ private:
     id<MTLBuffer> _guideCounts = nil;
     id<MTLBuffer> _guideModel = nil;
     id<MTLBuffer> _instanceDescriptors = nil;
+    id<MTLBuffer> _instanceMotion = nil;  // SceneDesc::motion, and a key for each instance that stands still
+    // The memory of the scene's volumes, shared with them as the meshes' is.
+    std::unordered_map<const VolumeDesc*, id<MTLBuffer>> _volumes;
+    id<MTLBuffer> _volumeTable = nil;
+    uint32_t _volumeCount = 0;
     id<MTLAccelerationStructure> _tlas = nil;
     uint32_t _instanceCount = 0;
     uint32_t _lightCount = 0;
@@ -582,20 +688,19 @@ bool MetalDevice::prepareMesh(const std::shared_ptr<const MeshDesc>& mesh, MeshB
     if (!entry.primvarTable)
         return false;
 
-    MTL4AccelerationStructureTriangleGeometryDescriptor* geometry =
-        [MTL4AccelerationStructureTriangleGeometryDescriptor new];
-    geometry.vertexBuffer = MTL4BufferRangeMake(entry.address(mesh->positions),
-                                                mesh->positions.size() * sizeof(float));
-    geometry.vertexFormat = MTLAttributeFormatFloat3;
-    geometry.vertexStride = 3 * sizeof(float);
-    geometry.indexBuffer = MTL4BufferRangeMake(entry.address(mesh->triangles),
-                                               mesh->triangles.size() * sizeof(uint32_t));
-    geometry.indexType = MTLIndexTypeUInt32;
-    geometry.triangleCount = mesh->triangleCount();
-    geometry.opaque = YES;
-
     build->descriptor = [MTL4PrimitiveAccelerationStructureDescriptor new];
-    build->descriptor.geometryDescriptors = @[geometry];
+    if (mesh->keys > 1)
+    {
+        entry.keyTable = makeBuffer(nullptr, 2 * mesh->keys * sizeof(MTL4BufferRange), @"mesh keys");
+        if (!entry.keyTable)
+            return false;
+        build->descriptor.motionKeyframeCount = mesh->keys;
+        build->descriptor.geometryDescriptors =
+            @[mesh->isCurves() ? movingCurveGeometry(entry) : movingTriangleGeometry(entry)];
+    }
+    else
+        build->descriptor.geometryDescriptors =
+            @[mesh->isCurves() ? curveGeometry(entry) : triangleGeometry(entry)];
     const MTLAccelerationStructureSizes sizes =
         [_device accelerationStructureSizesWithDescriptor:build->descriptor];
     entry.blas = [_device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
@@ -617,6 +722,8 @@ bool MetalDevice::buildBatch(std::vector<MeshBuild>& batch)
         for (const MeshBuild& build : batch)
         {
             [_residency addAllocation:build.entry.data];
+            if (build.entry.keyTable)
+                [_residency addAllocation:build.entry.keyTable];
             [_residency addAllocation:build.entry.blas];
             [_residency addAllocation:build.scratch];
         }
@@ -666,6 +773,9 @@ bool MetalDevice::buildBatch(std::vector<MeshBuild>& batch)
         for (size_t i = 0; i < batch.size(); ++i)
         {
             [_residency removeAllocation:batch[i].scratch];
+            if (batch[i].entry.keyTable)
+                [_residency removeAllocation:batch[i].entry.keyTable];
+            batch[i].entry.keyTable = nil;
             if (compacted[i] || !ok)
                 [_residency removeAllocation:batch[i].entry.blas];
             if (compacted[i])
@@ -696,6 +806,15 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         gpu.primvars = reinterpret_cast<const UcrPrimvarGpu*>(entry.primvarTable.gpuAddress);
         gpu.primvarCount = uint32_t(entry.desc->primvars.size());
         gpu.triangleCount = uint32_t(entry.desc->triangleCount());
+        gpu.segments = reinterpret_cast<const uint32_t*>(entry.address(entry.desc->segments));
+        gpu.controls = reinterpret_cast<const float*>(entry.address(entry.desc->controls));
+        if (entry.desc->isCurves())
+            gpu.flags |= UCR_MESH_CURVES | (entry.desc->spheres ? UCR_MESH_SPHERES : 0u) |
+                         (entry.desc->segmentControls == 2 ? UCR_MESH_STRAIGHT : 0u);
+        gpu.keys = entry.desc->keys;
+        gpu.keyPositions = uint32_t(entry.desc->vertexCount());
+        gpu.keyNormals = uint32_t(entry.desc->normals.size() / 3 / gpu.keys);
+        gpu.keyControls = uint32_t(entry.desc->controls.size() / 4 / gpu.keys);
         if (!entry.desc->normals.empty())
             gpu.flags |= UCR_MESH_HAS_NORMALS;
         if (entry.desc->normalsPerCorner)
@@ -704,8 +823,19 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
 
     std::vector<UcrInstanceGpu> instanceTable;
     std::vector<MTLIndirectAccelerationStructureInstanceDescriptor> descriptors;
+    // Where anything moves every instance has a motion descriptor and at least one key.
+    std::vector<MTLIndirectAccelerationStructureMotionInstanceDescriptor> movingDescriptors;
+    std::vector<float> motion;
+    bool moving = !scene.motion.empty();
+    for (const auto& mesh : scene.meshes)
+        moving = moving || mesh->keys > 1;
     instanceTable.reserve(scene.instances.size());
-    descriptors.reserve(scene.instances.size());
+    (moving ? movingDescriptors.reserve(scene.instances.size()) : descriptors.reserve(scene.instances.size()));
+    if (moving)
+    {
+        motion.reserve(scene.motion.size() + scene.instances.size() * 12);
+        motion = scene.motion;
+    }
     for (const InstanceDesc& inst : scene.instances)
     {
         if (inst.mesh >= scene.meshes.size())
@@ -734,7 +864,33 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         gpu.instanceId = inst.instanceId;
         gpu.emitterOffset = inst.emitterOffset;
         gpu.linkMask = inst.linkMask;
+        gpu.motionKeys = inst.motionKeys;
+        gpu.motionOffset = inst.motionOffset;
         instanceTable.push_back(gpu);
+
+        if (moving)
+        {
+            MTLIndirectAccelerationStructureMotionInstanceDescriptor desc{};
+            desc.options = MTLAccelerationStructureInstanceOptionOpaque |
+                           MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
+            desc.mask = inst.linkMask;
+            desc.userID = uint32_t(movingDescriptors.size());
+            desc.accelerationStructureID = _meshes.at(scene.meshes[inst.mesh].get()).blas.gpuResourceID;
+            desc.motionTransformsStartIndex = inst.motionOffset;
+            desc.motionTransformsCount = inst.motionKeys;
+            if (inst.motionKeys < 2)
+            {
+                desc.motionTransformsStartIndex = uint32_t(motion.size() / 12);
+                for (int row = 0; row < 4; ++row)
+                    for (int axis = 0; axis < 3; ++axis)
+                        motion.push_back(float(m[row * 4 + axis]));
+            }
+            desc.motionStartTime = 0.0f;
+            desc.motionEndTime = 1.0f;
+            desc.motionStartBorderMode = desc.motionEndBorderMode = MTLMotionBorderModeClamp;
+            movingDescriptors.push_back(desc);
+            continue;
+        }
 
         MTLIndirectAccelerationStructureInstanceDescriptor desc{};
         for (int col = 0; col < 4; ++col)
@@ -762,6 +918,13 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     }
     if (_sceneHasCutouts)
         _sceneFeatures |= UCR_FEATURE_CUTOUTS;
+    if (moving)
+        _sceneFeatures |= UCR_FEATURE_MOTION;
+    if (!scene.volumeInstances.empty())
+        _sceneFeatures |= UCR_FEATURE_VOLUMES;
+    for (const auto& mesh : scene.meshes)
+        if (mesh->isCurves())
+            _sceneFeatures |= UCR_FEATURE_CURVES;
     for (const UcrLightGpu& l : scene.lights)
     {
         if (l.type == UCR_LIGHT_RECT || l.type == UCR_LIGHT_DISK || l.type == UCR_LIGHT_SPHERE ||
@@ -796,7 +959,10 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     _lightTree = makeBuffer(scene.lightTree.data(), scene.lightTree.size() * sizeof(UcrLightTreeNodeGpu),
                             @"light tree");
     _emitters = makeBuffer(scene.emitters.data(), scene.emitters.size() * sizeof(UcrEmitterGpu), @"emitters");
-    _instanceCount = uint32_t(descriptors.size());
+    _instanceCount = uint32_t(instanceTable.size());
+    _instanceMotion = makeBuffer(motion.data(), motion.size() * sizeof(float), @"instance motion");
+    if (!buildVolumes(scene))
+        return false;
     std::vector<uint32_t> cryptoIds;
     cryptoIds.reserve(scene.instances.size() * UCR_CRYPTO_LAYERS);
     for (const InstanceDesc& inst : scene.instances)
@@ -805,27 +971,36 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     _tlas = nil;
     _instanceDescriptors = nil;
     if (!_meshTable || !_instanceTable || !_materialTable || !_lightTable || !_lightData || !_lightTree || !_emitters ||
-        !_cryptoIds ||
+        !_cryptoIds || !_instanceMotion ||
         !_materialCode || !_materialConstants)
         return false;
-    if (descriptors.empty())
+    if (instanceTable.empty())
     {
         updateResidency();
         [_residency commit];
         return true;
     }
 
-    _instanceDescriptors = makeBuffer(
-        descriptors.data(),
-        descriptors.size() * sizeof(MTLIndirectAccelerationStructureInstanceDescriptor),
-        @"instance descriptors");
+    const size_t stride = moving ? sizeof(MTLIndirectAccelerationStructureMotionInstanceDescriptor)
+                                 : sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+    _instanceDescriptors =
+        makeBuffer(moving ? static_cast<const void*>(movingDescriptors.data()) : descriptors.data(),
+                   instanceTable.size() * stride, @"instance descriptors");
     MTL4InstanceAccelerationStructureDescriptor* descriptor =
         [MTL4InstanceAccelerationStructureDescriptor new];
     descriptor.instanceDescriptorBuffer =
         MTL4BufferRangeMake(_instanceDescriptors.gpuAddress, _instanceDescriptors.length);
-    descriptor.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
-    descriptor.instanceCount = descriptors.size();
-    descriptor.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+    descriptor.instanceDescriptorStride = stride;
+    descriptor.instanceCount = instanceTable.size();
+    descriptor.instanceDescriptorType = moving ? MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion
+                                               : MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+    if (moving)
+    {
+        descriptor.motionTransformBuffer = MTL4BufferRangeMake(_instanceMotion.gpuAddress, _instanceMotion.length);
+        descriptor.motionTransformCount = motion.size() / 12;
+        descriptor.motionTransformType = MTLTransformTypePackedFloat4x3;
+        descriptor.motionTransformStride = 12 * sizeof(float);
+    }
 
     const MTLAccelerationStructureSizes sizes =
         [_device accelerationStructureSizesWithDescriptor:descriptor];
@@ -962,6 +1137,82 @@ bool MetalDevice::prepareAovs(const FrameRequest& request)
     return true;
 }
 
+bool MetalDevice::buildVolumes(const SceneDesc& scene)
+{
+    std::unordered_map<const VolumeDesc*, id<MTLBuffer>> volumes;
+    for (const std::shared_ptr<const VolumeDesc>& volume : scene.volumes)
+    {
+        id<MTLBuffer> __strong& buffer = volumes[volume.get()];
+        if (const auto known = _volumes.find(volume.get()); known != _volumes.end())
+            buffer = known->second;
+        if (buffer)
+            continue;
+        std::shared_ptr<const VolumeDesc> owner = volume;
+        buffer = [_device newBufferWithBytesNoCopy:volume->block
+                                            length:volume->blockSize
+                                           options:MTLResourceStorageModeShared
+                                       deallocator:^(void*, NSUInteger) { (void)owner; }];
+        if (!buffer)
+            return false;
+        buffer.label = @"volume";
+    }
+    _volumes = std::move(volumes);
+
+    std::vector<UcrVolumeGpu> table;
+    for (const VolumeInstanceDesc& inst : scene.volumeInstances)
+    {
+        const VolumeDesc& volume = *scene.volumes[inst.volume];
+        const uint64_t base = _volumes.at(&volume).gpuAddress;
+        const auto at = [&](const void* p) { return base + uint64_t(static_cast<const char*>(p) - static_cast<const char*>(volume.block)); };
+        UcrVolumeGpu gpu{};
+        gpu.index = reinterpret_cast<const uint32_t*>(at(volume.index));
+        gpu.majorants = reinterpret_cast<const float*>(at(volume.majorants));
+        gpu.data = reinterpret_cast<const uint16_t*>(at(volume.data));
+        // Voxels to the world, whose inverse the kernels need; rows of m are for row vectors.
+        double m[4][4] = {};
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                for (int k = 0; k < 4; ++k)
+                    m[r][c] += volume.gridToVolume[r * 4 + k] * inst.volumeToWorld[k * 4 + c];
+        const double det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                           m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        if (!(std::abs(det) > 1e-300))
+            continue;
+        for (int r = 0; r < 3; ++r)
+        {
+            double offset = 0.0;
+            for (int c = 0; c < 3; ++c)
+            {
+                // The inverse's element (c, r), which for column vectors is at row r, column c.
+                const int a = (r + 1) % 3, b = (r + 2) % 3, d = (c + 1) % 3, e = (c + 2) % 3;
+                const double inverse = (m[a][d] * m[b][e] - m[a][e] * m[b][d]) / det;
+                gpu.worldToGrid[r * 4 + c] = float(inverse);
+                offset -= m[3][c] * inverse;
+            }
+            gpu.worldToGrid[r * 4 + 3] = float(offset);
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            gpu.bricks[k] = volume.bricks[k];
+            gpu.extinction[k] = volume.extinction[k];
+            gpu.albedo[k] = volume.albedo[k];
+            gpu.emission[k] = volume.emission[k];
+        }
+        gpu.channels = volume.channels();
+        gpu.extinctionChannels = volume.extinctionChannels;
+        gpu.scatteringChannels = volume.scatteringChannels;
+        gpu.emissionChannels = volume.emissionChannels;
+        gpu.anisotropy = volume.anisotropy;
+        gpu.primId = inst.primId;
+        gpu.instanceId = inst.instanceId;
+        gpu.linkMask = inst.linkMask;
+        table.push_back(gpu);
+    }
+    _volumeCount = uint32_t(table.size());
+    _volumeTable = makeBuffer(table.data(), table.size() * sizeof(UcrVolumeGpu), @"volume table");
+    return _volumeTable != nil;
+}
+
 void MetalDevice::updateResidency()
 {
     [_residency removeAllAllocations];
@@ -993,6 +1244,10 @@ void MetalDevice::updateResidency()
     add(_guideCounts);
     add(_guideModel);
     add(_instanceDescriptors);
+    add(_instanceMotion);
+    add(_volumeTable);
+    for (const auto& entry : _volumes)
+        add(entry.second);
     add(_tlas);
     add(_accum);
     add(_color);
@@ -1046,6 +1301,7 @@ UcrFrameParams MetalDevice::frameParams(const FrameRequest& request) const
     params.glossyFilter = request.glossyFilter;
     params.seed = request.seed;
     params.instanceCount = _instanceCount;
+    params.volumeCount = _volumeCount;
     params.debugView = request.debugView;
     const bool domeSeen = request.domeVisibleToCamera && !(_scene && _scene->domeIsDefault);
     params.flags = (domeSeen ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u) | (_sceneHasCutouts ? UCR_FRAME_HAS_CUTOUTS : 0u);
@@ -1053,6 +1309,9 @@ UcrFrameParams MetalDevice::frameParams(const FrameRequest& request) const
     params.noiseThreshold = std::max(request.noiseThreshold, 0.0f);
     params.minSamples = std::max<uint32_t>(request.minSamples, 2);
     params.maxSamples = request.maxSamples;
+    params.frameTime = request.frameTime;
+    params.cameraKeys = uint32_t(std::min<size_t>(request.cameraMotion.size() / 16, UCR_MAX_CAMERA_KEYS));
+    std::copy_n(request.cameraMotion.begin(), params.cameraKeys * 16, params.cameraMotion);
     return params;
 }
 
@@ -1070,6 +1329,8 @@ void MetalDevice::bindScene()
     [_arguments setAddress:_lightData.gpuAddress atIndex:kSlotLightData];
     [_arguments setAddress:_lightTree.gpuAddress atIndex:kSlotLightTree];
     [_arguments setAddress:_emitters.gpuAddress atIndex:kSlotEmitters];
+    [_arguments setAddress:_instanceMotion.gpuAddress atIndex:kSlotMotion];
+    [_arguments setAddress:_volumeTable.gpuAddress atIndex:kSlotVolumes];
     if (_tlas)
         [_arguments setResource:_tlas.gpuResourceID atBufferIndex:kSlotAccel];
 }
@@ -1120,6 +1381,7 @@ bool MetalDevice::renderInteractive(const FrameRequest& request)
     params.ndcScale[0] *= float(_width) / float(params.width);
     params.ndcScale[1] *= float(_height) / float(params.height);
     params.samplesPerPixel = 1;
+    params.cameraKeys = 0;
     params.debugView = UCR_DEBUG_VIEW_NONE;
     InteractiveFrame::jitter(request.sampleIndex, params.jitter);
     if (!_interactiveHistory)

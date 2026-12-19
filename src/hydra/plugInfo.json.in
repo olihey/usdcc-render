@@ -14,6 +14,12 @@
                         "loadWithRenderer": "usdcc Render",
                         "priority": 0
                     },
+                    "HdUcr_VelocityMotionSceneIndexPlugin": {
+                        "bases": ["HdSceneIndexPlugin"],
+                        "displayName": "Moves points and instances by their velocities for usdcc Render",
+                        "loadWithRenderer": "usdcc Render",
+                        "priority": 0
+                    },
                     "HdUcr_LightLinkingSceneIndexPlugin": {
                         "bases": ["HdSceneIndexPlugin"],
                         "displayName": "Resolves light linking for usdcc Render",

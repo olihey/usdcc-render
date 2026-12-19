@@ -10,6 +10,7 @@
 #include <pxr/base/tf/getenv.h>
 #include <pxr/base/work/loops.h>
 #include <pxr/imaging/cameraUtil/framing.h>
+#include <pxr/imaging/hd/camera.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPassState.h>
 #include <pxr/imaging/hd/tokens.h>
@@ -197,8 +198,25 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     gathered.push_back("cryptomatte " + std::to_string(cryptoMask));
 
     ucr::Device* device = _renderDelegate->AcquireDevice();
+    HdCamera const* camera = renderPassState->GetCamera();
+    const HdUcrShutter shutter = _renderDelegate->GetShutter(camera);
+    // The projection maps the data window to NDC [-1, 1], as Storm's viewport does.
+    const float ndc[4] = {2.0f / float(dataWindow.GetWidth()), 2.0f / float(dataWindow.GetHeight()),
+                          2.0f * float(region.GetMinX() - dataWindow.GetMinX()) / float(dataWindow.GetWidth()) - 1.0f,
+                          2.0f * float(region.GetMinY() - dataWindow.GetMinY()) / float(dataWindow.GetHeight()) - 1.0f};
+    const GfMatrix4d worldToClip =
+        renderPassState->GetWorldToViewMatrix() * renderPassState->GetProjectionMatrix();
+    // Surfaces are refined for a view once it stays, not for every one on the way there.
+    HdUcrView view;
+    view.worldToClip = worldToClip;
+    view.ndcPerPixel = GfVec2f(ndc[0], ndc[1]);
+    view.edgePixels = std::max(0.0f, _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->edgePixels, 0.0f));
+    if (view == _lastView || view.edgePixels != _refinedView.edgePixels)
+        _refinedView = view;
+    _lastView = view;
     const auto sceneStart = std::chrono::steady_clock::now();
-    std::shared_ptr<const ucr::SceneDesc> scene = _renderDelegate->GetScene(GetRenderIndex(), cryptoMask != 0u);
+    std::shared_ptr<const ucr::SceneDesc> scene =
+        _renderDelegate->GetScene(GetRenderIndex(), cryptoMask != 0u, shutter, _refinedView);
     device->setScene(scene);
     const auto deviceStart = std::chrono::steady_clock::now();
     device->prepareScene();
@@ -206,12 +224,14 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const double deviceUpdateMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - deviceStart).count();
 
-    // The projection maps the data window to NDC [-1, 1], as Storm's viewport does.
-    const float ndc[4] = {2.0f / float(dataWindow.GetWidth()), 2.0f / float(dataWindow.GetHeight()),
-                          2.0f * float(region.GetMinX() - dataWindow.GetMinX()) / float(dataWindow.GetWidth()) - 1.0f,
-                          2.0f * float(region.GetMinY() - dataWindow.GetMinY()) / float(dataWindow.GetHeight()) - 1.0f};
-    const GfMatrix4d worldToClip =
-        renderPassState->GetWorldToViewMatrix() * renderPassState->GetProjectionMatrix();
+    const GfMatrix4d clipToWorld = worldToClip.GetInverse();
+    std::vector<float> cameraMotion;
+    if (shutter.Moves())
+        for (GfMatrix4d const& moved : _renderDelegate->GetCameraMotion(camera->GetId(), shutter))
+        {
+            const GfMatrix4d there = clipToWorld * moved;
+            cameraMotion.insert(cameraMotion.end(), there.data(), there.data() + 16);
+        }
 
     if (!_lpes || _filmAovs != gathered || _lightGroups != scene->lightGroups)
     {
@@ -243,6 +263,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const unsigned int settingsVersion = _renderDelegate->GetRenderSettingsVersion();
     const bool restart = device != _device || scene->version != _sceneVersion ||
                          settingsVersion != _settingsVersion || worldToClip != _worldToClip ||
+                         shutter != _shutter || cameraMotion != _cameraMotion ||
                          region != _region || _filmAovs != gathered ||
                          !std::equal(ndc, ndc + 4, _ndc);
     // What changed is the view or the scene of an image already on screen: someone is working
@@ -255,6 +276,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _sceneVersion = scene->version;
         _settingsVersion = settingsVersion;
         _worldToClip = worldToClip;
+        _shutter = shutter;
+        _cameraMotion = cameraMotion;
         std::copy(ndc, ndc + 4, _ndc);
         _region = region;
         _filmAovs = gathered;
@@ -281,9 +304,10 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     ucr::FrameRequest request;
     request.width = width;
     request.height = height;
-    const GfMatrix4d clipToWorld = worldToClip.GetInverse();
     std::copy(worldToClip.data(), worldToClip.data() + 16, request.worldToClip);
     std::copy(clipToWorld.data(), clipToWorld.data() + 16, request.clipToWorld);
+    request.frameTime = shutter.Frame();
+    request.cameraMotion = cameraMotion;
     request.ndcScale[0] = ndc[0];
     request.ndcScale[1] = ndc[1];
     request.ndcOffset[0] = ndc[2];
@@ -378,7 +402,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
             break;
     }
     const bool wasConverged = _converged && !restart;
-    _converged = _samples >= maxSamples || _allStopped;
+    _converged = (_samples >= maxSamples || _allStopped) && _refinedView == _lastView;
     const ucr::FilmView film = device->film();
     if (denoising && _converged && _denoised.empty() && film.aovs && request.debugView == UCR_DEBUG_VIEW_NONE)
         _Denoise(film, channels, albedoChannel, normalChannel, denoise == "all");

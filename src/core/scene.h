@@ -35,6 +35,9 @@ struct ArrayView
 // What a mesh is made from (makeMesh).
 struct MeshArrays
 {
+    // A mesh that changes shape while the shutter is open has its positions, normals and controls
+    // this many times over, at even times from when it opens to when it closes.
+    uint32_t keys = 1;
     std::vector<float> positions;       // xyz per vertex, object space
     std::vector<float> normals;         // xyz per vertex or per triangle corner, may be empty
     bool normalsPerCorner = false;
@@ -43,6 +46,15 @@ struct MeshArrays
     bool doubleSided = false;
     std::vector<uint32_t> triangles;    // three vertex indices per triangle
     std::vector<int32_t> faceIds;       // authored face of each triangle
+
+    // Round curves instead of triangles: straight or cubic Bezier segments, connected where one
+    // starts at the control point the one before ends at. positions and normals are empty then, and
+    // triangles holds for each segment the vertices of its two ends, the second one twice, which is
+    // how primvars are read (their values being per end, or per curve in faceIds).
+    std::vector<float> controls;     // xyz and radius
+    std::vector<uint32_t> segments;  // first control point of each
+    uint32_t segmentControls = 4;    // control points of a segment: 4, or 2 for straight ones
+    bool spheres = false;            // each segment stands for a sphere
 
     // Numeric primvars other than points and normals, ready for the kernels: uniform ones per
     // triangle, face-varying ones per triangle corner.
@@ -68,12 +80,17 @@ struct MeshDesc
     void* block = nullptr;
     size_t blockSize = 0;
 
+    uint32_t keys = 1;
     ArrayView<float> positions;
     ArrayView<float> normals;
     bool normalsPerCorner = false;
     bool doubleSided = false;
     ArrayView<uint32_t> triangles;
     ArrayView<int32_t> faceIds;
+    ArrayView<float> controls;  // round curves, as in MeshArrays
+    ArrayView<uint32_t> segments;
+    uint32_t segmentControls = 4;
+    bool spheres = false;
     struct Primvar
     {
         uint32_t name = 0;
@@ -83,8 +100,9 @@ struct MeshDesc
     };
     std::vector<Primvar> primvars;
 
-    size_t vertexCount() const { return positions.size() / 3; }
-    size_t triangleCount() const { return triangles.size() / 3; }
+    size_t vertexCount() const { return positions.size() / 3 / keys; }
+    size_t triangleCount() const { return triangles.size() / 3; }  // or segments
+    bool isCurves() const { return !segments.empty(); }
 };
 
 // Null when there is no memory for it.
@@ -100,7 +118,53 @@ struct InstanceDesc
     int32_t instanceId = -1;
     uint32_t emitterOffset = UCR_NO_EMITTER;  // UcrInstanceGpu::emitterOffset
     uint32_t linkMask = UCR_LINK_EVERYONE;    // UcrInstanceGpu::linkMask
+    // Where it is while the shutter is open, when it moves: that many keys of SceneDesc::motion, at
+    // even times, from this one on.
+    uint32_t motionKeys = 1;
+    uint32_t motionOffset = 0;
     uint32_t cryptoIds[UCR_CRYPTO_LAYERS] = {0, 0, 0};  // cryptoHash of SceneDesc::cryptoNames
+};
+
+// A medium in space, as the kernels read it (UcrVolumeGpu says what its values are); like a mesh in
+// one block of memory, shared and never changed.
+struct VolumeDesc
+{
+    VolumeDesc() = default;
+    ~VolumeDesc();
+    VolumeDesc(const VolumeDesc&) = delete;
+    VolumeDesc& operator=(const VolumeDesc&) = delete;
+
+    void* block = nullptr;
+    size_t blockSize = 0;
+
+    uint32_t bricks[3] = {0, 0, 0};
+    size_t brickCount = 0;  // those with something in them
+    // Its place in the block: indices, majorants and values.
+    uint32_t* index = nullptr;
+    float* majorants = nullptr;
+    uint16_t* data = nullptr;
+    uint32_t extinctionChannels = 1;
+    uint32_t scatteringChannels = 0;
+    uint32_t emissionChannels = 0;
+    float anisotropy = 0.0f;
+    float extinction[3] = {1.0f, 1.0f, 1.0f};
+    float albedo[3] = {0.0f, 0.0f, 0.0f};
+    float emission[3] = {0.0f, 0.0f, 0.0f};
+    // Its voxels, counted from 0 at the first brick, to the space of its prim, for row vectors.
+    double gridToVolume[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+
+    uint32_t channels() const { return extinctionChannels + scatteringChannels + emissionChannels; }
+    // Memory for what bricks, brickCount and the channels say; false when there is none.
+    bool allocate();
+};
+
+struct VolumeInstanceDesc
+{
+    uint32_t volume = 0;  // index into SceneDesc::volumes
+    double volumeToWorld[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    int32_t primId = -1;
+    int32_t instanceId = -1;
+    uint32_t linkMask = UCR_LINK_EVERYONE;
 };
 
 // Texels of a texture, RGBA, rows bottom to top: row 0 is t = 0 of the texture coordinates, as
@@ -199,6 +263,9 @@ struct SceneDesc
     std::vector<float> materialConstants;  // and their constants
     std::vector<TextureDesc> textures;      // indexed by the programs' IMAGE instructions
     std::vector<InstanceDesc> instances;
+    std::vector<float> motion;  // of moving instances, 12 floats a key: objectToWorld without its last column
+    std::vector<std::shared_ptr<const VolumeDesc>> volumes;
+    std::vector<VolumeInstanceDesc> volumeInstances;
     std::vector<UcrLightGpu> lights;
     std::vector<float> lightData;  // dome importance maps (UcrLightGpu::dataOffset)
     uint32_t sampledLightCount = 0;  // the lights next event estimation picks from come first

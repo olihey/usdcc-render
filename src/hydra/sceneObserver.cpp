@@ -2,18 +2,21 @@
 
 #include "core/aov.h"
 
-#include "hydra/subdivision.h"
+#include "hydra/curves.h"
 #include "hydra/textureLoader.h"
+#include "hydra/volume.h"
 #include "core/ies.h"
 #include "core/light_tree.h"
 #include "material/compiler.h"
 
+#include <limits>
 #include <unordered_map>
 
 #include <pxr/base/arch/hash.h>
 #include <pxr/base/gf/quatd.h>
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/quath.h>
+#include <pxr/base/gf/range3d.h>
 #include <pxr/base/gf/rotation.h>
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/vec2d.h>
@@ -38,6 +41,8 @@
 #include <pxr/usd/ar/resolver.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/types.h>
+#include <pxr/imaging/hd/basisCurvesSchema.h>
+#include <pxr/imaging/hd/basisCurvesTopologySchema.h>
 #include <pxr/imaging/hd/categoriesSchema.h>
 #include <pxr/imaging/hd/dataSourceMaterialNetworkInterface.h>
 #include <pxr/imaging/hd/instancedBySchema.h>
@@ -65,6 +70,8 @@
 #include <pxr/imaging/hd/subdivisionTagsSchema.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/visibilitySchema.h>
+#include <pxr/imaging/hd/volumeFieldBindingSchema.h>
+#include <pxr/imaging/hd/volumeFieldSchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
 #include <pxr/imaging/hdMtlx/hdMtlx.h>
 #include <pxr/usd/sdf/assetPath.h>
@@ -116,12 +123,51 @@ VtValue SampledValue(HdDataSourceBaseHandle const& ds)
     return VtValue();
 }
 
-GfMatrix4d PrimTransform(HdContainerDataSourceHandle const& prim)
+GfMatrix4d PrimTransform(HdContainerDataSourceHandle const& prim, float time = 0.0f)
 {
     HdXformSchema xform = HdXformSchema::GetFromParent(prim);
     if (HdMatrixDataSourceHandle matrix = xform.GetMatrix())
-        return matrix->GetTypedValue(0.0f);
+        return matrix->GetTypedValue(time);
     return GfMatrix4d(1.0);
+}
+
+// Adds the times at which a value that changes while the shutter is open has samples.
+void AddSampleTimes(HdSampledDataSourceHandle const& source, HdUcrShutter const& shutter, std::vector<float>* times)
+{
+    std::vector<HdSampledDataSource::Time> samples;
+    if (source && source->GetContributingSampleTimesForInterval(shutter.open, shutter.close, &samples) &&
+        samples.size() > 1)
+        times->insert(times->end(), samples.begin(), samples.end());
+}
+
+// How many even keys show what changes at times: every sample within the shutter is on one, or as
+// good as. 1 when nothing changes.
+int KeyCount(std::vector<float> const& times, HdUcrShutter const& shutter)
+{
+    constexpr int kMostKeys = 9;
+    if (times.empty())
+        return 1;
+    for (int intervals = 1; intervals + 1 < kMostKeys; ++intervals)
+        if (std::all_of(times.begin(), times.end(), [&](float time) {
+                const float at = (time - shutter.open) / (shutter.close - shutter.open) * float(intervals);
+                return at <= 0.0f || at >= float(intervals) || std::abs(at - std::round(at)) < 0.02f * float(intervals);
+            }))
+            return intervals + 1;
+    return kMostKeys;
+}
+
+// Whether a step from one transform to the next turns so far that the straight way between them,
+// which is what the ray tracer takes, would be seen: 5 degrees leave a thousandth of the radius.
+bool TurnsFar(GfMatrix4d const& a, GfMatrix4d const& b)
+{
+    constexpr double kCosine = 0.9962;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const GfVec3d u = a.GetRow3(axis), v = b.GetRow3(axis);
+        if (GfDot(u, v) < kCosine * u.GetLength() * v.GetLength())
+            return true;
+    }
+    return false;
 }
 
 bool PrimVisible(HdContainerDataSourceHandle const& prim)
@@ -139,7 +185,7 @@ bool PrimRenderable(HdContainerDataSourceHandle const& prim)
 }
 
 VtValue PrimvarValue(HdContainerDataSourceHandle const& prim, TfToken const& name,
-                     TfToken* interpolation = nullptr)
+                     TfToken* interpolation = nullptr, float time = 0.0f)
 {
     HdPrimvarSchema primvar = HdPrimvarsSchema::GetFromParent(prim).GetPrimvar(name);
     if (!primvar)
@@ -147,8 +193,28 @@ VtValue PrimvarValue(HdContainerDataSourceHandle const& prim, TfToken const& nam
     if (interpolation)
         *interpolation = TypedValue<TfToken>(primvar.GetInterpolation(), TfToken());
     if (HdSampledDataSourceHandle value = primvar.GetFlattenedPrimvarValue())
-        return value->GetValue(0.0f);
+        return value->GetValue(time);
     return VtValue();
+}
+
+// The primvars that give geometry its shape, which moves with the shutter open. The others are
+// those of the frame.
+const TfTokenVector& ShapePrimvars()
+{
+    static const TfTokenVector names = {HdTokens->points, HdTokens->normals, HdTokens->widths};
+    return names;
+}
+
+int ShapeKeys(HdContainerDataSourceHandle const& prim, HdUcrShutter const& shutter)
+{
+    if (!shutter.Moves())
+        return 1;
+    std::vector<float> times;
+    HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim);
+    for (const TfToken& name : ShapePrimvars())
+        if (HdPrimvarSchema primvar = primvars.GetPrimvar(name))
+            AddSampleTimes(primvar.GetFlattenedPrimvarValue(), shutter, &times);
+    return KeyCount(times, shutter);
 }
 
 VtVec3fArray ToVec3fArray(VtValue const& value)
@@ -244,35 +310,10 @@ float Luminance(GfVec3f const& c)
     return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
 }
 
-// A texel as linear RGB, any of TextureImage's formats.
 GfVec3f TexelRgb(ucr::TextureImage const& image, const uint8_t* pixels, size_t index)
 {
-    using Format = ucr::TextureImage::Format;
-    const auto srgb = [](float c) {
-        return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
-    };
-    const uint8_t* p = pixels + index * image.bytesPerPixel();
-    switch (image.format)
-    {
-    case Format::R8: return GfVec3f(p[0] / 255.0f);
-    case Format::R8Srgb: return GfVec3f(srgb(p[0] / 255.0f));
-    case Format::Rg8: return GfVec3f(p[0] / 255.0f);
-    case Format::Rgba8: return GfVec3f(p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f);
-    case Format::Rgba8Srgb: return GfVec3f(srgb(p[0] / 255.0f), srgb(p[1] / 255.0f), srgb(p[2] / 255.0f));
-    case Format::R16Float:
-    case Format::Rg16Float: return GfVec3f(float(reinterpret_cast<const GfHalf*>(p)[0]));
-    case Format::Rgba16Float:
-    {
-        const GfHalf* h = reinterpret_cast<const GfHalf*>(p);
-        return GfVec3f(float(h[0]), float(h[1]), float(h[2]));
-    }
-    case Format::Rgba32Float:
-    {
-        const float* f = reinterpret_cast<const float*>(p);
-        return GfVec3f(f[0], f[1], f[2]);
-    }
-    }
-    return GfVec3f(0.0f);
+    const GfVec4f texel = HdUcrTexel(image, pixels, index);
+    return GfVec3f(texel[0], texel[1], texel[2]);
 }
 
 // The cells of a w x h grid along a generalised Hilbert curve (Cerveny's gilbert2d): each step
@@ -661,13 +702,12 @@ VtIntArray WeldCorners(VtIntArray const& points, std::vector<float>* values, uin
     return indices;
 }
 
-// Of everything a mesh is made from (HdUcrSceneObserver::_Mesh).
-DataHash HashGeometry(HdContainerDataSourceHandle const& prim)
+void HashMeshTopology(HdContainerDataSourceHandle const& prim, bool refined, DataHash* result)
 {
-    DataHash hash;
+    DataHash& hash = *result;
     HdMeshSchema meshSchema = HdMeshSchema::GetFromParent(prim);
     if (!meshSchema)
-        return hash;
+        return;
     bool doubleSided = false;
     if (HdBoolDataSourceHandle source = meshSchema.GetDoubleSided())
         doubleSided = source->GetTypedValue(0.0f);
@@ -678,11 +718,9 @@ DataHash HashGeometry(HdContainerDataSourceHandle const& prim)
     hash.Add(topology.GetFaceVertexCounts());
     hash.Add(topology.GetFaceVertexIndices());
     hash.Add(topology.GetHoleIndices());
-    const int level = RefineLevel(prim);
-    if (level > 0)
+    if (refined)
     {
         const PxOsdSubdivTags tags = SubdivisionTags(meshSchema);
-        hash.Add(level);
         for (const TfToken& rule : {tags.GetVertexInterpolationRule(), tags.GetFaceVaryingInterpolationRule(),
                                     tags.GetTriangleSubdivision()})
             hash.Add(rule);
@@ -691,6 +729,79 @@ DataHash HashGeometry(HdContainerDataSourceHandle const& prim)
         for (const VtFloatArray& array : {tags.GetCreaseWeights(), tags.GetCornerWeights()})
             hash.Add(array.cdata(), array.size() * sizeof(float));
     }
+}
+
+// Triangles of displaced meshes whose size on screen nobody asked to follow: of one, and all.
+constexpr uint64_t kMostDisplacedTriangles = 1u << 20, kLeastDisplacedTriangles = 1u << 14;
+constexpr uint64_t kAllDisplacedTriangles = 1u << 24;
+
+// What is done to a mesh besides reading it.
+struct MeshRecipe
+{
+    HdUcrRefinement refinement;
+    std::shared_ptr<const HdUcrDisplacement> displacement;  // null without
+    DataHash displacementHash;
+
+    // Cut by size rather than by level (HdUcrDice).
+    bool Dices() const { return displacement || refinement.edgeLength > 0.0f; }
+    bool Refines() const { return Dices() || refinement.level > 0; }
+    DataHash Hash() const
+    {
+        DataHash hash;
+        if (!Refines())
+            return hash;
+        hash.Add(refinement.level);
+        hash.Add(&refinement.edgeLength, sizeof(float));
+        hash.Add(&refinement.triangles, sizeof(uint64_t));
+        if (refinement.local)
+        {
+            hash.Add(refinement.objectToWorld.data(), 16 * sizeof(double));
+            hash.Add(refinement.eye.data(), 3 * sizeof(double));
+        }
+        if (displacement)
+        {
+            hash.Add(&displacementHash.a, sizeof(uint64_t));
+            hash.Add(&displacementHash.b, sizeof(uint64_t));
+        }
+        return hash;
+    }
+};
+
+HdUcrCurveTopology CurveTopology(HdContainerDataSourceHandle const& prim)
+{
+    HdUcrCurveTopology topology;
+    HdBasisCurvesTopologySchema schema = HdBasisCurvesSchema::GetFromParent(prim).GetTopology();
+    if (!schema)
+        return topology;
+    topology.counts = TypedValue<VtIntArray>(schema.GetCurveVertexCounts(), VtIntArray());
+    topology.indices = TypedValue<VtIntArray>(schema.GetCurveIndices(), VtIntArray());
+    topology.type = TypedValue<TfToken>(schema.GetType(), HdTokens->linear);
+    topology.basis = TypedValue<TfToken>(schema.GetBasis(), HdTokens->bezier);
+    topology.wrap = TypedValue<TfToken>(schema.GetWrap(), HdTokens->nonperiodic);
+    return topology;
+}
+
+bool IsGeometry(TfToken const& type)
+{
+    return type == HdPrimTypeTokens->mesh || type == HdPrimTypeTokens->basisCurves || type == HdPrimTypeTokens->points;
+}
+
+// Of everything a prim's geometry is made from (HdUcrSceneObserver::_Mesh).
+DataHash HashGeometry(TfToken const& type, HdContainerDataSourceHandle const& prim, HdUcrShutter const& shutter,
+                      MeshRecipe const& recipe)
+{
+    DataHash hash = recipe.Hash();
+    hash.Add(type);
+    if (type == HdPrimTypeTokens->mesh)
+        HashMeshTopology(prim, recipe.Refines(), &hash);
+    else if (type == HdPrimTypeTokens->basisCurves)
+    {
+        const HdUcrCurveTopology topology = CurveTopology(prim);
+        for (const VtIntArray& array : {topology.counts, topology.indices})
+            hash.Add(array);
+        for (const TfToken& token : {topology.type, topology.basis, topology.wrap})
+            hash.Add(token);
+    }
     for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim).GetPrimvarNames())
     {
         TfToken interpolation;
@@ -698,9 +809,13 @@ DataHash HashGeometry(HdContainerDataSourceHandle const& prim)
             continue;
         hash.Add(name);
         hash.Add(interpolation);
-        if (level > 0)
+        if (recipe.Refines())
             hash.Add(PrimvarIndices(prim, name));
     }
+    const int keys = ShapeKeys(prim, shutter);
+    for (int k = 0; keys > 1 && k < keys; ++k)
+        for (const TfToken& name : ShapePrimvars())
+            hash.Add(PrimvarValue(prim, name, nullptr, shutter.At(k, keys)));
     return hash;
 }
 
@@ -731,13 +846,16 @@ ucr::ParamValue ToParam(VtValue const& value)
 
 // The network of a material, as the compiler takes it. Hydra's node types are MaterialX
 // nodedef names, or the ids of UsdPreviewSurface's shaders.
-bool ReadNetwork(HdMaterialNetworkInterface const& network, ucr::NetworkDesc* desc)
+// Only the terminal asked for is read, and the other left empty.
+bool ReadNetwork(HdMaterialNetworkInterface const& network, TfToken const& terminalName, ucr::NetworkDesc* desc)
 {
-    const HdMaterialNetworkInterface::InputConnectionResult terminal =
-        network.GetTerminalConnection(HdMaterialTerminalTokens->surface);
+    const HdMaterialNetworkInterface::InputConnectionResult terminal = network.GetTerminalConnection(terminalName);
     if (!terminal.first)
         return false;
-    desc->surfaceNode = terminal.second.upstreamNodeName.GetString();
+    std::string& terminalNode = terminalName == HdMaterialTerminalTokens->displacement ? desc->displacementNode
+                                : terminalName == HdMaterialTerminalTokens->volume     ? desc->volumeNode
+                                                                                       : desc->surfaceNode;
+    terminalNode = terminal.second.upstreamNodeName.GetString();
     for (const TfToken& name : network.GetNodeNames())
     {
         ucr::NetworkNode& node = desc->nodes[name.GetString()];
@@ -782,7 +900,7 @@ bool ReadNetwork(HdMaterialNetworkInterface const& network, ucr::NetworkDesc* de
             input.upstreamOutput = connections[0].upstreamOutputName.GetString();
         }
     }
-    return desc->nodes.count(desc->surfaceNode) > 0;
+    return desc->nodes.count(terminalNode) > 0;
 }
 
 // The standard libraries, loaded once, with the translation graphs Hydra's do not include.
@@ -847,12 +965,15 @@ std::vector<float> SmoothNormals(std::vector<float> const& positions,
     return normals;
 }
 
-// A subdivision surface refined to level, mesh holding the cage's points. Authored normals are the
-// cage's and say nothing of the surface, so it has its own. False when it stays a cage.
-bool BuildSubdivided(SdfPath const& path, HdContainerDataSourceHandle const& prim, HdMeshSchema const& schema,
-                     HdMeshTopology const& topology, int level, ucr::MeshArrays* mesh)
+// A surface refined as recipe says, mesh holding the cage's points. Authored normals of a
+// subdivision surface are the cage's and say nothing of it, so it has its own. False when it stays a
+// cage.
+bool BuildRefined(SdfPath const& path, HdContainerDataSourceHandle const& prim, HdMeshSchema const& schema,
+                  HdMeshTopology const& topology, MeshRecipe const& recipe, float time, ucr::MeshArrays* mesh)
 {
-    if (level < 1)
+    const bool smooth = topology.GetScheme() == PxOsdOpenSubdivTokens->catmullClark ||
+                        topology.GetScheme() == PxOsdOpenSubdivTokens->loop;
+    if (!recipe.Refines() || (!smooth && !recipe.displacement))
         return false;
     using Kind = HdUcrCagePrimvar::Kind;
     const size_t pointCount = mesh->positions.size() / 3;
@@ -860,15 +981,21 @@ bool BuildSubdivided(SdfPath const& path, HdContainerDataSourceHandle const& pri
     std::vector<HdUcrCagePrimvar> cage;           // what the refinement interpolates
     std::vector<ucr::MeshArrays::Primvar> follow;  // and the same, for mesh
     std::vector<ucr::MeshArrays::Primvar> constants, uniforms;
+    size_t normalsAt = size_t(-1);  // in cage, of polygons that have them
     for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim).GetPrimvarNames())
     {
-        if (name == HdTokens->points || name == HdTokens->normals)
+        const bool normals = name == HdTokens->normals;
+        if (name == HdTokens->points || (normals && smooth))
             continue;
         TfToken interpolation;
         ucr::MeshArrays::Primvar pv;
         std::vector<float> values;
-        if (!ToFloats(PrimvarValue(prim, name, &interpolation), &pv.width, &values) || pv.width == 0 || pv.width > 4 ||
-            values.empty())
+        if (!ToFloats(PrimvarValue(prim, name, &interpolation, normals ? time : 0.0f), &pv.width, &values) ||
+            pv.width == 0 || pv.width > 4 || values.empty())
+            continue;
+        if (normals && (pv.width != 3 || (interpolation != HdPrimvarSchemaTokens->vertex &&
+                                          interpolation != HdPrimvarSchemaTokens->varying &&
+                                          interpolation != HdPrimvarSchemaTokens->faceVarying)))
             continue;
         pv.name = ucr::primvarNameId(name.GetString());
         const size_t count = values.size() / pv.width;
@@ -919,18 +1046,32 @@ bool BuildSubdivided(SdfPath const& path, HdContainerDataSourceHandle const& pri
             continue;
         if (source.values.empty())
             source.values = std::move(values);
+        if (normals)
+            normalsAt = cage.size();
         cage.push_back(std::move(source));
         follow.push_back(std::move(pv));
     }
 
     PxOsdMeshTopology surface(topology.GetScheme(), topology.GetOrientation(), topology.GetFaceVertexCounts(),
                               topology.GetFaceVertexIndices(), topology.GetHoleIndices(), SubdivisionTags(schema));
-    if (!HdUcrSubdivide(path, surface, level, &cage, mesh))
+    const bool refined =
+        recipe.Dices() ? HdUcrDice(path, surface, recipe.refinement,
+                                   ToVec3fArray(PrimvarValue(prim, HdTokens->points, nullptr, 0.0f)), &cage, mesh)
+                       : HdUcrSubdivide(path, surface, recipe.refinement.level, &cage, mesh);
+    if (!refined)
         return false;
 
     mesh->primvars = std::move(constants);
     for (size_t i = 0; i < follow.size(); ++i)
     {
+        if (i == normalsAt)
+        {
+            mesh->normals = std::move(cage[i].values);
+            mesh->normalsPerCorner = follow[i].interpolation == UCR_PRIMVAR_CORNER;
+            for (size_t n = 0; n + 2 < mesh->normals.size(); n += 3)
+                reinterpret_cast<GfVec3f*>(&mesh->normals[n])->Normalize();
+            continue;
+        }
         follow[i].data = std::move(cage[i].values);
         mesh->primvars.push_back(std::move(follow[i]));
     }
@@ -950,13 +1091,14 @@ bool BuildSubdivided(SdfPath const& path, HdContainerDataSourceHandle const& pri
     return true;
 }
 
-// A mesh prim as triangles. It reads nothing but the prim, so many are built at once.
-std::shared_ptr<const ucr::MeshDesc> BuildMesh(SdfPath const& path, HdContainerDataSourceHandle const& prim)
+// A mesh prim as triangles, in the shape it has at a time from the frame on. False without any.
+bool BuildMesh(SdfPath const& path, HdContainerDataSourceHandle const& prim, float time, MeshRecipe const& recipe,
+               ucr::MeshArrays* mesh)
 {
     HdMeshSchema meshSchema = HdMeshSchema::GetFromParent(prim);
-    const VtVec3fArray points = ToVec3fArray(PrimvarValue(prim, HdTokens->points));
+    const VtVec3fArray points = ToVec3fArray(PrimvarValue(prim, HdTokens->points, nullptr, time));
     if (!meshSchema || points.empty())
-        return nullptr;
+        return false;
 
     HdMeshTopology topology(meshSchema);
     HdMeshUtil util(&topology, path);
@@ -964,8 +1106,6 @@ std::shared_ptr<const ucr::MeshDesc> BuildMesh(SdfPath const& path, HdContainerD
     VtIntArray primitiveParams;
     util.ComputeTriangleIndices(&triangles, &primitiveParams);
 
-    ucr::MeshArrays arrays;
-    ucr::MeshArrays* mesh = &arrays;
     if (HdBoolDataSourceHandle doubleSided = meshSchema.GetDoubleSided())
         mesh->doubleSided = doubleSided->GetTypedValue(0.0f);
     mesh->positions.resize(points.size() * 3);
@@ -973,12 +1113,11 @@ std::shared_ptr<const ucr::MeshDesc> BuildMesh(SdfPath const& path, HdContainerD
         for (int c = 0; c < 3; ++c)
             mesh->positions[i * 3 + c] = points[i][c];
 
-    if (BuildSubdivided(path, prim, meshSchema, topology, RefineLevel(prim), mesh))
+    if (BuildRefined(path, prim, meshSchema, topology, recipe, time, mesh))
     {
-        std::shared_ptr<const ucr::MeshDesc> refined = ucr::makeMesh(arrays);
-        if (!refined)
-            TF_WARN("usdcc Render: no memory for %s refined", path.GetText());
-        return refined;
+        if (recipe.displacement)
+            HdUcrDisplace(*recipe.displacement, mesh);
+        return true;
     }
 
     // Triangles that index past the points are dropped; kept[t] is the source triangle of
@@ -1008,7 +1147,7 @@ std::shared_ptr<const ucr::MeshDesc> BuildMesh(SdfPath const& path, HdContainerD
     // Normals: authored per vertex, per face or per face corner; otherwise smooth for
     // subdivision surfaces and flat for polygonal meshes.
     TfToken interpolation;
-    const VtVec3fArray normals = ToVec3fArray(PrimvarValue(prim, HdTokens->normals, &interpolation));
+    const VtVec3fArray normals = ToVec3fArray(PrimvarValue(prim, HdTokens->normals, &interpolation, time));
     if (!normals.empty() &&
         (interpolation == HdPrimvarSchemaTokens->vertex ||
          interpolation == HdPrimvarSchemaTokens->varying) &&
@@ -1127,6 +1266,73 @@ std::shared_ptr<const ucr::MeshDesc> BuildMesh(SdfPath const& path, HdContainerD
         mesh->primvars.push_back(std::move(pv));
     }
 
+    return true;
+}
+
+HdUcrCurvePrimvar CurvePrimvar(HdContainerDataSourceHandle const& prim, TfToken const& name, float time = 0.0f)
+{
+    HdUcrCurvePrimvar primvar;
+    primvar.name = ucr::primvarNameId(name.GetString());
+    if (!ToFloats(PrimvarValue(prim, name, &primvar.interpolation, time), &primvar.width, &primvar.values))
+        primvar.values.clear();
+    return primvar;
+}
+
+// The same for curves and points.
+bool BuildCurvesOrPoints(TfToken const& type, HdContainerDataSourceHandle const& prim, float time,
+                         ucr::MeshArrays* mesh)
+{
+    const VtVec3fArray points = ToVec3fArray(PrimvarValue(prim, HdTokens->points, nullptr, time));
+    HdUcrCurvePrimvar widths = CurvePrimvar(prim, HdTokens->widths, time);
+    if (widths.values.empty())
+    {
+        widths.interpolation = HdPrimvarSchemaTokens->constant;
+        widths.width = 1;
+        widths.values = {1.0f};
+    }
+    std::vector<HdUcrCurvePrimvar> primvars;
+    for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim).GetPrimvarNames())
+        if (name != HdTokens->points && name != HdTokens->normals && name != HdTokens->widths)
+            primvars.push_back(CurvePrimvar(prim, name));
+
+    return type == HdPrimTypeTokens->points
+               ? HdUcrBuildPoints(points, widths, primvars, mesh)
+               : HdUcrBuildCurves(CurveTopology(prim), points, widths, CurvePrimvar(prim, HdTokens->normals, time),
+                                  primvars, mesh);
+}
+
+// What a prim is traced as. It reads nothing but the prim, so many are built at once.
+std::shared_ptr<const ucr::MeshDesc> BuildGeometry(SdfPath const& path, HdSceneIndexPrim const& prim,
+                                                   HdUcrShutter const& shutter, MeshRecipe const& recipe)
+{
+    const auto build = [&](float time, ucr::MeshArrays* arrays) {
+        return prim.primType == HdPrimTypeTokens->mesh ? BuildMesh(path, prim.dataSource, time, recipe, arrays)
+                                                       : BuildCurvesOrPoints(prim.primType, prim.dataSource, time, arrays);
+    };
+    ucr::MeshArrays arrays;
+    if (const int keys = ShapeKeys(prim.dataSource, shutter); keys > 1)
+    {
+        // Its shape at every key, one after the other. One whose points are not the same ones at
+        // all of them does not move.
+        bool same = build(shutter.At(0, keys), &arrays);
+        for (int k = 1; same && k < keys; ++k)
+        {
+            ucr::MeshArrays next;
+            same = build(shutter.At(k, keys), &next) && next.positions.size() * size_t(k) == arrays.positions.size() &&
+                   next.normals.size() * size_t(k) == arrays.normals.size() &&
+                   next.controls.size() * size_t(k) == arrays.controls.size() && next.triangles == arrays.triangles &&
+                   next.segments == arrays.segments && next.normalsPerCorner == arrays.normalsPerCorner;
+            for (const auto values : {&ucr::MeshArrays::positions, &ucr::MeshArrays::normals, &ucr::MeshArrays::controls})
+                if (same)
+                    (arrays.*values).insert((arrays.*values).end(), (next.*values).begin(), (next.*values).end());
+        }
+        if (same)
+            arrays.keys = uint32_t(keys);
+        else
+            arrays = ucr::MeshArrays();
+    }
+    if (arrays.keys < 2 && !build(0.0f, &arrays))
+        return nullptr;
     std::shared_ptr<const ucr::MeshDesc> result = ucr::makeMesh(arrays);
     if (!result)
         TF_WARN("usdcc Render: no memory for %s", path.GetText());
@@ -1150,26 +1356,46 @@ size_t ConstantCount(ucr::SceneDesc const& scene, UcrMaterialGpu const& material
 class SceneResources final : public ucr::MaterialResources
 {
 public:
-    explicit SceneResources(ucr::SceneDesc* scene)
-        : _scene(scene)
+    explicit SceneResources(std::vector<ucr::TextureDesc>* textures)
+        : _textures(textures)
     {
     }
     uint32_t textureId(const std::string& path, const std::string& colorSpace) override
     {
         const std::string key = colorSpace + "|" + path;
-        for (size_t i = 0; i < _scene->textures.size(); ++i)
-            if (_scene->textures[i].colorSpace + "|" + _scene->textures[i].path == key)
+        for (size_t i = 0; i < _textures->size(); ++i)
+            if ((*_textures)[i].colorSpace + "|" + (*_textures)[i].path == key)
                 return uint32_t(i);
-        _scene->textures.push_back({path, colorSpace});
-        return uint32_t(_scene->textures.size() - 1);
+        _textures->push_back({path, colorSpace});
+        return uint32_t(_textures->size() - 1);
     }
     uint32_t primvarId(const std::string& name) override { return ucr::primvarNameId(name); }
 
 private:
-    ucr::SceneDesc* _scene;
+    std::vector<ucr::TextureDesc>* _textures;
 };
 
+// The material a prim is bound to; empty without.
+SdfPath BoundMaterial(HdContainerDataSourceHandle const& prim)
+{
+    const HdMaterialBindingsSchema bindings = HdMaterialBindingsSchema::GetFromParent(prim);
+    for (const TfToken& purpose : {HdMaterialBindingsSchemaTokens->allPurpose, TfToken("full"), TfToken("preview")})
+        if (HdPathDataSourceHandle bound = HdMaterialBindingsSchema(bindings).GetMaterialBinding(purpose).GetPath())
+            if (const SdfPath path = bound->GetTypedValue(0.0f); !path.IsEmpty())
+                return path;
+    return SdfPath();
+}
+
 }  // namespace
+
+struct HdUcrSceneObserver::Recipe : MeshRecipe
+{
+};
+
+struct HdUcrSceneObserver::Displacement : HdUcrDisplacement
+{
+    DataHash hash;
+};
 
 HdUcrSceneObserver::HdUcrSceneObserver() = default;
 
@@ -1205,7 +1431,10 @@ void HdUcrSceneObserver::PrimsAdded(const HdSceneIndexBase&, const AddedPrimEntr
 {
     std::lock_guard<std::mutex> lock(_mutex);
     for (const AddedPrimEntry& entry : entries)
+    {
         _meshCache.erase(entry.primPath);
+        _bounds.erase(entry.primPath);
+    }
     _dirty = true;
 }
 
@@ -1215,13 +1444,15 @@ void HdUcrSceneObserver::PrimsRemoved(const HdSceneIndexBase&, const RemovedPrim
     for (const RemovedPrimEntry& entry : entries)
         for (auto it = _meshCache.begin(); it != _meshCache.end();)
             it = it->first.HasPrefix(entry.primPath) ? _meshCache.erase(it) : std::next(it);
+    _bounds.clear();
     _dirty = true;
 }
 
 void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrimEntries& entries)
 {
     static const HdDataSourceLocatorSet geometryLocators = {
-        HdMeshSchema::GetDefaultLocator(), HdPrimvarsSchema::GetDefaultLocator()};
+        HdMeshSchema::GetDefaultLocator(), HdBasisCurvesSchema::GetDefaultLocator(),
+        HdPrimvarsSchema::GetDefaultLocator()};
     static const HdDataSourceLocatorSet refineLocators = {HdLegacyDisplayStyleSchema::GetRefineLevelLocator()};
     // Everything else a mesh prim is read for, but its place.
     static const HdDataSourceLocatorSet otherMeshLocators = {
@@ -1241,8 +1472,12 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
         const bool refined = entry.dirtyLocators.Intersects(refineLocators);
         if (geometry || refined)
             _meshCache.erase(entry.primPath);
+        if (geometry)
+            _bounds.erase(entry.primPath);
         if (_dirty)
             continue;
+        if (_volumePrims.count(entry.primPath))
+            _dirty = true;
         // Prims the scene was not read from change nothing in it: cameras, render buffers,
         // selections, materials nothing is bound to.
         if (auto mesh = _meshPrims.find(entry.primPath); mesh != _meshPrims.end())
@@ -1300,17 +1535,78 @@ VtDictionary HdUcrSceneObserver::GetActiveRenderSettings()
     return settings;
 }
 
-std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex* renderIndex, bool named)
+bool HdUcrSceneObserver::IsMotionBlurDisabled()
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    if (!_sceneIndex)
+        return false;
+    HdPathDataSourceHandle active = HdSceneGlobalsSchema::GetFromSceneIndex(_sceneIndex).GetActiveRenderSettingsPrim();
+    return active && TypedValue<bool>(HdRenderSettingsSchema::GetFromParent(
+                                          _sceneIndex->GetPrim(active->GetTypedValue(0.0f)).dataSource)
+                                          .GetDisableMotionBlur(),
+                                      false);
+}
+
+std::vector<GfMatrix4d> HdUcrSceneObserver::GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!_sceneIndex || !shutter.Moves())
+        return {};
+    const HdContainerDataSourceHandle prim = _sceneIndex->GetPrim(camera).dataSource;
+    std::vector<float> times;
+    AddSampleTimes(HdXformSchema::GetFromParent(prim).GetMatrix(), shutter, &times);
+    int keys = KeyCount(times, shutter);
+    if (keys < 2)
+        return {};
+    const GfMatrix4d fromFrame = PrimTransform(prim).GetInverse();
+    for (;; keys = 2 * keys - 1)
+    {
+        std::vector<GfMatrix4d> motion;
+        bool turns = false, moves = false;
+        for (int k = 0; k < keys; ++k)
+        {
+            motion.push_back(fromFrame * PrimTransform(prim, shutter.At(k, keys)));
+            turns = turns || (k > 0 && TurnsFar(motion[size_t(k) - 1], motion[size_t(k)]));
+            moves = moves || motion[size_t(k)] != motion[0];
+        }
+        if (!moves)
+            return {};
+        if (!turns || 2 * keys - 1 > int(UCR_MAX_CAMERA_KEYS))
+            return motion;
+    }
+}
+
+std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex* renderIndex, bool named,
+                                                                   HdUcrShutter const& shutter, HdUcrView const& view)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_view != view)
+    {
+        _view = view;
+        _viewChanged = true;
+    }
+    if (_shutter != shutter)
+    {
+        // Meshes that stay the same are found again by their hash.
+        _shutter = shutter;
+        _meshCache.clear();
+        _dirty = true;
+    }
     if (named != _named)
     {
         _named = named;
         _dirty = _dirty || named;  // names nobody asks for any more stay
     }
     const bool edited = !_movedMeshes.empty() || !_movedInstancers.empty() || !_editedMaterials.empty() || _lightsEdited;
+    if (!_dirty && _scene && !edited && _viewChanged)
+    {
+        _dirty = _RefinesOtherwise();
+        _viewChanged = false;
+    }
     if (_dirty || !_scene || (edited && !_Patch()))
         _Rebuild(renderIndex);
+    else if (edited && _view.edgePixels > 0.0f)
+        _viewChanged = true;  // things may have come closer: looked at once nothing moves
     _ClearPending();
     return _scene;
 }
@@ -1335,6 +1631,7 @@ bool HdUcrSceneObserver::_Patch()
     const auto emissive = [](UcrMaterialGpu const& m) { return (m.flags & UCR_MATERIAL_EMISSIVE) != 0u; };
     bool emittersChanged = false;
 
+    _ClearPlacements();
     for (const SdfPath& path : _movedMeshes)
     {
         const MeshPrim& mesh = _meshPrims.at(path);
@@ -1345,12 +1642,12 @@ bool HdUcrSceneObserver::_Patch()
             std::copy(xform.data(), xform.data() + 16, inst.objectToWorld);
             emittersChanged = emittersChanged || emissive(_building->materials[inst.material]);
         }
+        _SetMotion(path, mesh.firstInstance, mesh.instanceCount);
     }
 
     if (!_movedInstancers.empty())
     {
-        _placements.clear();
-        _instancers.clear();
+        _ClearPlacements();
         for (const auto& [path, mesh] : _meshPrims)
         {
             if (mesh.instanceCount == 0 || !_InstancerMoved(path, 0))
@@ -1366,13 +1663,21 @@ bool HdUcrSceneObserver::_Patch()
                 inst.instanceId = placements[i].second;
                 emittersChanged = emittersChanged || emissive(_building->materials[inst.material]);
             }
+            _SetMotion(path, mesh.firstInstance, mesh.instanceCount);
         }
-        _placements.clear();
-        _instancers.clear();
     }
+    _ClearPlacements();
 
     for (const SdfPath& path : _editedMaterials)
     {
+        // Another displacement is another shape.
+        if (const auto known = _displacements.find(path); known != _displacements.end())
+        {
+            const std::shared_ptr<const Displacement> now = _ReadDisplacement(path);
+            const auto& before = known->second;
+            if (bool(now) != bool(before) || (now && (now->hash.a != before->hash.a || now->hash.b != before->hash.b)))
+                return false;
+        }
         const auto found = _materialIndices.find(path.GetString());
         UcrMaterialGpu material = ucr::defaultMaterial();
         // One that had no network the compiler reads: its prims have materials of their own.
@@ -1568,7 +1873,7 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
             if (!format.IsEmpty() && format != _tokens->automatic && format != _tokens->latlong)
                 TF_WARN("usdcc Render: dome %s: texture format %s is not supported, read as latlong",
                         path.c_str(), format.GetText());
-            gpu.texture = SceneResources(_building.get()).textureId(path, "auto");
+            gpu.texture = SceneResources(&_building->textures).textureId(path, "auto");
         }
         else
             for (int c = 0; c < 3; ++c)
@@ -1651,8 +1956,7 @@ void HdUcrSceneObserver::_FinishLights()
 void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
 {
     _building = std::make_shared<ucr::SceneDesc>();
-    _placements.clear();
-    _instancers.clear();
+    _ClearPlacements();
     _assetNames.clear();
     _materialIndices.clear();
     _meshIndices.clear();
@@ -1662,6 +1966,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _instancerPrims.clear();
     _instancedBy.clear();
     _materialPrims.clear();
+    _volumePrims.clear();
     _lightPrims.clear();
     _linkBits.clear();
     _linkOverflow = false;
@@ -1685,15 +1990,60 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
         if (!prim.dataSource)
             continue;
-        if (prim.primType == HdPrimTypeTokens->mesh && !_meshCache.count(path) && PrimRenderable(prim.dataSource))
-            toHash.push_back(prims.size());
         prims.emplace_back(path, std::move(prim));
     }
+
+    // How fine each mesh is to be and what displaces it; one for which that changed is read again.
+    _displacements.clear();
+    size_t displaced = 0;
+    for (const auto& [path, prim] : prims)
+        if (prim.primType == HdPrimTypeTokens->mesh && PrimRenderable(prim.dataSource))
+            if (const SdfPath material = BoundMaterial(prim.dataSource); !material.IsEmpty())
+            {
+                auto found = _displacements.find(material);
+                if (found == _displacements.end())
+                    found = _displacements.emplace(material, _ReadDisplacement(material)).first;
+                displaced += found->second ? 1 : 0;
+            }
+    // Without a size on screen displaced meshes share out a number of triangles, in powers of two
+    // so that one more seldom changes the others.
+    _displacedTriangles = kMostDisplacedTriangles;
+    while (displaced * _displacedTriangles > kAllDisplacedTriangles && _displacedTriangles > kLeastDisplacedTriangles)
+        _displacedTriangles /= 2;
+    _recipes.clear();
+    std::unordered_map<SdfPath, GeometryKey, SdfPath::Hash> recipeKeys;
+    for (size_t i = 0; i < prims.size(); ++i)
+    {
+        const auto& [path, prim] = prims[i];
+        if (!IsGeometry(prim.primType) || !PrimRenderable(prim.dataSource))
+            continue;
+        if (prim.primType == HdPrimTypeTokens->mesh)
+        {
+            Recipe recipe = _Recipe(path, prim);
+            const DataHash hash = recipe.Hash();
+            const GeometryKey key{hash.a, hash.b};
+            const auto old = _recipeKeys.find(path);
+            if (old == _recipeKeys.end() || !(old->second == key))
+                _meshCache.erase(path);
+            recipeKeys.emplace(path, key);
+            if (recipe.Refines())
+                _recipes.emplace(path, std::move(recipe));
+        }
+        if (!_meshCache.count(path))
+            toHash.push_back(i);
+    }
+    _recipeKeys = std::move(recipeKeys);
+    _viewChanged = false;
+    const auto recipeOf = [&](SdfPath const& path) {
+        const auto found = _recipes.find(path);
+        return found == _recipes.end() ? Recipe() : found->second;
+    };
     std::vector<GeometryKey> keys(toHash.size());
     WorkParallelForN(toHash.size(), [&](size_t begin, size_t end) {
         for (size_t k = begin; k < end; ++k)
         {
-            const DataHash hash = HashGeometry(prims[toHash[k]].second.dataSource);
+            const auto& [path, prim] = prims[toHash[k]];
+            const DataHash hash = HashGeometry(prim.primType, prim.dataSource, _shutter, recipeOf(path));
             keys[k] = {hash.a, hash.b};
         }
     });
@@ -1714,26 +2064,29 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         for (size_t i = begin; i < end; ++i)
         {
             const auto& [path, prim] = prims[toHash[toBuild[i]]];
-            built[i] = BuildMesh(path, prim.dataSource);
+            built[i] = BuildGeometry(path, prim, _shutter, recipeOf(path));
         }
     }, 1);
     for (size_t i = 0; i < toBuild.size(); ++i)
         _sharedMeshes[keys[toBuild[i]]] = built[i];
 
-    for (const auto& [path, prim] : prims)
+    for (size_t p = 0; p < prims.size(); ++p)
     {
+        const auto& [path, prim] = prims[p];
         if (_ReadLight(path, prim))
         {
             _lightPrims.push_back(path);
             continue;
         }
-        if (prim.primType != HdPrimTypeTokens->mesh)
+        if (prim.primType == HdPrimTypeTokens->volume)
+            _ReadVolume(renderIndex, path, prim, uint32_t(p));
+        if (!IsGeometry(prim.primType))
             continue;
         MeshPrim& meshPrim = _meshPrims[path];
         if (!PrimRenderable(prim.dataSource))
             continue;
 
-        std::shared_ptr<const ucr::MeshDesc> mesh = _Mesh(path, prim.dataSource);
+        std::shared_ptr<const ucr::MeshDesc> mesh = _Mesh(path, prim);
         if (!mesh || mesh->triangleCount() == 0)
             continue;
 
@@ -1752,18 +2105,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
             _meshIndices.emplace(mesh.get(), meshIndex);
         }
 
-        SdfPath materialPath;
-        HdMaterialBindingsSchema bindings = HdMaterialBindingsSchema::GetFromParent(prim.dataSource);
-        for (const TfToken& purpose : {HdMaterialBindingsSchemaTokens->allPurpose, TfToken("full"),
-                                       TfToken("preview")})
-        {
-            if (HdPathDataSourceHandle bound = bindings.GetMaterialBinding(purpose).GetPath())
-            {
-                materialPath = bound->GetTypedValue(0.0f);
-                if (!materialPath.IsEmpty())
-                    break;
-            }
-        }
+        const SdfPath materialPath = BoundMaterial(prim.dataSource);
         const uint32_t material = _Material(materialPath, prim.dataSource);
 
         int32_t primId = -1;
@@ -1803,7 +2145,15 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
             _building->instances.push_back(inst);
             instanceCategories.push_back(categories);
         }
+        _SetMotion(path, meshPrim.firstInstance, meshPrim.instanceCount);
     }
+
+    // Volumes nobody reads any more go.
+    for (auto it = _volumes.begin(); it != _volumes.end();)
+        it = it->second && std::find(_building->volumes.begin(), _building->volumes.end(), it->second) ==
+                               _building->volumes.end()
+                 ? _volumes.erase(it)
+                 : std::next(it);
 
     if (_linkOverflow)
         TF_WARN("usdcc Render: more than 31 light linking collections; the rest light everything");
@@ -1815,8 +2165,44 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                 if (found != _linkBits.end())
                     _building->instances[i].linkMask |= found->second;
             }
+    for (ucr::VolumeInstanceDesc& inst : _building->volumeInstances)
+    {
+        // Until here the prim's place among the prims read.
+        const HdCategoriesSchema schema = HdCategoriesSchema::GetFromParent(prims[inst.linkMask].second.dataSource);
+        inst.linkMask = UCR_LINK_EVERYONE;
+        if (schema && !_linkBits.empty())
+            for (const TfToken& category : HdCategoriesSchema(schema).GetIncludedCategoryNames())
+                if (const auto found = _linkBits.find(category); found != _linkBits.end())
+                    inst.linkMask |= found->second;
+    }
 
-    // Texture files the materials read, new ones read in parallel. A UDIM set (<UDIM> in its
+    _LoadTextures(&_building->textures);
+
+    _FinishLights();
+    if (_building->materials.empty())
+        _building->materials.push_back(ucr::defaultMaterial());
+    _geometryKeys.clear();
+    _recipes.clear();
+    for (auto it = _sharedMeshes.begin(); it != _sharedMeshes.end();)
+        it = it->second.expired() ? _sharedMeshes.erase(it) : std::next(it);
+
+    if (verbose)
+        TF_STATUS("usdcc Render: scene %llu: %zu meshes, %zu instances, %zu materials, "
+                  "%zu lights, %zu emitters in the light tree, dome (%g, %g, %g)",
+                  (unsigned long long)_building->version, _building->meshes.size(),
+                  _building->instances.size(), _building->materials.size(),
+                  _building->lights.size(), _building->emitters.size(), _building->domeRadiance[0],
+                  _building->domeRadiance[1], _building->domeRadiance[2]);
+    _ClearPlacements();
+    _rebuiltCodeSize = _building->materialCode.size();
+    _scene = std::move(_building);
+}
+
+void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
+{
+    static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
+    std::vector<ucr::TextureDesc>& textures = *list;
+    // A UDIM set (<UDIM> in its
     // path) is the tiles 1001-1100 that exist.
     struct FileToLoad
     {
@@ -1827,9 +2213,9 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         std::string error;
     };
     std::vector<FileToLoad> files;
-    for (size_t i = 0; i < _building->textures.size(); ++i)
+    for (size_t i = 0; i < textures.size(); ++i)
     {
-        const ucr::TextureDesc& texture = _building->textures[i];
+        const ucr::TextureDesc& texture = textures[i];
         const size_t udim = texture.path.find("<UDIM>");
         if (udim == std::string::npos)
         {
@@ -1847,7 +2233,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     std::vector<size_t> toLoad;
     for (size_t k = 0; k < files.size(); ++k)
     {
-        auto cached = _textureCache.find(_building->textures[files[k].texture].colorSpace + "|" + files[k].path);
+        auto cached = _textureCache.find(textures[files[k].texture].colorSpace + "|" + files[k].path);
         if (cached != _textureCache.end())
             files[k].image = cached->second;
         else
@@ -1857,13 +2243,13 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         for (size_t k = begin; k < end; ++k)
         {
             FileToLoad& file = files[toLoad[k]];
-            file.image = HdUcrLoadTexture(file.path, _building->textures[file.texture].colorSpace, &file.error);
+            file.image = HdUcrLoadTexture(file.path, textures[file.texture].colorSpace, &file.error);
         }
     });
     for (size_t k : toLoad)
     {
         const FileToLoad& file = files[k];
-        const std::string& colorSpace = _building->textures[file.texture].colorSpace;
+        const std::string& colorSpace = textures[file.texture].colorSpace;
         _textureCache[colorSpace + "|" + file.path] = file.image;
         if (!file.image)
             TF_WARN("usdcc Render: texture %s: %s", file.path.c_str(), file.error.c_str());
@@ -1873,34 +2259,310 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     }
     for (const FileToLoad& file : files)
     {
-        ucr::TextureDesc& texture = _building->textures[file.texture];
+        ucr::TextureDesc& texture = textures[file.texture];
         if (file.tile < 0)
             texture.image = file.image;
         else if (file.image)
             texture.tiles.push_back({file.tile, file.image});
     }
-    for (const ucr::TextureDesc& texture : _building->textures)
+    for (const ucr::TextureDesc& texture : textures)
         if (texture.path.find("<UDIM>") != std::string::npos && texture.tiles.empty())
             TF_WARN("usdcc Render: texture %s: no UDIM tiles found", texture.path.c_str());
+}
 
-    _FinishLights();
-    if (_building->materials.empty())
-        _building->materials.push_back(ucr::defaultMaterial());
-    _geometryKeys.clear();
-    for (auto it = _sharedMeshes.begin(); it != _sharedMeshes.end();)
-        it = it->second.expired() ? _sharedMeshes.erase(it) : std::next(it);
+std::shared_ptr<const HdUcrSceneObserver::Displacement> HdUcrSceneObserver::_ReadDisplacement(SdfPath const& materialPath)
+{
+    const HdSceneIndexPrim prim = _sceneIndex->GetPrim(materialPath);
+    if (!prim.dataSource)
+        return nullptr;
+    HdMaterialNetworkSchema network =
+        HdMaterialSchema::GetFromParent(prim.dataSource).GetMaterialNetwork(TfTokenVector{_tokens->mtlx});
+    HdContainerDataSourceHandle container = network.GetContainer();
+    if (!container)
+        return nullptr;
+    ucr::NetworkDesc desc;
+    HdDataSourceMaterialNetworkInterface interface(materialPath, container, prim.dataSource);
+    if (!ReadNetwork(interface, HdMaterialTerminalTokens->displacement, &desc))
+        return nullptr;
+    auto result = std::make_shared<Displacement>();
+    SceneResources resources(&result->textures);
+    const bool moves = Compiler().compileDisplacement(desc, resources, &result->program);
+    for (const std::string& warning : result->program.warnings)
+        TF_WARN("usdcc Render: %s: %s", materialPath.GetText(), warning.c_str());
+    if (!moves)
+        return nullptr;
+    _LoadTextures(&result->textures);
+    const ucr::CompiledMaterial& program = result->program;
+    result->hash.Add(program.code.data(), program.code.size() * sizeof(UcrInstr));
+    result->hash.Add(program.constants.data(), program.constants.size() * sizeof(float));
+    result->hash.Add(program.slots, sizeof(program.slots));
+    for (const ucr::TextureDesc& texture : result->textures)
+        for (const std::string* text : {&texture.path, &texture.colorSpace})
+            result->hash.Add(text->data(), text->size());
+    return result;
+}
 
-    if (verbose)
-        TF_STATUS("usdcc Render: scene %llu: %zu meshes, %zu instances, %zu materials, "
-                  "%zu lights, %zu emitters in the light tree, dome (%g, %g, %g)",
-                  (unsigned long long)_building->version, _building->meshes.size(),
-                  _building->instances.size(), _building->materials.size(),
-                  _building->lights.size(), _building->emitters.size(), _building->domeRadiance[0],
-                  _building->domeRadiance[1], _building->domeRadiance[2]);
-    _placements.clear();
-    _instancers.clear();
-    _rebuiltCodeSize = _building->materialCode.size();
-    _scene = std::move(_building);
+void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& path, HdSceneIndexPrim const& prim,
+                                     uint32_t place)
+{
+    _volumePrims.insert(path);
+    if (!PrimRenderable(prim.dataSource))
+        return;
+    const GfMatrix4d fromWorld = PrimTransform(prim.dataSource).GetInverse();
+    HdVolumeFieldBindingSchema bindings = HdVolumeFieldBindingSchema::GetFromParent(prim.dataSource);
+    std::vector<HdUcrVolumeField> fields;
+    std::string density;  // what stands for it without a material
+    for (const TfToken& name : bindings.GetVolumeFieldBindingNames())
+    {
+        const SdfPath fieldPath = TypedValue<SdfPath>(bindings.GetVolumeFieldBinding(name), SdfPath());
+        if (fieldPath.IsEmpty())
+            continue;
+        _volumePrims.insert(fieldPath);
+        const HdSceneIndexPrim fieldPrim = _sceneIndex->GetPrim(fieldPath);
+        if (!fieldPrim.dataSource)
+            continue;
+        HdVolumeFieldSchema schema = HdVolumeFieldSchema::GetFromParent(fieldPrim.dataSource);
+        const SdfAssetPath file = TypedValue<SdfAssetPath>(schema.GetFilePath(), SdfAssetPath());
+        HdUcrVolumeField field;
+        field.name = ucr::primvarNameId(name.GetString());
+        field.path = file.GetResolvedPath().empty() ? file.GetAssetPath() : file.GetResolvedPath();
+        field.gridName = TypedValue<TfToken>(schema.GetFieldName(), name).GetString();
+        field.gridIndex = TypedValue<int>(schema.GetFieldIndex(), 0);
+        if (HdXformSchema::GetFromParent(fieldPrim.dataSource))
+            field.toVolume = PrimTransform(fieldPrim.dataSource) * fromWorld;
+        if (field.path.empty())
+            continue;
+        if (density.empty() || name == "density")
+            density = name.GetString();
+        fields.push_back(std::move(field));
+    }
+    if (fields.empty())
+        return;
+
+    // The material's medium; else the density as it is, in the prim's colour.
+    ucr::CompiledMaterial program;
+    bool compiled = false;
+    const SdfPath materialPath = BoundMaterial(prim.dataSource);
+    std::vector<ucr::TextureDesc> textures;
+    SceneResources resources(&textures);
+    if (!materialPath.IsEmpty())
+    {
+        _volumePrims.insert(materialPath);
+        const HdSceneIndexPrim material = _sceneIndex->GetPrim(materialPath);
+        if (material.dataSource)
+        {
+            HdMaterialNetworkSchema network =
+                HdMaterialSchema::GetFromParent(material.dataSource).GetMaterialNetwork(TfTokenVector{_tokens->mtlx});
+            ucr::NetworkDesc desc;
+            if (HdContainerDataSourceHandle container = network.GetContainer())
+            {
+                HdDataSourceMaterialNetworkInterface interface(materialPath, container, material.dataSource);
+                compiled = ReadNetwork(interface, HdMaterialTerminalTokens->volume, &desc) &&
+                           Compiler().compileVolume(desc, resources, &program);
+            }
+            for (const std::string& warning : program.warnings)
+                TF_WARN("usdcc Render: %s: %s", materialPath.GetText(), warning.c_str());
+        }
+    }
+    if (!compiled)
+    {
+        GfVec3f color(0.8f);
+        ToColor(PrimvarValue(prim.dataSource, _tokens->displayColor), &color);
+        ucr::NetworkDesc desc;
+        desc.volumeNode = "volume";
+        const auto floats = [](std::vector<float> values) {
+            ucr::NetworkInput input;
+            input.value.kind = ucr::ParamValue::Kind::Floats;
+            input.value.floats = std::move(values);
+            return input;
+        };
+        const auto from = [](const char* node) {
+            ucr::NetworkInput input;
+            input.upstreamNode = node;
+            input.upstreamOutput = "out";
+            return input;
+        };
+        ucr::NetworkInput field;
+        field.value.kind = ucr::ParamValue::Kind::String;
+        field.value.string = density;
+        desc.nodes["density"] = {"ND_geompropvalue_float", {{"geomprop", field}}};
+        desc.nodes["vdf"] = {"ND_anisotropic_vdf",
+                             {{"absorption", floats({1.0f - color[0], 1.0f - color[1], 1.0f - color[2]})},
+                              {"scattering", floats({color[0], color[1], color[2]})}}};
+        desc.nodes["medium"] = {"ND_multiply_vdfF", {{"in1", from("vdf")}, {"in2", from("density")}}};
+        desc.nodes["volume"] = {"ND_volume", {{"vdf", from("medium")}}};
+        if (!Compiler().compileVolume(desc, resources, &program))
+        {
+            for (const std::string& warning : program.warnings)
+                TF_WARN("usdcc Render: %s: %s", path.GetText(), warning.c_str());
+            return;
+        }
+    }
+
+    DataHash hash;
+    hash.Add(program.code.data(), program.code.size() * sizeof(UcrInstr));
+    hash.Add(program.constants.data(), program.constants.size() * sizeof(float));
+    hash.Add(program.slots, sizeof(program.slots));
+    for (HdUcrVolumeField const& field : fields)
+    {
+        hash.Add(&field.name, sizeof(field.name));
+        hash.Add(field.path.data(), field.path.size());
+        hash.Add(field.gridName.data(), field.gridName.size());
+        hash.Add(field.gridIndex);
+        hash.Add(field.toVolume.data(), 16 * sizeof(double));
+    }
+    const GeometryKey key{hash.a, hash.b};
+    auto known = _volumes.find(key);
+    if (known == _volumes.end())
+    {
+        static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
+        std::string why;
+        known = _volumes.emplace(key, HdUcrBuildVolume(fields, program, &why)).first;
+        if (!why.empty())
+            TF_WARN("usdcc Render: volume %s: %s", path.GetText(), why.c_str());
+        if (const auto& volume = known->second; volume && verbose)
+            TF_STATUS("usdcc Render: volume %s: %u x %u x %u bricks, %zu filled, %u channels, %zu KB", path.GetText(),
+                      volume->bricks[0], volume->bricks[1], volume->bricks[2], volume->brickCount, volume->channels(),
+                      volume->blockSize >> 10);
+    }
+    if (!known->second)
+        return;
+    auto& volumes = _building->volumes;
+    const auto at = std::find(volumes.begin(), volumes.end(), known->second);
+    const uint32_t index = uint32_t(at - volumes.begin());
+    if (at == volumes.end())
+        volumes.push_back(known->second);
+    int32_t primId = -1;
+    if (renderIndex)
+        if (HdRprim const* rprim = renderIndex->GetRprim(path))
+            primId = rprim->GetPrimId();
+    for (const Placement& placement : _Placements(path, 0))
+    {
+        ucr::VolumeInstanceDesc inst;
+        inst.volume = index;
+        std::copy_n(placement.first.data(), 16, inst.volumeToWorld);
+        inst.primId = primId;
+        inst.instanceId = placement.second;
+        inst.linkMask = place;
+        _building->volumeInstances.push_back(inst);
+    }
+}
+
+HdUcrSceneObserver::Recipe HdUcrSceneObserver::_Recipe(SdfPath const& path, HdSceneIndexPrim const& prim)
+{
+    Recipe recipe;
+    if (prim.primType != HdPrimTypeTokens->mesh)
+        return recipe;
+    if (const SdfPath material = BoundMaterial(prim.dataSource); !material.IsEmpty())
+    {
+        auto found = _displacements.find(material);
+        if (found == _displacements.end())
+            found = _displacements.emplace(material, _ReadDisplacement(material)).first;
+        if (found->second)
+        {
+            recipe.displacement = found->second;
+            recipe.displacementHash = found->second->hash;
+        }
+    }
+    HdUcrRefinement& refinement = recipe.refinement;
+    const TfToken scheme = TypedValue<TfToken>(HdMeshSchema::GetFromParent(prim.dataSource).GetSubdivisionScheme(),
+                                               PxOsdOpenSubdivTokens->none);
+    const bool smooth = scheme == PxOsdOpenSubdivTokens->catmullClark || scheme == PxOsdOpenSubdivTokens->loop;
+    if (_view.edgePixels <= 0.0f || (!smooth && !recipe.displacement))
+    {
+        refinement.level = RefineLevel(prim.dataSource);
+        if (recipe.displacement)
+            refinement.triangles = _displacedTriangles;
+        return recipe;
+    }
+
+    auto known = _bounds.find(path);
+    if (known == _bounds.end())
+    {
+        GfRange3f bounds;
+        for (const GfVec3f& p : ToVec3fArray(PrimvarValue(prim.dataSource, HdTokens->points)))
+            bounds.UnionWith(p);
+        known = _bounds.emplace(path, bounds).first;
+    }
+    const GfRange3f& bounds = known->second;
+    const std::vector<Placement>& placements = _Placements(path, 0);
+    if (bounds.IsEmpty() || placements.empty())
+        return recipe;
+
+    // A pixel is size * (w of the point) wide in the world, which for a perspective camera is its
+    // distance, and for an orthographic one always the same.
+    const GfMatrix4d& clip = _view.worldToClip;
+    const auto column = [&](int c) { return GfVec3d(clip[0][c], clip[1][c], clip[2][c]); };
+    const double size = std::min(_view.ndcPerPixel[0] / std::max(column(0).GetLength(), 1e-30),
+                                 _view.ndcPerPixel[1] / std::max(column(1).GetLength(), 1e-30));
+    const double perspective = column(3).GetLength();
+    const GfVec4d apex = GfVec4d(0.0, 0.0, 1.0, 0.0) * clip.GetInverse();
+    const bool hasEye = perspective > 1e-12 && std::abs(apex[3]) > 1e-30;
+    const GfVec3d eye = hasEye ? GfVec3d(apex[0], apex[1], apex[2]) / apex[3] : GfVec3d(0.0);
+
+    double finest = std::numeric_limits<double>::max();
+    for (const Placement& placement : placements)
+    {
+        const GfMatrix4d& m = placement.first;
+        double scale = 1e-30;
+        for (int row = 0; row < 3; ++row)
+            scale = std::max(scale, GfVec3d(m[row][0], m[row][1], m[row][2]).GetLength());
+        double pixel = size * std::abs(clip[3][3]);
+        if (hasEye)
+        {
+            GfRange3d box;
+            int outside[4] = {0, 0, 0, 0};
+            for (size_t c = 0; c < 8; ++c)
+            {
+                const GfVec3d p = m.Transform(GfVec3d(bounds.GetCorner(c)));
+                box.UnionWith(p);
+                const GfVec4d q = GfVec4d(p[0], p[1], p[2], 1.0) * clip;
+                outside[0] += q[0] < -q[3];
+                outside[1] += q[0] > q[3];
+                outside[2] += q[1] < -q[3];
+                outside[3] += q[1] > q[3];
+            }
+            const bool visible = std::none_of(outside, outside + 4, [](int n) { return n == 8; });
+            const double distance = std::sqrt(box.GetDistanceSquared(eye)), extent = box.GetSize().GetLength();
+            if (placements.size() == 1 && visible && distance < extent)
+            {
+                refinement.local = true;
+                refinement.objectToWorld = m;
+                refinement.eye = eye;
+                refinement.edgeLength = float(_view.edgePixels * size * perspective / scale);
+                return recipe;
+            }
+            pixel = size * perspective * std::max(distance, 0.05 * extent);
+            // What only reflections and shadows show can be coarser.
+            if (!visible)
+                pixel *= 4.0;
+        }
+        finest = std::min(finest, _view.edgePixels * pixel / scale);
+    }
+    // In steps of a half of an octave, so that little changes with the view, and copies of a mesh
+    // at about the same distance share one.
+    refinement.edgeLength = float(std::exp2(std::floor(2.0 * std::log2(std::max(finest, 1e-30))) / 2.0));
+    return recipe;
+}
+
+bool HdUcrSceneObserver::_RefinesOtherwise()
+{
+    bool differs = false;
+    _ClearPlacements();
+    for (const auto& [path, key] : _recipeKeys)
+    {
+        const HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
+        if (!prim.dataSource)
+            continue;
+        const DataHash hash = _Recipe(path, prim).Hash();
+        if (!(GeometryKey{hash.a, hash.b} == key))
+        {
+            differs = true;
+            break;
+        }
+    }
+    _ClearPlacements();
+    return differs;
 }
 
 // Orders the lights (distant lights and textured domes, then local lights, then constant domes)
@@ -1997,6 +2659,8 @@ void HdUcrSceneObserver::_BuildLightTree(ucr::SceneDesc* scene)
         if (!(Luminance(radiance) > 0.0f))
             continue;
         const ucr::MeshDesc& mesh = *scene->meshes[inst.mesh];
+        if (mesh.isCurves())
+            continue;  // found by the rays that happen to hit them
         const double* x = inst.objectToWorld;
         const auto world = [&](uint32_t vertex) {
             const float* p = mesh.positions.data() + size_t(vertex) * 3;
@@ -2100,15 +2764,16 @@ const HdUcrSceneObserver::DomeMap& HdUcrSceneObserver::_DomeMap(
 }
 
 const std::vector<HdUcrSceneObserver::Placement>&
-HdUcrSceneObserver::_Placements(SdfPath const& path, int depth)
+HdUcrSceneObserver::_Placements(SdfPath const& path, int depth, float time)
 {
-    auto found = _placements.find(path);
-    if (found != _placements.end())
+    auto& known = _placements[time].placements;
+    auto found = known.find(path);
+    if (found != known.end())
         return found->second;
 
     std::vector<Placement> result;
     const HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
-    const GfMatrix4d xform = PrimTransform(prim.dataSource);
+    const GfMatrix4d xform = PrimTransform(prim.dataSource, time);
 
     HdInstancedBySchema instancedBy = HdInstancedBySchema::GetFromParent(prim.dataSource);
     const VtArray<SdfPath> instancers = TypedValue<VtArray<SdfPath>>(instancedBy.GetPaths(), {});
@@ -2123,7 +2788,7 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth)
     {
         for (size_t k = 0; k < instancers.size(); ++k)
         {
-            const InstancerData& instancer = _Instancer(instancers[k], depth + 1);
+            const InstancerData& instancer = _Instancer(instancers[k], depth + 1, time);
             if (!instancer.visible)
                 continue;
             // The prototype this prim belongs to: the matching root, else the one it is under.
@@ -2150,7 +2815,7 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth)
                 const GfMatrix4d local = xform * instancer.instanceTransforms[index];
                 SdfPath location;
                 HdContainerDataSourceHandle instance;
-                if (_named && size_t(index) < instancer.locations.size())
+                if (_named && time == 0.0f && size_t(index) < instancer.locations.size())
                 {
                     location = instancer.locations[index];
                     instance = _sceneIndex->GetPrim(location).dataSource;
@@ -2169,14 +2834,95 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth)
             }
         }
     }
-    return _placements.emplace(path, std::move(result)).first->second;
+    return known.emplace(path, std::move(result)).first->second;
+}
+
+void HdUcrSceneObserver::_ClearPlacements()
+{
+    _placements.clear();
+    _placementTimes.clear();
+}
+
+const std::vector<float>& HdUcrSceneObserver::_PlacementTimes(SdfPath const& path, int depth)
+{
+    if (const auto found = _placementTimes.find(path); found != _placementTimes.end())
+        return found->second;
+    std::vector<float> times;
+    const HdContainerDataSourceHandle prim = _sceneIndex->GetPrim(path).dataSource;
+    AddSampleTimes(HdXformSchema::GetFromParent(prim).GetMatrix(), _shutter, &times);
+    const auto primvars = HdPrimvarsSchema::GetFromParent(prim);
+    for (const TfToken& name : {HdInstancerTokens->instanceTransforms, HdInstancerTokens->instanceScales,
+                                HdInstancerTokens->instanceRotations, HdInstancerTokens->instanceTranslations})
+        if (HdPrimvarSchema primvar = primvars.GetPrimvar(name))
+            AddSampleTimes(primvar.GetFlattenedPrimvarValue(), _shutter, &times);
+    if (depth < kMaxInstancingDepth)
+        for (const SdfPath& instancer :
+             TypedValue<VtArray<SdfPath>>(HdInstancedBySchema::GetFromParent(prim).GetPaths(), {}))
+        {
+            const std::vector<float>& outer = _PlacementTimes(instancer, depth + 1);
+            times.insert(times.end(), outer.begin(), outer.end());
+        }
+    return _placementTimes.emplace(path, std::move(times)).first->second;
+}
+
+void HdUcrSceneObserver::_SetMotion(SdfPath const& path, uint32_t first, uint32_t count)
+{
+    const auto still = [&] {
+        for (uint32_t i = first; i < first + count; ++i)
+            _building->instances[i].motionKeys = 1;
+    };
+    int keys = _shutter.Moves() ? KeyCount(_PlacementTimes(path, 0), _shutter) : 1;
+    if (keys < 2)
+        return still();
+
+    // More keys than samples where something turns.
+    constexpr int kMostKeys = 65;
+    std::vector<const std::vector<Placement>*> at;
+    for (bool turns = true; turns; keys = turns ? 2 * keys - 1 : keys)
+    {
+        at.clear();
+        turns = false;
+        for (int k = 0; k < keys; ++k)
+        {
+            at.push_back(&_Placements(path, 0, _shutter.At(k, keys)));
+            if (at.back()->size() != count)
+                return still();
+            if (2 * keys - 1 <= kMostKeys && k > 0)
+                for (uint32_t i = 0; i < count && !turns; ++i)
+                    turns = TurnsFar((*at[size_t(k) - 1])[i].first, (*at[size_t(k)])[i].first);
+        }
+    }
+
+    std::vector<float>& motion = _building->motion;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        ucr::InstanceDesc& inst = _building->instances[first + i];
+        if (std::all_of(at.begin(), at.end(), [&](auto const* places) { return (*places)[i].first == (*at[0])[i].first; }))
+        {
+            inst.motionKeys = 1;
+            continue;
+        }
+        // An edit writes over what was there if it fits.
+        if (inst.motionKeys != uint32_t(keys))
+        {
+            inst.motionKeys = uint32_t(keys);
+            inst.motionOffset = uint32_t(motion.size() / 12);
+            motion.resize(motion.size() + size_t(keys) * 12);
+        }
+        float* to = motion.data() + size_t(inst.motionOffset) * 12;
+        for (auto const* places : at)
+            for (int row = 0; row < 4; ++row)
+                for (int axis = 0; axis < 3; ++axis)
+                    *to++ = float((*places)[i].first[row][axis]);
+    }
 }
 
 const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath const& path,
-                                                                        int depth)
+                                                                        int depth, float time)
 {
-    auto found = _instancers.find(path);
-    if (found != _instancers.end())
+    auto& known = _placements[time].instancers;
+    auto found = known.find(path);
+    if (found != known.end())
         return found->second;
 
     InstancerData data;
@@ -2185,7 +2931,7 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
     if (prim.dataSource)
     {
         data.visible = PrimVisible(prim.dataSource);
-        data.placements = _Placements(path, depth);
+        data.placements = _Placements(path, depth, time);
 
         HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(prim.dataSource);
         const VtArray<SdfPath> prototypes =
@@ -2207,16 +2953,16 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
 
         // Instance transforms, in Hydra's order: transform * scale * rotate * translate.
         const VtValue transformsValue =
-            PrimvarValue(prim.dataSource, HdInstancerTokens->instanceTransforms);
+            PrimvarValue(prim.dataSource, HdInstancerTokens->instanceTransforms, nullptr, time);
         const VtMatrix4dArray transforms = transformsValue.IsHolding<VtMatrix4dArray>()
                                                ? transformsValue.UncheckedGet<VtMatrix4dArray>()
                                                : VtMatrix4dArray();
         const VtVec3fArray scales =
-            ToVec3fArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceScales));
+            ToVec3fArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceScales, nullptr, time));
         const std::vector<GfQuatd> rotations =
-            ToQuatArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceRotations));
+            ToQuatArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceRotations, nullptr, time));
         const VtVec3fArray translations =
-            ToVec3fArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceTranslations));
+            ToVec3fArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceTranslations, nullptr, time));
 
         data.instanceTransforms.resize(instanceCount, GfMatrix4d(1.0));
         for (size_t i = 0; i < instanceCount; ++i)
@@ -2233,22 +2979,24 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
             data.instanceTransforms[i] = m;
         }
     }
-    return _instancers.emplace(path, std::move(data)).first->second;
+    return known.emplace(path, std::move(data)).first->second;
 }
 
 std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
-    SdfPath const& path, HdContainerDataSourceHandle const& prim)
+    SdfPath const& path, HdSceneIndexPrim const& prim)
 {
     auto cached = _meshCache.find(path);
     if (cached != _meshCache.end())
         return cached->second;
 
+    const auto refined = _recipes.find(path);
+    const Recipe recipe = refined == _recipes.end() ? Recipe() : refined->second;
     GeometryKey key;
     if (const auto found = _geometryKeys.find(path); found != _geometryKeys.end())
         key = found->second;
     else
     {
-        const DataHash hash = HashGeometry(prim);
+        const DataHash hash = HashGeometry(prim.primType, prim.dataSource, _shutter, recipe);
         key = {hash.a, hash.b};
     }
     std::weak_ptr<const ucr::MeshDesc>& shared = _sharedMeshes[key];
@@ -2258,7 +3006,7 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
         return same;
     }
 
-    std::shared_ptr<const ucr::MeshDesc> mesh = BuildMesh(path, prim);
+    std::shared_ptr<const ucr::MeshDesc> mesh = BuildGeometry(path, prim, _shutter, recipe);
     shared = mesh;
     _meshCache[path] = mesh;
     return mesh;
@@ -2277,10 +3025,10 @@ bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMateri
         return false;
     ucr::NetworkDesc desc;
     HdDataSourceMaterialNetworkInterface interface(materialPath, container, prim.dataSource);
-    if (!ReadNetwork(interface, &desc))
+    if (!ReadNetwork(interface, HdMaterialTerminalTokens->surface, &desc))
         return false;
 
-    SceneResources resources(_building.get());
+    SceneResources resources(&_building->textures);
     ucr::CompiledMaterial compiled;
     const bool ok = Compiler().compile(desc, resources, &compiled);
     for (const std::string& warning : compiled.warnings)

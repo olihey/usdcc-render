@@ -56,6 +56,8 @@ struct NetworkDesc
 {
     std::map<std::string, NetworkNode> nodes;
     std::string surfaceNode;  // the node connected to the surface terminal
+    std::string displacementNode;  // and to the displacement one; empty without
+    std::string volumeNode;        // and to the volume one
 };
 
 // What a compiled material needs from the scene: ids for textures and primvars, shared by all
@@ -93,6 +95,15 @@ public:
     // the defaults.
     bool compile(const NetworkDesc& network, MaterialResources& resources,
                  CompiledMaterial* result) const;
+
+    // The displacement, as a program that writes slots 0 to 2: how far a point moves along the
+    // surface's tangent, bitangent and normal. False when nothing moves.
+    bool compileDisplacement(const NetworkDesc& network, MaterialResources& resources,
+                             CompiledMaterial* result) const;
+
+    // The medium, as a program that writes the slots UCR_VOLUME_SLOT_*. False when it is of a kind
+    // this compiler does not know.
+    bool compileVolume(const NetworkDesc& network, MaterialResources& resources, CompiledMaterial* result) const;
 
     // Maps a Hydra node type of the universal render context (UsdPreviewSurface, UsdUVTexture,
     // UsdPrimvarReader_float2, UsdTransform2d) to its MaterialX nodedef; other names unchanged.

@@ -53,7 +53,7 @@ confirmed.
 | TBB | 2020.3 (classic) | Threading on the host. 26.11 defaults to oneTBB; we write against oneTBB's API, which `~/deps/usd-onetbb` (26.08) already lets us test |
 | `include/openpbr` | OpenPBR 1.1 | Adobe's BSDF: evaluate, sample, pdf; targets C++, MSL, CUDA, GLSL, Slang |
 | `include/oqmc` | OpenQMC | Sobol, PMJ, lattice samplers and their blue-noise variants |
-| OpenVDB, OSL | absent | Volumes need NanoVDB or our own reader; no OSL |
+| OpenVDB, OSL | OpenVDB in the installs used here, without NanoVDB; no OSL | Volumes use our own bricks (§4.7) |
 | OIDN | absent | Must be added (2.5.x or later) |
 
 **Host:** usdcc on macOS runs Hydra on **HgiMetal** and composites into OpenGL
@@ -201,7 +201,7 @@ building against it.
 - `HdxTaskController` and other Hydra 1.0 classes were marked deprecated in 26.08. We do not use
   them; the host does, and tasks are the host's business.
 
-### 4.4 Subdivision surfaces
+### 4.4 Subdivision surfaces and displacement
 
 A mesh with the `catmullClark` or `loop` scheme is refined as often as its display style's
 `refineLevel` says, which is what an application's complexity sets (`hydra/subdivision.h`):
@@ -214,9 +214,20 @@ A mesh with the `catmullClark` or `loop` scheme is refined as often as its displ
 - **Primvars** follow their kind's rules. Face-varying ones keep their authored seams; without
   indices, corners of a point with equal values count as one. Ids and uniform values are the
   cage's faces.
-- **Limits:** a mesh is refined to 16 million triangles at most, with a warning. Nothing is refined
-  by its size on screen yet, and displacement is still to come (M6). Implicit spheres are refined
-  from Hydra's coarse cage, as Storm's are, so they end a little smaller than the true sphere.
+- **By size on screen:** with `ucr:edgePixels` above 0, surfaces are cut so that their edges are about
+  that many pixels long, whatever the complexity. Each edge of the cage gets a number of parts that
+  both its faces use, so there are no cracks, and OpenSubdiv's Bfr evaluates the limit surface there.
+  The distance is that of the nearest copy, in steps of half an octave, so that copies still share a
+  mesh. What is outside the view is cut four times coarser. A single prim nearer than its own size
+  is cut finer where it is nearer. The view is followed once it rests, not while navigating.
+- **Displacement** (`hydra/displacement.h`): the material's `displacement` terminal (MaterialX, scalar
+  or vector, or UsdPreviewSurface's) is compiled to the same bytecode as a surface and run on the CPU
+  for every point of the refined mesh, which then gets the normals of its new shape. Where texture
+  coordinates have a seam, one side decides, so the surface stays closed. Without `ucr:edgePixels`,
+  displaced meshes share 16 million triangles, each getting between 16 thousand and 1 million.
+- **Limits:** a mesh is refined to 16 million triangles at most, with a warning. Displacement is in
+  the mesh's own space, as copies share it. Implicit spheres are refined from Hydra's coarse cage, as
+  Storm's are, so they end a little smaller than the true sphere.
 - **Speed:** distinct meshes are built in parallel. Kitchen Set (1788 meshes, all subdivision
   surfaces) at 1280×934 and 64 spp through `ucr`, whole process:
 
@@ -226,6 +237,62 @@ A mesh with the `catmullClark` or `loop` scheme is refined as often as its displ
   | 1 | 1.5 s | 15 ms | 1.0 GB |
   | 2 | 1.8 s | 16 ms | 1.9 GB |
   | 3 | 3.0 s | 22 ms | 5.0 GB |
+
+  By size, against level 2 on the same build (17.4 ms, 1.04 GB): edges of 8 pixels take 17.0 ms and
+  0.46 GB, edges of 2 pixels 34.1 ms and 2.06 GB.
+
+### 4.5 Curves and points
+
+Curves are Metal's own round curves (`hydra/curves.h`): linear ones stay straight segments, and cubic
+ones of every basis USD has become Bezier segments, which is exact. Curves with authored normals are
+ribbons of triangles that face along them. Points are spheres. Widths and other primvars follow
+their interpolation along a curve. Scenes without curves or points run a kernel without the code
+for them.
+
+The normal is that of the surface the moving circle sweeps, so it is right where a curve widens or
+bends. On an M5 Pro at 1280×934: 2 million points 35-48 ms per sample, fur of straight segments 50 ms,
+the same fur of cubic ones 101 ms. Straight segments are worth it where hair is short on screen.
+
+### 4.6 Motion blur
+
+The shutter is the camera's (`shutter:open`, `shutter:close`); `ucr:motionBlur` turns it off, as does
+the RenderSettings prim's `disableMotionBlur`. Transforms, instances, points and the camera are read at
+even times of it and traced through Metal's motion acceleration structures, each path at one time.
+Points and instances with authored velocities and accelerations are moved along them by OpenUSD's
+velocity motion scene index. Interactive frames and the guides show the frame's own time.
+
+- **Cost:** Kitchen Set with everything in it moving takes 30 ms per sample against 13.5 ms still.
+  Where nothing moves the kernel has none of the code for it.
+- **Limits:** lights and volumes do not blur, primvars other than points and normals are the frame's,
+  and a mesh whose topology changes within the shutter stands still. There is no depth of field yet.
+
+### 4.7 Volumes
+
+A `Volume` prim's OpenVDB fields and the `volume` terminal of its MaterialX material (`volume` over
+`anisotropic_vdf`, `absorption_vdf` and `uniform_edf`, their mixes, sums and products, with the fields
+read by `geompropvalue`). Without a material, the field `density` scatters in the prim's displayColor.
+
+- **Baked on the CPU** (`hydra/volume.h`): the material runs once for every voxel, and the result is
+  stored, not the fields. Extinction, scattering and emission each take no channel, one or three,
+  as few as the medium needs: most are one colour times a density.
+- **Our own bricks, not NanoVDB.** Neither OpenUSD install has NanoVDB's headers. A dense grid of
+  bricks of 8³ voxels, kept only where there is something, with 9³ half floats each, gives what lies
+  between voxels in one lookup, and each brick carries its own majorant. NanoVDB would need a second
+  structure for that. Files are read by the OpenVDB that OpenUSD was built with. Where there
+  is none, volumes are left out and configuring says so.
+- **Tracking** (`kernel/volume/volume.h`): delta tracking brick by brick against the sum of the
+  majorants of the volumes that overlap, so empty bricks cost a step. Colours with different
+  extinction follow one of them, weighted over all (one-sample MIS). Towards lights ratio tracking
+  estimates what gets through. Scattering is Henyey-Greenstein, with light sampling and MIS.
+- **Density is per unit of the world**, so a volume scaled to half its size is half as thick to look
+  through.
+- **AOVs:** a sample that scatters in a volume has its ids and depth, and counts for alpha.
+- **Limits:** four volumes may overlap at one place, more are left out there. A glow lights other
+  things only by paths that happen to meet it. One anisotropy serves a whole volume, that of its
+  thickest voxel. A volume over 4 GB is read at half the resolution, with a warning. Volumes
+  inside a transmissive object are not traced.
+
+Two clouds of 113 and 79 bricks on their stands take 12 ms per sample at 1280×934.
 
 ---
 
@@ -268,8 +335,8 @@ OpenPBR library is written this way already.
   Many builds batched in one encoder with rotating scratch buffers.
 - **Per-primitive data** in the acceleration structure (material id, index of the triangle's
   attributes): Apple measured 10-16% from removing those dependent loads.
-- Motion blur: primitive and instance motion acceleration structures (Metal keyframes).
-- Curves: native Metal curves (Bezier, Catmull-Rom, B-spline, linear; round or flat).
+- Motion blur: primitive and instance motion acceleration structures (Metal keyframes), §4.6.
+- Curves: native Metal curves, round, of straight or Bezier segments, §4.5.
 
 **Traversal**
 - The `intersector` object, never `intersection_query` on the hot path: the query path turns off
@@ -285,6 +352,9 @@ OpenPBR library is written this way already.
   Xcode's occupancy target and per-line live-register counters.
 - FP16 where precision allows (FP16, FP32 and integer pipes co-issue on M3+).
 - Path state in structure-of-arrays, private storage; scene data shared storage.
+- A record read by a function that may change it is copied whole on every hit, even with the change
+  compiled out: an instance that could have moved cost a still Kitchen Set 7% (14.5 against 13.5 ms).
+  Read records in place and change them only where the feature is on.
 - Function constants for specialisation, three levels as in Cycles: generic, scene-specialised
   (feature flags off for what the scene lacks), and material-specialised.
 
@@ -432,7 +502,7 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   smaller than a bin (§13.2). Tried and dropped: 70% of directions from the guide, 2 guided
   vertices, alternating guide and BSDF over a pixel's samples (biased). Not yet: parallax compensation and lobe splitting (Open PGL), product with the
   BSDF, guided Russian roulette, guiding in volumes.
-- **Volumes**: null-scattering (delta and ratio tracking) with a majorant grid; NanoVDB grids.
+- **Volumes**: null-scattering (delta and ratio tracking) with a majorant for each brick, §4.7.
 - Transport carries 4-component spectra (RGB plus a free lane) so a hero-wavelength mode can be
   added later without rewriting the integrator. Not the default.
 
@@ -509,7 +579,7 @@ HdMaterialNetwork2
   `opacityThreshold`, `UsdUVTexture.sourceColorSpace` (raw, sRGB, auto) and `UsdTransform2d`.
 - Parameter edits change only the material's constant block: no recompile, no restart beyond
   accumulation.
-- Displacement: tessellated on the GPU, diced by screen size, cached and re-diced only when the
+- Displacement (as built it runs on the CPU, §4.4): tessellated on the GPU, diced by screen size, cached and re-diced only when the
   camera moves far.
 
 **As built in M2** (`src/material/compiler.cpp`, `src/kernel/material/`):
@@ -830,7 +900,8 @@ cells), and a cheaper light-sampling MIS (the BSDF pdf alone where the guide is 
 | | **State 2026-12-19:** done as §11.1 describes, numbers in §11.2, checked by `latency_test` and `interactive_test`. Open: primary surface replacement, refitting deforming meshes, GPU handoff of the colour buffer (it is still copied) | |
 | M5 | Final frame: adaptive sampling with a stopping rule that does not darken the image, OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
 | | **State 2026-12-19:** done as §7.3 and §9 describe: light path expressions, light groups, Cryptomatte, OIDN, regions, the `ucr` command and multi-part EXR, checked by `lpe_test`, `aov_test` and `exr_test`. usdcc Final Render writes the same file through its own queue, whole or in tiles, with changes to usdcc that are not merged yet: its depth, normals and ids match `ucr`'s bit for bit. Open: compacting stopped pixels, denoising guides through mirrors, one denoise over a tiled image (each tile is denoised alone), a product's `dataWindowNDC` in usdcc | |
-| M6 | Curves, points, displacement (subdivision is in, §4.4) and adaptive refinement, motion blur, volumes (NanoVDB) | Feature parity with hdCycles for common production scenes |
+| M6 | Curves, points, displacement (subdivision is in, §4.4) and adaptive refinement, motion blur, volumes | Feature parity with hdCycles for common production scenes |
+| | **State 2026-12-19:** done as §4.4 to §4.7 describe, checked by `curves_test`, `displacement_test`, `motion_test` and `volume_test` on 26.08 and 26.11. Kitchen Set is as fast as before it (13.5 ms per sample). Not compared with hdCycles side by side. Open: depth of field, blur of lights and volumes, sampling glowing volumes as lights, displacement on the GPU | |
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | — |
 | M8 | OptiX backend | — |
 

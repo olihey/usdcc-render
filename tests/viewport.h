@@ -1,0 +1,97 @@
+// A small viewport through UsdImagingGL whose AOVs tests read back as floats.
+#pragma once
+
+#include <pxr/base/gf/half.h>
+#include <pxr/base/gf/vec3f.h>
+#include <pxr/base/gf/vec4d.h>
+#include <pxr/base/tf/token.h>
+#include <pxr/imaging/hd/renderBuffer.h>
+#include <pxr/imaging/hd/tokens.h>
+#include <pxr/usd/usd/stage.h>
+#include <pxr/usd/usdGeom/camera.h>
+#include <pxr/usd/usdGeom/mesh.h>
+#include <pxr/usd/usdGeom/primvarsAPI.h>
+#include <pxr/usd/usdGeom/sphere.h>
+#include <pxr/usdImaging/usdImagingGL/engine.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+PXR_NAMESPACE_USING_DIRECTIVE
+
+constexpr int kSize = 160;
+inline int failures = 0;
+
+inline void check(bool ok, const std::string& what)
+{
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (!ok)
+        ++failures;
+}
+
+using Image = std::vector<float>;  // four floats a pixel
+
+class Viewport
+{
+public:
+    explicit Viewport(UsdStageRefPtr stage, const GfVec3d& eye = GfVec3d(3, 2.5, 5), int samples = 4,
+                      const TfTokenVector& primvars = {TfToken("primvars:st"), TfToken("primvars:face")})
+        : _stage(std::move(stage))
+    {
+        _names.insert(_names.end(), primvars.begin(), primvars.end());
+        UsdGeomCamera camera = UsdGeomCamera::Define(_stage, SdfPath("/Camera"));
+        camera.MakeMatrixXform().Set(GfMatrix4d(1.0).SetLookAt(eye, GfVec3d(0), GfVec3d(0, 1, 0)).GetInverse());
+        check(_engine.SetRendererPlugin(TfToken("HdUcrRendererPlugin")), "renderer loads");
+        _engine.SetEnablePresentation(false);
+        _engine.SetRendererSetting(TfToken("ucr:maxSamples"), VtValue(samples));
+        _engine.SetRendererSetting(TfToken("ucr:noiseThreshold"), VtValue(0.0f));
+        _engine.SetRendererSetting(TfToken("ucr:interactiveDenoise"), VtValue(false));
+        _engine.SetCameraPath(SdfPath("/Camera"));
+        _engine.SetRenderViewport(GfVec4d(0, 0, kSize, kSize));
+        _engine.SetRendererAovs(_names);
+    }
+    void set(const char* setting, const VtValue& value) { _engine.SetRendererSetting(TfToken(setting), value); }
+    std::map<std::string, Image> at(int level, UsdTimeCode time = UsdTimeCode::Default())
+    {
+        UsdImagingGLRenderParams params;
+        params.frame = time;
+        params.complexity = 1.0f + 0.1f * float(level);
+        for (int i = 0; i < 100000 && (i == 0 || !_engine.IsConverged()); ++i)
+            _engine.Render(_stage->GetPseudoRoot(), params);
+        std::map<std::string, Image> images;
+        for (const TfToken& name : _names)
+        {
+            Image image(kSize * kSize * 4, 0.0f);
+            if (HdRenderBuffer* buffer = _engine.GetAovRenderBuffer(name))
+            {
+                buffer->Resolve();
+                const void* data = buffer->Map();
+                const size_t components = HdGetComponentCount(buffer->GetFormat());
+                const HdFormat type = HdGetComponentFormat(buffer->GetFormat());
+                for (size_t p = 0; p < kSize * kSize; ++p)
+                    for (size_t c = 0; c < components; ++c)
+                    {
+                        const size_t i = p * components + c;
+                        image[p * 4 + c] = type == HdFormatFloat16 ? float(static_cast<const GfHalf*>(data)[i])
+                                           : type == HdFormatInt32 ? float(static_cast<const int32_t*>(data)[i])
+                                                                   : static_cast<const float*>(data)[i];
+                    }
+                buffer->Unmap();
+            }
+            else
+                check(false, "has a buffer: " + name.GetString());
+            images[name.GetString()] = std::move(image);
+        }
+        return images;
+    }
+
+private:
+    UsdStageRefPtr _stage;
+    UsdImagingGLEngine _engine;
+    TfTokenVector _names = {HdAovTokens->color, HdAovTokens->elementId, HdAovTokens->normal, TfToken("Peye")};
+};

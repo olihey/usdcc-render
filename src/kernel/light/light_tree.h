@@ -8,6 +8,7 @@
 #include "kernel/compat/compat.h"
 #include "kernel/scene/scene_types.h"
 #include "kernel/util/math.h"
+#include "kernel/volume/volume.h"
 
 struct UcrLightPicker
 {
@@ -49,6 +50,8 @@ ucr_device_fn float ucr_node_importance(UcrLightTreeNodeGpu node, ucr_float3 p, 
     float cosI = dot(n, dir);
     if (twoSided)
         cosI = fabs(cosI);
+    if (ucr_is_volume_normal(n))
+        cosI = 1.0f;
     const float cosIp = ucr_cos_sub_clamped(cosI, sqrt(max(0.0f, 1.0f - cosI * cosI)), cosU, sinU);
     if (cosIp <= 0.0f)
         return 0.0f;
@@ -78,6 +81,8 @@ ucr_device_fn float ucr_infinite_importance(UcrLightGpu light, ucr_float3 n, boo
     float cosI = dot(n, ucr_make_float3(light.normal[0], light.normal[1], light.normal[2]));
     if (twoSided)
         cosI = fabs(cosI);
+    if (ucr_is_volume_normal(n))
+        cosI = 1.0f;
     const float sinA = sqrt(max(0.0f, 1.0f - light.cosHalfAngle * light.cosHalfAngle));
     const float c = ucr_cos_sub_clamped(cosI, sqrt(max(0.0f, 1.0f - cosI * cosI)), light.cosHalfAngle, sinA);
     return light.power * max(c, 0.0f);

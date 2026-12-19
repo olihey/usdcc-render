@@ -115,10 +115,13 @@ add_library(hdUcr SHARED
     hydra/renderPass.cpp
     hydra/renderBuffer.cpp
     hydra/renderSettings.cpp
-    hydra/mesh.cpp
+    hydra/curves.cpp
+    hydra/displacement.cpp
     hydra/sceneObserver.cpp
     hydra/subdivision.cpp
     hydra/textureLoader.cpp
+    hydra/velocityMotionSceneIndexPlugin.cpp
+    hydra/volume.cpp
     hydra/implicitSurfaceSceneIndexPlugin.cpp
     hydra/lightLinkingSceneIndexPlugin.cpp
 )
@@ -130,6 +133,17 @@ set_target_properties(hdUcr PROPERTIES
     INSTALL_RPATH "${UCR_PXR_ROOT}/lib"
     BUILD_RPATH "${UCR_PXR_ROOT}/lib"
 )
+# OpenVDB files, where OpenUSD was built with it.
+find_path(UCR_OPENVDB_INCLUDE openvdb/openvdb.h PATHS "${UCR_PXR_ROOT}/include" NO_DEFAULT_PATH)
+find_library(UCR_OPENVDB_LIBRARY openvdb PATHS "${UCR_PXR_ROOT}/lib" NO_DEFAULT_PATH)
+if(UCR_OPENVDB_INCLUDE AND UCR_OPENVDB_LIBRARY)
+    message(STATUS "usdcc-render: OpenVDB from ${UCR_OPENVDB_LIBRARY}")
+    set_source_files_properties(hydra/volume.cpp PROPERTIES COMPILE_DEFINITIONS UCR_HAS_OPENVDB=1
+        COMPILE_OPTIONS "-isystem${UCR_OPENVDB_INCLUDE};-isystem${UCR_OPENVDB_INCLUDE}/Imath")
+    target_link_libraries(hdUcr PRIVATE "${UCR_OPENVDB_LIBRARY}" TBB::tbb)
+else()
+    message(STATUS "usdcc-render: no OpenVDB beside OpenUSD: volumes are left out")
+endif()
 # USD's plugin registration (TF_REGISTRY_FUNCTION) needs the module name.
 target_compile_definitions(hdUcr PRIVATE MFB_PACKAGE_NAME=hdUcr MFB_ALT_PACKAGE_NAME=hdUcr
     MFB_PACKAGE_MODULE=HdUcr)

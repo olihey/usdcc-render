@@ -181,4 +181,30 @@ std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& pat
     return result;
 }
 
+GfVec4f HdUcrTexel(ucr::TextureImage const& image, const uint8_t* pixels, size_t index)
+{
+    using Format = ucr::TextureImage::Format;
+    const auto srgb = [](float c) {
+        return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+    const uint8_t* p = pixels + index * image.bytesPerPixel();
+    const GfHalf* h = reinterpret_cast<const GfHalf*>(p);
+    const float* f = reinterpret_cast<const float*>(p);
+    const auto grey = [](float g, float a) { return GfVec4f(g, g, g, a); };
+    switch (image.format)
+    {
+    case Format::R8: return grey(p[0] / 255.0f, 1.0f);
+    case Format::R8Srgb: return grey(srgb(p[0] / 255.0f), 1.0f);
+    case Format::Rg8: return grey(p[0] / 255.0f, p[1] / 255.0f);
+    case Format::Rgba8: return GfVec4f(p[0], p[1], p[2], p[3]) / 255.0f;
+    case Format::Rgba8Srgb:
+        return GfVec4f(srgb(p[0] / 255.0f), srgb(p[1] / 255.0f), srgb(p[2] / 255.0f), p[3] / 255.0f);
+    case Format::R16Float: return grey(h[0], 1.0f);
+    case Format::Rg16Float: return grey(h[0], h[1]);
+    case Format::Rgba16Float: return GfVec4f(h[0], h[1], h[2], h[3]);
+    case Format::Rgba32Float: return GfVec4f(f[0], f[1], f[2], f[3]);
+    }
+    return GfVec4f(0.0f);
+}
+
 PXR_NAMESPACE_CLOSE_SCOPE

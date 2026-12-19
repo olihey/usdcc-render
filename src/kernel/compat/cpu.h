@@ -29,6 +29,18 @@ ucr_device_fn ucr_float4 ucr_make_float4(float x, float y, float z, float w)
     return ucr_float4{x, y, z, w};
 }
 
+// A 16-bit float as it is in a buffer.
+ucr_device_fn float ucr_half(uint16_t h)
+{
+    const uint32_t exponent = (h >> 10) & 0x1fu, mantissa = h & 0x3ffu;
+    const float sign = (h & 0x8000u) != 0u ? -1.0f : 1.0f;
+    if (exponent == 0u)
+        return sign * std::ldexp(float(mantissa), -24);
+    if (exponent == 31u)
+        return mantissa != 0u ? NAN : sign * INFINITY;
+    return sign * std::ldexp(float(mantissa + 1024u), int(exponent) - 25);
+}
+
 // Relaxed atomics on buffer memory.
 ucr_device_fn void ucr_atomic_add(float* p, float v)
 {

@@ -24,10 +24,12 @@ TF_DEFINE_PUBLIC_TOKENS(HdUcrSettingsTokens, HDUCR_SETTINGS_TOKENS);
 
 namespace {
 
-const TfTokenVector kSupportedRprimTypes = {HdPrimTypeTokens->mesh};
+const TfToken kOpenvdbAsset("openvdbAsset");
+const TfTokenVector kSupportedRprimTypes = {HdPrimTypeTokens->mesh, HdPrimTypeTokens->basisCurves,
+                                            HdPrimTypeTokens->points, HdPrimTypeTokens->volume};
 const TfTokenVector kSupportedSprimTypes = {HdPrimTypeTokens->camera};
 const TfTokenVector kSupportedBprimTypes = {HdPrimTypeTokens->renderBuffer,
-                                            HdPrimTypeTokens->renderSettings};
+                                            HdPrimTypeTokens->renderSettings, kOpenvdbAsset};
 
 // Hydra asks for a render param; M0 keeps nothing in it.
 class HdUcrRenderParam final : public HdRenderParam
@@ -109,6 +111,9 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Clamp indirect (0 = off)", HdUcrSettingsTokens->clampIndirect, VtValue(10.0f)},
         {"Glossy filter (0 = off)", HdUcrSettingsTokens->glossyFilter, VtValue(1.0f)},
         {"Path guiding", HdUcrSettingsTokens->pathGuiding, VtValue(false)},
+        {"Motion blur (as the camera's shutter)", HdUcrSettingsTokens->motionBlur, VtValue(true)},
+        {"Edge length of refined surfaces in pixels (0 = as the complexity)", HdUcrSettingsTokens->edgePixels,
+         VtValue(0.0f)},
         {"Sampling seed", HdUcrSettingsTokens->seed, VtValue(0)},
         {"Time per frame (ms)", HdUcrSettingsTokens->frameBudgetMs, VtValue(33)},
         {"Denoise while navigating", HdUcrSettingsTokens->interactiveDenoise, VtValue(true)},
@@ -196,6 +201,12 @@ HdRprim* HdUcrRenderDelegate::CreateRprim(TfToken const& typeId, SdfPath const& 
 {
     if (typeId == HdPrimTypeTokens->mesh)
         return new HdUcrMesh(rprimId);
+    if (typeId == HdPrimTypeTokens->basisCurves)
+        return new HdUcrBasisCurves(rprimId);
+    if (typeId == HdPrimTypeTokens->points)
+        return new HdUcrPoints(rprimId);
+    if (typeId == HdPrimTypeTokens->volume)
+        return new HdUcrVolume(rprimId);
     TF_CODING_ERROR("Unknown Rprim type %s", typeId.GetText());
     return nullptr;
 }
@@ -229,6 +240,8 @@ HdBprim* HdUcrRenderDelegate::CreateBprim(TfToken const& typeId, SdfPath const& 
         return new HdUcrRenderBuffer(bprimId);
     if (typeId == HdPrimTypeTokens->renderSettings)
         return new HdUcrRenderSettings(bprimId, this);
+    if (typeId == kOpenvdbAsset)
+        return new HdUcrField(bprimId);
     TF_CODING_ERROR("Unknown Bprim type %s", typeId.GetText());
     return nullptr;
 }
@@ -270,9 +283,29 @@ void HdUcrRenderDelegate::ApplySceneRenderSettings()
     }
 }
 
-std::shared_ptr<const ucr::SceneDesc> HdUcrRenderDelegate::GetScene(HdRenderIndex* renderIndex, bool named)
+std::shared_ptr<const ucr::SceneDesc> HdUcrRenderDelegate::GetScene(HdRenderIndex* renderIndex, bool named,
+                                                                   HdUcrShutter const& shutter, HdUcrView const& view)
 {
-    return _sceneObserver.GetScene(renderIndex, named);
+    return _sceneObserver.GetScene(renderIndex, named, shutter, view);
+}
+
+HdUcrShutter HdUcrRenderDelegate::GetShutter(HdCamera const* camera)
+{
+    HdUcrShutter shutter;
+    if (!camera || !GetRenderSetting<bool>(HdUcrSettingsTokens->motionBlur, true))
+        return shutter;
+    // An application that renders a product sets what the product says; else it is the prim's.
+    const VtValue disabled = GetRenderSetting(HdRenderSettingsPrimTokens->disableMotionBlur);
+    if (disabled.IsHolding<bool>() ? disabled.UncheckedGet<bool>() : _sceneObserver.IsMotionBlurDisabled())
+        return shutter;
+    shutter.open = float(camera->GetShutterOpen());
+    shutter.close = float(camera->GetShutterClose());
+    return shutter.Moves() ? shutter : HdUcrShutter();
+}
+
+std::vector<GfMatrix4d> HdUcrRenderDelegate::GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter)
+{
+    return _sceneObserver.GetCameraMotion(camera, shutter);
 }
 
 ucr::Denoiser* HdUcrRenderDelegate::AcquireDenoiser()

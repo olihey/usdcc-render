@@ -111,11 +111,12 @@ struct Pass
     float pixelAspect = 1.0f;
     CameraUtilConformWindowPolicy policy = CameraUtilFit;
     GfRange2f dataWindowNDC{GfVec2f(0.0f), GfVec2f(1.0f)};
+    bool motionBlur = true;
     std::vector<Product> products;
     bool sees(const Pass& other) const
     {
         return camera == other.camera && resolution == other.resolution && pixelAspect == other.pixelAspect &&
-               policy == other.policy && dataWindowNDC == other.dataWindowNDC;
+               policy == other.policy && dataWindowNDC == other.dataWindowNDC && motionBlur == other.motionBlur;
     }
 };
 
@@ -373,6 +374,9 @@ std::vector<Pass> readPasses(const UsdStageRefPtr& stage, const Options& options
             settings.GetCameraRel().GetForwardedTargets(&cameras);
             pass.camera = cameras.empty() ? SdfPath() : cameras.front();
             settings.GetResolutionAttr().Get(&pass.resolution);
+            bool still = false;
+            settings.GetDisableMotionBlurAttr().Get(&still);
+            pass.motionBlur = !still;
             settings.GetPixelAspectRatioAttr().Get(&pass.pixelAspect);
         }
         Product product{output, {}};
@@ -392,6 +396,7 @@ std::vector<Pass> readPasses(const UsdStageRefPtr& stage, const Options& options
         pass.pixelAspect = from.pixelAspectRatio;
         pass.policy = windowPolicy(from.aspectRatioConformPolicy);
         pass.dataWindowNDC = from.dataWindowNDC;
+        pass.motionBlur = !from.disableMotionBlur;
         Product product;
         product.path = from.name.GetString();
         if (product.path.empty() || (!options.output.empty() && spec.products.size() == 1))
@@ -495,6 +500,7 @@ public:
         aovs.insert(aovs.begin(), "color");
         _engine->SetRendererAovs(TfToTokenVector(aovs));
         _engine->SetCameraPath(pass.camera);
+        _engine->SetRendererSetting(HdRenderSettingsPrimTokens->disableMotionBlur, VtValue(!pass.motionBlur));
         _engine->SetOverrideWindowPolicy(pass.policy);
         // Only the data window has pixels: the whole image's window lies around it.
         _engine->SetRenderBufferSize(size);

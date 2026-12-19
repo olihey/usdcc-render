@@ -77,7 +77,7 @@
 #define UCR_FEATURE_EMITTERS 0x40u      // emissive triangles that are sampled as lights
 #define UCR_FEATURE_CUTOUTS 0x80u
 // All of the above: the variant that renders any scene.
-#define UCR_FEATURE_GENERIC 0xffu
+#define UCR_FEATURE_GENERIC 0x28ffu
 // A frame feature rather than a scene one: the render setting ucr:pathGuiding.
 #define UCR_FEATURE_GUIDING 0x100u
 // And the frames shown while something moves: one sample a pixel at a lower resolution, with
@@ -85,8 +85,21 @@
 #define UCR_FEATURE_INTERACTIVE 0x200u
 // Samples that also go to AOVs: guides, light path expressions, Cryptomatte (kernel/film/aov.h).
 #define UCR_FEATURE_AOVS 0x400u
-#define UCR_FEATURE_COUNT 11u
+// Curves and points, a scene feature as those before guiding.
+#define UCR_FEATURE_CURVES 0x800u
+// Meshes or instances that move while the shutter is open. Asked for exactly, as frame features are:
+// the acceleration structure is of another kind.
+#define UCR_FEATURE_MOTION 0x1000u
+// Volumes, a scene feature as well.
+#define UCR_FEATURE_VOLUMES 0x2000u
+#define UCR_FEATURE_COUNT 14u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
+
+// What a volume's program writes instead of a surface's slots (MaterialCompiler::compileVolume).
+#define UCR_VOLUME_SLOT_ABSORPTION 0
+#define UCR_VOLUME_SLOT_SCATTERING 3
+#define UCR_VOLUME_SLOT_ANISOTROPY 6
+#define UCR_VOLUME_SLOT_EMISSION 7
 
 struct UcrMaterialGpu
 {

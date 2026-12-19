@@ -22,43 +22,105 @@ kernel void ucr_film_fill(constant UcrFilmFillParams& params [[buffer(0)]],
 
 // Hardware ray tracing through the instance acceleration structure. The intersector object,
 // not an intersection query, keeps the GPU's reordering of hits (docs/ARCHITECTURE.md §6).
+// Curves are all round, straight or cubic Bezier ones (hydra/curves.h); telling the intersector the
+// basis would not make it faster. A scene without any leaves them out.
+using UcrTriangleIntersector = intersector<triangle_data, instancing>;
+using UcrCurveIntersector = intersector<triangle_data, curve_data, instancing>;
+// A scene that moves has an acceleration structure of another kind, and rays have a time.
+using UcrMovingAccel = acceleration_structure<instancing, primitive_motion, instance_motion>;
+using UcrMovingTriangleIntersector = intersector<triangle_data, instancing, primitive_motion, instance_motion>;
+using UcrMovingCurveIntersector =
+    intersector<triangle_data, curve_data, instancing, primitive_motion, instance_motion>;
+constant bool ucr_feature_still = !ucr_feature_motion;
+
+template <typename Intersector>
+void ucr_set_up(thread Intersector& isect, bool curves)
+{
+    isect.force_opacity(forced_opacity::opaque);
+    isect.assume_geometry_type(curves ? geometry_type::triangle | geometry_type::curve : geometry_type::triangle);
+    if (curves)
+        isect.assume_curve_type(curve_type::round);
+}
+
 struct UcrMetalTracer
 {
     instance_acceleration_structure accel;
+    UcrMovingAccel movingAccel;
+    float time;
     bool empty;
 
     UcrHit intersect(float3 origin, float3 direction, float tMax, uint32_t mask = UCR_LINK_ALL) thread
     {
         UcrHit hit;
         hit.hit = false;
-        if (empty)
-            return hit;
-        intersector<triangle_data, instancing> isect;
-        isect.assume_geometry_type(geometry_type::triangle);
-        isect.force_opacity(forced_opacity::opaque);
-        ray r(origin, direction, 0.0f, tMax);
-        const auto result = isect.intersect(r, accel, mask);
+        if (!empty)
+            trace(ray(origin, direction, 0.0f, tMax), mask, false, hit);
+        return hit;
+    }
+
+    bool occluded(float3 origin, float3 direction, float tMax, uint32_t mask) thread
+    {
+        UcrHit hit;
+        hit.hit = false;
+        if (!empty)
+            trace(ray(origin, direction, 0.0f, tMax), mask, true, hit);
+        return hit.hit;
+    }
+
+private:
+    void trace(ray r, uint32_t mask, bool any, thread UcrHit& hit) thread
+    {
+        if (ucr_feature_motion && ucr_feature_curves)
+        {
+            UcrMovingCurveIntersector isect;
+            ucr_set_up(isect, true);
+            isect.accept_any_intersection(any);
+            readCurves(isect.intersect(r, movingAccel, mask, time), hit);
+        }
+        else if (ucr_feature_motion)
+        {
+            UcrMovingTriangleIntersector isect;
+            ucr_set_up(isect, false);
+            isect.accept_any_intersection(any);
+            read(isect.intersect(r, movingAccel, mask, time), hit);
+        }
+        else if (ucr_feature_curves)
+        {
+            UcrCurveIntersector isect;
+            ucr_set_up(isect, true);
+            isect.accept_any_intersection(any);
+            readCurves(isect.intersect(r, accel, mask), hit);
+        }
+        else
+        {
+            UcrTriangleIntersector isect;
+            ucr_set_up(isect, false);
+            isect.accept_any_intersection(any);
+            read(isect.intersect(r, accel, mask), hit);
+        }
+    }
+
+    template <typename Result>
+    static void read(Result result, thread UcrHit& hit)
+    {
         if (result.type == intersection_type::none)
-            return hit;
+            return;
         hit.hit = true;
         hit.t = result.distance;
         hit.u = result.triangle_barycentric_coord.x;
         hit.v = result.triangle_barycentric_coord.y;
         hit.instance = result.instance_id;
         hit.primitive = result.primitive_id;
-        return hit;
     }
 
-    bool occluded(float3 origin, float3 direction, float tMax, uint32_t mask) thread
+    template <typename Result>
+    static void readCurves(Result result, thread UcrHit& hit)
     {
-        if (empty)
-            return false;
-        intersector<triangle_data, instancing> isect;
-        isect.assume_geometry_type(geometry_type::triangle);
-        isect.force_opacity(forced_opacity::opaque);
-        isect.accept_any_intersection(true);
-        ray r(origin, direction, 0.0f, tMax);
-        return isect.intersect(r, accel, mask).type != intersection_type::none;
+        read(result, hit);
+        if (result.type != intersection_type::curve)
+            return;
+        hit.u = result.curve_parameter;
+        hit.v = 0.0f;
     }
 };
 
@@ -145,7 +207,8 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const UcrInstanceGpu* instances [[buffer(2)]],
                                   device const UcrMaterialGpu* materials [[buffer(3)]],
                                   device const UcrLightGpu* lights [[buffer(4)]],
-                                  instance_acceleration_structure accel [[buffer(5)]],
+                                  instance_acceleration_structure accel [[buffer(5), function_constant(ucr_feature_still)]],
+                                  UcrMovingAccel movingAccel [[buffer(5), function_constant(ucr_feature_motion)]],
                                   device float4* accum [[buffer(6)]],
                                   device float4* color [[buffer(7)]],
                                   device float* depth [[buffer(8)]],
@@ -166,6 +229,8 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const float* guideModel [[buffer(25)]],
                                   device const UcrInstanceGpu* previousInstances [[buffer(26)]],
                                   constant UcrAovFrame& aovFrame [[buffer(27)]],
+                                  device const float* motionKeys [[buffer(28)]],
+                                  device const UcrVolumeGpu* volumes [[buffer(29)]],
                                   UCR_INTERACTIVE_TEXTURE(colorOut, 0),
                                   UCR_INTERACTIVE_TEXTURE(depthOut, 1),
                                   UCR_INTERACTIVE_TEXTURE(motionOut, 2),
@@ -205,7 +270,13 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     textures.count = params.textureCount;
 
     UcrMetalTracer tracer;
-    tracer.accel = accel;
+    if (ucr_feature_motion)
+        tracer.movingAccel = movingAccel;
+    else
+        tracer.accel = accel;
+    scene.motion = motionKeys;
+    scene.volumes = volumes;
+    scene.time = tracer.time = params.frameTime;
     tracer.empty = params.instanceCount == 0;
 
     UcrAovPixel aov;
@@ -219,7 +290,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
         ucr_rng_next2(rng, unused0, unused1);  // the film's jitter: keeps the dimensions the same
         float3 origin, direction;
         ucr_camera_ray(params, float(gid.x) + 0.5f + params.jitter[0], float(gid.y) + 0.5f + params.jitter[1],
-                       origin, direction);
+                       params.frameTime, origin, direction);
         UcrPrimaryAovs aovs;
         aovs.alpha = 0.0f;
         aovs.depth = 1.0f;
@@ -288,7 +359,10 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
             jx = jy = 0.5f;
         float3 origin;
         float3 direction;
-        ucr_camera_ray(params, float(gid.x) + jx, float(gid.y) + jy, origin, direction);
+        // That one also shows the frame's own moment.
+        if (ucr_feature_motion || params.cameraKeys > 1u)
+            scene.time = tracer.time = first ? params.frameTime : ucr_rng_time(rng);
+        ucr_camera_ray(params, float(gid.x) + jx, float(gid.y) + jy, scene.time, origin, direction);
 
         UcrPrimaryAovs aovs;
         aovs.alpha = 0.0f;

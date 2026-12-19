@@ -44,7 +44,8 @@ HdSceneIndexBaseRefPtr HdUcr_LightLinkingSceneIndexPlugin::_AppendSceneIndex(
         HdsiLightLinkingSceneIndexTokens->lightFilterPrimTypes, tokens({HdPrimTypeTokens->lightFilter}),
         HdsiLightLinkingSceneIndexTokens->geometryPrimTypes,
         tokens({HdPrimTypeTokens->mesh, HdPrimTypeTokens->sphere, HdPrimTypeTokens->cube, HdPrimTypeTokens->cone,
-                HdPrimTypeTokens->cylinder, HdPrimTypeTokens->capsule, HdPrimTypeTokens->plane}));
+                HdPrimTypeTokens->cylinder, HdPrimTypeTokens->capsule, HdPrimTypeTokens->plane,
+                HdPrimTypeTokens->basisCurves, HdPrimTypeTokens->points}));
     return HdsiLightLinkingSceneIndex::New(inputScene, args);
 }
 

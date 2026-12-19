@@ -8,6 +8,9 @@
 // Mesh flags.
 #define UCR_MESH_NORMALS_PER_CORNER 0x1u  // three normals per triangle instead of one per vertex
 #define UCR_MESH_HAS_NORMALS 0x2u          // else the geometric normal is used
+#define UCR_MESH_CURVES 0x4u               // round curves: segments and controls, no positions
+#define UCR_MESH_SPHERES 0x8u              // of which each segment is a sphere
+#define UCR_MESH_STRAIGHT 0x10u            // of which each segment has two control points, not four
 
 // How a primvar's values map onto a mesh's triangles.
 #define UCR_PRIMVAR_CONSTANT 0u  // one value
@@ -51,9 +54,19 @@ struct UcrMeshGpu
     UCR_PTR(uint32_t) triangles;  // three vertex indices per triangle
     UCR_PTR(int32_t) faceIds;  // authored face of each triangle, for the elementId AOV
     UCR_PTR(UcrPrimvarGpu) primvars;
+    // Curves: straight or cubic Bezier segments, the first control point of each, and the control
+    // points as xyz and radius. triangles has the vertices of a segment's ends, the second one twice.
+    UCR_PTR(uint32_t) segments;
+    UCR_PTR(float) controls;
     uint32_t triangleCount;
     uint32_t flags;
     uint32_t primvarCount;
+    // A mesh that changes shape has its positions, normals and controls this many times over, at
+    // even times of the shutter, and as many of them a time.
+    uint32_t keys;
+    uint32_t keyPositions;
+    uint32_t keyNormals;
+    uint32_t keyControls;
     uint32_t pad0;
 };
 
@@ -74,6 +87,9 @@ struct UcrInstanceGpu
     // Bit 0, and a bit for each light or shadow linking category it is in (UCR_LINK_*); also
     // its instance mask in the acceleration structure.
     uint32_t linkMask;
+    // Its transforms over the shutter (UcrSceneView::motion); 1 when it stays where it is.
+    uint32_t motionKeys;
+    uint32_t motionOffset;
     uint32_t pad2;
 };
 
@@ -167,6 +183,32 @@ struct UcrEmitterGpu
     float pad0;
 };
 
+// A volume (kernel/volume/volume.h): a grid of bricks of 8 voxels a side, kept where there is
+// something. A brick has 9 values a side for each channel, those of its neighbours' first voxels
+// too, so that what is between voxels is read from one brick.
+#define UCR_VOLUME_BRICK_VALUES 729u
+#define UCR_VOLUME_EMPTY 0xffffffffu
+
+struct UcrVolumeGpu
+{
+    UCR_PTR(uint32_t) index;     // each brick's place in data, or UCR_VOLUME_EMPTY
+    UCR_PTR(float) majorants;    // the most extinction in each brick, over all colours
+    UCR_PTR(uint16_t) data;      // 16-bit floats
+    float worldToGrid[12];       // rows of a 3x4 matrix for column vectors, to voxels
+    uint32_t bricks[3];
+    uint32_t channels;           // of a brick: extinction's, then scattering's, then emission's
+    uint32_t extinctionChannels;  // 3, or 1 times extinction
+    uint32_t scatteringChannels;  // 3, or 0: albedo times the extinction
+    uint32_t emissionChannels;    // 3, 1 times emission, or 0
+    float anisotropy;
+    float extinction[3];
+    float albedo[3];
+    float emission[3];
+    int32_t primId;
+    int32_t instanceId;
+    uint32_t linkMask;
+};
+
 // What the colour AOV shows instead of the rendered image, for checking the scene.
 #define UCR_DEBUG_VIEW_NONE 0u
 #define UCR_DEBUG_VIEW_SHADING_NORMAL 1u
@@ -191,6 +233,9 @@ struct UcrEmitterGpu
 // Paths train the guiding grid during this many samples of an image; later samples use the
 // distributions as they are then, which spares them the grid's atomics and rebuilds.
 #define UCR_GUIDE_TRAIN_SAMPLES 256u
+
+// Places of the camera over the shutter.
+#define UCR_MAX_CAMERA_KEYS 9u
 
 struct UcrFrameParams
 {
@@ -243,4 +288,12 @@ struct UcrFrameParams
     // Where the film is in the whole image: a region samples as the whole image does there.
     uint32_t pixelOffsetX;
     uint32_t pixelOffsetY;
+
+    // Motion blur. Times run from 0, where the shutter opens, to 1, where it closes; frameTime is
+    // the one of the frame itself, which guides and interactive frames show. cameraMotion is
+    // clipToWorld at even times, cameraKeys of them, or 0 when the camera stands still.
+    float frameTime;
+    uint32_t cameraKeys;
+    uint32_t volumeCount;
+    float cameraMotion[UCR_MAX_CAMERA_KEYS * 16u];
 };

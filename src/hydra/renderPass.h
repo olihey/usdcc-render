@@ -2,6 +2,8 @@
 
 #include "core/lpe.h"
 #include "device/device.h"
+#include "hydra/sceneObserver.h"
+#include "hydra/shutter.h"
 
 #include <pxr/pxr.h>
 #include <pxr/base/gf/rect2i.h>
@@ -39,12 +41,15 @@ private:
 
     HdUcrRenderDelegate* _renderDelegate;
     bool _converged = false;
+    HdUcrView _lastView, _refinedView;  // of the last frame, and what surfaces are refined for
 
     // What the samples in the film were rendered with; any change starts the image again.
     const void* _device = nullptr;
     uint64_t _sceneVersion = 0;
     unsigned int _settingsVersion = ~0u;
     GfMatrix4d _worldToClip;
+    HdUcrShutter _shutter;
+    std::vector<float> _cameraMotion;  // ucr::FrameRequest::cameraMotion
     float _ndc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     GfRect2i _region;  // of the buffers, that the film is
     uint32_t _samples = 0;

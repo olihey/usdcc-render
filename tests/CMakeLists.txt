@@ -51,6 +51,33 @@ target_link_libraries(subdivision_test PRIVATE usdImagingGL usd usdGeom)
 add_dependencies(subdivision_test hdUcr)
 set_target_properties(subdivision_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# Displacement, and refinement by size on screen.
+add_executable(displacement_test displacement_test.cpp)
+target_link_libraries(displacement_test PRIVATE usdImagingGL usd usdGeom usdShade hio)
+add_dependencies(displacement_test hdUcr)
+set_target_properties(displacement_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# Curves and points against the shapes they stand for.
+add_executable(curves_test curves_test.cpp)
+target_link_libraries(curves_test PRIVATE usdImagingGL usd usdGeom)
+add_dependencies(curves_test hdUcr)
+set_target_properties(curves_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# Motion blur against the average of still frames.
+add_executable(motion_test motion_test.cpp)
+target_link_libraries(motion_test PRIVATE usdImagingGL usd usdGeom)
+add_dependencies(motion_test hdUcr)
+set_target_properties(motion_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# Volumes against what can be worked out by hand; it writes the OpenVDB files it reads.
+if(UCR_OPENVDB_INCLUDE AND UCR_OPENVDB_LIBRARY)
+    add_executable(volume_test volume_test.cpp)
+    target_include_directories(volume_test SYSTEM PRIVATE "${UCR_OPENVDB_INCLUDE}" "${UCR_OPENVDB_INCLUDE}/Imath")
+    target_link_libraries(volume_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade usdVol "${UCR_OPENVDB_LIBRARY}" TBB::tbb)
+    add_dependencies(volume_test hdUcr)
+    set_target_properties(volume_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+endif()
+
 # Light path expressions, AOV names and Cryptomatte's hash by themselves.
 add_executable(lpe_test lpe_test.cpp)
 target_link_libraries(lpe_test PRIVATE ucr_output)
@@ -73,13 +100,21 @@ if(UCR_ENABLE_METAL)
     add_test(NAME aov_test COMMAND aov_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
     add_test(NAME mesh_sharing_test COMMAND mesh_sharing_test)
     add_test(NAME subdivision_test COMMAND subdivision_test)
+    add_test(NAME displacement_test COMMAND displacement_test)
+    add_test(NAME curves_test COMMAND curves_test)
+    add_test(NAME motion_test COMMAND motion_test)
+    if(TARGET volume_test)
+        add_test(NAME volume_test COMMAND volume_test)
+        set_tests_properties(volume_test PROPERTIES
+            ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+    endif()
     set(_scenes "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
     add_test(NAME latency_test COMMAND latency_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic --check)
     add_test(NAME interactive_test COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic)
     add_test(NAME interactive_lights_test COMMAND interactive_test "${_scenes}/m3_lights.usda")
     add_test(NAME interactive_instancer_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
-    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test latency_test interactive_test interactive_lights_test interactive_instancer_test PROPERTIES
+    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test latency_test interactive_test interactive_lights_test interactive_instancer_test PROPERTIES
         ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
     # It measures time: nothing may run beside it.
     set_tests_properties(latency_test PROPERTIES RUN_SERIAL TRUE)

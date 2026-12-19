@@ -3,8 +3,9 @@
 A Hydra render delegate for OpenUSD: a path tracer with several backends, Metal first.
 The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Status: M5, final frames.** A progressive path tracer on Metal hardware ray tracing: meshes and
-implicit surfaces, point instancers and native instances, all UsdLux lights (rect, disk,
+**Status: M6, production geometry.** A progressive path tracer on Metal hardware ray tracing: meshes,
+subdivision surfaces with displacement, curves, points, OpenVDB volumes and
+implicit surfaces, point instancers and native instances, motion blur, all UsdLux lights (rect, disk,
 sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes, a light tree,
 light and shadow linking, OpenQMC sampling, denoised frames while navigating, and for final
 frames AOVs with light path expressions, Cryptomatte, denoising by Open Image Denoise and
@@ -35,6 +36,9 @@ cmake --build build
 For OpenUSD 26.11 use a second build folder, for example
 `-B build-26.11 -DUCR_PXR_ROOT=$HOME/deps/usd-26.11`.
 The plugin is laid out in `build/plugin/usd` as USD expects, so it runs without installing.
+
+Volumes need an OpenUSD install that was built with OpenVDB. Configuring prints which one it found,
+or that volumes are left out.
 
 The Metal kernels are compiled at build time (`-std=metal4.0 -Wall -Werror`) into
 `ucr_kernels.metallib` beside `plugInfo.json`, so a shader error stops the build. Without the
@@ -69,7 +73,8 @@ build/bin/ucr tests/scenes/m5_products.usda
 build/bin/ucr -c /World/Camera -r 1920x1080 -n 1024 -d color -a normal -a "lpe:C<RD>.*[LO]" -a cryptoObject -o frame.####.exr -f 1:10 scene.usda
 ```
 
-Subdivision surfaces are refined twice unless `--refine` says otherwise.
+Subdivision surfaces are refined twice unless `--refine` says otherwise, or by their size on screen
+with `--set edgePixels=2`. Motion blur follows the camera's shutter.
 
 It finds the plugin beside itself (`build/plugin/usd`) unless `PXR_PLUGINPATH_NAME` names one.
 Applications get the same AOVs through Hydra:
@@ -111,6 +116,8 @@ bytecode of every compiled material.
 | `ucr:clampIndirect` | 10 | Largest channel one sample may add by indirect light, against fireflies (0 = off, unbiased). Darkens bright indirect light a little; 30 or more keeps more of it |
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
 | `ucr:pathGuiding` | off | Learns where light comes from as the image renders and sends half of the rough bounces there. 20-30% faster to equal noise in interiors lit through small openings, as fast in open rooms, slower on objects under an HDRI (it costs 20-60% per sample), so off by default (design doc, §13.2) |
+| `ucr:motionBlur` | on | Motion blur while the camera's shutter is open (`shutter:open`, `shutter:close`) |
+| `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |
 | `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
 | `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX; the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Metal only |
@@ -235,6 +242,13 @@ Subdivision surfaces follow the application's complexity (`usdrecord --complexit
 Complexity). `subdivision_test` (in `ctest`) changes it in a running viewport and checks that the
 levels converge to one surface, that creases, texture seams and face ids survive, and that going
 back gives the cage to the bit.
+
+## Checking M6
+
+In `ctest`, each against shapes or values worked out by hand, or against what a fresh scene gives after
+an edit: `curves_test`, `displacement_test` (also `ucr:edgePixels`), `motion_test` (against the average
+of still frames) and `volume_test`, which writes the OpenVDB files it reads. What is supported
+and what is not is in the design doc, §4.4 to §4.7.
 
 ## Checking memory
 

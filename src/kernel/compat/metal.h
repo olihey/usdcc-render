@@ -31,6 +31,12 @@ ucr_device_fn ucr_float4 ucr_make_float4(float x, float y, float z, float w)
     return float4(x, y, z, w);
 }
 
+// A 16-bit float as it is in a buffer.
+ucr_device_fn float ucr_half(uint16_t h)
+{
+    return float(as_type<half>(h));
+}
+
 // Relaxed atomics on buffer memory.
 ucr_device_fn void ucr_atomic_add(device float* p, float v)
 {

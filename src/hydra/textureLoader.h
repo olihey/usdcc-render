@@ -5,6 +5,7 @@
 #include "core/scene.h"
 
 #include <pxr/pxr.h>
+#include <pxr/base/gf/vec4f.h>
 
 #include <memory>
 #include <string>
@@ -16,5 +17,8 @@ PXR_NAMESPACE_OPEN_SCOPE
 std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& path,
                                                          const std::string& colorSpace,
                                                          std::string* error);
+
+// A texel as linear RGBA, as the GPU reads it: grey images are (g, g, g, 1) or (g, g, g, a).
+GfVec4f HdUcrTexel(ucr::TextureImage const& image, const uint8_t* pixels, size_t index);
 
 PXR_NAMESPACE_CLOSE_SCOPE

@@ -49,6 +49,11 @@ struct FrameRequest
     // Path guiding (kernel/integrator/guiding.h): learns where light comes from while it
     // renders, and starts again with the image.
     bool pathGuiding = false;
+    // Motion blur: when the frame itself is, from 0 where the shutter opens to 1 where it closes, and
+    // clipToWorld at even times of the shutter, 16 floats each (up to UCR_MAX_CAMERA_KEYS); empty
+    // when the camera stands still. The scene's meshes and instances have their own keys.
+    float frameTime = 0.0f;
+    std::vector<float> cameraMotion;
     uint32_t debugView = 0;  // UCR_DEBUG_VIEW_*
     bool domeVisibleToCamera = true;
     // Adaptive sampling: pixels whose relative error is below noiseThreshold stop taking

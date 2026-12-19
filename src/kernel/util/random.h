@@ -43,6 +43,14 @@ ucr_device_fn float ucr_rng_aside(ucr_private UcrRng& rng)
     return v[0];
 }
 
+// When in the shutter a path is, 0 to 1; it leaves the other draws as they were too.
+ucr_device_fn float ucr_rng_time(ucr_private UcrRng& rng)
+{
+    float v[1];
+    rng.sampler.newDomain(0x60000000).drawSample<1>(v);
+    return v[0];
+}
+
 ucr_device_fn void ucr_rng_next2(ucr_private UcrRng& rng, ucr_private float& a, ucr_private float& b)
 {
     float v[2];
