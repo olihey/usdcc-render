@@ -1,7 +1,11 @@
 #include "core/scene.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
+
+#include <unistd.h>
 
 namespace ucr {
 
@@ -13,6 +17,61 @@ UcrMaterialGpu defaultMaterial()
         m.slots[UCR_SLOT_BASE_COLOR + c] = 0.18f;
     m.slots[UCR_SLOT_SPECULAR_ROUGHNESS] = 0.5f;
     return m;
+}
+
+MeshDesc::~MeshDesc()
+{
+    std::free(block);
+}
+
+std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays)
+{
+    auto mesh = std::make_shared<MeshDesc>();
+    mesh->normalsPerCorner = arrays.normalsPerCorner;
+    mesh->doubleSided = arrays.doubleSided;
+    mesh->primvars.resize(arrays.primvars.size());
+
+    // Twice over the arrays: to add up their sizes, and to copy them.
+    size_t offset = 0;
+    const auto place = [&](const auto& from, auto* to) {
+        const size_t bytes = from.size() * sizeof(from[0]);
+        if (mesh->block)
+        {
+            char* at = static_cast<char*>(mesh->block) + offset;
+            if (bytes > 0)
+                std::memcpy(at, from.data(), bytes);
+            to->first = reinterpret_cast<decltype(to->first)>(at);
+            to->count = from.size();
+        }
+        offset += (bytes + 15) / 16 * 16;
+    };
+    const auto placeAll = [&] {
+        offset = 0;
+        place(arrays.positions, &mesh->positions);
+        place(arrays.normals, &mesh->normals);
+        place(arrays.triangles, &mesh->triangles);
+        place(arrays.faceIds, &mesh->faceIds);
+        for (size_t i = 0; i < arrays.primvars.size(); ++i)
+        {
+            const MeshArrays::Primvar& from = arrays.primvars[i];
+            MeshDesc::Primvar& to = mesh->primvars[i];
+            to.name = from.name;
+            to.width = from.width;
+            to.interpolation = from.interpolation;
+            place(from.data, &to.data);
+        }
+    };
+    placeAll();
+    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    // At least 16 bytes past the arrays: an empty one at the end still has an address inside.
+    mesh->blockSize = (offset + 16 + page - 1) / page * page;
+    if (posix_memalign(&mesh->block, page, mesh->blockSize) != 0)
+    {
+        mesh->block = nullptr;
+        return nullptr;
+    }
+    placeAll();
+    return mesh;
 }
 
 uint32_t primvarNameId(const std::string& name)

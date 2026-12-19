@@ -116,11 +116,25 @@ private:
     bool _linkOverflow = false;
     std::shared_ptr<const ucr::SceneDesc> _scene;
 
+    // A hash of everything a mesh is made from, and the meshes in use by it: prims with the same
+    // geometry share one, however the stage came to have them.
+    struct GeometryKey
+    {
+        uint64_t a = 0, b = 0;
+        bool operator==(GeometryKey const& o) const { return a == o.a && b == o.b; }
+        struct Hash
+        {
+            size_t operator()(GeometryKey const& k) const { return size_t(k.a); }
+        };
+    };
+    std::unordered_map<GeometryKey, std::weak_ptr<const ucr::MeshDesc>, GeometryKey::Hash> _sharedMeshes;
+
     // Kept across rebuilds until the prim's geometry changes.
     std::unordered_map<SdfPath, std::shared_ptr<const ucr::MeshDesc>, SdfPath::Hash> _meshCache;
 
     // Valid during one rebuild.
     std::shared_ptr<ucr::SceneDesc> _building;
+    std::unordered_map<SdfPath, GeometryKey, SdfPath::Hash> _geometryKeys;
     std::unordered_map<SdfPath, std::vector<Placement>, SdfPath::Hash> _placements;
     std::unordered_map<SdfPath, InstancerData, SdfPath::Hash> _instancers;
     std::unordered_map<std::string, uint32_t> _materialIndices;

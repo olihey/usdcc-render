@@ -180,6 +180,12 @@ writes the images.
 The render stats carry `sceneUpdateMs`, `deviceUpdateMs` and `backgroundWork` (pipelines and
 upscalers still being made) for both.
 
+## Checking memory
+
+`mesh_sharing_test` (in `ctest`) checks that prims with the same geometry share one mesh without
+being USD instances, that the image is the one separate meshes give, and that editing one copy
+leaves the others alone. The render stats carry `meshes` (distinct ones) and `geometryBytes`.
+
 ## Layout
 
 ```

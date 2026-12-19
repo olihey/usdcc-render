@@ -103,6 +103,9 @@ public:
     virtual int64_t activePixels() const { return -1; }
     // Pipelines and upscalers still being made in the background.
     virtual int backgroundWork() const { return 0; }
+
+    // Memory the scene's meshes take, with their acceleration structures.
+    virtual size_t geometryBytes() const { return 0; }
 };
 
 struct DeviceOptions

@@ -269,6 +269,39 @@ OpenPBR library is written this way already.
 - UDIMs and large sets streamed with placement sparse textures (Metal 4) at the mip level the
   rays ask for.
 
+### 6.1 Geometry memory
+
+A LEGO model in usdcc showed what copies cost: 9,729 bricks, none of them USD instances, 206
+million triangles, but only 258 distinct meshes of 9.6 million. The renderer kept each brick
+several times over: 114 bytes per triangle in main memory, the same again in GPU buffers, 95 for
+the acceleration structure. Samples of up to 5% of the bricks grew by 338 bytes per placed
+triangle, so the model would have taken about 70 GB. Now:
+
+- **Prims with the same geometry share one mesh** (`hydra/sceneObserver.cpp`). A 128-bit hash of
+  the topology, double-sidedness and every numeric primvar finds it, computed in parallel; only new
+  meshes are converted. Place, material, ids and light linking belong to the instance. Meshes never
+  change, so an edited copy gets a mesh of its own, and shares again once it is like the others.
+- **A mesh is in memory once** (`ucr::makeMesh`): one page-aligned block that Metal reads in place
+  (`newBufferWithBytesNoCopy`) and the CPU still reads, for the light tree.
+- **Acceleration structures are compacted**, 95 to 47 bytes per triangle, in batches of 256 MB of
+  structures and scratch memory. `MTLAccelerationStructureUsageMinimizeMemory` and half-float
+  positions make them no smaller (macOS 27.3, M5 Pro).
+
+| Whole process, 1280×720 | Before | Now |
+|---|---|---|
+| The LEGO model's meshes, all 9,729 | about 70 GB (projected) | **2.8 GB** at its peak |
+| 5% of its bricks | 4.6 GB | **1.5 GB** |
+| The same as USD instances | 4.3 GB | **2.7 GB** at its peak |
+| Kitchen Set (instanced) | 1.13 GB | 1.09 GB |
+
+The whole model's first image takes 1.3 s. Final frames of four scenes are the same to the bit,
+and as fast. `mesh_sharing_test` checks sharing, edits and the image; the render stats carry
+`meshes` (distinct ones) and `geometryBytes`.
+
+Not done: a primvar that differs between copies, such as a constant `displayColor`, keeps them
+apart (constant primvars could move to the instance); normals take 12 bytes per corner and every
+texture coordinate set is kept, used or not; nothing is streamed.
+
 ---
 
 ## 7. Integrator

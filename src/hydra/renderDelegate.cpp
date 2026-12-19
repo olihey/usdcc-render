@@ -143,6 +143,8 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     stats["sceneUpdateMs"] = VtValue(progress.sceneUpdateMs);
     stats["deviceUpdateMs"] = VtValue(progress.deviceUpdateMs);
     stats["backgroundWork"] = VtValue(progress.backgroundWork);
+    stats["meshes"] = VtValue(progress.meshes);
+    stats["geometryBytes"] = VtValue(progress.geometryBytes);
     // For an application to show as it is: samples taken of the most there will be.
     stats["progressText"] = VtValue(std::to_string(progress.samples) + "/" + std::to_string(progress.maxSamples));
     return stats;

@@ -225,6 +225,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         progress.sceneUpdateMs = sceneUpdateMs;
         progress.deviceUpdateMs = deviceUpdateMs;
         progress.backgroundWork = device->backgroundWork();
+        progress.meshes = scene ? int64_t(scene->meshes.size()) : 0;
+        progress.geometryBytes = int64_t(device->geometryBytes());
         _renderDelegate->SetProgress(progress);
     }
     if (!interactiveFrame)

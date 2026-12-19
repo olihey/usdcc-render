@@ -7,6 +7,7 @@
 
 #include <unordered_map>
 
+#include <pxr/base/arch/hash.h>
 #include <pxr/base/gf/quatd.h>
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/quath.h>
@@ -532,6 +533,85 @@ bool ToFloats(VtValue const& value, uint32_t* width, std::vector<float>* out)
            AppendVec<GfVec3h>(value, width, out) || AppendVec<GfVec3i>(value, width, out) ||
            AppendVec<GfVec4f>(value, width, out) || AppendVec<GfVec4d>(value, width, out) ||
            AppendVec<GfVec4h>(value, width, out) || AppendVec<GfVec4i>(value, width, out);
+}
+
+// 128 bits over everything added, in order: equal hashes are taken for equal data.
+struct DataHash
+{
+    uint64_t a = 0x9ae16a3b2f90404full, b = 0xc3a5c85c97cb3127ull;
+
+    void Add(const void* data, size_t bytes)
+    {
+        const uint64_t size = bytes;
+        for (uint64_t* h : {&a, &b})
+        {
+            *h = ArchHash64(reinterpret_cast<const char*>(&size), sizeof(size), *h);
+            if (bytes > 0)
+                *h = ArchHash64(static_cast<const char*>(data), bytes, *h);
+        }
+    }
+    void Add(TfToken const& token) { Add(token.GetText(), token.size()); }
+    void Add(VtIntArray const& array) { Add(array.cdata(), array.size() * sizeof(int)); }
+    void Add(int value) { Add(&value, sizeof(value)); }
+
+    template <class T>
+    bool AddAs(VtValue const& value, int tag)
+    {
+        if (value.IsHolding<T>())
+        {
+            Add(tag);
+            Add(&value.UncheckedGet<T>(), sizeof(T));
+            return true;
+        }
+        if (value.IsHolding<VtArray<T>>())
+        {
+            const VtArray<T>& array = value.UncheckedGet<VtArray<T>>();
+            Add(-tag);
+            Add(array.cdata(), array.size() * sizeof(T));
+            return true;
+        }
+        return false;
+    }
+    template <class... T>
+    bool AddAny(VtValue const& value)
+    {
+        int tag = 0;
+        return (AddAs<T>(value, ++tag) || ...);
+    }
+    // A primvar's value; false, and nothing added, for types ToFloats does not read.
+    bool Add(VtValue const& value)
+    {
+        return AddAny<float, double, int, GfHalf, bool, GfVec2f, GfVec2d, GfVec2h, GfVec2i, GfVec3f, GfVec3d,
+                      GfVec3h, GfVec3i, GfVec4f, GfVec4d, GfVec4h, GfVec4i>(value);
+    }
+};
+
+// Of everything a mesh is made from (HdUcrSceneObserver::_Mesh).
+DataHash HashGeometry(HdContainerDataSourceHandle const& prim)
+{
+    DataHash hash;
+    HdMeshSchema meshSchema = HdMeshSchema::GetFromParent(prim);
+    if (!meshSchema)
+        return hash;
+    bool doubleSided = false;
+    if (HdBoolDataSourceHandle source = meshSchema.GetDoubleSided())
+        doubleSided = source->GetTypedValue(0.0f);
+    const HdMeshTopology topology(meshSchema);
+    hash.Add(int(doubleSided));
+    hash.Add(topology.GetScheme());
+    hash.Add(topology.GetOrientation());
+    hash.Add(topology.GetFaceVertexCounts());
+    hash.Add(topology.GetFaceVertexIndices());
+    hash.Add(topology.GetHoleIndices());
+    for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim).GetPrimvarNames())
+    {
+        TfToken interpolation;
+        if (!hash.Add(PrimvarValue(prim, name, &interpolation)))
+            continue;
+        hash.Add(name);
+        hash.Add(interpolation);
+    }
+    return hash;
 }
 
 ucr::ParamValue ToParam(VtValue const& value)
@@ -1134,12 +1214,32 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     // Light linking: instances get the bits of their categories once the lights are all read.
     std::vector<VtArray<TfToken>> instanceCategories;  // of each of _building->instances
 
+    // The hashes of the meshes to read, in parallel: reading the arrays is most of the work, and
+    // copies of a mesh already read need no more than that.
+    std::vector<std::pair<SdfPath, HdSceneIndexPrim>> prims;
+    std::vector<size_t> toHash;
     for (const SdfPath& path : HdSceneIndexPrimView(_sceneIndex))
     {
-        const HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
+        HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
         if (!prim.dataSource)
             continue;
+        if (prim.primType == HdPrimTypeTokens->mesh && !_meshCache.count(path) && PrimRenderable(prim.dataSource))
+            toHash.push_back(prims.size());
+        prims.emplace_back(path, std::move(prim));
+    }
+    std::vector<GeometryKey> keys(toHash.size());
+    WorkParallelForN(toHash.size(), [&](size_t begin, size_t end) {
+        for (size_t k = begin; k < end; ++k)
+        {
+            const DataHash hash = HashGeometry(prims[toHash[k]].second.dataSource);
+            keys[k] = {hash.a, hash.b};
+        }
+    });
+    for (size_t k = 0; k < toHash.size(); ++k)
+        _geometryKeys.emplace(prims[toHash[k]].first, keys[k]);
 
+    for (const auto& [path, prim] : prims)
+    {
         if (_ReadLight(path, prim))
         {
             _lightPrims.push_back(path);
@@ -1290,6 +1390,9 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _FinishLights();
     if (_building->materials.empty())
         _building->materials.push_back(ucr::defaultMaterial());
+    _geometryKeys.clear();
+    for (auto it = _sharedMeshes.begin(); it != _sharedMeshes.end();)
+        it = it->second.expired() ? _sharedMeshes.erase(it) : std::next(it);
 
     if (verbose)
         TF_STATUS("usdcc Render: scene %llu: %zu meshes, %zu instances, %zu materials, "
@@ -1626,6 +1729,21 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
     if (cached != _meshCache.end())
         return cached->second;
 
+    GeometryKey key;
+    if (const auto found = _geometryKeys.find(path); found != _geometryKeys.end())
+        key = found->second;
+    else
+    {
+        const DataHash hash = HashGeometry(prim);
+        key = {hash.a, hash.b};
+    }
+    std::weak_ptr<const ucr::MeshDesc>& shared = _sharedMeshes[key];
+    if (std::shared_ptr<const ucr::MeshDesc> same = shared.lock())
+    {
+        _meshCache[path] = same;
+        return same;
+    }
+
     HdMeshSchema meshSchema = HdMeshSchema::GetFromParent(prim);
     const VtVec3fArray points = ToVec3fArray(PrimvarValue(prim, HdTokens->points));
     if (!meshSchema || points.empty())
@@ -1640,7 +1758,8 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
     VtIntArray primitiveParams;
     util.ComputeTriangleIndices(&triangles, &primitiveParams);
 
-    auto mesh = std::make_shared<ucr::MeshDesc>();
+    ucr::MeshArrays arrays;
+    ucr::MeshArrays* mesh = &arrays;
     if (HdBoolDataSourceHandle doubleSided = meshSchema.GetDoubleSided())
         mesh->doubleSided = doubleSided->GetTypedValue(0.0f);
     mesh->positions.resize(points.size() * 3);
@@ -1737,7 +1856,7 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
             continue;
         TfToken interp;
         const VtValue value = PrimvarValue(prim, name, &interp);
-        ucr::MeshDesc::Primvar pv;
+        ucr::MeshArrays::Primvar pv;
         std::vector<float> values;
         if (!ToFloats(value, &pv.width, &values) || pv.width == 0 || pv.width > 4 || values.empty())
             continue;
@@ -1794,7 +1913,10 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
         mesh->primvars.push_back(std::move(pv));
     }
 
-    std::shared_ptr<const ucr::MeshDesc> result = std::move(mesh);
+    std::shared_ptr<const ucr::MeshDesc> result = ucr::makeMesh(arrays);
+    if (!result)
+        TF_WARN("usdcc Render: no memory for %s", path.GetText());
+    shared = result;
     _meshCache[path] = result;
     return result;
 }

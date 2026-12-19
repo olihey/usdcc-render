@@ -2,7 +2,8 @@
 // or GPU types here (docs/ARCHITECTURE.md §3).
 //
 // Meshes are shared, immutable objects: a changed mesh is a new object, so a device can keep
-// what it built for a mesh for as long as the same object is in the scene.
+// what it built for a mesh for as long as the same object is in the scene. Prims with the same
+// geometry share one.
 #pragma once
 
 #include "kernel/scene/scene_types.h"
@@ -16,7 +17,21 @@
 
 namespace ucr {
 
-struct MeshDesc
+// A run of values that something else owns.
+template <class T>
+struct ArrayView
+{
+    const T* first = nullptr;
+    size_t count = 0;
+
+    const T* data() const { return first; }
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    const T& operator[](size_t i) const { return first[i]; }
+};
+
+// What a mesh is made from (makeMesh).
+struct MeshArrays
 {
     std::vector<float> positions;       // xyz per vertex, object space
     std::vector<float> normals;         // xyz per vertex or per triangle corner, may be empty
@@ -37,10 +52,41 @@ struct MeshDesc
         std::vector<float> data;
     };
     std::vector<Primvar> primvars;
+};
+
+// The same, in one block of memory that starts and ends on a page: a GPU that shares memory with
+// the CPU reads it in place, so a mesh is in memory once. It never changes.
+struct MeshDesc
+{
+    MeshDesc() = default;
+    ~MeshDesc();
+    MeshDesc(const MeshDesc&) = delete;
+    MeshDesc& operator=(const MeshDesc&) = delete;
+
+    void* block = nullptr;
+    size_t blockSize = 0;
+
+    ArrayView<float> positions;
+    ArrayView<float> normals;
+    bool normalsPerCorner = false;
+    bool doubleSided = false;
+    ArrayView<uint32_t> triangles;
+    ArrayView<int32_t> faceIds;
+    struct Primvar
+    {
+        uint32_t name = 0;
+        uint32_t width = 1;
+        uint32_t interpolation = UCR_PRIMVAR_CONSTANT;
+        ArrayView<float> data;
+    };
+    std::vector<Primvar> primvars;
 
     size_t vertexCount() const { return positions.size() / 3; }
     size_t triangleCount() const { return triangles.size() / 3; }
 };
+
+// Null when there is no memory for it.
+std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays);
 
 struct InstanceDesc
 {

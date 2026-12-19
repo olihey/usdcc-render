@@ -85,14 +85,29 @@ std::string toString(NSError* error)
 struct MeshEntry
 {
     std::shared_ptr<const MeshDesc> desc;
-    id<MTLBuffer> positions = nil;
-    id<MTLBuffer> normals = nil;
-    id<MTLBuffer> triangles = nil;
-    id<MTLBuffer> faceIds = nil;
-    id<MTLBuffer> primvarData = nil;   // every primvar's values, one after the other
-    id<MTLBuffer> primvarTable = nil;  // UcrPrimvarGpu per primvar, pointing into primvarData
+    id<MTLBuffer> data = nil;          // the mesh's block, in place
+    id<MTLBuffer> primvarTable = nil;  // UcrPrimvarGpu per primvar, pointing into data
+
+    // Where the GPU finds an array of the mesh.
+    template <class T>
+    uint64_t address(const ArrayView<T>& array) const
+    {
+        return data.gpuAddress + uint64_t(reinterpret_cast<const char*>(array.data()) -
+                                          static_cast<const char*>(desc->block));
+    }
     id<MTLAccelerationStructure> blas = nil;
 };
+
+// A mesh whose acceleration structure is still to be built.
+struct MeshBuild
+{
+    MeshEntry entry;
+    MTL4PrimitiveAccelerationStructureDescriptor* descriptor = nil;
+    id<MTLBuffer> scratch = nil;
+};
+
+// Acceleration structures and scratch memory built at a time.
+constexpr size_t kMeshBatchBytes = size_t(256) << 20;
 
 class MetalDevice final : public Device
 {
@@ -108,6 +123,13 @@ public:
     FilmView film() const override;
     int64_t activePixels() const override { return _activePixels; }
     int backgroundWork() const override { return _pipelines.pending() + (_pendingInteractive ? 1 : 0); }
+    size_t geometryBytes() const override
+    {
+        size_t bytes = 0;
+        for (const auto& entry : _meshes)
+            bytes += entry.second.data.length + entry.second.primvarTable.length + entry.second.blas.size;
+        return bytes;
+    }
     bool prepareInteractive(int width, int height, float scale) override;
 
 private:
@@ -119,6 +141,8 @@ private:
                              size_t minLength = 16);
     bool buildScene();
     bool buildMeshes(const SceneDesc& scene);
+    bool prepareMesh(const std::shared_ptr<const MeshDesc>& mesh, MeshBuild* build);
+    bool buildBatch(std::vector<MeshBuild>& batch);
     bool buildInstances(const SceneDesc& scene);
     bool buildTextures(const SceneDesc& scene);
     bool resizeFilm(int width, int height);
@@ -487,105 +511,155 @@ bool MetalDevice::buildMeshes(const SceneDesc& scene)
     for (auto it = _meshes.begin(); it != _meshes.end();)
         it = wanted.count(it->first) ? std::next(it) : _meshes.erase(it);
 
-    // Buffers and acceleration structures for the new ones.
-    struct Build
-    {
-        id<MTLAccelerationStructure> blas;
-        MTL4PrimitiveAccelerationStructureDescriptor* descriptor;
-        id<MTLBuffer> scratch;
-    };
-    std::vector<Build> builds;
+    // Acceleration structures for the new ones, in batches: what a batch builds takes about twice
+    // the memory that is left of it, and its scratch memory on top.
+    std::vector<MeshBuild> batch;
+    size_t batchBytes = 0;
     for (const auto& mesh : scene.meshes)
     {
         if (_meshes.count(mesh.get()))
             continue;
-        MeshEntry entry;
-        entry.desc = mesh;
-        entry.positions = makeBuffer(mesh->positions.data(),
-                                     mesh->positions.size() * sizeof(float), @"mesh positions");
-        entry.normals = makeBuffer(mesh->normals.data(), mesh->normals.size() * sizeof(float),
-                                   @"mesh normals");
-        entry.triangles = makeBuffer(mesh->triangles.data(),
-                                     mesh->triangles.size() * sizeof(uint32_t), @"mesh triangles");
-        entry.faceIds = makeBuffer(mesh->faceIds.data(), mesh->faceIds.size() * sizeof(int32_t),
-                                   @"mesh face ids");
-        if (!entry.positions || !entry.normals || !entry.triangles || !entry.faceIds)
+        MeshBuild build;
+        if (!prepareMesh(mesh, &build))
             return false;
-
-        size_t primvarFloats = 0;
-        for (const MeshDesc::Primvar& pv : mesh->primvars)
-            primvarFloats += pv.data.size();
-        entry.primvarData = makeBuffer(nullptr, primvarFloats * sizeof(float), @"mesh primvars");
-        if (!entry.primvarData)
-            return false;
-        std::vector<UcrPrimvarGpu> table;
-        size_t offset = 0;
-        for (const MeshDesc::Primvar& pv : mesh->primvars)
+        batchBytes += build.entry.blas.size + build.scratch.length;
+        batch.push_back(std::move(build));
+        if (batchBytes >= kMeshBatchBytes)
         {
-            std::memcpy(static_cast<float*>(entry.primvarData.contents) + offset, pv.data.data(),
-                        pv.data.size() * sizeof(float));
-            UcrPrimvarGpu gpu{};
-            gpu.data = reinterpret_cast<const float*>(entry.primvarData.gpuAddress +
-                                                      offset * sizeof(float));
-            gpu.name = pv.name;
-            gpu.width = pv.width;
-            gpu.interpolation = pv.interpolation;
-            table.push_back(gpu);
-            offset += pv.data.size();
+            if (!buildBatch(batch))
+                return false;
+            batch.clear();
+            batchBytes = 0;
         }
-        entry.primvarTable = makeBuffer(table.data(), table.size() * sizeof(UcrPrimvarGpu),
-                                        @"mesh primvar table");
-        if (!entry.primvarTable)
-            return false;
-
-        MTL4AccelerationStructureTriangleGeometryDescriptor* geometry =
-            [MTL4AccelerationStructureTriangleGeometryDescriptor new];
-        geometry.vertexBuffer = MTL4BufferRangeMake(entry.positions.gpuAddress,
-                                                    mesh->positions.size() * sizeof(float));
-        geometry.vertexFormat = MTLAttributeFormatFloat3;
-        geometry.vertexStride = 3 * sizeof(float);
-        geometry.indexBuffer = MTL4BufferRangeMake(entry.triangles.gpuAddress,
-                                                   mesh->triangles.size() * sizeof(uint32_t));
-        geometry.indexType = MTLIndexTypeUInt32;
-        geometry.triangleCount = mesh->triangleCount();
-        geometry.opaque = YES;
-
-        MTL4PrimitiveAccelerationStructureDescriptor* descriptor =
-            [MTL4PrimitiveAccelerationStructureDescriptor new];
-        descriptor.geometryDescriptors = @[geometry];
-
-        const MTLAccelerationStructureSizes sizes =
-            [_device accelerationStructureSizesWithDescriptor:descriptor];
-        entry.blas = [_device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
-        id<MTLBuffer> scratch =
-            [_device newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 16)
-                                 options:MTLResourceStorageModePrivate];
-        if (!entry.blas || !scratch)
-            return false;
-        builds.push_back({entry.blas, descriptor, scratch});
-        _meshes.emplace(mesh.get(), entry);
     }
-    if (builds.empty())
+    return batch.empty() || buildBatch(batch);
+}
+
+bool MetalDevice::prepareMesh(const std::shared_ptr<const MeshDesc>& mesh, MeshBuild* build)
+{
+    MeshEntry& entry = build->entry;
+    entry.desc = mesh;
+    // The buffer keeps the mesh alive: it is the mesh's memory.
+    std::shared_ptr<const MeshDesc> owner = mesh;
+    entry.data = [_device newBufferWithBytesNoCopy:mesh->block
+                                            length:mesh->blockSize
+                                           options:MTLResourceStorageModeShared
+                                       deallocator:^(void*, NSUInteger) { (void)owner; }];
+    if (!entry.data)
+        return false;
+    entry.data.label = @"mesh";
+
+    std::vector<UcrPrimvarGpu> table;
+    for (const MeshDesc::Primvar& pv : mesh->primvars)
+    {
+        UcrPrimvarGpu gpu{};
+        gpu.data = reinterpret_cast<const float*>(entry.address(pv.data));
+        gpu.name = pv.name;
+        gpu.width = pv.width;
+        gpu.interpolation = pv.interpolation;
+        table.push_back(gpu);
+    }
+    entry.primvarTable = makeBuffer(table.data(), table.size() * sizeof(UcrPrimvarGpu),
+                                    @"mesh primvar table");
+    if (!entry.primvarTable)
+        return false;
+
+    MTL4AccelerationStructureTriangleGeometryDescriptor* geometry =
+        [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+    geometry.vertexBuffer = MTL4BufferRangeMake(entry.address(mesh->positions),
+                                                mesh->positions.size() * sizeof(float));
+    geometry.vertexFormat = MTLAttributeFormatFloat3;
+    geometry.vertexStride = 3 * sizeof(float);
+    geometry.indexBuffer = MTL4BufferRangeMake(entry.address(mesh->triangles),
+                                               mesh->triangles.size() * sizeof(uint32_t));
+    geometry.indexType = MTLIndexTypeUInt32;
+    geometry.triangleCount = mesh->triangleCount();
+    geometry.opaque = YES;
+
+    build->descriptor = [MTL4PrimitiveAccelerationStructureDescriptor new];
+    build->descriptor.geometryDescriptors = @[geometry];
+    const MTLAccelerationStructureSizes sizes =
+        [_device accelerationStructureSizesWithDescriptor:build->descriptor];
+    entry.blas = [_device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    build->scratch = [_device newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 16)
+                                          options:MTLResourceStorageModePrivate];
+    return entry.blas && build->scratch;
+}
+
+// Builds the structures of a batch, then copies them to ones of the size they need, about half.
+bool MetalDevice::buildBatch(std::vector<MeshBuild>& batch)
+{
+    @autoreleasepool
+    {
+        id<MTLBuffer> sizes = makeBuffer(nullptr, batch.size() * sizeof(uint64_t), @"compacted sizes");
+        if (!sizes)
+            return false;
+        // What the builds read and write has to be resident first.
+        [_residency addAllocation:sizes];
+        for (const MeshBuild& build : batch)
+        {
+            [_residency addAllocation:build.entry.data];
+            [_residency addAllocation:build.entry.blas];
+            [_residency addAllocation:build.scratch];
+        }
+        [_residency commit];
+
+        const std::vector<MeshBuild>* builds = &batch;
+        bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+            for (const MeshBuild& build : *builds)
+                [encoder buildAccelerationStructure:build.entry.blas
+                                         descriptor:build.descriptor
+                                      scratchBuffer:MTL4BufferRangeMake(build.scratch.gpuAddress,
+                                                                        build.scratch.length)];
+            [encoder barrierAfterEncoderStages:MTLStageAccelerationStructure
+                           beforeEncoderStages:MTLStageAccelerationStructure
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+            for (size_t i = 0; i < builds->size(); ++i)
+                [encoder writeCompactedAccelerationStructureSize:(*builds)[i].entry.blas
+                                                        toBuffer:MTL4BufferRangeMake(
+                                                                     sizes.gpuAddress + i * sizeof(uint64_t),
+                                                                     sizeof(uint64_t))];
+        });
+
+        std::vector<id<MTLAccelerationStructure>> compacted(batch.size(), nil);
+        if (ok)
+        {
+            const uint64_t* bytes = static_cast<const uint64_t*>(sizes.contents);
+            bool any = false;
+            for (size_t i = 0; i < batch.size(); ++i)
+                if (bytes[i] > 0 && bytes[i] < batch[i].entry.blas.size)
+                    if ((compacted[i] = [_device newAccelerationStructureWithSize:bytes[i]]))
+                    {
+                        [_residency addAllocation:compacted[i]];
+                        any = true;
+                    }
+            [_residency commit];
+            const std::vector<id<MTLAccelerationStructure>>* targets = &compacted;
+            if (any)
+                ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+                    for (size_t i = 0; i < builds->size(); ++i)
+                        if ((*targets)[i])
+                            [encoder copyAndCompactAccelerationStructure:(*builds)[i].entry.blas
+                                                 toAccelerationStructure:(*targets)[i]];
+                });
+        }
+
+        [_residency removeAllocation:sizes];
+        for (size_t i = 0; i < batch.size(); ++i)
+        {
+            [_residency removeAllocation:batch[i].scratch];
+            if (compacted[i] || !ok)
+                [_residency removeAllocation:batch[i].entry.blas];
+            if (compacted[i])
+                batch[i].entry.blas = compacted[i];
+        }
+        [_residency commit];
+        if (!ok)
+            return false;
+        for (MeshBuild& build : batch)
+            _meshes.emplace(build.entry.desc.get(), build.entry);
         return true;
-
-    // The builds read the new buffers and write the new structures, so all of them have to be
-    // resident first.
-    updateResidency();
-    for (const Build& build : builds)
-        [_residency addAllocation:build.scratch];
-    [_residency commit];
-
-    const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
-        for (const Build& build : builds)
-            [encoder buildAccelerationStructure:build.blas
-                                     descriptor:build.descriptor
-                                  scratchBuffer:MTL4BufferRangeMake(build.scratch.gpuAddress,
-                                                                    build.scratch.length)];
-    });
-    for (const Build& build : builds)
-        [_residency removeAllocation:build.scratch];
-    [_residency commit];
-    return ok;
+    }
 }
 
 bool MetalDevice::buildInstances(const SceneDesc& scene)
@@ -597,10 +671,10 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         const MeshEntry& entry = _meshes.at(scene.meshes[i].get());
         UcrMeshGpu& gpu = meshTable[i];
         gpu = UcrMeshGpu{};
-        gpu.positions = reinterpret_cast<const float*>(entry.positions.gpuAddress);
-        gpu.normals = reinterpret_cast<const float*>(entry.normals.gpuAddress);
-        gpu.triangles = reinterpret_cast<const uint32_t*>(entry.triangles.gpuAddress);
-        gpu.faceIds = reinterpret_cast<const int32_t*>(entry.faceIds.gpuAddress);
+        gpu.positions = reinterpret_cast<const float*>(entry.address(entry.desc->positions));
+        gpu.normals = reinterpret_cast<const float*>(entry.address(entry.desc->normals));
+        gpu.triangles = reinterpret_cast<const uint32_t*>(entry.address(entry.desc->triangles));
+        gpu.faceIds = reinterpret_cast<const int32_t*>(entry.address(entry.desc->faceIds));
         gpu.primvars = reinterpret_cast<const UcrPrimvarGpu*>(entry.primvarTable.gpuAddress);
         gpu.primvarCount = uint32_t(entry.desc->primvars.size());
         gpu.triangleCount = uint32_t(entry.desc->triangleCount());
@@ -809,11 +883,7 @@ void MetalDevice::updateResidency()
     };
     for (const auto& entry : _meshes)
     {
-        add(entry.second.positions);
-        add(entry.second.normals);
-        add(entry.second.triangles);
-        add(entry.second.faceIds);
-        add(entry.second.primvarData);
+        add(entry.second.data);
         add(entry.second.primvarTable);
         add(entry.second.blas);
     }

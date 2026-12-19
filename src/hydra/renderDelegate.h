@@ -56,7 +56,8 @@ public:
     // totalClockTime (seconds spent on the image so far), and progressText ("95/256", samples of
     // maxSamples) for an application to show as it is. Also sceneUpdateMs and deviceUpdateMs, what
     // the last call spent on changes of the scene, and backgroundWork, the pipelines and
-    // upscalers still being made.
+    // upscalers still being made. meshes counts the distinct ones, geometryBytes is the memory
+    // they take with their acceleration structures.
     VtDictionary GetRenderStats() const override;
     HdAovDescriptor GetDefaultAovDescriptor(TfToken const& name) const override;
 
@@ -106,6 +107,8 @@ public:
         double sceneUpdateMs = 0.0;
         double deviceUpdateMs = 0.0;
         int backgroundWork = 0;  // pipelines and upscalers still being made
+        int64_t meshes = 0;      // distinct ones: prims with the same geometry share one
+        int64_t geometryBytes = 0;
     };
     void SetProgress(const Progress& progress);
 
