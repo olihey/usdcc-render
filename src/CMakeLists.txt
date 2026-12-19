@@ -117,12 +117,13 @@ add_library(hdUcr SHARED
     hydra/renderSettings.cpp
     hydra/mesh.cpp
     hydra/sceneObserver.cpp
+    hydra/subdivision.cpp
     hydra/textureLoader.cpp
     hydra/implicitSurfaceSceneIndexPlugin.cpp
     hydra/lightLinkingSceneIndexPlugin.cpp
 )
 target_link_libraries(hdUcr PRIVATE ucr_device ucr_output ucr_material hd hdsi hdMtlx hio hf tf gf vt sdf
-    plug pxOsd work cameraUtil usdLux ar)
+    plug pxOsd work cameraUtil usdLux ar OpenSubdiv::osdCPU)
 set_target_properties(hdUcr PROPERTIES
     PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${UCR_PLUGIN_DIR}"

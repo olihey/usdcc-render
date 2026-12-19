@@ -21,6 +21,8 @@ find_package(OpenGL)
 find_package(pxr CONFIG REQUIRED PATHS "${UCR_PXR_ROOT}" NO_DEFAULT_PATH)
 message(STATUS "usdcc-render: OpenUSD ${PXR_VERSION} from ${UCR_PXR_ROOT}")
 
+# Subdivision surfaces.
+find_package(OpenSubdiv CONFIG REQUIRED)
 # The final frames' files.
 find_package(OpenEXR CONFIG REQUIRED)
 

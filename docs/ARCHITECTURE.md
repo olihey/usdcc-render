@@ -201,6 +201,32 @@ building against it.
 - `HdxTaskController` and other Hydra 1.0 classes were marked deprecated in 26.08. We do not use
   them; the host does, and tasks are the host's business.
 
+### 4.4 Subdivision surfaces
+
+A mesh with the `catmullClark` or `loop` scheme is refined as often as its display style's
+`refineLevel` says, which is what an application's complexity sets (`hydra/subdivision.h`):
+
+- **Refinement** is OpenSubdiv's uniform one. The points then go to the limit surface and get its
+  normals, so every level is of the same surface, with a fourth of the error each time. Authored
+  normals are the cage's and are left out. Level 0 is the cage with smooth normals.
+- **Creases, corners and holes** are read from the mesh's subdivision tags, which `HdMeshTopology`
+  leaves out. At an infinitely hard edge each side has its own normal.
+- **Primvars** follow their kind's rules. Face-varying ones keep their authored seams; without
+  indices, corners of a point with equal values count as one. Ids and uniform values are the
+  cage's faces.
+- **Limits:** a mesh is refined to 16 million triangles at most, with a warning. Nothing is refined
+  by its size on screen yet, and displacement is still to come (M6). Implicit spheres are refined
+  from Hydra's coarse cage, as Storm's are, so they end a little smaller than the true sphere.
+- **Speed:** distinct meshes are built in parallel. Kitchen Set (1788 meshes, all subdivision
+  surfaces) at 1280×934 and 64 spp through `ucr`, whole process:
+
+  | Level | Time | Per sample | Memory |
+  |---|---|---|---|
+  | 0 | 1.5 s | 15 ms | 0.9 GB |
+  | 1 | 1.5 s | 15 ms | 1.0 GB |
+  | 2 | 1.8 s | 16 ms | 1.9 GB |
+  | 3 | 3.0 s | 22 ms | 5.0 GB |
+
 ---
 
 ## 5. Backends
@@ -804,7 +830,7 @@ cells), and a cheaper light-sampling MIS (the BSDF pdf alone where the guide is 
 | | **State 2026-12-19:** done as §11.1 describes, numbers in §11.2, checked by `latency_test` and `interactive_test`. Open: primary surface replacement, refitting deforming meshes, GPU handoff of the colour buffer (it is still copied) | |
 | M5 | Final frame: adaptive sampling with a stopping rule that does not darken the image, OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
 | | **State 2026-12-19:** done as §7.3 and §9 describe: light path expressions, light groups, Cryptomatte, OIDN, regions, the `ucr` command and multi-part EXR, checked by `lpe_test`, `aov_test` and `exr_test`. usdcc Final Render writes the same file through its own queue, whole or in tiles, with changes to usdcc that are not merged yet: its depth, normals and ids match `ucr`'s bit for bit. Open: compacting stopped pixels, denoising guides through mirrors, one denoise over a tiled image (each tile is denoised alone), a product's `dataWindowNDC` in usdcc | |
-| M6 | Curves, points, subdivision and displacement, motion blur, volumes (NanoVDB) | Feature parity with hdCycles for common production scenes |
+| M6 | Curves, points, displacement (subdivision is in, §4.4) and adaptive refinement, motion blur, volumes (NanoVDB) | Feature parity with hdCycles for common production scenes |
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | — |
 | M8 | OptiX backend | — |
 

@@ -68,6 +68,7 @@ render var. Without one, the image of one camera.
                           lpe:C<RD>.*[LO], primvars:st, cryptoObject, ...
   -n, --samples N         samples a pixel at most
   -d, --denoise MODE      off, color or all (the light path AOVs too)
+      --refine LEVEL      how often subdivision surfaces are refined, 0 to 8 (default 2)
       --set NAME=VALUE    any ucr: setting, with or without the prefix
       --list              what the stage asks for, without rendering
   -q, --quiet             no progress
@@ -82,6 +83,7 @@ struct Options
     GfVec2i resolution{0, 0};
     std::vector<std::string> aovs;
     std::vector<std::pair<std::string, std::string>> set;
+    int refine = 2;
     bool list = false, quiet = false;
 };
 
@@ -162,6 +164,13 @@ Options parse(int argc, char** argv)
             options.set.emplace_back("ucr:maxSamples", value());
         else if (is("-d", "--denoise"))
             options.set.emplace_back("ucr:denoise", value());
+        else if (arg == "--refine")
+        {
+            const std::string text = value();
+            if (text.size() != 1 || text[0] < '0' || text[0] > '8')
+                fail("a refine level is 0 to 8, not " + text);
+            options.refine = text[0] - '0';
+        }
         else if (arg == "--list")
             options.list = true;
         else if (is("-q", "--quiet"))
@@ -500,6 +509,7 @@ public:
         params.colorCorrectionMode = HdxColorCorrectionTokens->disabled;
         params.clearColor = GfVec4f(0.0f);
         params.highlight = false;
+        params.complexity = 1.0f + 0.1f * float(_options.refine);  // the engine's steps of a level
         const auto shown = [this](const TfToken& purpose) {
             return std::find(_purposes.begin(), _purposes.end(), purpose) != _purposes.end();
         };

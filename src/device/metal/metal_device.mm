@@ -113,6 +113,9 @@ constexpr size_t kMeshBatchBytes = size_t(256) << 20;
 class MetalDevice final : public Device
 {
 public:
+    // An upscaler still being made is waited for: a process that ends meanwhile would take the
+    // system's compiler apart under it.
+    ~MetalDevice() override { dispatch_group_wait(_background, DISPATCH_TIME_FOREVER); }
     bool init(const DeviceOptions& options, std::string* reason);
 
     Backend backend() const override { return Backend::Metal; }
@@ -237,6 +240,7 @@ private:
     };
     std::shared_ptr<InteractiveFrame> _interactive = std::make_shared<InteractiveFrame>();
     std::shared_ptr<PendingInteractive> _pendingInteractive;
+    dispatch_group_t _background = dispatch_group_create();
     bool _interactiveHistory = false;
     float _previousWorldToClip[16] = {};
     id<MTLBuffer> _previousInstances = nil;
@@ -1089,7 +1093,7 @@ bool MetalDevice::prepareInteractive(int width, int height, float scale)
         _pendingInteractive = pending;
         id<MTLDevice> device = _device;
         id<MTL4Compiler> compiler = _compiler;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        dispatch_group_async(_background, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool
             {
                 pending->frame->make(device, compiler, width, height, scale);

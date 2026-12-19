@@ -69,6 +69,8 @@ build/bin/ucr tests/scenes/m5_products.usda
 build/bin/ucr -c /World/Camera -r 1920x1080 -n 1024 -d color -a normal -a "lpe:C<RD>.*[LO]" -a cryptoObject -o frame.####.exr -f 1:10 scene.usda
 ```
 
+Subdivision surfaces are refined twice unless `--refine` says otherwise.
+
 It finds the plugin beside itself (`build/plugin/usd`) unless `PXR_PLUGINPATH_NAME` names one.
 Applications get the same AOVs through Hydra:
 
@@ -226,6 +228,13 @@ In `ctest`: `lpe_test` compiles light path expressions and steps them along path
 coverage is the alpha and its manifest has every name, that tiles are parts of the whole image,
 and what denoising gains (when Open Image Denoise is found); `exr_test` runs `ucr` on
 `tests/scenes/m5_products.usda` and reads its files back.
+
+## Checking subdivision
+
+Subdivision surfaces follow the application's complexity (`usdrecord --complexity high`, usdcc's
+Complexity). `subdivision_test` (in `ctest`) changes it in a running viewport and checks that the
+levels converge to one surface, that creases, texture seams and face ids survive, and that going
+back gives the cage to the bit.
 
 ## Checking memory
 

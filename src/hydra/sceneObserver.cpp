@@ -2,6 +2,7 @@
 
 #include "core/aov.h"
 
+#include "hydra/subdivision.h"
 #include "hydra/textureLoader.h"
 #include "core/ies.h"
 #include "core/light_tree.h"
@@ -40,6 +41,7 @@
 #include <pxr/imaging/hd/categoriesSchema.h>
 #include <pxr/imaging/hd/dataSourceMaterialNetworkInterface.h>
 #include <pxr/imaging/hd/instancedBySchema.h>
+#include <pxr/imaging/hd/legacyDisplayStyleSchema.h>
 #include <pxr/imaging/hd/light.h>
 #include <pxr/usd/usdLux/blackbody.h>
 #include <pxr/imaging/hd/instancerTopologySchema.h>
@@ -60,6 +62,7 @@
 #include <pxr/imaging/hd/sceneGlobalsSchema.h>
 #include <pxr/imaging/hd/rprim.h>
 #include <pxr/imaging/hd/sceneIndexPrimView.h>
+#include <pxr/imaging/hd/subdivisionTagsSchema.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/visibilitySchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
@@ -67,6 +70,7 @@
 #include <pxr/usd/sdf/assetPath.h>
 
 #include <MaterialXFormat/XmlIo.h>
+#include <pxr/imaging/pxOsd/subdivTags.h>
 #include <pxr/imaging/pxOsd/tokens.h>
 
 #include <algorithm>
@@ -589,6 +593,74 @@ struct DataHash
     }
 };
 
+// How often a mesh is to be refined: the display style's level (an application's complexity), for
+// the schemes that round it. Bilinear refinement changes nothing a render shows.
+int RefineLevel(HdContainerDataSourceHandle const& prim)
+{
+    const TfToken scheme =
+        TypedValue<TfToken>(HdMeshSchema::GetFromParent(prim).GetSubdivisionScheme(), PxOsdOpenSubdivTokens->none);
+    if (scheme != PxOsdOpenSubdivTokens->catmullClark && scheme != PxOsdOpenSubdivTokens->loop)
+        return 0;
+    return std::max(TypedValue<int>(HdLegacyDisplayStyleSchema::GetFromParent(prim).GetRefineLevel(), 0), 0);
+}
+
+// The creases, corners and rules of a subdivision surface, which HdMeshTopology does not read.
+PxOsdSubdivTags SubdivisionTags(HdMeshSchema const& mesh)
+{
+    PxOsdSubdivTags tags;
+    if (HdSubdivisionTagsSchema schema = HdMeshSchema(mesh).GetSubdivisionTags())
+    {
+        tags.SetVertexInterpolationRule(TypedValue<TfToken>(schema.GetInterpolateBoundary(), TfToken()));
+        tags.SetFaceVaryingInterpolationRule(TypedValue<TfToken>(schema.GetFaceVaryingLinearInterpolation(), TfToken()));
+        tags.SetTriangleSubdivision(TypedValue<TfToken>(schema.GetTriangleSubdivisionRule(), TfToken()));
+        tags.SetCreaseIndices(TypedValue<VtIntArray>(schema.GetCreaseIndices(), VtIntArray()));
+        tags.SetCreaseLengths(TypedValue<VtIntArray>(schema.GetCreaseLengths(), VtIntArray()));
+        tags.SetCreaseWeights(TypedValue<VtFloatArray>(schema.GetCreaseSharpnesses(), VtFloatArray()));
+        tags.SetCornerIndices(TypedValue<VtIntArray>(schema.GetCornerIndices(), VtIntArray()));
+        tags.SetCornerWeights(TypedValue<VtFloatArray>(schema.GetCornerSharpnesses(), VtFloatArray()));
+    }
+    return tags;
+}
+
+// The authored indices of a face-varying primvar, which say where its seams are; empty without.
+VtIntArray PrimvarIndices(HdContainerDataSourceHandle const& prim, TfToken const& name)
+{
+    HdPrimvarSchema primvar = HdPrimvarsSchema::GetFromParent(prim).GetPrimvar(name);
+    return primvar ? TypedValue<VtIntArray>(primvar.GetIndices(), VtIntArray()) : VtIntArray();
+}
+
+// Indices for a value a face corner: corners of one point with equal values share theirs.
+VtIntArray WeldCorners(VtIntArray const& points, std::vector<float>* values, uint32_t width)
+{
+    struct Entry
+    {
+        int index;  // of the value
+        int next;   // another value of the same point, or -1
+    };
+    std::vector<Entry> entries;
+    std::unordered_map<int, int> first;  // entry of a point
+    std::vector<float> kept;
+    VtIntArray indices(points.size());
+    for (size_t c = 0; c < points.size(); ++c)
+    {
+        const float* value = values->data() + c * width;
+        const auto [at, added] = first.emplace(points[c], -1);
+        int found = at->second;
+        while (found >= 0 && !std::equal(value, value + width, kept.data() + size_t(entries[size_t(found)].index) * width))
+            found = entries[size_t(found)].next;
+        if (found < 0)
+        {
+            found = int(entries.size());
+            entries.push_back({int(kept.size() / width), at->second});
+            at->second = found;
+            kept.insert(kept.end(), value, value + width);
+        }
+        indices[c] = entries[size_t(found)].index;
+    }
+    *values = std::move(kept);
+    return indices;
+}
+
 // Of everything a mesh is made from (HdUcrSceneObserver::_Mesh).
 DataHash HashGeometry(HdContainerDataSourceHandle const& prim)
 {
@@ -606,6 +678,19 @@ DataHash HashGeometry(HdContainerDataSourceHandle const& prim)
     hash.Add(topology.GetFaceVertexCounts());
     hash.Add(topology.GetFaceVertexIndices());
     hash.Add(topology.GetHoleIndices());
+    const int level = RefineLevel(prim);
+    if (level > 0)
+    {
+        const PxOsdSubdivTags tags = SubdivisionTags(meshSchema);
+        hash.Add(level);
+        for (const TfToken& rule : {tags.GetVertexInterpolationRule(), tags.GetFaceVaryingInterpolationRule(),
+                                    tags.GetTriangleSubdivision()})
+            hash.Add(rule);
+        for (const VtIntArray& array : {tags.GetCreaseIndices(), tags.GetCreaseLengths(), tags.GetCornerIndices()})
+            hash.Add(array);
+        for (const VtFloatArray& array : {tags.GetCreaseWeights(), tags.GetCornerWeights()})
+            hash.Add(array.cdata(), array.size() * sizeof(float));
+    }
     for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim).GetPrimvarNames())
     {
         TfToken interpolation;
@@ -613,6 +698,8 @@ DataHash HashGeometry(HdContainerDataSourceHandle const& prim)
             continue;
         hash.Add(name);
         hash.Add(interpolation);
+        if (level > 0)
+            hash.Add(PrimvarIndices(prim, name));
     }
     return hash;
 }
@@ -760,6 +847,292 @@ std::vector<float> SmoothNormals(std::vector<float> const& positions,
     return normals;
 }
 
+// A subdivision surface refined to level, mesh holding the cage's points. Authored normals are the
+// cage's and say nothing of the surface, so it has its own. False when it stays a cage.
+bool BuildSubdivided(SdfPath const& path, HdContainerDataSourceHandle const& prim, HdMeshSchema const& schema,
+                     HdMeshTopology const& topology, int level, ucr::MeshArrays* mesh)
+{
+    if (level < 1)
+        return false;
+    using Kind = HdUcrCagePrimvar::Kind;
+    const size_t pointCount = mesh->positions.size() / 3;
+    const size_t cornerCount = topology.GetFaceVertexIndices().size();
+    std::vector<HdUcrCagePrimvar> cage;           // what the refinement interpolates
+    std::vector<ucr::MeshArrays::Primvar> follow;  // and the same, for mesh
+    std::vector<ucr::MeshArrays::Primvar> constants, uniforms;
+    for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim).GetPrimvarNames())
+    {
+        if (name == HdTokens->points || name == HdTokens->normals)
+            continue;
+        TfToken interpolation;
+        ucr::MeshArrays::Primvar pv;
+        std::vector<float> values;
+        if (!ToFloats(PrimvarValue(prim, name, &interpolation), &pv.width, &values) || pv.width == 0 || pv.width > 4 ||
+            values.empty())
+            continue;
+        pv.name = ucr::primvarNameId(name.GetString());
+        const size_t count = values.size() / pv.width;
+        HdUcrCagePrimvar source;
+        source.width = pv.width;
+        if (interpolation == HdPrimvarSchemaTokens->constant || count == 1)
+        {
+            pv.interpolation = UCR_PRIMVAR_CONSTANT;
+            values.resize(pv.width);
+            pv.data = std::move(values);
+            constants.push_back(std::move(pv));
+            continue;
+        }
+        if (interpolation == HdPrimvarSchemaTokens->uniform)
+        {
+            pv.interpolation = UCR_PRIMVAR_UNIFORM;
+            pv.data = std::move(values);
+            uniforms.push_back(std::move(pv));
+            continue;
+        }
+        if ((interpolation == HdPrimvarSchemaTokens->vertex || interpolation == HdPrimvarSchemaTokens->varying) &&
+            count == pointCount)
+        {
+            source.kind = interpolation == HdPrimvarSchemaTokens->vertex ? Kind::Vertex : Kind::Varying;
+            pv.interpolation = UCR_PRIMVAR_VERTEX;
+        }
+        else if (interpolation == HdPrimvarSchemaTokens->faceVarying && count == cornerCount)
+        {
+            source.kind = Kind::FaceVarying;
+            pv.interpolation = UCR_PRIMVAR_CORNER;
+            source.indices = PrimvarIndices(prim, name);
+            if (source.indices.size() == cornerCount &&
+                std::all_of(source.indices.cbegin(), source.indices.cend(),
+                            [&](int i) { return i >= 0 && size_t(i) < cornerCount; }))
+            {
+                // The values the indices were flattened from, read back.
+                const int last = *std::max_element(source.indices.cbegin(), source.indices.cend());
+                source.values.resize((size_t(last) + 1) * pv.width);
+                for (size_t c = 0; c < cornerCount; ++c)
+                    std::copy_n(values.data() + c * pv.width, pv.width,
+                                source.values.data() + size_t(source.indices[c]) * pv.width);
+                values.clear();
+            }
+            else
+                source.indices = WeldCorners(topology.GetFaceVertexIndices(), &values, pv.width);
+        }
+        else
+            continue;
+        if (source.values.empty())
+            source.values = std::move(values);
+        cage.push_back(std::move(source));
+        follow.push_back(std::move(pv));
+    }
+
+    PxOsdMeshTopology surface(topology.GetScheme(), topology.GetOrientation(), topology.GetFaceVertexCounts(),
+                              topology.GetFaceVertexIndices(), topology.GetHoleIndices(), SubdivisionTags(schema));
+    if (!HdUcrSubdivide(path, surface, level, &cage, mesh))
+        return false;
+
+    mesh->primvars = std::move(constants);
+    for (size_t i = 0; i < follow.size(); ++i)
+    {
+        follow[i].data = std::move(cage[i].values);
+        mesh->primvars.push_back(std::move(follow[i]));
+    }
+    for (ucr::MeshArrays::Primvar& pv : uniforms)
+    {
+        const std::vector<float> faces = std::move(pv.data);
+        pv.data.clear();
+        pv.data.reserve(mesh->faceIds.size() * pv.width);
+        for (const int32_t face : mesh->faceIds)
+            for (uint32_t c = 0; c < pv.width; ++c)
+            {
+                const size_t at = size_t(face) * pv.width + c;
+                pv.data.push_back(at < faces.size() ? faces[at] : 0.0f);
+            }
+        mesh->primvars.push_back(std::move(pv));
+    }
+    return true;
+}
+
+// A mesh prim as triangles. It reads nothing but the prim, so many are built at once.
+std::shared_ptr<const ucr::MeshDesc> BuildMesh(SdfPath const& path, HdContainerDataSourceHandle const& prim)
+{
+    HdMeshSchema meshSchema = HdMeshSchema::GetFromParent(prim);
+    const VtVec3fArray points = ToVec3fArray(PrimvarValue(prim, HdTokens->points));
+    if (!meshSchema || points.empty())
+        return nullptr;
+
+    HdMeshTopology topology(meshSchema);
+    HdMeshUtil util(&topology, path);
+    VtVec3iArray triangles;
+    VtIntArray primitiveParams;
+    util.ComputeTriangleIndices(&triangles, &primitiveParams);
+
+    ucr::MeshArrays arrays;
+    ucr::MeshArrays* mesh = &arrays;
+    if (HdBoolDataSourceHandle doubleSided = meshSchema.GetDoubleSided())
+        mesh->doubleSided = doubleSided->GetTypedValue(0.0f);
+    mesh->positions.resize(points.size() * 3);
+    for (size_t i = 0; i < points.size(); ++i)
+        for (int c = 0; c < 3; ++c)
+            mesh->positions[i * 3 + c] = points[i][c];
+
+    if (BuildSubdivided(path, prim, meshSchema, topology, RefineLevel(prim), mesh))
+    {
+        std::shared_ptr<const ucr::MeshDesc> refined = ucr::makeMesh(arrays);
+        if (!refined)
+            TF_WARN("usdcc Render: no memory for %s refined", path.GetText());
+        return refined;
+    }
+
+    // Triangles that index past the points are dropped; kept[t] is the source triangle of
+    // output triangle t, for the face-varying normals below.
+    std::vector<size_t> kept;
+    kept.reserve(triangles.size());
+    mesh->triangles.reserve(triangles.size() * 3);
+    mesh->faceIds.reserve(triangles.size());
+    const int pointCount = int(points.size());
+    for (size_t t = 0; t < triangles.size(); ++t)
+    {
+        const GfVec3i& tri = triangles[t];
+        if (tri[0] < 0 || tri[1] < 0 || tri[2] < 0 || tri[0] >= pointCount ||
+            tri[1] >= pointCount || tri[2] >= pointCount)
+            continue;
+        kept.push_back(t);
+        mesh->triangles.push_back(uint32_t(tri[0]));
+        mesh->triangles.push_back(uint32_t(tri[1]));
+        mesh->triangles.push_back(uint32_t(tri[2]));
+        const int param = t < primitiveParams.size() ? primitiveParams[t] : 0;
+        mesh->faceIds.push_back(HdMeshUtil::DecodeFaceIndexFromCoarseFaceParam(param));
+    }
+    if (kept.size() != triangles.size())
+        TF_WARN("usdcc Render: %s has %zu triangles with invalid point indices",
+                path.GetText(), triangles.size() - kept.size());
+
+    // Normals: authored per vertex, per face or per face corner; otherwise smooth for
+    // subdivision surfaces and flat for polygonal meshes.
+    TfToken interpolation;
+    const VtVec3fArray normals = ToVec3fArray(PrimvarValue(prim, HdTokens->normals, &interpolation));
+    if (!normals.empty() &&
+        (interpolation == HdPrimvarSchemaTokens->vertex ||
+         interpolation == HdPrimvarSchemaTokens->varying) &&
+        normals.size() == points.size())
+    {
+        mesh->normals.resize(normals.size() * 3);
+        for (size_t i = 0; i < normals.size(); ++i)
+            for (int c = 0; c < 3; ++c)
+                mesh->normals[i * 3 + c] = normals[i][c];
+    }
+    else if (!normals.empty() && interpolation == HdPrimvarSchemaTokens->faceVarying)
+    {
+        // "Unchanged" means every face is a triangle already: the input is the result.
+        VtValue triangulated;
+        const HdMeshComputationResult result = util.ComputeTriangulatedFaceVaryingPrimvar(
+            normals.cdata(), int(normals.size()), HdTypeFloatVec3, &triangulated);
+        if (result == HdMeshComputationResult::Unchanged)
+            triangulated = VtValue(normals);
+        if (result != HdMeshComputationResult::Error && triangulated.IsHolding<VtVec3fArray>())
+        {
+            const VtVec3fArray& corners = triangulated.UncheckedGet<VtVec3fArray>();
+            if (corners.size() == triangles.size() * 3)
+            {
+                mesh->normalsPerCorner = true;
+                mesh->normals.reserve(kept.size() * 9);
+                for (size_t t : kept)
+                    for (int k = 0; k < 3; ++k)
+                        for (int c = 0; c < 3; ++c)
+                            mesh->normals.push_back(corners[t * 3 + k][c]);
+            }
+        }
+    }
+    else if (!normals.empty() && interpolation == HdPrimvarSchemaTokens->uniform)
+    {
+        mesh->normalsPerCorner = true;
+        mesh->normals.reserve(kept.size() * 9);
+        for (size_t i = 0; i < kept.size(); ++i)
+        {
+            const int face = mesh->faceIds[i];
+            const GfVec3f n = face >= 0 && size_t(face) < normals.size() ? normals[face]
+                                                                        : GfVec3f(0.0f);
+            for (int k = 0; k < 3; ++k)
+                for (int c = 0; c < 3; ++c)
+                    mesh->normals.push_back(n[c]);
+        }
+    }
+    else
+    {
+        const TfToken scheme = topology.GetScheme();
+        if (scheme != PxOsdOpenSubdivTokens->none && scheme != PxOsdOpenSubdivTokens->bilinear)
+            mesh->normals = SmoothNormals(mesh->positions, mesh->triangles);
+    }
+
+    // Every other numeric primvar, for the materials' primvar readers.
+    HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim);
+    for (const TfToken& name : primvars.GetPrimvarNames())
+    {
+        if (name == HdTokens->points || name == HdTokens->normals)
+            continue;
+        TfToken interp;
+        const VtValue value = PrimvarValue(prim, name, &interp);
+        ucr::MeshArrays::Primvar pv;
+        std::vector<float> values;
+        if (!ToFloats(value, &pv.width, &values) || pv.width == 0 || pv.width > 4 || values.empty())
+            continue;
+        pv.name = ucr::primvarNameId(name.GetString());
+        const size_t count = values.size() / pv.width;
+        if (interp == HdPrimvarSchemaTokens->constant || count == 1)
+        {
+            pv.interpolation = UCR_PRIMVAR_CONSTANT;
+            values.resize(pv.width);
+            pv.data = std::move(values);
+        }
+        else if (interp == HdPrimvarSchemaTokens->uniform)
+        {
+            pv.interpolation = UCR_PRIMVAR_UNIFORM;
+            pv.data.reserve(kept.size() * pv.width);
+            for (size_t i = 0; i < kept.size(); ++i)
+            {
+                const int face = mesh->faceIds[i];
+                for (uint32_t c = 0; c < pv.width; ++c)
+                    pv.data.push_back(face >= 0 && size_t(face) < count ? values[face * pv.width + c] : 0.0f);
+            }
+        }
+        else if ((interp == HdPrimvarSchemaTokens->vertex || interp == HdPrimvarSchemaTokens->varying) &&
+                 count == points.size())
+        {
+            pv.interpolation = UCR_PRIMVAR_VERTEX;
+            pv.data = std::move(values);
+        }
+        else if (interp == HdPrimvarSchemaTokens->faceVarying)
+        {
+            static const HdType types[] = {HdTypeFloat, HdTypeFloatVec2, HdTypeFloatVec3,
+                                           HdTypeFloatVec4};
+            VtValue triangulated;
+            const HdMeshComputationResult result = util.ComputeTriangulatedFaceVaryingPrimvar(
+                values.data(), int(count), types[pv.width - 1], &triangulated);
+            if (result == HdMeshComputationResult::Error)
+                continue;
+            std::vector<float> corners;
+            uint32_t width = pv.width;
+            if (result == HdMeshComputationResult::Unchanged)
+                corners = values;  // every face is a triangle already
+            else if (!ToFloats(triangulated, &width, &corners))
+                continue;
+            if (width != pv.width || corners.size() != triangles.size() * 3 * width)
+                continue;
+            pv.interpolation = UCR_PRIMVAR_CORNER;
+            pv.data.reserve(kept.size() * 3 * width);
+            for (size_t t : kept)
+                pv.data.insert(pv.data.end(), corners.begin() + t * 3 * width,
+                               corners.begin() + (t + 1) * 3 * width);
+        }
+        else
+            continue;
+        mesh->primvars.push_back(std::move(pv));
+    }
+
+    std::shared_ptr<const ucr::MeshDesc> result = ucr::makeMesh(arrays);
+    if (!result)
+        TF_WARN("usdcc Render: no memory for %s", path.GetText());
+    return result;
+}
+
 }  // namespace
 
 namespace {
@@ -849,6 +1222,7 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
 {
     static const HdDataSourceLocatorSet geometryLocators = {
         HdMeshSchema::GetDefaultLocator(), HdPrimvarsSchema::GetDefaultLocator()};
+    static const HdDataSourceLocatorSet refineLocators = {HdLegacyDisplayStyleSchema::GetRefineLevelLocator()};
     // Everything else a mesh prim is read for, but its place.
     static const HdDataSourceLocatorSet otherMeshLocators = {
         HdVisibilitySchema::GetDefaultLocator(), HdPurposeSchema::GetDefaultLocator(),
@@ -863,7 +1237,9 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
     for (const DirtiedPrimEntry& entry : entries)
     {
         const bool geometry = entry.dirtyLocators.Intersects(geometryLocators);
-        if (geometry)
+        // Every prim's display style changes with the application's complexity.
+        const bool refined = entry.dirtyLocators.Intersects(refineLocators);
+        if (geometry || refined)
             _meshCache.erase(entry.primPath);
         if (_dirty)
             continue;
@@ -871,7 +1247,7 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
         // selections, materials nothing is bound to.
         if (auto mesh = _meshPrims.find(entry.primPath); mesh != _meshPrims.end())
         {
-            if (geometry || entry.dirtyLocators.Intersects(otherMeshLocators))
+            if (geometry || refined || entry.dirtyLocators.Intersects(otherMeshLocators))
                 _dirty = true;
             else if (entry.dirtyLocators.Intersects(xformLocators))
             {
@@ -1323,6 +1699,26 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     });
     for (size_t k = 0; k < toHash.size(); ++k)
         _geometryKeys.emplace(prims[toHash[k]].first, keys[k]);
+
+    // The meshes nobody has yet, each once, in parallel too; _Mesh() finds them.
+    std::vector<size_t> toBuild;  // of toHash
+    std::unordered_set<GeometryKey, GeometryKey::Hash> building;
+    for (size_t k = 0; k < toHash.size(); ++k)
+    {
+        const auto shared = _sharedMeshes.find(keys[k]);
+        if ((shared == _sharedMeshes.end() || shared->second.expired()) && building.insert(keys[k]).second)
+            toBuild.push_back(k);
+    }
+    std::vector<std::shared_ptr<const ucr::MeshDesc>> built(toBuild.size());
+    WorkParallelForN(toBuild.size(), [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i)
+        {
+            const auto& [path, prim] = prims[toHash[toBuild[i]]];
+            built[i] = BuildMesh(path, prim.dataSource);
+        }
+    }, 1);
+    for (size_t i = 0; i < toBuild.size(); ++i)
+        _sharedMeshes[keys[toBuild[i]]] = built[i];
 
     for (const auto& [path, prim] : prims)
     {
@@ -1862,183 +2258,11 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
         return same;
     }
 
-    HdMeshSchema meshSchema = HdMeshSchema::GetFromParent(prim);
-    const VtVec3fArray points = ToVec3fArray(PrimvarValue(prim, HdTokens->points));
-    if (!meshSchema || points.empty())
-    {
-        _meshCache[path] = nullptr;
-        return nullptr;
-    }
-
-    HdMeshTopology topology(meshSchema);
-    HdMeshUtil util(&topology, path);
-    VtVec3iArray triangles;
-    VtIntArray primitiveParams;
-    util.ComputeTriangleIndices(&triangles, &primitiveParams);
-
-    ucr::MeshArrays arrays;
-    ucr::MeshArrays* mesh = &arrays;
-    if (HdBoolDataSourceHandle doubleSided = meshSchema.GetDoubleSided())
-        mesh->doubleSided = doubleSided->GetTypedValue(0.0f);
-    mesh->positions.resize(points.size() * 3);
-    for (size_t i = 0; i < points.size(); ++i)
-        for (int c = 0; c < 3; ++c)
-            mesh->positions[i * 3 + c] = points[i][c];
-
-    // Triangles that index past the points are dropped; kept[t] is the source triangle of
-    // output triangle t, for the face-varying normals below.
-    std::vector<size_t> kept;
-    kept.reserve(triangles.size());
-    mesh->triangles.reserve(triangles.size() * 3);
-    mesh->faceIds.reserve(triangles.size());
-    const int pointCount = int(points.size());
-    for (size_t t = 0; t < triangles.size(); ++t)
-    {
-        const GfVec3i& tri = triangles[t];
-        if (tri[0] < 0 || tri[1] < 0 || tri[2] < 0 || tri[0] >= pointCount ||
-            tri[1] >= pointCount || tri[2] >= pointCount)
-            continue;
-        kept.push_back(t);
-        mesh->triangles.push_back(uint32_t(tri[0]));
-        mesh->triangles.push_back(uint32_t(tri[1]));
-        mesh->triangles.push_back(uint32_t(tri[2]));
-        const int param = t < primitiveParams.size() ? primitiveParams[t] : 0;
-        mesh->faceIds.push_back(HdMeshUtil::DecodeFaceIndexFromCoarseFaceParam(param));
-    }
-    if (kept.size() != triangles.size())
-        TF_WARN("usdcc Render: %s has %zu triangles with invalid point indices",
-                path.GetText(), triangles.size() - kept.size());
-
-    // Normals: authored per vertex, per face or per face corner; otherwise smooth for
-    // subdivision surfaces and flat for polygonal meshes.
-    TfToken interpolation;
-    const VtVec3fArray normals = ToVec3fArray(PrimvarValue(prim, HdTokens->normals, &interpolation));
-    if (!normals.empty() &&
-        (interpolation == HdPrimvarSchemaTokens->vertex ||
-         interpolation == HdPrimvarSchemaTokens->varying) &&
-        normals.size() == points.size())
-    {
-        mesh->normals.resize(normals.size() * 3);
-        for (size_t i = 0; i < normals.size(); ++i)
-            for (int c = 0; c < 3; ++c)
-                mesh->normals[i * 3 + c] = normals[i][c];
-    }
-    else if (!normals.empty() && interpolation == HdPrimvarSchemaTokens->faceVarying)
-    {
-        // "Unchanged" means every face is a triangle already: the input is the result.
-        VtValue triangulated;
-        const HdMeshComputationResult result = util.ComputeTriangulatedFaceVaryingPrimvar(
-            normals.cdata(), int(normals.size()), HdTypeFloatVec3, &triangulated);
-        if (result == HdMeshComputationResult::Unchanged)
-            triangulated = VtValue(normals);
-        if (result != HdMeshComputationResult::Error && triangulated.IsHolding<VtVec3fArray>())
-        {
-            const VtVec3fArray& corners = triangulated.UncheckedGet<VtVec3fArray>();
-            if (corners.size() == triangles.size() * 3)
-            {
-                mesh->normalsPerCorner = true;
-                mesh->normals.reserve(kept.size() * 9);
-                for (size_t t : kept)
-                    for (int k = 0; k < 3; ++k)
-                        for (int c = 0; c < 3; ++c)
-                            mesh->normals.push_back(corners[t * 3 + k][c]);
-            }
-        }
-    }
-    else if (!normals.empty() && interpolation == HdPrimvarSchemaTokens->uniform)
-    {
-        mesh->normalsPerCorner = true;
-        mesh->normals.reserve(kept.size() * 9);
-        for (size_t i = 0; i < kept.size(); ++i)
-        {
-            const int face = mesh->faceIds[i];
-            const GfVec3f n = face >= 0 && size_t(face) < normals.size() ? normals[face]
-                                                                        : GfVec3f(0.0f);
-            for (int k = 0; k < 3; ++k)
-                for (int c = 0; c < 3; ++c)
-                    mesh->normals.push_back(n[c]);
-        }
-    }
-    else
-    {
-        const TfToken scheme = topology.GetScheme();
-        if (scheme != PxOsdOpenSubdivTokens->none && scheme != PxOsdOpenSubdivTokens->bilinear)
-            mesh->normals = SmoothNormals(mesh->positions, mesh->triangles);
-    }
-
-    // Every other numeric primvar, for the materials' primvar readers.
-    HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim);
-    for (const TfToken& name : primvars.GetPrimvarNames())
-    {
-        if (name == HdTokens->points || name == HdTokens->normals)
-            continue;
-        TfToken interp;
-        const VtValue value = PrimvarValue(prim, name, &interp);
-        ucr::MeshArrays::Primvar pv;
-        std::vector<float> values;
-        if (!ToFloats(value, &pv.width, &values) || pv.width == 0 || pv.width > 4 || values.empty())
-            continue;
-        pv.name = ucr::primvarNameId(name.GetString());
-        const size_t count = values.size() / pv.width;
-        if (interp == HdPrimvarSchemaTokens->constant || count == 1)
-        {
-            pv.interpolation = UCR_PRIMVAR_CONSTANT;
-            values.resize(pv.width);
-            pv.data = std::move(values);
-        }
-        else if (interp == HdPrimvarSchemaTokens->uniform)
-        {
-            pv.interpolation = UCR_PRIMVAR_UNIFORM;
-            pv.data.reserve(kept.size() * pv.width);
-            for (size_t i = 0; i < kept.size(); ++i)
-            {
-                const int face = mesh->faceIds[i];
-                for (uint32_t c = 0; c < pv.width; ++c)
-                    pv.data.push_back(face >= 0 && size_t(face) < count ? values[face * pv.width + c] : 0.0f);
-            }
-        }
-        else if ((interp == HdPrimvarSchemaTokens->vertex || interp == HdPrimvarSchemaTokens->varying) &&
-                 count == points.size())
-        {
-            pv.interpolation = UCR_PRIMVAR_VERTEX;
-            pv.data = std::move(values);
-        }
-        else if (interp == HdPrimvarSchemaTokens->faceVarying)
-        {
-            static const HdType types[] = {HdTypeFloat, HdTypeFloatVec2, HdTypeFloatVec3,
-                                           HdTypeFloatVec4};
-            VtValue triangulated;
-            const HdMeshComputationResult result = util.ComputeTriangulatedFaceVaryingPrimvar(
-                values.data(), int(count), types[pv.width - 1], &triangulated);
-            if (result == HdMeshComputationResult::Error)
-                continue;
-            std::vector<float> corners;
-            uint32_t width = pv.width;
-            if (result == HdMeshComputationResult::Unchanged)
-                corners = values;  // every face is a triangle already
-            else if (!ToFloats(triangulated, &width, &corners))
-                continue;
-            if (width != pv.width || corners.size() != triangles.size() * 3 * width)
-                continue;
-            pv.interpolation = UCR_PRIMVAR_CORNER;
-            pv.data.reserve(kept.size() * 3 * width);
-            for (size_t t : kept)
-                pv.data.insert(pv.data.end(), corners.begin() + t * 3 * width,
-                               corners.begin() + (t + 1) * 3 * width);
-        }
-        else
-            continue;
-        mesh->primvars.push_back(std::move(pv));
-    }
-
-    std::shared_ptr<const ucr::MeshDesc> result = ucr::makeMesh(arrays);
-    if (!result)
-        TF_WARN("usdcc Render: no memory for %s", path.GetText());
-    shared = result;
-    _meshCache[path] = result;
-    return result;
+    std::shared_ptr<const ucr::MeshDesc> mesh = BuildMesh(path, prim);
+    shared = mesh;
+    _meshCache[path] = mesh;
+    return mesh;
 }
-
 
 bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material)
 {
