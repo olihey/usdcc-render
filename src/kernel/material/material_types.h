@@ -69,16 +69,21 @@
 #define UCR_FEATURE_DISPERSION 0x2u
 #define UCR_FEATURE_TRANSLUCENCY 0x4u  // transmission or subsurface
 #define UCR_FEATURE_METALLIC 0x8u
-#define UCR_FEATURE_ALL 0xfu
+#define UCR_FEATURE_MATERIAL_ALL 0xfu
 // What the scene holds besides materials, from bit 4 on (Metal function constants 4-7): code
 // for what a scene lacks is left out of its kernel.
 #define UCR_FEATURE_LOCAL_LIGHTS 0x10u  // rect, disk, sphere or cylinder lights
 #define UCR_FEATURE_DOME_TEXTURE 0x20u
 #define UCR_FEATURE_EMITTERS 0x40u      // emissive triangles that are sampled as lights
 #define UCR_FEATURE_CUTOUTS 0x80u
+// All of the above: the variant that renders any scene.
+#define UCR_FEATURE_GENERIC 0xffu
 // A frame feature rather than a scene one: the render setting ucr:pathGuiding.
 #define UCR_FEATURE_GUIDING 0x100u
-#define UCR_FEATURE_COUNT 9u
+// And the frames shown while something moves: one sample a pixel at a lower resolution, with
+// the guides the denoised upscaler reads instead of the film (device/metal/interactive.h).
+#define UCR_FEATURE_INTERACTIVE 0x200u
+#define UCR_FEATURE_COUNT 10u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 
 struct UcrMaterialGpu

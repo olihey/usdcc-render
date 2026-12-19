@@ -9,6 +9,9 @@
 // the Metal toolchain embeds their source instead and compiles it here at start-up.
 #include "device/metal/metal_device.h"
 
+#include "device/metal/interactive.h"
+#include "device/metal/pipelines.h"
+
 #include "kernel/film/film_types.h"
 #include "kernel/scene/scene_types.h"
 
@@ -20,6 +23,7 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -58,7 +62,8 @@ enum : NSUInteger
     kSlotGuideTrain = 23,
     kSlotGuideCounts = 24,
     kSlotGuideModel = 25,
-    kSlotCount = 26,
+    kSlotPreviousInstances = 26,
+    kSlotCount = 27,
 };
 
 // Threads per threadgroup: 8 x 8 = 64, what Cycles uses on M3 and later, where Dynamic Caching
@@ -98,9 +103,12 @@ public:
     std::string description() const override;
 
     void setScene(std::shared_ptr<const SceneDesc> scene) override;
+    bool prepareScene() override { return buildScene(); }
     bool render(const FrameRequest& request) override;
     FilmView film() const override;
     int64_t activePixels() const override { return _activePixels; }
+    int backgroundWork() const override { return _pipelines.pending() + (_pendingInteractive ? 1 : 0); }
+    bool prepareInteractive(int width, int height, float scale) override;
 
 private:
     id<MTLLibrary> loadKernels(id<MTL4Compiler> compiler,
@@ -118,26 +126,26 @@ private:
     void updateResidency();
     // Encodes work with encode, commits it and waits for it.
     bool submit(void (^encode)(id<MTL4ComputeCommandEncoder> encoder));
+    bool submitCommands(void (^encode)(id<MTL4CommandBuffer> commands));
+    // The part of the frame's parameters and bindings every path tracer variant takes.
+    UcrFrameParams frameParams(const FrameRequest& request) const;
+    void bindScene();
+    bool renderInteractive(const FrameRequest& request);
 
     id<MTLDevice> _device = nil;
     id<MTL4CommandQueue> _queue = nil;
     id<MTL4CommandAllocator> _allocator = nil;
     id<MTL4CommandBuffer> _commandBuffer = nil;
     id<MTL4ArgumentTable> _arguments = nil;
+    id<MTL4ArgumentTable> _presentArguments = nil;  // of the present and blend kernels
     id<MTLResidencySet> _residency = nil;
     id<MTLSharedEvent> _done = nil;
     uint64_t _doneValue = 0;
 
-    // The path tracer specialised for a set of material features (UCR_FEATURE_*), made when a
-    // scene first needs it.
-    id<MTLComputePipelineState> pathTracePipeline(uint32_t features);
     id<MTL4Compiler> _compiler = nil;
     id<MTLLibrary> _library = nil;
-    std::unordered_map<uint32_t, id<MTLComputePipelineState>> _pathTrace;
-    // A kernel without specialisation, made on first use.
-    id<MTLComputePipelineState> plainPipeline(NSString* name);
-    std::unordered_map<std::string, id<MTLComputePipelineState>> _plain;
-    uint32_t _sceneFeatures = UCR_FEATURE_ALL;
+    PipelineCache _pipelines;
+    uint32_t _sceneFeatures = UCR_FEATURE_GENERIC;
     bool _sceneHasCutouts = false;
 
     // The scene: what setScene gave, and what was built from it.
@@ -182,6 +190,21 @@ private:
     id<MTLBuffer> _belowThreshold = nil;
     id<MTLBuffer> _activeCounter = nil;
     int64_t _activePixels = -1;
+
+    // Interactive frames, and what the last one saw: its camera, and where the instances were.
+    // The next ones are made in the background, one at a time.
+    struct PendingInteractive
+    {
+        std::atomic<bool> done{false};
+        std::shared_ptr<InteractiveFrame> frame = std::make_shared<InteractiveFrame>();
+    };
+    std::shared_ptr<InteractiveFrame> _interactive = std::make_shared<InteractiveFrame>();
+    std::shared_ptr<PendingInteractive> _pendingInteractive;
+    bool _interactiveHistory = false;
+    float _previousWorldToClip[16] = {};
+    id<MTLBuffer> _previousInstances = nil;
+    uint32_t _previousInstanceCount = 0;
+    uint64_t _previousShadingVersion = 0;
     int _width = 0;
     int _height = 0;
 };
@@ -212,14 +235,17 @@ bool MetalDevice::init(const DeviceOptions& options, std::string* reason)
 
     MTL4ArgumentTableDescriptor* tableDesc = [MTL4ArgumentTableDescriptor new];
     tableDesc.maxBufferBindCount = kSlotCount;
+    tableDesc.maxTextureBindCount = 10;
     NSError* error = nil;
     _arguments = [_device newArgumentTableWithDescriptor:tableDesc error:&error];
+    _presentArguments = [_device newArgumentTableWithDescriptor:tableDesc error:&error];
 
     MTLResidencySetDescriptor* residencyDesc = [MTLResidencySetDescriptor new];
     residencyDesc.label = @"usdcc-render";
     _residency = [_device newResidencySetWithDescriptor:residencyDesc error:&error];
 
-    if (!_queue || !_allocator || !_commandBuffer || !_done || !_arguments || !_residency)
+    if (!_queue || !_allocator || !_commandBuffer || !_done || !_arguments ||
+        !_presentArguments || !_residency)
     {
         *reason = "could not create the Metal 4 queue objects: " + toString(error);
         return false;
@@ -239,9 +265,17 @@ bool MetalDevice::init(const DeviceOptions& options, std::string* reason)
     _library = loadKernels(compiler, options, reason);
     if (!_library)
         return false;
-    // The variant without optional features, which scenes of plain materials use, is made
-    // here, so a broken kernel shows at start-up.
-    if (!pathTracePipeline(0))
+    // Pipelines compile from here on, while the scene is being read.
+    id<MTL4Archive> archive = nil;
+    if (!options.kernelDirectory.empty())
+    {
+        const std::string path = options.kernelDirectory + "/" + kPipelineArchiveName;
+        NSURL* url = [NSURL fileURLWithPath:@(path.c_str())];
+        NSNumber* size = nil;
+        if ([url getResourceValue:&size forKey:NSURLFileSizeKey error:nil] && size.unsignedLongLongValue > 0)
+            archive = [_device newArchiveWithURL:url error:&error];
+    }
+    if (!_pipelines.init(_device, _compiler, _library, archive))
     {
         *reason = "pipeline creation failed";
         return false;
@@ -322,50 +356,25 @@ void MetalDevice::setScene(std::shared_ptr<const SceneDesc> scene)
 
 bool MetalDevice::submit(void (^encode)(id<MTL4ComputeCommandEncoder> encoder))
 {
+    return submitCommands(^(id<MTL4CommandBuffer> commands) {
+        id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+        encode(encoder);
+        [encoder endEncoding];
+    });
+}
+
+bool MetalDevice::submitCommands(void (^encode)(id<MTL4CommandBuffer> commands))
+{
     // Every submission is waited for, so the allocator's memory is free to reuse.
     [_allocator reset];
     [_commandBuffer beginCommandBufferWithAllocator:_allocator];
-    id<MTL4ComputeCommandEncoder> encoder = [_commandBuffer computeCommandEncoder];
-    encode(encoder);
-    [encoder endEncoding];
+    encode(_commandBuffer);
     [_commandBuffer endCommandBuffer];
 
     id<MTL4CommandBuffer> buffers[] = {_commandBuffer};
     [_queue commit:buffers count:1];
     [_queue signalEvent:_done value:++_doneValue];
     return [_done waitUntilSignaledValue:_doneValue timeoutMS:kWaitTimeoutMs];
-}
-
-id<MTLComputePipelineState> MetalDevice::pathTracePipeline(uint32_t features)
-{
-    auto found = _pathTrace.find(features);
-    if (found != _pathTrace.end())
-        return found->second;
-
-    MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
-    function.name = @"ucr_path_trace_kernel";
-    function.library = _library;
-    MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
-    for (NSUInteger bit = 0; bit < UCR_FEATURE_COUNT; ++bit)
-    {
-        const bool on = (features >> bit) & 1u;
-        [constants setConstantValue:&on type:MTLDataTypeBool atIndex:bit];
-    }
-    MTL4SpecializedFunctionDescriptor* specialized = [MTL4SpecializedFunctionDescriptor new];
-    specialized.functionDescriptor = function;
-    specialized.constantValues = constants;
-    MTL4ComputePipelineDescriptor* pipelineDesc = [MTL4ComputePipelineDescriptor new];
-    pipelineDesc.computeFunctionDescriptor = specialized;
-    NSError* error = nil;
-    id<MTLComputePipelineState> pipeline =
-        [_compiler newComputePipelineStateWithDescriptor:pipelineDesc
-                                     compilerTaskOptions:nil
-                                                   error:&error];
-    if (!pipeline)
-        NSLog(@"usdcc-render: path tracer for features 0x%x: %@", features,
-              error.localizedDescription);
-    _pathTrace[features] = pipeline;
-    return pipeline;
 }
 
 bool MetalDevice::buildTextures(const SceneDesc& scene)
@@ -656,7 +665,7 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     _sceneHasCutouts = false;
     for (const UcrMaterialGpu& m : materials)
     {
-        _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_ALL;
+        _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_MATERIAL_ALL;
         _sceneHasCutouts = _sceneHasCutouts || (m.flags & UCR_MATERIAL_HAS_OPACITY) != 0u;
     }
     if (_sceneHasCutouts)
@@ -754,6 +763,7 @@ bool MetalDevice::buildScene()
             return false;
     }
     _builtVersion = _scene->version;
+    _pipelines.requestPathTrace(_sceneFeatures);
     return true;
 }
 
@@ -836,18 +846,15 @@ void MetalDevice::updateResidency()
     add(_pixelCount);
     add(_belowThreshold);
     add(_activeCounter);
+    add(_previousInstances);
+    std::vector<id<MTLAllocation>> interactive;
+    _interactive->allocations(&interactive);
+    for (id<MTLAllocation> allocation : interactive)
+        add(allocation);
 }
 
-bool MetalDevice::render(const FrameRequest& request)
+UcrFrameParams MetalDevice::frameParams(const FrameRequest& request) const
 {
-    if (request.width <= 0 || request.height <= 0)
-        return false;
-    if (!buildScene())
-        return false;
-    if ((request.width != _width || request.height != _height) &&
-        !resizeFilm(request.width, request.height))
-        return false;
-
     UcrFrameParams params{};
     for (int i = 0; i < 16; ++i)
     {
@@ -863,8 +870,9 @@ bool MetalDevice::render(const FrameRequest& request)
     params.infiniteLightCount = _scene ? _scene->infiniteLightCount : 0u;
     params.emitterCount = _scene ? uint32_t(_scene->emitters.size()) : 0u;
     params.lightCount = _lightCount;
-    params.width = uint32_t(_width);
-    params.height = uint32_t(_height);
+    params.width = params.outputWidth = uint32_t(_width);
+    params.height = params.outputHeight = uint32_t(_height);
+    params.blend = 1.0f;
     params.sampleIndex = request.sampleIndex;
     params.samplesPerPixel = std::max<uint32_t>(request.samplesPerPixel, 1);
     params.maxBounces = request.maxBounces;
@@ -879,8 +887,11 @@ bool MetalDevice::render(const FrameRequest& request)
     params.noiseThreshold = std::max(request.noiseThreshold, 0.0f);
     params.minSamples = std::max<uint32_t>(request.minSamples, 2);
     params.maxSamples = request.maxSamples;
-    std::memcpy(_params.contents, &params, sizeof(params));
+    return params;
+}
 
+void MetalDevice::bindScene()
+{
     [_arguments setAddress:_params.gpuAddress atIndex:kSlotParams];
     [_arguments setAddress:_meshTable.gpuAddress atIndex:kSlotMeshes];
     [_arguments setAddress:_instanceTable.gpuAddress atIndex:kSlotInstances];
@@ -894,6 +905,149 @@ bool MetalDevice::render(const FrameRequest& request)
     [_arguments setAddress:_emitters.gpuAddress atIndex:kSlotEmitters];
     if (_tlas)
         [_arguments setResource:_tlas.gpuResourceID atBufferIndex:kSlotAccel];
+}
+bool MetalDevice::prepareInteractive(int width, int height, float scale)
+{
+    _pipelines.requestPathTrace(UCR_FEATURE_GENERIC | UCR_FEATURE_INTERACTIVE);
+    _pipelines.requestPathTrace(_sceneFeatures | UCR_FEATURE_INTERACTIVE);
+    if (_pendingInteractive && _pendingInteractive->done)
+    {
+        _interactive = _pendingInteractive->frame;
+        _pendingInteractive = nullptr;
+        _interactiveHistory = false;
+        updateResidency();
+        [_residency commit];
+    }
+    if (_interactive->matches(width, height, scale))
+        return _interactive->ready();
+    if (!_pendingInteractive)
+    {
+        auto pending = std::make_shared<PendingInteractive>();
+        _pendingInteractive = pending;
+        id<MTLDevice> device = _device;
+        id<MTL4Compiler> compiler = _compiler;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool
+            {
+                pending->frame->make(device, compiler, width, height, scale);
+                pending->done = true;
+            }
+        });
+    }
+    return false;
+}
+
+
+bool MetalDevice::renderInteractive(const FrameRequest& request)
+{
+    if (!prepareInteractive(request.width, request.height, request.interactiveScale))
+        return false;
+    id<MTLComputePipelineState> pipeline = _pipelines.pathTrace(_sceneFeatures | UCR_FEATURE_INTERACTIVE);
+    id<MTLComputePipelineState> present = _pipelines.plain(@"ucr_present_kernel");
+    if (!pipeline || !present)
+        return false;
+
+    UcrFrameParams params = frameParams(request);
+    params.width = uint32_t(_interactive->inputWidth());
+    params.height = uint32_t(_interactive->inputHeight());
+    params.ndcScale[0] *= float(_width) / float(params.width);
+    params.ndcScale[1] *= float(_height) / float(params.height);
+    params.samplesPerPixel = 1;
+    params.debugView = UCR_DEBUG_VIEW_NONE;
+    InteractiveFrame::jitter(request.sampleIndex, params.jitter);
+    if (!_interactiveHistory)
+    {
+        std::memcpy(_previousWorldToClip, params.worldToClip, sizeof(_previousWorldToClip));
+        _previousInstances = _instanceTable;
+        _previousInstanceCount = _instanceCount;
+        _previousShadingVersion = _scene->shadingVersion;
+    }
+    std::memcpy(params.previousWorldToClip, _previousWorldToClip, sizeof(_previousWorldToClip));
+    params.previousInstanceCount = _previousInstanceCount;
+    // After an edit the frames before it say less: little less where prims moved (their
+    // shadows and reflections did too), much less where materials or lights changed.
+    if (_scene->shadingVersion != _previousShadingVersion)
+        params.reactive = 0.9f;
+    else if (_previousInstances != _instanceTable)
+        params.reactive = 0.3f;
+    std::memcpy(_params.contents, &params, sizeof(params));
+
+    bindScene();
+    [_arguments setAddress:_interactive->depth.gpuAddress atIndex:kSlotDepth];
+    [_arguments setAddress:_interactive->primId.gpuAddress atIndex:kSlotPrimId];
+    [_arguments setAddress:_interactive->instanceId.gpuAddress atIndex:kSlotInstanceId];
+    [_arguments setAddress:_interactive->elementId.gpuAddress atIndex:kSlotElementId];
+    [_arguments setAddress:_previousInstances.gpuAddress atIndex:kSlotPreviousInstances];
+    _interactive->bindTrace(_arguments);
+
+    NSUInteger slot = 0;
+    for (id<MTLBuffer> buffer : {_params, _color, _interactive->shown, _depth, _primId, _instanceId, _elementId,
+                                 _interactive->depth, _interactive->primId, _interactive->instanceId,
+                                 _interactive->elementId})
+        [_presentArguments setAddress:buffer.gpuAddress atIndex:slot++];
+    [_presentArguments setTexture:_interactive->image().gpuResourceID atIndex:0];
+    [_presentArguments setTexture:_interactive->traced().gpuResourceID atIndex:1];
+
+    const float* jitter = params.jitter;
+    const bool reset = !_interactiveHistory;
+    const MTLSize traced = MTLSizeMake(params.width, params.height, 1);
+    const MTLSize output = MTLSizeMake(NSUInteger(_width), NSUInteger(_height), 1);
+    const MTLSize group = MTLSizeMake(kGroupWidth, kGroupHeight, 1);
+    const bool ok = submitCommands(^(id<MTL4CommandBuffer> commands) {
+        id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setArgumentTable:_arguments];
+        [encoder dispatchThreads:traced threadsPerThreadgroup:group];
+        [encoder updateFence:_interactive->fence() afterEncoderStages:MTLStageDispatch];
+        [encoder endEncoding];
+        _interactive->encodeScaler(commands, request, jitter, reset);
+        encoder = [commands computeCommandEncoder];
+        [encoder waitForFence:_interactive->fence() beforeEncoderStages:MTLStageDispatch];
+        [encoder setComputePipelineState:present];
+        [encoder setArgumentTable:_presentArguments];
+        [encoder dispatchThreads:output threadsPerThreadgroup:group];
+        [encoder endEncoding];
+    });
+    if (!ok)
+        return false;
+    _interactiveHistory = true;
+    _previousShadingVersion = _scene->shadingVersion;
+    std::memcpy(_previousWorldToClip, params.worldToClip, sizeof(_previousWorldToClip));
+    if (_previousInstances != _instanceTable)
+    {
+        _previousInstances = _instanceTable;
+        _previousInstanceCount = _instanceCount;
+    }
+    _activePixels = -1;
+    return true;
+}
+
+bool MetalDevice::render(const FrameRequest& request)
+{
+    if (request.width <= 0 || request.height <= 0)
+        return false;
+    if (!buildScene())
+        return false;
+    if ((request.width != _width || request.height != _height) &&
+        !resizeFilm(request.width, request.height))
+        return false;
+
+    if (request.interactive)
+        return renderInteractive(request);
+
+    UcrFrameParams params = frameParams(request);
+    const uint32_t lastSample = params.sampleIndex + params.samplesPerPixel;
+    const uint32_t blendSamples = _interactiveHistory && _interactive->matches(_width, _height, request.interactiveScale)
+                                      ? request.blendSamples
+                                      : 0u;
+    // One pass more than the fade needs, at the film's full share: pixels that stopped sampling
+    // are not written again by the path tracer.
+    const bool blending = blendSamples > 0u && params.sampleIndex < blendSamples;
+    if (blending)
+        params.blend = std::min(1.0f, float(lastSample) / float(blendSamples));
+    std::memcpy(_params.contents, &params, sizeof(params));
+
+    bindScene();
     [_arguments setAddress:_accum.gpuAddress atIndex:kSlotAccum];
     [_arguments setAddress:_color.gpuAddress atIndex:kSlotColor];
     [_arguments setAddress:_depth.gpuAddress atIndex:kSlotDepth];
@@ -941,17 +1095,15 @@ bool MetalDevice::render(const FrameRequest& request)
         const uint32_t s = params.sampleIndex, previous = s - std::min(s, params.samplesPerPixel);
         const bool clear = s == 0u;
         const bool build = s <= 32u || (previous < UCR_GUIDE_TRAIN_SAMPLES && s / 8u != previous / 8u);
-        guidePipeline = clear ? plainPipeline(@"ucr_guide_clear_kernel")
-                        : build ? plainPipeline(@"ucr_guide_build_kernel")
+        guidePipeline = clear ? _pipelines.plain(@"ucr_guide_clear_kernel")
+                        : build ? _pipelines.plain(@"ucr_guide_build_kernel")
                                 : nil;
         guiding = !(clear || build) || guidePipeline != nil;
     }
     const MTLSize guideGrid = MTLSizeMake(UCR_GUIDE_CELLS, 1, 1);
 
     id<MTLComputePipelineState> pipeline =
-        pathTracePipeline(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u));
-    if (!pipeline)
-        pipeline = pathTracePipeline(UCR_FEATURE_ALL);
+        _pipelines.pathTrace(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u));
     if (!pipeline)
         return false;
     // Which pixels may stop: checked at even sample counts from minSamples on, every fourth
@@ -959,12 +1111,19 @@ bool MetalDevice::render(const FrameRequest& request)
     const uint32_t samplesAfter = params.sampleIndex + params.samplesPerPixel;
     const bool check = params.noiseThreshold > 0.0f && samplesAfter >= params.minSamples &&
                        samplesAfter % 4u == 0u;
-    id<MTLComputePipelineState> errorPipeline = check ? plainPipeline(@"ucr_adaptive_error_kernel") : nil;
-    id<MTLComputePipelineState> stopPipeline = check ? plainPipeline(@"ucr_adaptive_stop_kernel") : nil;
+    id<MTLComputePipelineState> errorPipeline = check ? _pipelines.plain(@"ucr_adaptive_error_kernel") : nil;
+    id<MTLComputePipelineState> stopPipeline = check ? _pipelines.plain(@"ucr_adaptive_stop_kernel") : nil;
     const bool checking = errorPipeline && stopPipeline;
     if (checking)
         *static_cast<uint32_t*>(_activeCounter.contents) = 0u;
 
+    id<MTLComputePipelineState> blendPipeline = blending ? _pipelines.plain(@"ucr_blend_kernel") : nil;
+    if (blendPipeline)
+    {
+        NSUInteger slot = 0;
+        for (id<MTLBuffer> buffer : {_params, _accum, _pixelCount, _interactive->shown, _color})
+            [_presentArguments setAddress:buffer.gpuAddress atIndex:slot++];
+    }
     id<MTL4ArgumentTable> arguments = _arguments;
     const MTLSize grid = MTLSizeMake(NSUInteger(_width), NSUInteger(_height), 1);
     const MTLSize group = MTLSizeMake(kGroupWidth, kGroupHeight, 1);
@@ -981,6 +1140,16 @@ bool MetalDevice::render(const FrameRequest& request)
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:arguments];
         [encoder dispatchThreads:grid threadsPerThreadgroup:group];
+        if (blendPipeline)
+        {
+            [encoder barrierAfterEncoderStages:MTLStageDispatch
+                           beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+            [encoder setComputePipelineState:blendPipeline];
+            [encoder setArgumentTable:_presentArguments];
+            [encoder dispatchThreads:grid threadsPerThreadgroup:group];
+            [encoder setArgumentTable:arguments];
+        }
         if (!checking)
             return;
         [encoder barrierAfterEncoderStages:MTLStageDispatch
@@ -1001,26 +1170,6 @@ bool MetalDevice::render(const FrameRequest& request)
     else if (params.sampleIndex == 0)
         _activePixels = params.noiseThreshold > 0.0f ? int64_t(_width) * _height : -1;
     return true;
-}
-
-id<MTLComputePipelineState> MetalDevice::plainPipeline(NSString* name)
-{
-    const std::string key = name.UTF8String;
-    auto found = _plain.find(key);
-    if (found != _plain.end())
-        return found->second;
-    MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
-    function.name = name;
-    function.library = _library;
-    MTL4ComputePipelineDescriptor* pipelineDesc = [MTL4ComputePipelineDescriptor new];
-    pipelineDesc.computeFunctionDescriptor = function;
-    NSError* error = nil;
-    id<MTLComputePipelineState> pipeline =
-        [_compiler newComputePipelineStateWithDescriptor:pipelineDesc compilerTaskOptions:nil error:&error];
-    if (!pipeline)
-        NSLog(@"usdcc-render: %@: %@", name, error.localizedDescription);
-    _plain[key] = pipeline;
-    return pipeline;
 }
 
 FilmView MetalDevice::film() const

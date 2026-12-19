@@ -1,0 +1,191 @@
+#include "device/metal/pipelines.h"
+
+#include <condition_variable>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+namespace ucr {
+namespace {
+
+// Features a variant must have exactly as asked for: they change what the kernel writes, not
+// only which scenes it can render.
+constexpr uint32_t kModeFeatures = UCR_FEATURE_GUIDING | UCR_FEATURE_INTERACTIVE;
+
+NSArray<NSString*>* plainKernels()
+{
+    return @[
+        @"ucr_guide_clear_kernel", @"ucr_guide_build_kernel", @"ucr_adaptive_error_kernel",
+        @"ucr_adaptive_stop_kernel", @"ucr_present_kernel", @"ucr_blend_kernel"
+    ];
+}
+
+MTL4ComputePipelineDescriptor* pathTraceDescriptor(id<MTLLibrary> library, uint32_t features)
+{
+    MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
+    function.name = @"ucr_path_trace_kernel";
+    function.library = library;
+    MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+    for (NSUInteger bit = 0; bit < UCR_FEATURE_COUNT; ++bit)
+    {
+        const bool on = (features >> bit) & 1u;
+        [constants setConstantValue:&on type:MTLDataTypeBool atIndex:bit];
+    }
+    MTL4SpecializedFunctionDescriptor* specialized = [MTL4SpecializedFunctionDescriptor new];
+    specialized.functionDescriptor = function;
+    specialized.constantValues = constants;
+    MTL4ComputePipelineDescriptor* descriptor = [MTL4ComputePipelineDescriptor new];
+    descriptor.computeFunctionDescriptor = specialized;
+    return descriptor;
+}
+
+MTL4ComputePipelineDescriptor* plainDescriptor(id<MTLLibrary> library, NSString* name)
+{
+    MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
+    function.name = name;
+    function.library = library;
+    MTL4ComputePipelineDescriptor* descriptor = [MTL4ComputePipelineDescriptor new];
+    descriptor.computeFunctionDescriptor = function;
+    return descriptor;
+}
+
+}  // namespace
+
+struct PipelineCache::State
+{
+    struct Entry
+    {
+        bool done = false;
+        id<MTLComputePipelineState> pipeline = nil;  // nil when done: it failed
+    };
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::unordered_map<uint32_t, Entry> pathTrace;
+    std::unordered_map<std::string, Entry> plain;
+};
+
+bool PipelineCache::init(id<MTLDevice>, id<MTL4Compiler> compiler, id<MTLLibrary> library,
+                         id<MTL4Archive> archive)
+{
+    _state = std::make_shared<State>();
+    _compiler = compiler;
+    _library = library;
+    _options = [MTL4CompilerTaskOptions new];
+    if (archive)
+        _options.lookupArchives = @[archive];
+    // Ready before a scene asks for them, so that none is waited for mid-image.
+    requestPathTrace(UCR_FEATURE_GENERIC);
+    for (NSString* name in plainKernels())
+        requestPlain(name);
+    return _compiler && _library;
+}
+
+void PipelineCache::requestPathTrace(uint32_t features)
+{
+    {
+        std::lock_guard<std::mutex> lock(_state->mutex);
+        if (!_state->pathTrace.emplace(features, State::Entry{}).second)
+            return;
+    }
+    std::shared_ptr<State> state = _state;
+    [_compiler newComputePipelineStateWithDescriptor:pathTraceDescriptor(_library, features)
+                                 compilerTaskOptions:_options
+                                   completionHandler:^(id<MTLComputePipelineState> pipeline, NSError* error) {
+                                       if (!pipeline)
+                                           NSLog(@"usdcc-render: path tracer for features 0x%x: %@", features,
+                                                 error.localizedDescription);
+                                       std::lock_guard<std::mutex> lock(state->mutex);
+                                       state->pathTrace[features] = {true, pipeline};
+                                       state->changed.notify_all();
+                                   }];
+}
+
+void PipelineCache::requestPlain(NSString* name)
+{
+    const std::string key = name.UTF8String;
+    {
+        std::lock_guard<std::mutex> lock(_state->mutex);
+        if (!_state->plain.emplace(key, State::Entry{}).second)
+            return;
+    }
+    std::shared_ptr<State> state = _state;
+    [_compiler newComputePipelineStateWithDescriptor:plainDescriptor(_library, name)
+                                 compilerTaskOptions:_options
+                                   completionHandler:^(id<MTLComputePipelineState> pipeline, NSError* error) {
+                                       if (!pipeline)
+                                           NSLog(@"usdcc-render: %@: %@", name, error.localizedDescription);
+                                       std::lock_guard<std::mutex> lock(state->mutex);
+                                       state->plain[key] = {true, pipeline};
+                                       state->changed.notify_all();
+                                   }];
+}
+
+id<MTLComputePipelineState> PipelineCache::pathTrace(uint32_t features)
+{
+    const uint32_t mode = features & kModeFeatures;
+    requestPathTrace(features);
+    requestPathTrace(UCR_FEATURE_GENERIC | mode);
+    std::unique_lock<std::mutex> lock(_state->mutex);
+    for (;;)
+    {
+        id<MTLComputePipelineState> best = nil;
+        int bestCount = 0;
+        bool pending = false;
+        for (const auto& [have, entry] : _state->pathTrace)
+        {
+            if ((have & features) != features || (have & kModeFeatures) != mode)
+                continue;
+            pending = pending || !entry.done;
+            const int count = __builtin_popcount(have);
+            if (entry.pipeline && (!best || count < bestCount))
+            {
+                best = entry.pipeline;
+                bestCount = count;
+            }
+        }
+        if (best || !pending)
+            return best;
+        _state->changed.wait(lock);
+    }
+}
+
+id<MTLComputePipelineState> PipelineCache::plain(NSString* name)
+{
+    requestPlain(name);
+    const std::string key = name.UTF8String;
+    std::unique_lock<std::mutex> lock(_state->mutex);
+    _state->changed.wait(lock, [&] { return _state->plain[key].done; });
+    return _state->plain[key].pipeline;
+}
+
+int PipelineCache::pending() const
+{
+    std::lock_guard<std::mutex> lock(_state->mutex);
+    int count = 0;
+    for (const auto& entry : _state->pathTrace)
+        count += entry.second.done ? 0 : 1;
+    for (const auto& entry : _state->plain)
+        count += entry.second.done ? 0 : 1;
+    return count;
+}
+
+bool PipelineCache::compileForArchive(id<MTL4Compiler> compiler, id<MTLLibrary> library)
+{
+    NSMutableArray<MTL4ComputePipelineDescriptor*>* descriptors = [NSMutableArray new];
+    for (uint32_t mode : {0u, UCR_FEATURE_GUIDING, UCR_FEATURE_INTERACTIVE})
+        [descriptors addObject:pathTraceDescriptor(library, UCR_FEATURE_GENERIC | mode)];
+    for (NSString* name in plainKernels())
+        [descriptors addObject:plainDescriptor(library, name)];
+    for (MTL4ComputePipelineDescriptor* descriptor in descriptors)
+    {
+        NSError* error = nil;
+        if (![compiler newComputePipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:&error])
+        {
+            NSLog(@"usdcc-render: %@", error.localizedDescription);
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace ucr

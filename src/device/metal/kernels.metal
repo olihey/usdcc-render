@@ -134,6 +134,11 @@ struct UcrMetalTextures
     }
 };
 
+// The textures an interactive frame writes for the denoised upscaler; the other variants do not
+// have them.
+#define UCR_INTERACTIVE_TEXTURE(name, slot) \
+    texture2d<float, access::write> name [[texture(slot), function_constant(ucr_feature_interactive_fc)]]
+
 kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const UcrMeshGpu* meshes [[buffer(1)]],
                                   device const UcrInstanceGpu* instances [[buffer(2)]],
@@ -158,13 +163,24 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device float* guideTrain [[buffer(23)]],
                                   device float* guideCounts [[buffer(24)]],
                                   device const float* guideModel [[buffer(25)]],
+                                  device const UcrInstanceGpu* previousInstances [[buffer(26)]],
+                                  UCR_INTERACTIVE_TEXTURE(colorOut, 0),
+                                  UCR_INTERACTIVE_TEXTURE(depthOut, 1),
+                                  UCR_INTERACTIVE_TEXTURE(motionOut, 2),
+                                  UCR_INTERACTIVE_TEXTURE(diffuseOut, 3),
+                                  UCR_INTERACTIVE_TEXTURE(specularOut, 4),
+                                  UCR_INTERACTIVE_TEXTURE(normalOut, 5),
+                                  UCR_INTERACTIVE_TEXTURE(roughnessOut, 6),
+                                  UCR_INTERACTIVE_TEXTURE(hitDistanceOut, 7),
+                                  UCR_INTERACTIVE_TEXTURE(reactiveOut, 8),
+                                  UCR_INTERACTIVE_TEXTURE(noiseFreeOut, 9),
                                   uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= params.width || gid.y >= params.height)
         return;
     const uint32_t pixel = gid.y * params.width + gid.x;
     // A pixel adaptive sampling has stopped keeps its value.
-    const uint32_t counted = params.sampleIndex == 0 ? 0u : pixelCount[pixel];
+    const uint32_t counted = ucr_feature_interactive || params.sampleIndex == 0 ? 0u : pixelCount[pixel];
     if ((counted & UCR_PIXEL_STOPPED) != 0u)
         return;
 
@@ -189,6 +205,65 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     UcrMetalTracer tracer;
     tracer.accel = accel;
     tracer.empty = params.instanceCount == 0;
+
+    if (ucr_feature_interactive)
+    {
+        UcrRng rng = ucr_rng_init(gid.x, gid.y, params.sampleIndex, params.seed);
+        float unused0, unused1;
+        ucr_rng_next2(rng, unused0, unused1);  // the film's jitter: keeps the dimensions the same
+        float3 origin, direction;
+        ucr_camera_ray(params, float(gid.x) + 0.5f + params.jitter[0], float(gid.y) + 0.5f + params.jitter[1],
+                       origin, direction);
+        UcrPrimaryAovs aovs;
+        aovs.alpha = 0.0f;
+        aovs.depth = 1.0f;
+        aovs.primId = aovs.instanceId = aovs.elementId = -1;
+        aovs.position = aovs.objectPosition = origin + direction * 1e6f;
+        aovs.instance = UCR_NO_EMITTER;
+        aovs.normal = -direction;
+        aovs.diffuseAlbedo = float3(1.0f);
+        aovs.specularAlbedo = float3(0.0f);
+        aovs.roughness = 1.0f;
+        aovs.specularHitDistance = 0.0f;
+        aovs.noiseFree = 1.0f;
+        float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, true, aovs);
+        if (!all(isfinite(l)))
+            l = float3(0.0f);
+
+        // Where this point was in the last frame: the camera then, and its instance's place
+        // then if the same prim is still at that index.
+        float3 before = aovs.position;
+        if (aovs.instance < params.previousInstanceCount)
+        {
+            const UcrInstanceGpu now = instances[aovs.instance], then = previousInstances[aovs.instance];
+            if (now.primId == then.primId && now.instanceId == then.instanceId)
+                before = ucr_instance_point(then, aovs.objectPosition);
+        }
+        float w = 1.0f, beforeW = 1.0f;
+        const float3 clip = ucr_transform_point_rows(params.worldToClip, aovs.position, w);
+        const float3 beforeClip = ucr_transform_point_rows(params.previousWorldToClip, before, beforeW);
+        float2 motion = (beforeClip.xy - clip.xy) / float2(params.ndcScale[0], params.ndcScale[1]);
+        if (!(beforeW > 0.0f) || !all(isfinite(motion)))
+            motion = float2(0.0f);
+
+        // MetalFX has its rows top-down, the film bottom-up.
+        const uint2 at = uint2(gid.x, params.height - 1u - gid.y);
+        colorOut.write(float4(min(l, float3(60000.0f)), aovs.alpha), at);
+        depthOut.write(float4(aovs.depth), at);
+        motionOut.write(float4(motion.x, -motion.y, 0.0f, 0.0f), at);
+        diffuseOut.write(float4(aovs.diffuseAlbedo, 1.0f), at);
+        specularOut.write(float4(aovs.specularAlbedo, 1.0f), at);
+        normalOut.write(float4(aovs.normal, 0.0f), at);
+        roughnessOut.write(float4(aovs.roughness), at);
+        hitDistanceOut.write(float4(max(aovs.specularHitDistance, 0.0f)), at);
+        reactiveOut.write(float4(params.reactive), at);
+        noiseFreeOut.write(float4(aovs.noiseFree), at);
+        depth[pixel] = aovs.depth;
+        primId[pixel] = aovs.primId;
+        instanceId[pixel] = aovs.instanceId;
+        elementId[pixel] = aovs.elementId;
+        return;
+    }
 
     float3 sum = float3(0.0f);
     float3 halfSum = float3(0.0f);
@@ -317,4 +392,57 @@ kernel void ucr_adaptive_stop_kernel(constant UcrFrameParams& params [[buffer(0)
         pixelCount[pixel] |= UCR_PIXEL_STOPPED;
     else
         atomic_fetch_add_explicit(active, 1u, memory_order_relaxed);
+}
+
+// An interactive frame to the film's images: the upscaled colour (rows top-down), its alpha from
+// the frame it was made from, and the nearest depth and ids.
+kernel void ucr_present_kernel(constant UcrFrameParams& params [[buffer(0)]],
+                               device float4* color [[buffer(1)]],
+                               device float4* shown [[buffer(2)]],
+                               device float* depth [[buffer(3)]],
+                               device int32_t* primId [[buffer(4)]],
+                               device int32_t* instanceId [[buffer(5)]],
+                               device int32_t* elementId [[buffer(6)]],
+                               device const float* lowDepth [[buffer(7)]],
+                               device const int32_t* lowPrimId [[buffer(8)]],
+                               device const int32_t* lowInstanceId [[buffer(9)]],
+                               device const int32_t* lowElementId [[buffer(10)]],
+                               texture2d<float> upscaled [[texture(0)]],
+                               texture2d<float> traced [[texture(1)]],
+                               uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= params.outputWidth || gid.y >= params.outputHeight)
+        return;
+    constexpr sampler linear(filter::linear, address::clamp_to_edge);
+    const uint32_t pixel = gid.y * params.outputWidth + gid.x;
+    const float2 uv = (float2(gid) + 0.5f) / float2(params.outputWidth, params.outputHeight);
+    // The traced frame is sampled where this pixel was without the frame's jitter.
+    const float2 at = uv - float2(params.jitter[0], params.jitter[1]) / float2(params.width, params.height);
+    const float3 rgb = upscaled.sample(linear, float2(uv.x, 1.0f - uv.y), level(0.0f)).xyz;
+    const float alpha = traced.sample(linear, float2(at.x, 1.0f - at.y), level(0.0f)).w;
+    const float4 c = float4(max(rgb, float3(0.0f)), alpha);
+    color[pixel] = c;
+    shown[pixel] = c;
+    const uint2 low = uint2(clamp(at * float2(params.width, params.height), float2(0.0f),
+                                  float2(params.width - 1u, params.height - 1u)));
+    const uint32_t from = low.y * params.width + low.x;
+    depth[pixel] = lowDepth[from];
+    primId[pixel] = lowPrimId[from];
+    instanceId[pixel] = lowInstanceId[from];
+    elementId[pixel] = lowElementId[from];
+}
+
+// The film's first samples, faded in over the last interactive frame.
+kernel void ucr_blend_kernel(constant UcrFrameParams& params [[buffer(0)]],
+                             device const float4* accum [[buffer(1)]],
+                             device const uint32_t* pixelCount [[buffer(2)]],
+                             device const float4* shown [[buffer(3)]],
+                             device float4* color [[buffer(4)]],
+                             uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= params.width || gid.y >= params.height)
+        return;
+    const uint32_t pixel = gid.y * params.width + gid.x;
+    const float samples = float(max(pixelCount[pixel] & UCR_PIXEL_COUNT_MASK, 1u));
+    color[pixel] = mix(shown[pixel], accum[pixel] / samples, params.blend);
 }

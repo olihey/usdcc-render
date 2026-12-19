@@ -17,10 +17,11 @@ set_target_properties(ucr_device PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 if(UCR_ENABLE_METAL)
     set(_kernel_entry "${CMAKE_CURRENT_SOURCE_DIR}/device/metal/kernels.metal")
-    target_sources(ucr_device PRIVATE device/metal/metal_device.mm)
+    target_sources(ucr_device PRIVATE device/metal/metal_device.mm device/metal/pipelines.mm
+        device/metal/interactive.mm)
     target_compile_definitions(ucr_device PUBLIC UCR_HAS_METAL=1)
     target_compile_options(ucr_device PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
-    target_link_libraries(ucr_device PUBLIC "-framework Metal" "-framework Foundation")
+    target_link_libraries(ucr_device PUBLIC "-framework Metal" "-framework MetalFX" "-framework Foundation")
 
     if(UCR_METAL_KERNELS STREQUAL "OFFLINE")
         # Kernels compiled at build time into a metallib beside plugInfo.json, so shader errors
@@ -49,7 +50,19 @@ if(UCR_ENABLE_METAL)
             COMMENT "Linking ucr_kernels.metallib"
             VERBATIM
         )
-        add_custom_target(ucr_metallib ALL DEPENDS "${UCR_METALLIB}")
+        # The generic pipelines compiled for this machine's GPU, for a first image without compiles.
+        add_executable(ucr_archive_tool device/metal/archive_tool.mm device/metal/pipelines.mm)
+        target_compile_options(ucr_archive_tool PRIVATE -fobjc-arc)
+        target_link_libraries(ucr_archive_tool PRIVATE ucr_kernel "-framework Metal" "-framework Foundation")
+        set(UCR_PIPELINE_ARCHIVE "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_pipelines.mtl4archive")
+        add_custom_command(
+            OUTPUT "${UCR_PIPELINE_ARCHIVE}"
+            COMMAND ucr_archive_tool "${UCR_METALLIB}" "${UCR_PIPELINE_ARCHIVE}"
+            DEPENDS ucr_archive_tool "${UCR_METALLIB}"
+            COMMENT "Compiling the generic pipelines"
+            VERBATIM
+        )
+        add_custom_target(ucr_metallib ALL DEPENDS "${UCR_METALLIB}" "${UCR_PIPELINE_ARCHIVE}")
         add_dependencies(ucr_device ucr_metallib)
         target_compile_definitions(ucr_device PRIVATE UCR_METAL_KERNELS_OFFLINE=1)
     else()
@@ -115,5 +128,5 @@ install(TARGETS hdUcr LIBRARY DESTINATION plugin/usd)
 install(FILES "${UCR_PLUGIN_DIR}/hdUcr/resources/plugInfo.json"
         DESTINATION plugin/usd/hdUcr/resources)
 if(UCR_METALLIB)
-    install(FILES "${UCR_METALLIB}" DESTINATION plugin/usd/hdUcr/resources)
+    install(FILES "${UCR_METALLIB}" "${UCR_PIPELINE_ARCHIVE}" DESTINATION plugin/usd/hdUcr/resources)
 endif()

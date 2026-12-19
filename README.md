@@ -41,6 +41,10 @@ Metal toolchain, configuring picks `UCR_METAL_KERNELS=SOURCE`: the kernel source
 the library (`cmake/embed_kernel.py`) and compiled at start-up instead. The log line
 `usdcc Render: Metal 4, ...` says which one is running.
 
+The build also compiles the generic pipelines for this machine's GPU into
+`ucr_pipelines.mtl4archive` beside them, so the first image waits for no compile. On another GPU
+or macOS version the archive is ignored and they are compiled on first use.
+
 ## Run
 
 ```bash
@@ -66,9 +70,11 @@ bytecode of every compiled material.
 | `ucr:maxBounces` | 8 | Path length |
 | `ucr:clampIndirect` | 10 | Largest channel one sample may add by indirect light, against fireflies (0 = off, unbiased). Darkens bright indirect light a little; 30 or more keeps more of it |
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
-| `ucr:pathGuiding` | off | Learns where light comes from as the image renders and sends part of the diffuse and rough bounces there. Learns where light comes from as the image renders and sends half of the rough bounces there. 20-30% faster to equal noise in interiors lit through small openings, as fast in open rooms, slower on objects under an HDRI (it costs 20-60% per sample), so off by default (design doc, §13.2) |
+| `ucr:pathGuiding` | off | Learns where light comes from as the image renders and sends half of the rough bounces there. 20-30% faster to equal noise in interiors lit through small openings, as fast in open rooms, slower on objects under an HDRI (it costs 20-60% per sample), so off by default (design doc, §13.2) |
 | `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
+| `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX; the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Metal only |
+| `ucr:interactiveScale` | 0.5 | Resolution of those frames, 0.5 to 1. 0.67 is sharper and costs about 45% more per frame |
 | `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal`, `baseColor`, or `sampleCount` (samples taken as a fraction of `ucr:maxSamples`) in place of the image |
 
 Progress is in the render stats (`HdRenderDelegate::GetRenderStats`, `UsdImagingGLEngine::GetRenderStats`):
@@ -155,6 +161,24 @@ prints the error and time of each:
 ```bash
 python3 tests/compare/convergence.py --plugin build/plugin/usd --stage tests/scenes/guiding_room.usda --camera /World/Camera --reference room_ref.exr --reference-samples 16384 --samples 64,256,1024 --set ucr:pathGuiding=1 --out runs --label guided
 ```
+
+## Checking M4
+
+`latency_test` (in `ctest`, on its own as it measures time) renders through UsdImagingGL as an
+application does and fails when the first image takes over 0.5 s or a moved prim or edited
+material over 5 ms of scene update. On any stage:
+
+```bash
+PXR_PLUGINPATH_NAME=$PWD/build/plugin/usd build/tests/latency_test scene.usda --camera /World/Camera --prim /World/Thing --size 1920x1080
+```
+
+`interactive_test` (in `ctest` on three cases) moves the camera, a prim, a material and a light.
+It checks that the frames shown meanwhile are closer to the converged image than plain samples,
+and that the image converges to what a fresh render of the edited stage gives. `--dump prefix`
+writes the images.
+
+The render stats carry `sceneUpdateMs`, `deviceUpdateMs` and `backgroundWork` (pipelines and
+upscalers still being made) for both.
 
 ## Layout
 

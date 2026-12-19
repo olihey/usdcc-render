@@ -162,6 +162,9 @@ struct SceneDesc
     bool domeIsDefault = false;
     // Increases with every change, so a device can tell whether it has this scene already.
     uint64_t version = 0;
+    // Increases when materials, lights or anything but the place of instances changed: what an
+    // image of the scene before says about its light no longer holds.
+    uint64_t shadingVersion = 0;
 };
 
 // The surface of geometry without a material: UsdPreviewSurface's defaults.

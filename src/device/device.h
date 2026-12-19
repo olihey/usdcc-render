@@ -52,6 +52,17 @@ struct FrameRequest
     float noiseThreshold = 0.0f;
     uint32_t minSamples = 16;
     uint32_t maxSamples = 0;  // for the sample count debug view
+
+    // A frame while something moves, instead of samples in the film: one sample a pixel at
+    // interactiveScale times the resolution, denoised and upscaled with what the frames before
+    // it showed. sampleIndex then counts interactive frames.
+    bool interactive = false;
+    float interactiveScale = 0.5f;
+    double worldToView[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    double viewToClip[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    // Samples over which the film fades in over the last interactive frame; 0 shows the film
+    // alone.
+    uint32_t blendSamples = 0;
 };
 
 // A view of the finished film, valid until the next render() or until the device is destroyed.
@@ -78,13 +89,20 @@ public:
 
     // Takes the scene to render. The device keeps what it built for meshes it has seen.
     virtual void setScene(std::shared_ptr<const SceneDesc> scene) = 0;
+    // Uploads the scene and builds its acceleration structures now; render() does it otherwise.
+    virtual bool prepareScene() { return true; }
 
     // Adds samples to the film and waits for them. Returns false when nothing was rendered.
     virtual bool render(const FrameRequest& request) = 0;
     virtual FilmView film() const = 0;
+    // Gets ready for interactive frames (FrameRequest::interactive) of this size, in the
+    // background. True once they can be rendered; a backend without them never is.
+    virtual bool prepareInteractive(int /*width*/, int /*height*/, float /*scale*/) { return false; }
     // The pixels still taking samples after the last render(); -1 when the backend does not
     // sample adaptively.
     virtual int64_t activePixels() const { return -1; }
+    // Pipelines and upscalers still being made in the background.
+    virtual int backgroundWork() const { return 0; }
 };
 
 struct DeviceOptions

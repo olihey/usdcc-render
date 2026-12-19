@@ -26,3 +26,28 @@ add_test(NAME light_test COMMAND light_test)
 set_tests_properties(light_test PROPERTIES
     ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
 set_target_properties(light_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# Interactive latencies against the budgets of docs/ARCHITECTURE.md §11.
+add_executable(latency_test latency_test.cpp)
+target_link_libraries(latency_test PRIVATE usdImagingGL usd usdGeom usdShade)
+add_dependencies(latency_test hdUcr)
+set_target_properties(latency_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# Interactive frames against converged ones, and that a moved scene converges like a fresh one.
+add_executable(interactive_test interactive_test.cpp)
+target_link_libraries(interactive_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade)
+add_dependencies(interactive_test hdUcr)
+set_target_properties(interactive_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+if(UCR_ENABLE_METAL)
+    set(_scenes "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
+    add_test(NAME latency_test COMMAND latency_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic --check)
+    add_test(NAME interactive_test COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic)
+    add_test(NAME interactive_lights_test COMMAND interactive_test "${_scenes}/m3_lights.usda")
+    add_test(NAME interactive_instancer_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
+    set_tests_properties(latency_test interactive_test interactive_lights_test interactive_instancer_test PROPERTIES
+        ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+    # It measures time: nothing may run beside it.
+    set_tests_properties(latency_test PROPERTIES RUN_SERIAL TRUE)
+endif()

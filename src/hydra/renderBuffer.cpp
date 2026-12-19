@@ -4,6 +4,7 @@
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/work/loops.h>
 
 #include <algorithm>
 #include <cmath>
@@ -98,18 +99,28 @@ void HdUcrRenderBuffer::WriteFloats(const float* source, int width, int height, 
     const HdFormat componentFormat = HdGetComponentFormat(_format);
     const size_t componentCount = HdGetComponentCount(_format);
     const size_t componentSize = HdDataSizeOfFormat(componentFormat);
-    const size_t pixels = size_t(_width) * _height;
+    const size_t rowPixels = _width;
 
-    for (size_t p = 0; p < pixels; ++p)
-    {
-        uint8_t* dst = _data.data() + p * componentCount * componentSize;
-        const float* src = source + p * size_t(components);
-        for (size_t c = 0; c < componentCount; ++c)
+    // By rows, on all cores: this runs every frame.
+    WorkParallelForN(_height, [&](size_t begin, size_t end) {
+        if (componentFormat == HdFormatFloat32 && componentCount == size_t(components))
         {
-            const float value = c < size_t(components) ? src[c] : (c == 3 ? 1.0f : 0.0f);
-            StoreComponent(dst + c * componentSize, componentFormat, value);
+            const size_t row = rowPixels * componentCount;
+            std::memcpy(_data.data() + begin * row * sizeof(float), source + begin * row,
+                        (end - begin) * row * sizeof(float));
+            return;
         }
-    }
+        for (size_t p = begin * rowPixels; p < end * rowPixels; ++p)
+        {
+            uint8_t* dst = _data.data() + p * componentCount * componentSize;
+            const float* src = source + p * size_t(components);
+            for (size_t c = 0; c < componentCount; ++c)
+            {
+                const float value = c < size_t(components) ? src[c] : (c == 3 ? 1.0f : 0.0f);
+                StoreComponent(dst + c * componentSize, componentFormat, value);
+            }
+        }
+    });
 }
 
 void HdUcrRenderBuffer::WriteInts(const int32_t* source, int width, int height)
@@ -124,6 +135,11 @@ void HdUcrRenderBuffer::WriteInts(const int32_t* source, int width, int height)
     const size_t componentCount = HdGetComponentCount(_format);
     const size_t pixels = size_t(_width) * _height;
     int32_t* dst = reinterpret_cast<int32_t*>(_data.data());
+    if (componentCount == 1)
+    {
+        std::memcpy(dst, source, pixels * sizeof(int32_t));
+        return;
+    }
     for (size_t p = 0; p < pixels; ++p)
         for (size_t c = 0; c < componentCount; ++c)
             dst[p * componentCount + c] = c == 0 ? source[p] : 0;

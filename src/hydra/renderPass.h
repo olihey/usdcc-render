@@ -38,6 +38,11 @@ private:
     int _height = 0;
     uint32_t _samples = 0;
     bool _allStopped = false;  // adaptive sampling stopped every pixel
+    // Interactive frames: shown while something changes, and a few more after it stopped, for the
+    // upscaler to settle; then the film takes over.
+    int _settleFrames = 0;  // still to come
+    uint32_t _interactiveFrames = 0;  // so far, for their samples and jitter
+    bool _fadeFromInteractive = false;
     double _renderSeconds = 0.0;  // GPU-side time spent on the samples in the film
 };
 

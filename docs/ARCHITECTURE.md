@@ -548,7 +548,70 @@ HdMaterialNetwork2
 
 Interactive budgets on the M5 Pro, to be checked in milestone 1 and turned into regression tests:
 first pixel of a loaded scene under 0.5 s with no kernel compiled; a parameter edit visible in the
-next frame; a transform edit under 5 ms of scene update.
+next frame; a transform edit under 5 ms of scene update. `latency_test` checks them in `ctest`.
+
+### 11.1 How it works now
+
+**Pipelines** (`device/metal/pipelines.h`). Everything compiles on Metal's compiler threads. A
+frame uses the ready variant with the fewest features beyond those the scene needs, and waits
+only when there is none. The generic variants and the small kernels come from a binary archive
+that `ucr_archive_tool` makes during the build, for that machine's GPU and macOS; elsewhere they
+miss it and compile on first use. An archive lookup of the generic path tracer takes 0.17 s, its
+compile 2.2 s. The system's own cache serves later starts.
+
+**Interactive frames** (`device/metal/interactive.h`). When the view or the scene of an image on
+screen changes, the pass shows one sample per pixel at `ucr:interactiveScale` through
+`MTL4FXTemporalDenoisedScaler`, and 8 more such frames once nothing moves. Then the film starts
+at full resolution and fades in over the last interactive frame during its first 32 samples (fewer
+if pixels may stop earlier), so nothing pops and the finished image is the film's alone. The
+scaler compiles pipelines of its own, over a second the first time, so it is made in the
+background; until it is there, changes go to the film.
+
+What the scaler is given, each convention checked by error against converged images:
+- Colour, clip depth (0 near), motion in traced pixels from this frame to the last one (camera and
+  instance transforms), rows top-down. Wrong signs of the jitter cost 1.5-2.5 dB, of the motion 4 dB.
+- World-space signed normals. Encoding them to [0, 1] costs 5-10 dB.
+- Diffuse albedo, specular albedo (Karis' fit of the GGX albedo), roughness, the distance to what a
+  glossy first bounce hit.
+- A denoise mask for what has no noise: the dome as the camera sees it, surfaces that only glow.
+  Without it a pattern in emission is smoothed away (5.7 times the error on `m2_patterns`).
+- A reactive mask after edits: 0.3 when prims moved, 0.9 when materials or lights changed. Without
+  it a changed colour lags (twice the error during a drag).
+
+**Edits** (`hydra/sceneObserver.cpp`). Dirty notices are sorted by what the scene was read from.
+Moved meshes and instancers, edited materials and edited lights are patched into a copy of the
+scene; anything else the renderer reads (geometry, visibility, bindings, instancer topology, new
+textures) reads it again, with unchanged meshes kept. Prims and locators it does not read, such as
+cameras and selections, change nothing and no longer restart the image.
+
+### 11.2 Measured
+
+`latency_test` at 1280×720 on an M5 Pro, medians of 20 frames, before M4 and
+after. "Nothing compiled yet" is a kernel library no process has seen; without the archive such a
+first image of `m1_features` takes 1626 ms.
+
+| | `m1_features` | `m3_lights` | Shaderballs | Kitchen Set (instanced) |
+|---|---|---|---|---|
+| First image, nothing compiled yet | 1413 → **254 ms** | 1159 → **209 ms** | 2465 → **321 ms** | – → 361 ms |
+| First image, pipelines cached | 127 → 160 ms | 130 → 153 ms | 268 → 260 ms | 280 → 294 ms |
+| Frame while the camera moves | 46 → **5.8 ms** | 47 → **7.8 ms** | 53 → **8.1 ms** | 64 → **5.8 ms** |
+| Frame while a prim moves | 46 → 6.8 ms | 49 → 7.4 ms | 57 → 10.4 ms | – → 9.1 ms |
+| Scene update of that move | 1.1 → 0.5 ms | 0.6 → 0.4 ms | 6.1 → 1.0 ms | 18.7 → **3.3 ms** |
+| Frame while a colour changes | 44 → 6.5 ms | 45 → 6.8 ms | – | – |
+
+"Before" frames fill the 33 ms of `ucr:frameBudgetMs` with samples, so they are not the fastest the
+old build could show one. At 2560×1440 camera frames take 20-25 ms at half resolution, 29-37 ms at
+0.67 and 51-70 ms at 1. Interactive frames have 12-16 dB less error than one plain sample per
+pixel at full resolution (5.5-7 dB on the shaderballs). Final frames give the same pixels as
+before, at the same speed within 1.3%.
+
+In usdcc's viewport (1476×1304, `m3_lights`) an orbit shows denoised frames; its HUD gave 29.8 ms for
+one, of which the renderer takes 14 ms at that size (`latency_test`).
+
+Known limits: one sample per pixel leaves noise where normals turn within a pixel or two (the
+bevels of Kitchen Set), sharp reflections are blurred while moving (primary surface replacement
+for mirrors and glass is not in yet), and deforming meshes rebuild their acceleration structure
+rather than refit it.
 
 ---
 
@@ -672,6 +735,7 @@ cells), and a cheaper light-sampling MIS (the BSDF pdf alone where the guide is 
 | | **State 2026-12-18:** material compiler to OpenPBR slots and bytecode with host folding through the kernel's own interpreter (§8.1); open_pbr, standard_surface (MaterialX translation graph) and UsdPreviewSurface; 668 of the 678 stdlib/pbrlib/cmlib nodedefs with value outputs compile (missing: bump, heighttonormal, hextiled image and normal map, flake2d/3d, hair helpers); MaterialX noise ported from its GLSL and matching Storm to 0.2 / 255; textures through Hio with sRGB/raw/auto and MaterialX address modes, bindless on Metal; all mesh primvars; Adobe's OpenPBR BSDF with function-constant specialisation, volumes, thin walls and stochastic cut-outs. `m1_features` 3.2-3.5 ms per sample (M1: 1.06), Kitchen Set 6.5 ms at 1280×934. Open: MSL generation per material, MaterialX example suite against MaterialXView, texture filtering by ray footprint, the wavefront driver for the BSDF's register pressure | |
 | M3 | All lights (rect, disk, sphere, cylinder, IES, emissive meshes), light tree, light linking, ordered environment sampling, OpenQMC | Equal-noise comparison with Cycles Metal on the benchmark scenes. **Done, §13.1** |
 | M4 | Interactive: MetalFX denoised upscaler, resolution scaling, background specialisation, binary archives, edit latency budgets | Budgets in §11 met and in tests |
+| | **State 2026-12-19:** done as §11.1 describes, numbers in §11.2, checked by `latency_test` and `interactive_test`. Open: primary surface replacement, refitting deforming meshes, GPU handoff of the colour buffer (it is still copied) | |
 | M5 | Final frame: adaptive sampling (first version already in, §7.3: the ordered stopping rule remains), OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
 | M6 | Curves, points, subdivision and displacement, motion blur, volumes (NanoVDB) | Feature parity with hdCycles for common production scenes |
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | — |

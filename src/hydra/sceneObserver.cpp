@@ -682,6 +682,15 @@ std::vector<float> SmoothNormals(std::vector<float> const& positions,
 namespace {
 
 // Texture and primvar ids for the materials of the scene being built.
+// How many constants a material's place in the scene holds: up to the next one's, or to end.
+size_t ConstantCount(ucr::SceneDesc const& scene, UcrMaterialGpu const& material, size_t end)
+{
+    for (const UcrMaterialGpu& m : scene.materials)
+        if (m.constOffset > material.constOffset)
+            end = std::min(end, size_t(m.constOffset));
+    return end - material.constOffset;
+}
+
 class SceneResources final : public ucr::MaterialResources
 {
 public:
@@ -727,6 +736,15 @@ void HdUcrSceneObserver::SetSceneIndex(HdSceneIndexBaseRefPtr const& sceneIndex)
     _dirty = true;
 }
 
+void HdUcrSceneObserver::_ClearPending()
+{
+    _dirty = false;
+    _movedMeshes.clear();
+    _movedInstancers.clear();
+    _editedMaterials.clear();
+    _lightsEdited = false;
+}
+
 void HdUcrSceneObserver::PrimsAdded(const HdSceneIndexBase&, const AddedPrimEntries& entries)
 {
     std::lock_guard<std::mutex> lock(_mutex);
@@ -748,17 +766,51 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
 {
     static const HdDataSourceLocatorSet geometryLocators = {
         HdMeshSchema::GetDefaultLocator(), HdPrimvarsSchema::GetDefaultLocator()};
+    // Everything else a mesh prim is read for, but its place.
+    static const HdDataSourceLocatorSet otherMeshLocators = {
+        HdVisibilitySchema::GetDefaultLocator(), HdPurposeSchema::GetDefaultLocator(),
+        HdMaterialBindingsSchema::GetDefaultLocator(), HdCategoriesSchema::GetDefaultLocator(),
+        HdInstancedBySchema::GetDefaultLocator()};
+    static const HdDataSourceLocatorSet instancerLocators = {
+        HdInstancerTopologySchema::GetDefaultLocator(), HdVisibilitySchema::GetDefaultLocator(),
+        HdInstancedBySchema::GetDefaultLocator()};
+    static const HdDataSourceLocatorSet xformLocators = {HdXformSchema::GetDefaultLocator()};
 
     std::lock_guard<std::mutex> lock(_mutex);
     for (const DirtiedPrimEntry& entry : entries)
     {
-        if (entry.dirtyLocators.Intersects(geometryLocators))
+        const bool geometry = entry.dirtyLocators.Intersects(geometryLocators);
+        if (geometry)
             _meshCache.erase(entry.primPath);
+        if (_dirty)
+            continue;
+        // Prims the scene was not read from change nothing in it: cameras, render buffers,
+        // selections, materials nothing is bound to.
+        if (auto mesh = _meshPrims.find(entry.primPath); mesh != _meshPrims.end())
+        {
+            if (geometry || entry.dirtyLocators.Intersects(otherMeshLocators))
+                _dirty = true;
+            else if (entry.dirtyLocators.Intersects(xformLocators))
+            {
+                if (mesh->second.instanced)
+                    _dirty = true;
+                else
+                    _movedMeshes.insert(entry.primPath);
+            }
+        }
+        else if (_materialPrims.count(entry.primPath))
+            _editedMaterials.insert(entry.primPath);
+        else if (_instancerPrims.count(entry.primPath))
+        {
+            // Its instances' places are primvars; which ones there are is its topology.
+            if (entry.dirtyLocators.Intersects(instancerLocators))
+                _dirty = true;
+            else if (geometry || entry.dirtyLocators.Intersects(xformLocators))
+                _movedInstancers.insert(entry.primPath);
+        }
+        else if (std::find(_lightPrims.begin(), _lightPrims.end(), entry.primPath) != _lightPrims.end())
+            _lightsEdited = true;
     }
-    // Any dirtied prim may be one the scene reads (a camera or render buffer is not, but
-    // telling them apart costs a lookup per notice, more than the flag).
-    if (!entries.empty())
-        _dirty = true;
 }
 
 void HdUcrSceneObserver::PrimsRenamed(const HdSceneIndexBase&, const RenamedPrimEntries&)
@@ -792,12 +844,267 @@ VtDictionary HdUcrSceneObserver::GetActiveRenderSettings()
 std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex* renderIndex)
 {
     std::lock_guard<std::mutex> lock(_mutex);
-    if (_dirty || !_scene)
-    {
+    const bool edited = !_movedMeshes.empty() || !_movedInstancers.empty() || !_editedMaterials.empty() || _lightsEdited;
+    if (_dirty || !_scene || (edited && !_Patch()))
         _Rebuild(renderIndex);
-        _dirty = false;
-    }
+    _ClearPending();
     return _scene;
+}
+
+bool HdUcrSceneObserver::_InstancerMoved(SdfPath const& path, int depth) const
+{
+    const auto found = _instancedBy.find(path);
+    if (found == _instancedBy.end() || depth >= kMaxInstancingDepth)
+        return false;
+    for (const SdfPath& instancer : found->second)
+        if (_movedInstancers.count(instancer) || _InstancerMoved(instancer, depth + 1))
+            return true;
+    return false;
+}
+
+bool HdUcrSceneObserver::_Patch()
+{
+    // Devices keep the scene they were given, so edits go to a copy.
+    _building = std::make_shared<ucr::SceneDesc>(*_scene);
+    const size_t textures = _building->textures.size();
+    const size_t categories = _linkBits.size();
+    const auto emissive = [](UcrMaterialGpu const& m) { return (m.flags & UCR_MATERIAL_EMISSIVE) != 0u; };
+    bool emittersChanged = false;
+
+    for (const SdfPath& path : _movedMeshes)
+    {
+        const MeshPrim& mesh = _meshPrims.at(path);
+        const GfMatrix4d xform = PrimTransform(_sceneIndex->GetPrim(path).dataSource);
+        for (uint32_t i = mesh.firstInstance; i < mesh.firstInstance + mesh.instanceCount; ++i)
+        {
+            ucr::InstanceDesc& inst = _building->instances[i];
+            std::copy(xform.data(), xform.data() + 16, inst.objectToWorld);
+            emittersChanged = emittersChanged || emissive(_building->materials[inst.material]);
+        }
+    }
+
+    if (!_movedInstancers.empty())
+    {
+        _placements.clear();
+        _instancers.clear();
+        for (const auto& [path, mesh] : _meshPrims)
+        {
+            if (mesh.instanceCount == 0 || !_InstancerMoved(path, 0))
+                continue;
+            const std::vector<Placement>& placements = _Placements(path, 0);
+            if (placements.size() != mesh.instanceCount)
+                return false;
+            for (uint32_t i = 0; i < mesh.instanceCount; ++i)
+            {
+                ucr::InstanceDesc& inst = _building->instances[mesh.firstInstance + i];
+                const double* m = placements[i].first.data();
+                std::copy(m, m + 16, inst.objectToWorld);
+                inst.instanceId = placements[i].second;
+                emittersChanged = emittersChanged || emissive(_building->materials[inst.material]);
+            }
+        }
+        _placements.clear();
+        _instancers.clear();
+    }
+
+    for (const SdfPath& path : _editedMaterials)
+    {
+        const auto found = _materialIndices.find(path.GetString());
+        UcrMaterialGpu material = ucr::defaultMaterial();
+        // One that had no network the compiler reads: its prims have materials of their own.
+        if (found == _materialIndices.end() || !_CompileMaterial(path, &material))
+            return false;
+        UcrMaterialGpu& old = _building->materials[found->second];
+        emittersChanged = emittersChanged || emissive(old) || emissive(material);
+        // The new program goes where the old one was if it fits, else stays at the end.
+        if (material.codeCount <= old.codeCount &&
+            _building->materialConstants.size() - material.constOffset <= ConstantCount(*_building, old, material.constOffset))
+        {
+            auto& code = _building->materialCode;
+            auto& constants = _building->materialConstants;
+            std::copy(code.begin() + material.codeOffset, code.end(), code.begin() + old.codeOffset);
+            std::copy(constants.begin() + material.constOffset, constants.end(), constants.begin() + old.constOffset);
+            code.resize(material.codeOffset);
+            constants.resize(material.constOffset);
+            material.codeOffset = old.codeOffset;
+            material.constOffset = old.constOffset;
+        }
+        old = material;
+    }
+
+    if (_lightsEdited)
+    {
+        _building->lights.clear();
+        _building->lightData.clear();
+        std::fill(_building->domeRadiance, _building->domeRadiance + 3, 0.0f);
+        for (const SdfPath& path : _lightPrims)
+            _ReadLight(path, _sceneIndex->GetPrim(path));
+    }
+    // New textures have to be read, new categories change the instances' masks, and programs
+    // that outgrew their place pile up.
+    if (_building->textures.size() != textures || _linkBits.size() != categories ||
+        _building->materialCode.size() > 2 * _rebuiltCodeSize + 4096)
+        return false;
+    if (_lightsEdited)
+        _FinishLights();
+    else if (emittersChanged)
+        _BuildLightTree(_building.get());
+
+    _building->version = ++_version;
+    if (_lightsEdited || !_editedMaterials.empty())
+        _building->shadingVersion = ++_shadingVersion;
+    _scene = std::move(_building);
+    return true;
+}
+
+uint32_t HdUcrSceneObserver::_LinkMask(HdContainerDataSourceHandle const& light, TfToken const& name)
+{
+    // hydra/lightLinkingSceneIndexPlugin.h: the category a light's light or shadow link names.
+    TfToken category;
+    const VtValue value = SampledValue(light->Get(name));
+    if (value.IsHolding<TfToken>())
+        category = value.UncheckedGet<TfToken>();
+    if (category.IsEmpty())
+        return UCR_LINK_ALL;
+    auto found = _linkBits.find(category);
+    if (found == _linkBits.end())
+    {
+        if (_linkBits.size() >= 31)
+        {
+            _linkOverflow = true;
+            return UCR_LINK_ALL;
+        }
+        found = _linkBits.emplace(category, 1u << uint32_t(_linkBits.size() + 1)).first;
+    }
+    return found->second;
+}
+
+bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const& prim)
+{
+    static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
+    if (verbose && HdPrimTypeIsLight(prim.primType))
+        TF_STATUS("usdcc Render: light %s (%s)%s", path.GetText(), prim.primType.GetText(),
+                  PrimVisible(prim.dataSource) ? "" : ", invisible");
+    if (prim.primType == HdPrimTypeTokens->domeLight)
+    {
+            if (!PrimVisible(prim.dataSource))
+            return true;
+        HdContainerDataSourceHandle light =
+            HdContainerDataSource::Cast(prim.dataSource->Get(HdLightSchemaTokens->light));
+        if (!light)
+            return true;
+        const GfVec3f emission = LightEmission(light);
+        // The dome's frame: its rotation, without scale. Lat-long maps only, +Y up.
+        const GfMatrix4d xf = PrimTransform(prim.dataSource);
+        GfVec3d axisX = xf.TransformDir(GfVec3d(1.0, 0.0, 0.0));
+        GfVec3d axisY = xf.TransformDir(GfVec3d(0.0, 1.0, 0.0));
+        GfVec3d axisZ = xf.TransformDir(GfVec3d(0.0, 0.0, 1.0));
+        if (axisX.Normalize() <= 0.0 || axisY.Normalize() <= 0.0 || axisZ.Normalize() <= 0.0)
+            return true;
+        UcrLightGpu gpu{};
+        gpu.type = UCR_LIGHT_DOME;
+        gpu.texture = UCR_LIGHT_NO_TEXTURE;
+        for (int c = 0; c < 3; ++c)
+        {
+            gpu.axisU[c] = float(axisX[c]);
+            gpu.axisV[c] = float(axisY[c]);
+            gpu.normal[c] = float(axisZ[c]);
+            gpu.radiance[c] = emission[c];
+        }
+        gpu.coneAngle = float(M_PI);
+        gpu.power = Luminance(emission) * 4.0f * float(M_PI);
+        const VtValue file = SampledValue(light->Get(HdLightTokens->textureFile));
+        std::string path;
+        if (file.IsHolding<SdfAssetPath>())
+        {
+            const SdfAssetPath& asset = file.UncheckedGet<SdfAssetPath>();
+            path = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
+        }
+        if (!path.empty())
+        {
+            TfToken format;
+            const VtValue formatValue = SampledValue(light->Get(HdLightTokens->textureFormat));
+            if (formatValue.IsHolding<TfToken>())
+                format = formatValue.UncheckedGet<TfToken>();
+            if (!format.IsEmpty() && format != _tokens->automatic && format != _tokens->latlong)
+                TF_WARN("usdcc Render: dome %s: texture format %s is not supported, read as latlong",
+                        path.c_str(), format.GetText());
+            gpu.texture = SceneResources(_building.get()).textureId(path, "auto");
+        }
+        else
+            for (int c = 0; c < 3; ++c)
+                _building->domeRadiance[c] += emission[c];
+        gpu.lightLinkMask = _LinkMask(light, HdTokens->lightLink);
+        gpu.shadowLinkMask = _LinkMask(light, HdTokens->shadowLink);
+        _building->lights.push_back(gpu);
+        return true;
+    }
+    if (prim.primType == HdPrimTypeTokens->distantLight ||
+        prim.primType == HdPrimTypeTokens->rectLight ||
+        prim.primType == HdPrimTypeTokens->diskLight ||
+        prim.primType == HdPrimTypeTokens->sphereLight ||
+        prim.primType == HdPrimTypeTokens->cylinderLight)
+    {
+            if (!PrimVisible(prim.dataSource))
+            return true;
+        HdContainerDataSourceHandle light =
+            HdContainerDataSource::Cast(prim.dataSource->Get(HdLightSchemaTokens->light));
+        if (!light)
+            return true;
+        UcrLightGpu gpu{};
+        if (MakeLight(prim.primType, light, PrimTransform(prim.dataSource), &gpu, &_building->lightData))
+        {
+            gpu.lightLinkMask = _LinkMask(light, HdTokens->lightLink);
+            gpu.shadowLinkMask = _LinkMask(light, HdTokens->shadowLink);
+            _building->lights.push_back(gpu);
+        }
+        return true;
+    }
+    return false;
+}
+
+void HdUcrSceneObserver::_FinishLights()
+{
+    // Importance maps of the domes' textures; a dome whose texture cannot be read is its colour.
+    for (UcrLightGpu& light : _building->lights)
+    {
+        if (light.type != UCR_LIGHT_DOME || light.texture == UCR_LIGHT_NO_TEXTURE)
+            continue;
+        const ucr::TextureDesc& texture = _building->textures[light.texture];
+        if (!texture.image)
+        {
+            light.texture = UCR_LIGHT_NO_TEXTURE;
+            continue;
+        }
+        const DomeMap& map = _DomeMap(texture.colorSpace + "|" + texture.path, texture.image);
+        light.mapWidth = map.width;
+        light.mapHeight = map.height;
+        // Its importance against other lights: the irradiance of its mean radiance.
+        light.power = float(M_PI) * map.meanLuminance *
+                      Luminance(GfVec3f(light.radiance[0], light.radiance[1], light.radiance[2]));
+        light.dataOffset = uint32_t(_building->lightData.size());
+        _building->lightData.insert(_building->lightData.end(), map.data.begin(), map.data.end());
+    }
+    if (_lightPrims.empty())
+    {
+        // The default lighting: a constant dome, also sampled as a light.
+        UcrLightGpu gpu{};
+        gpu.type = UCR_LIGHT_DOME;
+        gpu.texture = UCR_LIGHT_NO_TEXTURE;
+        gpu.axisU[0] = gpu.axisV[1] = gpu.normal[2] = 1.0f;
+        gpu.coneAngle = float(M_PI);
+        for (int c = 0; c < 3; ++c)
+            gpu.radiance[c] = kDefaultDomeRadiance;
+        gpu.power = kDefaultDomeRadiance * 4.0f * float(M_PI);
+        gpu.lightLinkMask = gpu.shadowLinkMask = UCR_LINK_ALL;
+        _building->lights.push_back(gpu);
+    }
+
+    _BuildLightTree(_building.get());
+
+    _building->domeIsDefault = _lightPrims.empty();
+    if (_building->domeIsDefault)
+        std::fill(_building->domeRadiance, _building->domeRadiance + 3, kDefaultDomeRadiance);
 }
 
 void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
@@ -808,6 +1115,14 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _materialIndices.clear();
     _meshIndices.clear();
     _building->version = ++_version;
+    _building->shadingVersion = ++_shadingVersion;
+    _meshPrims.clear();
+    _instancerPrims.clear();
+    _instancedBy.clear();
+    _materialPrims.clear();
+    _lightPrims.clear();
+    _linkBits.clear();
+    _linkOverflow = false;
 
     if (!_sceneIndex)
     {
@@ -816,33 +1131,8 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     }
 
     static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
-    bool hasLights = false;
-
-    // Light linking (hydra/lightLinkingSceneIndexPlugin.h): each category a light's light or
-    // shadow link names gets a bit from 1 on; instances get the bits of theirs once all are known.
-    std::unordered_map<TfToken, uint32_t, TfToken::HashFunctor> linkBits;
-    bool linkOverflow = false;
-    const auto linkMask = [&](HdContainerDataSourceHandle const& light, TfToken const& name) -> uint32_t {
-        TfToken category;
-        const VtValue value = SampledValue(light->Get(name));
-        if (value.IsHolding<TfToken>())
-            category = value.UncheckedGet<TfToken>();
-        if (category.IsEmpty())
-            return UCR_LINK_ALL;
-        auto found = linkBits.find(category);
-        if (found == linkBits.end())
-        {
-            if (linkBits.size() >= 31)
-            {
-                linkOverflow = true;
-                return UCR_LINK_ALL;
-            }
-            found = linkBits.emplace(category, 1u << uint32_t(linkBits.size() + 1)).first;
-        }
-        return found->second;
-    };
+    // Light linking: instances get the bits of their categories once the lights are all read.
     std::vector<VtArray<TfToken>> instanceCategories;  // of each of _building->instances
-    float dome[3] = {0.0f, 0.0f, 0.0f};
 
     for (const SdfPath& path : HdSceneIndexPrimView(_sceneIndex))
     {
@@ -850,89 +1140,14 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         if (!prim.dataSource)
             continue;
 
-        if (verbose && HdPrimTypeIsLight(prim.primType))
-            TF_STATUS("usdcc Render: light %s (%s)%s", path.GetText(), prim.primType.GetText(),
-                      PrimVisible(prim.dataSource) ? "" : ", invisible");
-        if (prim.primType == HdPrimTypeTokens->domeLight)
+        if (_ReadLight(path, prim))
         {
-            hasLights = true;
-            if (!PrimVisible(prim.dataSource))
-                continue;
-            HdContainerDataSourceHandle light =
-                HdContainerDataSource::Cast(prim.dataSource->Get(HdLightSchemaTokens->light));
-            if (!light)
-                continue;
-            const GfVec3f emission = LightEmission(light);
-            // The dome's frame: its rotation, without scale. Lat-long maps only, +Y up.
-            const GfMatrix4d xf = PrimTransform(prim.dataSource);
-            GfVec3d axisX = xf.TransformDir(GfVec3d(1.0, 0.0, 0.0));
-            GfVec3d axisY = xf.TransformDir(GfVec3d(0.0, 1.0, 0.0));
-            GfVec3d axisZ = xf.TransformDir(GfVec3d(0.0, 0.0, 1.0));
-            if (axisX.Normalize() <= 0.0 || axisY.Normalize() <= 0.0 || axisZ.Normalize() <= 0.0)
-                continue;
-            UcrLightGpu gpu{};
-            gpu.type = UCR_LIGHT_DOME;
-            gpu.texture = UCR_LIGHT_NO_TEXTURE;
-            for (int c = 0; c < 3; ++c)
-            {
-                gpu.axisU[c] = float(axisX[c]);
-                gpu.axisV[c] = float(axisY[c]);
-                gpu.normal[c] = float(axisZ[c]);
-                gpu.radiance[c] = emission[c];
-            }
-            gpu.coneAngle = float(M_PI);
-            gpu.power = Luminance(emission) * 4.0f * float(M_PI);
-            const VtValue file = SampledValue(light->Get(HdLightTokens->textureFile));
-            std::string path;
-            if (file.IsHolding<SdfAssetPath>())
-            {
-                const SdfAssetPath& asset = file.UncheckedGet<SdfAssetPath>();
-                path = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
-            }
-            if (!path.empty())
-            {
-                TfToken format;
-                const VtValue formatValue = SampledValue(light->Get(HdLightTokens->textureFormat));
-                if (formatValue.IsHolding<TfToken>())
-                    format = formatValue.UncheckedGet<TfToken>();
-                if (!format.IsEmpty() && format != _tokens->automatic && format != _tokens->latlong)
-                    TF_WARN("usdcc Render: dome %s: texture format %s is not supported, read as latlong",
-                            path.c_str(), format.GetText());
-                gpu.texture = SceneResources(_building.get()).textureId(path, "auto");
-            }
-            else
-                for (int c = 0; c < 3; ++c)
-                    dome[c] += emission[c];
-            gpu.lightLinkMask = linkMask(light, HdTokens->lightLink);
-            gpu.shadowLinkMask = linkMask(light, HdTokens->shadowLink);
-            _building->lights.push_back(gpu);
+            _lightPrims.push_back(path);
             continue;
         }
-        if (prim.primType == HdPrimTypeTokens->distantLight ||
-            prim.primType == HdPrimTypeTokens->rectLight ||
-            prim.primType == HdPrimTypeTokens->diskLight ||
-            prim.primType == HdPrimTypeTokens->sphereLight ||
-            prim.primType == HdPrimTypeTokens->cylinderLight)
-        {
-            hasLights = true;
-            if (!PrimVisible(prim.dataSource))
-                continue;
-            HdContainerDataSourceHandle light =
-                HdContainerDataSource::Cast(prim.dataSource->Get(HdLightSchemaTokens->light));
-            if (!light)
-                continue;
-            UcrLightGpu gpu{};
-            if (MakeLight(prim.primType, light, PrimTransform(prim.dataSource), &gpu, &_building->lightData))
-            {
-                gpu.lightLinkMask = linkMask(light, HdTokens->lightLink);
-                gpu.shadowLinkMask = linkMask(light, HdTokens->shadowLink);
-                _building->lights.push_back(gpu);
-            }
-            continue;
-        }
-
         if (prim.primType != HdPrimTypeTokens->mesh)
             continue;
+        MeshPrim& meshPrim = _meshPrims[path];
         if (!PrimRenderable(prim.dataSource))
             continue;
 
@@ -977,6 +1192,9 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         if (HdCategoriesSchema schema = HdCategoriesSchema::GetFromParent(prim.dataSource))
             categories = schema.GetIncludedCategoryNames();
 
+        meshPrim.firstInstance = uint32_t(_building->instances.size());
+        meshPrim.instanceCount = uint32_t(placements.size());
+        meshPrim.instanced = placements.size() != 1 || placements[0].second != -1;
         for (const Placement& placement : placements)
         {
             ucr::InstanceDesc inst;
@@ -991,14 +1209,14 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         }
     }
 
-    if (linkOverflow)
+    if (_linkOverflow)
         TF_WARN("usdcc Render: more than 31 light linking collections; the rest light everything");
-    if (!linkBits.empty())
+    if (!_linkBits.empty())
         for (size_t i = 0; i < _building->instances.size(); ++i)
             for (const TfToken& category : instanceCategories[i])
             {
-                const auto found = linkBits.find(category);
-                if (found != linkBits.end())
+                const auto found = _linkBits.find(category);
+                if (found != _linkBits.end())
                     _building->instances[i].linkMask |= found->second;
             }
 
@@ -1069,47 +1287,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         if (texture.path.find("<UDIM>") != std::string::npos && texture.tiles.empty())
             TF_WARN("usdcc Render: texture %s: no UDIM tiles found", texture.path.c_str());
 
-    // Importance maps of the domes' textures; a dome whose texture cannot be read is its colour.
-    for (UcrLightGpu& light : _building->lights)
-    {
-        if (light.type != UCR_LIGHT_DOME || light.texture == UCR_LIGHT_NO_TEXTURE)
-            continue;
-        const ucr::TextureDesc& texture = _building->textures[light.texture];
-        if (!texture.image)
-        {
-            light.texture = UCR_LIGHT_NO_TEXTURE;
-            continue;
-        }
-        const DomeMap& map = _DomeMap(texture.colorSpace + "|" + texture.path, texture.image);
-        light.mapWidth = map.width;
-        light.mapHeight = map.height;
-        // Its importance against other lights: the irradiance of its mean radiance.
-        light.power = float(M_PI) * map.meanLuminance *
-                      Luminance(GfVec3f(light.radiance[0], light.radiance[1], light.radiance[2]));
-        light.dataOffset = uint32_t(_building->lightData.size());
-        _building->lightData.insert(_building->lightData.end(), map.data.begin(), map.data.end());
-    }
-    if (!hasLights)
-    {
-        // The default lighting: a constant dome, also sampled as a light.
-        UcrLightGpu gpu{};
-        gpu.type = UCR_LIGHT_DOME;
-        gpu.texture = UCR_LIGHT_NO_TEXTURE;
-        gpu.axisU[0] = gpu.axisV[1] = gpu.normal[2] = 1.0f;
-        gpu.coneAngle = float(M_PI);
-        for (int c = 0; c < 3; ++c)
-            gpu.radiance[c] = kDefaultDomeRadiance;
-        gpu.power = kDefaultDomeRadiance * 4.0f * float(M_PI);
-        gpu.lightLinkMask = gpu.shadowLinkMask = UCR_LINK_ALL;
-        _building->lights.push_back(gpu);
-    }
-
-    _BuildLightTree(_building.get());
-
-    const float domeDefault = hasLights ? 0.0f : kDefaultDomeRadiance;
-    for (int c = 0; c < 3; ++c)
-        _building->domeRadiance[c] = hasLights ? dome[c] : domeDefault;
-    _building->domeIsDefault = !hasLights;
+    _FinishLights();
     if (_building->materials.empty())
         _building->materials.push_back(ucr::defaultMaterial());
 
@@ -1122,6 +1300,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                   _building->domeRadiance[1], _building->domeRadiance[2]);
     _placements.clear();
     _instancers.clear();
+    _rebuiltCodeSize = _building->materialCode.size();
     _scene = std::move(_building);
 }
 
@@ -1337,6 +1516,8 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth)
     const VtArray<SdfPath> roots =
         TypedValue<VtArray<SdfPath>>(instancedBy.GetPrototypeRoots(), {});
 
+    if (!instancers.empty())
+        _instancedBy[path].assign(instancers.begin(), instancers.end());
     if (instancers.empty())
         result.emplace_back(xform, -1);
     else if (depth < kMaxInstancingDepth)
@@ -1384,6 +1565,7 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
         return found->second;
 
     InstancerData data;
+    _instancerPrims.insert(path);
     const HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
     if (prim.dataSource)
     {
@@ -1618,10 +1800,49 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
 }
 
 
+bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material)
+{
+    static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
+    const HdSceneIndexPrim prim = _sceneIndex->GetPrim(materialPath);
+    if (!prim.dataSource)
+        return false;
+    HdMaterialSchema schema = HdMaterialSchema::GetFromParent(prim.dataSource);
+    HdMaterialNetworkSchema network = schema.GetMaterialNetwork(TfTokenVector{_tokens->mtlx});
+    HdContainerDataSourceHandle container = network.GetContainer();
+    if (!container)
+        return false;
+    ucr::NetworkDesc desc;
+    HdDataSourceMaterialNetworkInterface interface(materialPath, container, prim.dataSource);
+    if (!ReadNetwork(interface, &desc))
+        return false;
+
+    SceneResources resources(_building.get());
+    ucr::CompiledMaterial compiled;
+    const bool ok = Compiler().compile(desc, resources, &compiled);
+    for (const std::string& warning : compiled.warnings)
+        TF_WARN("usdcc Render: %s: %s", materialPath.GetText(), warning.c_str());
+    if (!ok)
+        return false;
+    std::copy(compiled.slots, compiled.slots + UCR_SLOT_STORAGE, material->slots);
+    material->flags = compiled.flags;
+    material->codeOffset = uint32_t(_building->materialCode.size());
+    material->codeCount = uint32_t(compiled.code.size());
+    material->constOffset = uint32_t(_building->materialConstants.size());
+    _building->materialCode.insert(_building->materialCode.end(), compiled.code.begin(), compiled.code.end());
+    _building->materialConstants.insert(_building->materialConstants.end(), compiled.constants.begin(),
+                                        compiled.constants.end());
+    if (verbose)
+        TF_STATUS("usdcc Render: material %s: %zu instructions, %zu constants", materialPath.GetText(),
+                  compiled.code.size(), compiled.constants.size());
+    static const bool dump = TfGetenvBool("UCR_DUMP_MATERIALS", false);
+    if (dump)
+        std::printf("%s:\n%s", materialPath.GetText(), ucr::disassemble(compiled).c_str());
+    return true;
+}
+
 uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath,
                                        HdContainerDataSourceHandle const& prim)
 {
-    static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
     UcrMaterialGpu material = ucr::defaultMaterial();
     std::string key;
 
@@ -1632,48 +1853,8 @@ uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath,
         auto found = _materialIndices.find(key);
         if (found != _materialIndices.end())
             return found->second;
-
-        const HdSceneIndexPrim materialPrim = _sceneIndex->GetPrim(materialPath);
-        if (materialPrim.dataSource)
-        {
-            HdMaterialSchema schema = HdMaterialSchema::GetFromParent(materialPrim.dataSource);
-            HdMaterialNetworkSchema network = schema.GetMaterialNetwork(TfTokenVector{_tokens->mtlx});
-            ucr::NetworkDesc desc;
-            if (HdContainerDataSourceHandle container = network.GetContainer())
-            {
-                HdDataSourceMaterialNetworkInterface interface(materialPath, container,
-                                                               materialPrim.dataSource);
-                if (ReadNetwork(interface, &desc))
-                {
-                    SceneResources resources(_building.get());
-                    ucr::CompiledMaterial compiled;
-                    fromNetwork = Compiler().compile(desc, resources, &compiled);
-                    for (const std::string& warning : compiled.warnings)
-                        TF_WARN("usdcc Render: %s: %s", materialPath.GetText(), warning.c_str());
-                    if (fromNetwork)
-                    {
-                        std::copy(compiled.slots, compiled.slots + UCR_SLOT_STORAGE, material.slots);
-                        material.flags = compiled.flags;
-                        material.codeOffset = uint32_t(_building->materialCode.size());
-                        material.codeCount = uint32_t(compiled.code.size());
-                        material.constOffset = uint32_t(_building->materialConstants.size());
-                        _building->materialCode.insert(_building->materialCode.end(),
-                                                       compiled.code.begin(), compiled.code.end());
-                        _building->materialConstants.insert(_building->materialConstants.end(),
-                                                            compiled.constants.begin(),
-                                                            compiled.constants.end());
-                        if (verbose)
-                            TF_STATUS("usdcc Render: material %s: %zu instructions, %zu constants",
-                                      materialPath.GetText(), compiled.code.size(),
-                                      compiled.constants.size());
-                        static const bool dump = TfGetenvBool("UCR_DUMP_MATERIALS", false);
-                        if (dump)
-                            std::printf("%s:\n%s", materialPath.GetText(),
-                                        ucr::disassemble(compiled).c_str());
-                    }
-                }
-            }
-        }
+        _materialPrims.insert(materialPath);
+        fromNetwork = _CompileMaterial(materialPath, &material);
         if (!fromNetwork)
             key.clear();
     }

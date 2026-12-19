@@ -225,4 +225,14 @@ struct UcrFrameParams
     float clampIndirect;  // 0 is off; the largest channel one indirect contribution may have
     float glossyFilter;   // 0 is off; the share of a bounce's roughness later glossy bounces keep
     uint32_t seed;        // picks another set of the sampler's sequences (kernel/util/random.h)
+
+    // Interactive frames (UCR_FEATURE_INTERACTIVE): width and height are the lower resolution
+    // they are traced at, output the film's. Every pixel of a frame has the same jitter.
+    uint32_t outputWidth;
+    uint32_t outputHeight;
+    float jitter[2];  // from the pixel centre
+    uint32_t previousInstanceCount;
+    float blend;  // the film's share of the image, against the last interactive frame
+    float previousWorldToClip[16];
+    float reactive;  // how far to distrust the frames before this one, 0 to 1
 };

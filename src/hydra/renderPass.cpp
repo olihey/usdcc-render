@@ -16,6 +16,14 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
+namespace {
+
+// Interactive frames after the last change, and the film samples that fade in over them.
+constexpr int kSettleFrames = 8;
+constexpr uint32_t kFadeSamples = 32;
+
+}  // namespace
+
 HdUcrRenderPass::HdUcrRenderPass(HdRenderIndex* index,
                                  HdRprimCollection const& collection,
                                  HdUcrRenderDelegate* renderDelegate)
@@ -54,8 +62,14 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
 
     _renderDelegate->ApplySceneRenderSettings();
     ucr::Device* device = _renderDelegate->AcquireDevice();
+    const auto sceneStart = std::chrono::steady_clock::now();
     std::shared_ptr<const ucr::SceneDesc> scene = _renderDelegate->GetScene(GetRenderIndex());
     device->setScene(scene);
+    const auto deviceStart = std::chrono::steady_clock::now();
+    device->prepareScene();
+    const double sceneUpdateMs = std::chrono::duration<double, std::milli>(deviceStart - sceneStart).count();
+    const double deviceUpdateMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - deviceStart).count();
 
     // The projection maps the data window to NDC [-1, 1], as Storm's viewport does; film rows
     // run bottom-up, like the data window's.
@@ -74,6 +88,10 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
                          settingsVersion != _settingsVersion || worldToClip != _worldToClip ||
                          width != _width || height != _height ||
                          !std::equal(ndc, ndc + 4, _ndc);
+    // What changed is the view or the scene of an image already on screen: someone is working
+    // on it. (A new size or setting, or the first image, goes to the film at once.)
+    const bool edited = restart && device == _device && settingsVersion == _settingsVersion &&
+                        width == _width && height == _height;
     if (restart)
     {
         _device = device;
@@ -86,6 +104,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _samples = 0;
         _allStopped = false;
         _renderSeconds = 0.0;
+        _settleFrames = 0;
+        _fadeFromInteractive = false;
     }
 
     const uint32_t maxSamples =
@@ -131,11 +151,51 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     else if (debugView == "sampleCount")
         request.debugView = UCR_DEBUG_VIEW_SAMPLE_COUNT;
 
+    // Interactive frames: on unless the application renders final frames (enableInteractive) or
+    // the settings say otherwise.
+    const float scale = std::clamp(
+        _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->interactiveScale, 0.5f), 0.1f, 1.0f);
+    const bool interactive =
+        request.debugView == UCR_DEBUG_VIEW_NONE &&
+        _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->interactiveDenoise, true) &&
+        _renderDelegate->GetRenderSetting<bool>(HdRenderSettingsTokens->enableInteractive, true);
+    request.interactiveScale = scale;
+    // Asked for every time, so that they are ready before the first change comes. Until then
+    // changes go to the film.
+    const bool ready = interactive && device->prepareInteractive(width, height, scale);
+    if (ready && edited)
+        _settleFrames = 1 + kSettleFrames;
+    else if (!ready)
+        _settleFrames = 0;
+    const bool interactiveFrame = _settleFrames > 0;
+
     // Samples until the time budget is spent, so the viewport stays responsive; at least one
     // per call, so the image always moves on.
     const auto start = std::chrono::steady_clock::now();
     bool rendered = false;
-    while (_samples < maxSamples && !_allStopped)
+    if (interactiveFrame)
+    {
+        // One frame a call: what moves next is a frame away.
+        request.interactive = true;
+        request.sampleIndex = _interactiveFrames++;
+        const GfMatrix4d worldToView = renderPassState->GetWorldToViewMatrix();
+        const GfMatrix4d viewToClip = renderPassState->GetProjectionMatrix();
+        std::copy(worldToView.data(), worldToView.data() + 16, request.worldToView);
+        std::copy(viewToClip.data(), viewToClip.data() + 16, request.viewToClip);
+        if (!device->render(request))
+        {
+            TF_WARN("usdcc Render: the %s backend failed to render an interactive frame",
+                    ucr::backendName(device->backend()));
+            return;
+        }
+        rendered = true;
+        --_settleFrames;
+        _fadeFromInteractive = true;
+    }
+    // The fade ends before any pixel can stop: the finished image is the film's alone.
+    request.blendSamples =
+        _fadeFromInteractive ? std::min({kFadeSamples, maxSamples, noiseThreshold > 0.0f ? minSamples : maxSamples}) : 0u;
+    while (!interactiveFrame && _samples < maxSamples && !_allStopped)
     {
         request.sampleIndex = _samples;
         request.samplesPerPixel = 1;
@@ -162,9 +222,13 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         progress.pixels = int64_t(width) * height;
         progress.seconds = _renderSeconds + std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         progress.converged = _converged;
+        progress.sceneUpdateMs = sceneUpdateMs;
+        progress.deviceUpdateMs = deviceUpdateMs;
+        progress.backgroundWork = device->backgroundWork();
         _renderDelegate->SetProgress(progress);
     }
-    _renderSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (!interactiveFrame)
+        _renderSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
     if (verbose && _converged && !wasConverged)
         TF_STATUS("usdcc Render: %ux%u, %u samples in %.3f s, %.2f ms per sample, %lld pixels "

@@ -109,6 +109,8 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Path guiding", HdUcrSettingsTokens->pathGuiding, VtValue(false)},
         {"Sampling seed", HdUcrSettingsTokens->seed, VtValue(0)},
         {"Time per frame (ms)", HdUcrSettingsTokens->frameBudgetMs, VtValue(33)},
+        {"Denoise while navigating", HdUcrSettingsTokens->interactiveDenoise, VtValue(true)},
+        {"Resolution while navigating (0.5-1)", HdUcrSettingsTokens->interactiveScale, VtValue(0.5f)},
         {"Debug view (none, shadingNormal, geometricNormal, baseColor, sampleCount)",
          HdUcrSettingsTokens->debugView, VtValue(TfGetenv("UCR_DEBUG_VIEW", "none"))},
     };
@@ -138,6 +140,9 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     stats["pixels"] = VtValue(progress.pixels);
     stats["totalClockTime"] = VtValue(progress.seconds);
     stats["converged"] = VtValue(progress.converged);
+    stats["sceneUpdateMs"] = VtValue(progress.sceneUpdateMs);
+    stats["deviceUpdateMs"] = VtValue(progress.deviceUpdateMs);
+    stats["backgroundWork"] = VtValue(progress.backgroundWork);
     // For an application to show as it is: samples taken of the most there will be.
     stats["progressText"] = VtValue(std::to_string(progress.samples) + "/" + std::to_string(progress.maxSamples));
     return stats;

@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -63,17 +64,56 @@ private:
         bool visible = true;
     };
 
+    // Reads the whole scene.
     void _Rebuild(HdRenderIndex* renderIndex);
+    // Applies the pending edits to a copy of the scene, without reading the rest of it. False
+    // when they need more than that (a texture to load, say); nothing is changed then.
+    bool _Patch();
+    void _ClearPending();
+    // Adds a light prim to _building; false when the prim is not a light.
+    bool _ReadLight(SdfPath const& path, HdSceneIndexPrim const& prim);
+    // Once all lights and textures are in _building: the domes' importance maps, the default
+    // lighting, the light tree.
+    void _FinishLights();
+    uint32_t _LinkMask(HdContainerDataSourceHandle const& light, TfToken const& name);
     const std::vector<Placement>& _Placements(SdfPath const& path, int depth);
     const InstancerData& _Instancer(SdfPath const& path, int depth);
     std::shared_ptr<const ucr::MeshDesc> _Mesh(SdfPath const& path,
                                                HdContainerDataSourceHandle const& prim);
     uint32_t _Material(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim);
+    // Compiles a material prim's network, its program appended to _building's.
+    bool _CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material);
 
     std::mutex _mutex;
     HdSceneIndexBaseRefPtr _sceneIndex;
-    bool _dirty = true;
+    bool _dirty = true;  // read everything again
     uint64_t _version = 0;
+    uint64_t _shadingVersion = 0;
+
+    // Edits since the last scene that _Patch can apply.
+    std::unordered_set<SdfPath, SdfPath::Hash> _movedMeshes;
+    std::unordered_set<SdfPath, SdfPath::Hash> _movedInstancers;
+    std::unordered_set<SdfPath, SdfPath::Hash> _editedMaterials;
+    bool _lightsEdited = false;
+
+    // What the current scene was read from. A dirtied prim that is not here is not in it.
+    struct MeshPrim
+    {
+        uint32_t firstInstance = 0;
+        uint32_t instanceCount = 0;
+        bool instanced = false;  // by an instancer
+    };
+    std::unordered_map<SdfPath, MeshPrim, SdfPath::Hash> _meshPrims;
+    std::unordered_set<SdfPath, SdfPath::Hash> _instancerPrims;
+    // The instancers a mesh or an instancer is instanced by.
+    std::unordered_map<SdfPath, std::vector<SdfPath>, SdfPath::Hash> _instancedBy;
+    bool _InstancerMoved(SdfPath const& path, int depth) const;
+    std::unordered_set<SdfPath, SdfPath::Hash> _materialPrims;
+    std::vector<SdfPath> _lightPrims;  // in the order they were read
+    size_t _rebuiltCodeSize = 0;  // of the material programs after the last rebuild
+    // The light linking categories lights name: a bit each, from 1 on.
+    std::unordered_map<TfToken, uint32_t, TfToken::HashFunctor> _linkBits;
+    bool _linkOverflow = false;
     std::shared_ptr<const ucr::SceneDesc> _scene;
 
     // Kept across rebuilds until the prim's geometry changes.

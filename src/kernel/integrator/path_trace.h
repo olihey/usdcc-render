@@ -48,6 +48,15 @@ struct UcrSceneView
     UcrGuideView guide;  // path guiding, with the UCR_FEATURE_GUIDING variant
 };
 
+// The variant for interactive frames (material_types.h); the CPU backend has none.
+#if defined(__METAL_VERSION__)
+constant bool ucr_feature_interactive_fc [[function_constant(9)]];
+constant bool ucr_feature_interactive =
+    is_function_constant_defined(ucr_feature_interactive_fc) ? ucr_feature_interactive_fc : false;
+#else
+#define ucr_feature_interactive false
+#endif
+
 // What the first hit of a pixel's sample writes besides colour.
 struct UcrPrimaryAovs
 {
@@ -56,7 +65,29 @@ struct UcrPrimaryAovs
     int32_t primId;
     int32_t instanceId;
     int32_t elementId;
+
+    // Guides of the denoised upscaler, written by interactive frames alone.
+    ucr_float3 position;  // where the camera ray hit, or far along it
+    ucr_float3 objectPosition;
+    uint32_t instance;  // UCR_NO_EMITTER where nothing is hit
+    ucr_float3 normal;
+    ucr_float3 diffuseAlbedo;
+    ucr_float3 specularAlbedo;
+    float roughness;
+    float specularHitDistance;  // how far what the first surface reflects is; 0 if it scatters
+    float noiseFree;  // 1 where one sample shows all there is: the dome, surfaces that only glow
 };
+
+// The share of white light from everywhere a GGX lobe of normal reflectance f0 sends to the
+// viewer (Karis' fit, "Physically Based Shading on Mobile").
+ucr_device_fn ucr_float3 ucr_specular_albedo(ucr_float3 f0, float roughness, float cosine)
+{
+    const float rx = 1.0f - roughness, ry = 0.0425f - 0.0275f * roughness;
+    const float rz = 1.04f - 0.572f * roughness, rw = 0.022f * roughness - 0.04f;
+    const float a = min(rx * rx, exp2(-9.28f * cosine)) * rx + ry;
+    const float white = 1.04f * a + rw;
+    return f0 * (rz - 1.04f * a) + ucr_make_float3(white, white, white);
+}
 
 struct UcrSurface
 {
@@ -599,6 +630,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     {
         const UcrHit hit = tracer.intersect(origin, direction, UCR_RAY_FAR);
 
+        if (ucr_feature_interactive && !primary && bounce == 1u && aovs.specularHitDistance < 0.0f)
+            aovs.specularHitDistance = min(hit.hit ? segmentStart + hit.t : UCR_RAY_FAR, 65000.0f);
+
         // Lights are not geometry: camera rays do not see them, other rays add their emission.
         // Light reaching the first surface is direct, everything later indirect.
         const float clampHere = bounce >= 2u ? params.clampIndirect : 0.0f;
@@ -740,6 +774,48 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         {
             inputs.specular_roughness = max(inputs.specular_roughness, minRoughness);
             inputs.coat_roughness = max(inputs.coat_roughness, minRoughness);
+        }
+
+        if (ucr_feature_interactive && primary)
+        {
+            aovs.position = surface.position;
+            aovs.objectPosition = surface.objectPosition;
+            aovs.instance = surface.instance;
+            aovs.noiseFree = 0.0f;
+            aovs.normal = n;
+            const float dielectric = (inputs.specular_ior - 1.0f) / (inputs.specular_ior + 1.0f);
+            const ucr_float3 f0 = inputs.specular_color * (inputs.specular_weight * dielectric * dielectric) *
+                                      (1.0f - inputs.base_metalness) +
+                                  inputs.base_color * (inputs.base_weight * inputs.base_metalness);
+            const float opaque = (1.0f - inputs.base_metalness) * (1.0f - inputs.transmission_weight);
+            aovs.diffuseAlbedo = (inputs.base_color * (inputs.base_weight * (1.0f - inputs.subsurface_weight)) +
+                                  inputs.subsurface_color * inputs.subsurface_weight) *
+                                 opaque;
+            aovs.specularAlbedo = ucr_specular_albedo(f0, inputs.specular_roughness, max(dot(n, wo), 0.0f));
+            aovs.roughness = inputs.specular_roughness;
+            // What glass lets through is as sharp as what it reflects: it counts as specular.
+            aovs.specularAlbedo += inputs.transmission_color *
+                                   ((1.0f - inputs.base_metalness) * inputs.transmission_weight);
+            // A glossy coat's reflections are the sharp ones.
+            if (inputs.coat_weight > 0.0f)
+            {
+                const float coat = (inputs.coat_ior - 1.0f) / (inputs.coat_ior + 1.0f);
+                aovs.specularAlbedo += ucr_specular_albedo(ucr_make_float3(coat * coat, coat * coat, coat * coat),
+                                                           inputs.coat_roughness, max(dot(n, wo), 0.0f)) *
+                                       inputs.coat_weight;
+                if (inputs.base_metalness < 0.5f)
+                    aovs.roughness = mix(aovs.roughness, min(aovs.roughness, inputs.coat_roughness), inputs.coat_weight);
+            }
+            // What a surface glows with is not noise to smooth away: its pattern goes with the
+            // colours, and where there is next to nothing else the denoiser keeps off.
+            const ucr_float3 glow = inputs.emission_color * inputs.emission_luminance;
+            const float brightest = max(max(glow.x, glow.y), glow.z);
+            if (brightest > 0.0f)
+            {
+                const float reflected = ucr_luminance(aovs.diffuseAlbedo + aovs.specularAlbedo);
+                aovs.noiseFree = reflected < 0.05f * brightest ? 1.0f : 0.0f;
+                aovs.diffuseAlbedo += glow / (1.0f + brightest);
+            }
         }
 
         const OpenPBR_PreparedBsdf prepared = openpbr_prepare(
@@ -906,6 +982,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         if (!(pdf > 0.0f))
             break;
         throughput *= sampleWeight;
+        // Negative: to be filled in by the next hit.
+        if (ucr_feature_interactive && primary && (lobe & OpenPBR_BsdfLobeTypeDiffuse) == 0u)
+            aovs.specularHitDistance = -1.0f;
         // A delta lobe's direction cannot be sampled by next event estimation.
         scatterPdf = (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u ? 0.0f : pdf;
         if (params.glossyFilter > 0.0f)

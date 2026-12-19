@@ -29,6 +29,8 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((pathGuiding, "ucr:pathGuiding"))    \
     ((seed, "ucr:seed"))                  \
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
+    ((interactiveDenoise, "ucr:interactiveDenoise")) \
+    ((interactiveScale, "ucr:interactiveScale")) \
     ((debugView, "ucr:debugView"))
 
 TF_DECLARE_PUBLIC_TOKENS(HdUcrSettingsTokens, HDUCR_SETTINGS_TOKENS);
@@ -52,7 +54,9 @@ public:
     // percentDone (0-100), samples and maxSamples (the samples per pixel taken and the most
     // that will be), activePixels and pixels (adaptive sampling: those still sampling, of all),
     // totalClockTime (seconds spent on the image so far), and progressText ("95/256", samples of
-    // maxSamples) for an application to show as it is.
+    // maxSamples) for an application to show as it is. Also sceneUpdateMs and deviceUpdateMs, what
+    // the last call spent on changes of the scene, and backgroundWork, the pipelines and
+    // upscalers still being made.
     VtDictionary GetRenderStats() const override;
     HdAovDescriptor GetDefaultAovDescriptor(TfToken const& name) const override;
 
@@ -97,6 +101,11 @@ public:
         int64_t pixels = 0;
         double seconds = 0.0;
         bool converged = false;
+        // The last change's cost: reading the scene from Hydra, then uploading it and building
+        // acceleration structures.
+        double sceneUpdateMs = 0.0;
+        double deviceUpdateMs = 0.0;
+        int backgroundWork = 0;  // pipelines and upscalers still being made
     };
     void SetProgress(const Progress& progress);
 
