@@ -49,6 +49,8 @@
 // layers are objects, materials and assets, in this order.
 #define UCR_CRYPTO_LAYERS 3u
 #define UCR_CRYPTO_SLOTS 8u
+// Logarithmic energy cascades for asymptotically unbiased firefly re-weighting (Zirr et al. 2018).
+#define UCR_FIREFLY_CASCADES 5u
 
 struct UcrCryptoSlot
 {
@@ -66,6 +68,7 @@ struct UcrAovFrame
 {
     UCR_MUTABLE_PTR(float) film;             // channelCount * 4 a pixel
     UCR_MUTABLE_PTR(UcrCryptoSlot) crypto;   // cryptoLayers * UCR_CRYPTO_SLOTS a pixel
+    UCR_MUTABLE_PTR(ucr_float4) cascades;    // optional firefly re-weighting cascades (film.h)
     UCR_PTR(uint32_t) cryptoIds;             // UCR_CRYPTO_LAYERS an instance
     UCR_PTR(uint16_t) lpeNext;               // UCR_LPE_EVENTS a state
     UCR_PTR(uint32_t) lpeAccept;             // a state's UCR_LPE_END_* bits

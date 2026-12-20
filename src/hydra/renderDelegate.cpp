@@ -110,6 +110,7 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Min samples per pixel", HdUcrSettingsTokens->minSamples, VtValue(16)},
         {"Max bounces", HdUcrSettingsTokens->maxBounces, VtValue(8)},
         {"Clamp indirect (0 = off)", HdUcrSettingsTokens->clampIndirect, VtValue(10.0f)},
+        {"Firefly re-weighting (asymptotically unbiased)", HdUcrSettingsTokens->fireflyReweight, VtValue(false)},
         {"Glossy filter (0 = off)", HdUcrSettingsTokens->glossyFilter, VtValue(1.0f)},
         {"Path guiding", HdUcrSettingsTokens->pathGuiding, VtValue(false)},
         {"Motion blur (as the camera's shutter)", HdUcrSettingsTokens->motionBlur, VtValue(true)},

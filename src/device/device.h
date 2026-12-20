@@ -49,6 +49,8 @@ struct FrameRequest
     // Path guiding (kernel/integrator/guiding.h): learns where light comes from while it
     // renders, and starts again with the image.
     bool pathGuiding = false;
+    // Unbiased cascade firefly re-weighting (kernel/film/film.h, Zirr et al. 2018).
+    bool fireflyReweight = false;
     // Motion blur: when the frame itself is, from 0 where the shutter opens to 1 where it closes, and
     // clipToWorld at even times of the shutter, 16 floats each (up to UCR_MAX_CAMERA_KEYS); empty
     // when the camera stands still. The scene's meshes and instances have their own keys.

@@ -28,6 +28,7 @@ class HdCamera;
     ((minSamples, "ucr:minSamples"))      \
     ((maxBounces, "ucr:maxBounces"))      \
     ((clampIndirect, "ucr:clampIndirect")) \
+    ((fireflyReweight, "ucr:fireflyReweight")) \
     ((glossyFilter, "ucr:glossyFilter"))  \
     ((pathGuiding, "ucr:pathGuiding"))    \
     ((seed, "ucr:seed"))                  \

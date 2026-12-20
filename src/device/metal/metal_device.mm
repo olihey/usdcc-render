@@ -348,6 +348,7 @@ private:
     id<MTLBuffer> _belowThreshold = nil;
     id<MTLBuffer> _activeCounter = nil;  // [0]: active pixels, [1]: active 8x8 tiles
     id<MTLBuffer> _activeTiles = nil;    // packed (tileX | (tileY << 16)) of active 8x8 tiles
+    id<MTLBuffer> _cascades = nil;       // optional firefly re-weighting cascades (film.h)
     int64_t _activePixels = -1;
     uint32_t _activeTileCount = 0;
     uint32_t _totalTileCount = 0;
@@ -1038,6 +1039,7 @@ bool MetalDevice::resizeFilm(int width, int height)
     _pixelCount = pixelCount;
     _belowThreshold = below;
     _activeTiles = activeTiles;
+    _cascades = nil;
     _totalTileCount = totalTiles;
     _activeTileCount = totalTiles;
     _accum = accum;
@@ -1188,6 +1190,7 @@ void MetalDevice::updateResidency()
     add(_belowThreshold);
     add(_activeCounter);
     add(_activeTiles);
+    add(_cascades);
     add(_aovFrame);
     add(_aovFilm);
     add(_aovCrypto);
@@ -1492,6 +1495,25 @@ bool MetalDevice::render(const FrameRequest& request)
         [_residency commit];
     }
 
+    // Lazily allocate firefly re-weighting cascades only when requested.
+    bool reweighting = request.fireflyReweight;
+    if (reweighting && !_cascades)
+    {
+        const size_t bytes = size_t(_width) * size_t(_height) * UCR_FIREFLY_CASCADES * 4 * sizeof(float);
+        _cascades = makeBuffer(nullptr, bytes, @"firefly cascades");
+        if (_cascades)
+        {
+            updateResidency();
+            [_residency commit];
+        }
+        else
+            reweighting = false;
+    }
+    {
+        const uint64_t cascadesAddress = reweighting ? _cascades.gpuAddress : 0ull;
+        std::memcpy(&static_cast<UcrAovFrame*>(_aovFrame.contents)->cascades, &cascadesAddress, sizeof(uint64_t));
+    }
+
     UcrFrameParams params = frameParams(request);
     const uint32_t lastSample = params.sampleIndex + params.samplesPerPixel;
     const uint32_t blendSamples = _interactiveHistory && _interactive->matches(_width, _height, request.interactiveScale)
@@ -1580,10 +1602,20 @@ bool MetalDevice::render(const FrameRequest& request)
     }
 
     id<MTLComputePipelineState> blendPipeline = blending ? _pipelines.plain(@"ucr_blend_kernel") : nil;
+    id<MTLComputePipelineState> reweightPipeline =
+        reweighting && !blending && params.debugView != UCR_DEBUG_VIEW_SAMPLE_COUNT
+            ? _pipelines.plain(@"ucr_reweight_kernel")
+            : nil;
     if (blendPipeline)
     {
         NSUInteger slot = 0;
         for (id<MTLBuffer> buffer : {_params, _accum, _pixelCount, _interactive->shown, _color})
+            [_presentArguments setAddress:buffer.gpuAddress atIndex:slot++];
+    }
+    else if (reweightPipeline)
+    {
+        NSUInteger slot = 0;
+        for (id<MTLBuffer> buffer : {_params, _accum, _pixelCount, _cascades, _color})
             [_presentArguments setAddress:buffer.gpuAddress atIndex:slot++];
     }
     id<MTL4ArgumentTable> arguments = _arguments;
@@ -1607,12 +1639,12 @@ bool MetalDevice::render(const FrameRequest& request)
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:arguments];
         [encoder dispatchThreads:traceGrid threadsPerThreadgroup:group];
-        if (blendPipeline)
+        if (blendPipeline || reweightPipeline)
         {
             [encoder barrierAfterEncoderStages:MTLStageDispatch
                            beforeEncoderStages:MTLStageDispatch
                              visibilityOptions:MTL4VisibilityOptionDevice];
-            [encoder setComputePipelineState:blendPipeline];
+            [encoder setComputePipelineState:blendPipeline ? blendPipeline : reweightPipeline];
             [encoder setArgumentTable:_presentArguments];
             [encoder dispatchThreads:grid threadsPerThreadgroup:group];
             [encoder setArgumentTable:arguments];

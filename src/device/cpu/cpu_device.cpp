@@ -202,6 +202,7 @@ private:
     std::vector<int32_t> _primId, _instanceId, _elementId;
     std::vector<uint32_t> _pixelCount;
     std::vector<uint8_t> _below;
+    std::vector<ucr_float4> _cascades;
     int64_t _activePixels = -1;
     std::vector<float> _aovs;
     std::vector<UcrCryptoSlot> _crypto;
@@ -389,6 +390,8 @@ bool CpuDevice::render(const FrameRequest& request)
             });
     }
 
+    if (request.fireflyReweight)
+        _cascades.resize(pixels * UCR_FIREFLY_CASCADES);
     UcrFilm film;
     film.accum = _accum.data();
     film.accumHalf = _accumHalf.data();
@@ -398,6 +401,7 @@ bool CpuDevice::render(const FrameRequest& request)
     film.instanceId = _instanceId.data();
     film.elementId = _elementId.data();
     film.pixelCount = _pixelCount.data();
+    film.cascades = request.fireflyReweight ? _cascades.data() : nullptr;
     const tbb::blocked_range2d<uint32_t> tiles(0, params.height, 16, 0, params.width, 16);
     tbb::parallel_for(tiles, [&](const tbb::blocked_range2d<uint32_t>& tile) {
         CpuTracer tracer{&_rays, params.frameTime};
@@ -411,6 +415,13 @@ bool CpuDevice::render(const FrameRequest& request)
                 ucr_film_pixel(params, scene, tracer, textures, aov, film, x, y);
             }
     });
+
+    if (request.fireflyReweight && params.debugView != UCR_DEBUG_VIEW_SAMPLE_COUNT)
+        tbb::parallel_for(tiles, [&](const tbb::blocked_range2d<uint32_t>& tile) {
+            for (uint32_t y = tile.rows().begin(); y != tile.rows().end(); ++y)
+                for (uint32_t x = tile.cols().begin(); x != tile.cols().end(); ++x)
+                    ucr_reweight_pixel(params, _accum.data(), _pixelCount.data(), _cascades.data(), _color.data(), x, y);
+        });
 
     if (checksNoise(params))
     {

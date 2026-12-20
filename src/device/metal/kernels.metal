@@ -351,6 +351,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     film.instanceId = instanceId;
     film.elementId = elementId;
     film.pixelCount = pixelCount;
+    film.cascades = aovFrame.cascades;
     ucr_film_pixel(params, scene, tracer, textures, aov, film, gid.x, gid.y);
 }
 
@@ -490,6 +491,19 @@ kernel void ucr_blend_kernel(constant UcrFrameParams& params [[buffer(0)]],
     const uint32_t pixel = gid.y * params.width + gid.x;
     const float samples = float(max(pixelCount[pixel] & UCR_PIXEL_COUNT_MASK, 1u));
     color[pixel] = mix(shown[pixel], accum[pixel] / samples, params.blend);
+}
+
+// Re-weights high-energy firefly cascades into film.color (kernel/film/film.h, Zirr et al. 2018).
+kernel void ucr_reweight_kernel(constant UcrFrameParams& params [[buffer(0)]],
+                                device const float4* accum [[buffer(1)]],
+                                device const uint32_t* pixelCount [[buffer(2)]],
+                                device const float4* cascades [[buffer(3)]],
+                                device float4* color [[buffer(4)]],
+                                uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= params.width || gid.y >= params.height)
+        return;
+    ucr_reweight_pixel(params, accum, pixelCount, cascades, color, gid.x, gid.y);
 }
 
 // The radiance cache learns (kernel/integrator/cache.h). Each thread takes one sample through the

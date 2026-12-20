@@ -6,6 +6,9 @@
 #include "kernel/film/aov.h"
 #include "kernel/integrator/path_trace.h"
 
+// Logarithmic energy cascades for asymptotically unbiased firefly re-weighting (Zirr et al. 2018):
+// UCR_FIREFLY_CASCADES high-energy tiers above luminance 1 (base 4).
+// Tier 0 (luminance <= 1) is implicit in accum - sum(cascades) and never attenuated.
 struct UcrFilm
 {
     ucr_global ucr_float4* accum;      // sums, coverage in w
@@ -16,7 +19,32 @@ struct UcrFilm
     ucr_global int32_t* instanceId;
     ucr_global int32_t* elementId;
     ucr_global uint32_t* pixelCount;
+    ucr_global ucr_float4* cascades;   // UCR_FIREFLY_CASCADES per pixel (rgb sum, splat weight in w), or null
 };
+
+ucr_device_fn void ucr_firefly_splat(ucr_global ucr_float4* c, ucr_float3 l)
+{
+    const float lum = ucr_luminance(l);
+    if (!(lum > 1.0f))
+        return;
+    const float level = min(log2(lum) * 0.5f, float(UCR_FIREFLY_CASCADES));
+    const uint32_t lo = uint32_t(floor(level));
+    const float t = level - float(lo);
+    if (lo == 0u)
+    {
+        c[0] = c[0] + ucr_make_float4(l.x * t, l.y * t, l.z * t, t);
+    }
+    else if (lo < UCR_FIREFLY_CASCADES)
+    {
+        const float w0 = 1.0f - t;
+        c[lo - 1u] = c[lo - 1u] + ucr_make_float4(l.x * w0, l.y * w0, l.z * w0, w0);
+        c[lo] = c[lo] + ucr_make_float4(l.x * t, l.y * t, l.z * t, t);
+    }
+    else
+    {
+        c[UCR_FIREFLY_CASCADES - 1u] = c[UCR_FIREFLY_CASCADES - 1u] + ucr_make_float4(l.x, l.y, l.z, 1.0f);
+    }
+}
 
 template <typename Tracer, typename Textures>
 ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneView scene, ucr_private Tracer& tracer,
@@ -38,6 +66,9 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         const ucr_float4 prev = film.accum[pixel];
         pixelEstimate = ucr_luminance(ucr_make_float3(prev.x, prev.y, prev.z)) / float(prevSamples);
     }
+    if (film.cascades && params.sampleIndex == 0u)
+        for (uint32_t k = 0; k < UCR_FIREFLY_CASCADES; ++k)
+            film.cascades[pixel * UCR_FIREFLY_CASCADES + k] = ucr_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     ucr_float3 sum = ucr_make_float3(0.0f, 0.0f, 0.0f);
     ucr_float3 halfSum = ucr_make_float3(0.0f, 0.0f, 0.0f);
@@ -97,6 +128,8 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         // A sample that is not finite would ruin the pixel for good.
         if (!ucr_is_finite(l))
             l = ucr_make_float3(0.0f, 0.0f, 0.0f);
+        if (film.cascades)
+            ucr_firefly_splat(film.cascades + pixel * UCR_FIREFLY_CASCADES, l);
         sum += l;
         if ((sample & 1u) != 0u)
             halfSum += 2.0f * l;
@@ -152,4 +185,58 @@ ucr_device_fn bool ucr_pixel_stops(ucr_constant UcrFrameParams& params, ucr_glob
                 stop = below[uint32_t(y) * params.width + uint32_t(x)] != 0;
         }
     return stop;
+}
+
+// Re-weights high-energy firefly cascades by 5x5 neighbourhood hit corroboration (Zirr et al. 2018).
+// Isolated rare outliers are suppressed quadratically; corroborated bright features immediately keep
+// full energy, and every tier converges to weight 1 as sample count grows (asymptotically unbiased).
+ucr_device_fn void ucr_reweight_pixel(ucr_constant UcrFrameParams& params,
+                                      ucr_global const ucr_float4* accum,
+                                      ucr_global const uint32_t* pixelCount,
+                                      ucr_global const ucr_float4* cascades,
+                                      ucr_global ucr_float4* color,
+                                      uint32_t px, uint32_t py)
+{
+    const uint32_t pixel = py * params.width + px;
+    const uint32_t samples = max(pixelCount[pixel] & UCR_PIXEL_COUNT_MASK, 1u);
+    const ucr_float4 total = accum[pixel];
+    ucr_float3 hiSum = ucr_make_float3(0.0f, 0.0f, 0.0f);
+    ucr_float4 mine[UCR_FIREFLY_CASCADES];
+    for (uint32_t k = 0; k < UCR_FIREFLY_CASCADES; ++k)
+    {
+        mine[k] = cascades[pixel * UCR_FIREFLY_CASCADES + k];
+        hiSum += ucr_make_float3(mine[k].x, mine[k].y, mine[k].z);
+    }
+    if (!(hiSum.x + hiSum.y + hiSum.z > 0.0f))
+    {
+        color[pixel] = total / float(samples);
+        return;
+    }
+    float hits[UCR_FIREFLY_CASCADES];
+    for (uint32_t k = 0; k < UCR_FIREFLY_CASCADES; ++k)
+        hits[k] = 0.0f;
+    const int x0 = max(0, int(px) - 2), x1 = min(int(params.width) - 1, int(px) + 2);
+    const int y0 = max(0, int(py) - 2), y1 = min(int(params.height) - 1, int(py) + 2);
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x)
+        {
+            ucr_global const ucr_float4* nb =
+                cascades + (uint32_t(y) * params.width + uint32_t(x)) * UCR_FIREFLY_CASCADES;
+            for (uint32_t k = 0; k < UCR_FIREFLY_CASCADES; ++k)
+                hits[k] += nb[k].w;
+        }
+    for (int k = int(UCR_FIREFLY_CASCADES) - 2; k >= 0; --k)
+        hits[k] += hits[k + 1];
+    ucr_float3 resolved = ucr_make_float3(max(total.x - hiSum.x, 0.0f),
+                                          max(total.y - hiSum.y, 0.0f),
+                                          max(total.z - hiSum.z, 0.0f));
+    for (uint32_t k = 0; k < UCR_FIREFLY_CASCADES; ++k)
+    {
+        const float req = 6.0f + 2.0f * float(k);
+        const float r = clamp(hits[k] / req, 0.0f, 1.0f);
+        const float w = r * r;
+        resolved += ucr_make_float3(mine[k].x, mine[k].y, mine[k].z) * w;
+    }
+    const float inv = 1.0f / float(samples);
+    color[pixel] = ucr_make_float4(resolved.x * inv, resolved.y * inv, resolved.z * inv, total.w * inv);
 }
