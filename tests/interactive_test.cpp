@@ -306,7 +306,10 @@ int main(int argc, char** argv)
         for (size_t i = 3; sameAlpha && i < raw.rgba.size(); i += 4)
             sameAlpha = clean.rgba[i] == raw.rgba[i];
         check(sameAlpha, "its alpha is untouched");
-        check(still(kFew, true, false).first.rgba == raw.rgba, "a final render is not denoised");
+        const auto [finalImage, finalSamples] = still(kFew, true, false);
+        // Background pipeline specialization can switch mid-render under -ffast-math, rounding a
+        // few pixels by ~1 ULP; a denoised frame differs by ~1e-3, so < 1e-10 proves no denoising.
+        check(finalSamples == 0 && error(finalImage, raw) < 1e-10, "a final render is not denoised");
 
         // An orbit that stops now and then, a few frames each time, so that images are still being
         // denoised when the camera goes on: none may turn up later.
