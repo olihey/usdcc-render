@@ -44,7 +44,7 @@ private:
     // Hands the film to the viewport's denoiser when it is time to, and takes what came out of it. True
     // when that is an image not shown yet.
     bool _DenoiseViewport(ucr::FilmView const& film, size_t albedo, size_t normal, bool noisyGuides,
-                          bool finished);
+                          float noiseThreshold, uint32_t minSamples, bool canFinish, bool finished);
 
     HdUcrRenderDelegate* _renderDelegate;
     bool _converged = false;
@@ -84,8 +84,11 @@ private:
     uint64_t _image = 0;                // counts restarts, to tell their denoised images apart
     const float* _viewport = nullptr;   // the last that came out, null before the first
     uint32_t _viewportSamples = 0;      // it was made from
+    ucr::Denoiser::Care _viewportCare = ucr::Denoiser::Care::Quick;
     uint32_t _submittedSamples = 0;     // handed over last
+    ucr::Denoiser::Care _submittedCare = ucr::Denoiser::Care::Quick;
     bool _submittedFinished = false;
+    bool _denoisedConverged = false;    // consecutive denoised viewport frames agreed within noiseThreshold
     std::chrono::steady_clock::time_point _submitted;
     double _renderSeconds = 0.0;  // GPU-side time spent on the samples in the film
 };

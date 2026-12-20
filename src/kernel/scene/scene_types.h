@@ -220,6 +220,8 @@ struct UcrVolumeGpu
 #define UCR_FRAME_DOME_VISIBLE_TO_CAMERA 0x1u
 // Some material is a cut-out: shadow rays look for them instead of stopping at any hit.
 #define UCR_FRAME_HAS_CUTOUTS 0x2u
+// Dispatch covers only active 8x8 tiles listed in activeTiles (packed tileX | (tileY << 16)).
+#define UCR_FRAME_COMPACT_TILES 0x4u
 
 // The path guiding grid (kernel/integrator/guiding.h): cells of the hash table and the
 // direction bins of each (16 x 16 over the sphere).

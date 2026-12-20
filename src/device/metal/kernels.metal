@@ -183,7 +183,8 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device float* guideTrain [[buffer(23)]],
                                   device float* guideCounts [[buffer(24)]],
                                   device const float* guideModel [[buffer(25)]],
-                                  device const UcrInstanceGpu* previousInstances [[buffer(26)]],
+                                  device const UcrInstanceGpu* previousInstances [[buffer(26), function_constant(ucr_feature_interactive_fc)]],
+                                  device const uint32_t* activeTiles [[buffer(26), function_constant(ucr_feature_film)]],
                                   constant UcrAovFrame& aovFrame [[buffer(27)]],
                                   device const float* motionKeys [[buffer(28)]],
                                   device const UcrVolumeGpu* volumes [[buffer(29)]],
@@ -200,8 +201,16 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   UCR_INTERACTIVE_TEXTURE(hitDistanceOut, 7),
                                   UCR_INTERACTIVE_TEXTURE(reactiveOut, 8),
                                   UCR_INTERACTIVE_TEXTURE(noiseFreeOut, 9),
-                                  uint2 gid [[thread_position_in_grid]])
+                                  uint2 threadPos [[thread_position_in_grid]],
+                                  uint2 tgid [[threadgroup_position_in_grid]],
+                                  uint2 tid [[thread_position_in_threadgroup]])
 {
+    uint2 gid = threadPos;
+    if (ucr_feature_film && (params.flags & UCR_FRAME_COMPACT_TILES) != 0u)
+    {
+        const uint32_t packed = activeTiles[tgid.x];
+        gid = uint2((packed & 0xffffu) * 8u + tid.x, (packed >> 16u) * 8u + tid.y);
+    }
     if (gid.x >= params.width || gid.y >= params.height)
         return;
     const uint32_t pixel = gid.y * params.width + gid.x;
@@ -389,22 +398,45 @@ kernel void ucr_adaptive_error_kernel(constant UcrFrameParams& params [[buffer(0
 }
 
 // Second pass: a pixel stops when its neighbours are all below the threshold, whatever its own
-// error (kernel/film/adaptive.h says why); the pixels still sampling are counted.
+// error (kernel/film/adaptive.h says why); active pixels and 8x8 tiles are compacted for the next
+// dispatches so fully converged tiles are skipped without losing 2D SIMD coherence.
 kernel void ucr_adaptive_stop_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                      device uint32_t* pixelCount [[buffer(16)]],
                                      device const uint8_t* below [[buffer(17)]],
                                      device atomic_uint* active [[buffer(18)]],
-                                     uint2 gid [[thread_position_in_grid]])
+                                     device uint32_t* activeTiles [[buffer(26)]],
+                                     uint2 gid [[thread_position_in_grid]],
+                                     uint2 tgid [[threadgroup_position_in_grid]],
+                                     uint2 tid [[thread_position_in_threadgroup]])
 {
-    if (gid.x >= params.width || gid.y >= params.height)
-        return;
-    const uint32_t pixel = gid.y * params.width + gid.x;
-    if ((pixelCount[pixel] & UCR_PIXEL_STOPPED) != 0u)
-        return;
-    if (ucr_pixel_stops(params, below, gid.x, gid.y))
-        pixelCount[pixel] |= UCR_PIXEL_STOPPED;
-    else
-        atomic_fetch_add_explicit(active, 1u, memory_order_relaxed);
+    threadgroup atomic_uint tileActive;
+    if (tid.x == 0u && tid.y == 0u)
+        atomic_store_explicit(&tileActive, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (gid.x < params.width && gid.y < params.height)
+    {
+        const uint32_t pixel = gid.y * params.width + gid.x;
+        if ((pixelCount[pixel] & UCR_PIXEL_STOPPED) == 0u)
+        {
+            if (ucr_pixel_stops(params, below, gid.x, gid.y))
+                pixelCount[pixel] |= UCR_PIXEL_STOPPED;
+            else
+                atomic_fetch_add_explicit(&tileActive, 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid.x == 0u && tid.y == 0u)
+    {
+        const uint32_t n = atomic_load_explicit(&tileActive, memory_order_relaxed);
+        if (n > 0u)
+        {
+            atomic_fetch_add_explicit(active, n, memory_order_relaxed);
+            const uint32_t slot = atomic_fetch_add_explicit(active + 1u, 1u, memory_order_relaxed);
+            activeTiles[slot] = (tgid.x & 0xffffu) | (tgid.y << 16u);
+        }
+    }
 }
 
 // An interactive frame to the film's images: the upscaled colour (rows top-down), its alpha from

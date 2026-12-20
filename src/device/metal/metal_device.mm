@@ -68,6 +68,7 @@ enum : NSUInteger
     kSlotGuideCounts = 24,
     kSlotGuideModel = 25,
     kSlotPreviousInstances = 26,
+    kSlotActiveTiles = 26,  // in progressive/final frames (shares slot with interactive-only kSlotPreviousInstances)
     kSlotAovs = 27,
     kSlotMotion = 28,
     kSlotVolumes = 29,
@@ -345,8 +346,11 @@ private:
     id<MTLBuffer> _accumHalf = nil;
     id<MTLBuffer> _pixelCount = nil;
     id<MTLBuffer> _belowThreshold = nil;
-    id<MTLBuffer> _activeCounter = nil;
+    id<MTLBuffer> _activeCounter = nil;  // [0]: active pixels, [1]: active 8x8 tiles
+    id<MTLBuffer> _activeTiles = nil;    // packed (tileX | (tileY << 16)) of active 8x8 tiles
     int64_t _activePixels = -1;
+    uint32_t _activeTileCount = 0;
+    uint32_t _totalTileCount = 0;
     // AOVs (kernel/film/aov_types.h): the kernels' table of them, and what it points to.
     id<MTLBuffer> _aovFrame = nil;
     id<MTLBuffer> _aovFilm = nil;
@@ -1021,14 +1025,21 @@ bool MetalDevice::resizeFilm(int width, int height)
     id<MTLBuffer> accumHalf = makeBuffer(nullptr, pixels * 4 * sizeof(float), @"film half accumulation");
     id<MTLBuffer> pixelCount = makeBuffer(nullptr, pixels * sizeof(uint32_t), @"film sample counts");
     id<MTLBuffer> below = makeBuffer(nullptr, pixels, @"film below threshold");
+    const uint32_t tilesX = uint32_t((width + int(kGroupWidth) - 1) / int(kGroupWidth));
+    const uint32_t tilesY = uint32_t((height + int(kGroupHeight) - 1) / int(kGroupHeight));
+    const uint32_t totalTiles = std::max(1u, tilesX * tilesY);
+    id<MTLBuffer> activeTiles = makeBuffer(nullptr, size_t(totalTiles) * sizeof(uint32_t), @"film active tiles");
     if (!_activeCounter)
-        _activeCounter = makeBuffer(nullptr, sizeof(uint32_t), @"film active pixels");
+        _activeCounter = makeBuffer(nullptr, 2 * sizeof(uint32_t), @"film active counters");
     if (!accum || !color || !depth || !primId || !instanceId || !elementId || !accumHalf ||
-        !pixelCount || !below || !_activeCounter)
+        !pixelCount || !below || !activeTiles || !_activeCounter)
         return false;
     _accumHalf = accumHalf;
     _pixelCount = pixelCount;
     _belowThreshold = below;
+    _activeTiles = activeTiles;
+    _totalTileCount = totalTiles;
+    _activeTileCount = totalTiles;
     _accum = accum;
     _color = color;
     _depth = depth;
@@ -1176,6 +1187,7 @@ void MetalDevice::updateResidency()
     add(_pixelCount);
     add(_belowThreshold);
     add(_activeCounter);
+    add(_activeTiles);
     add(_aovFrame);
     add(_aovFilm);
     add(_aovCrypto);
@@ -1488,6 +1500,12 @@ bool MetalDevice::render(const FrameRequest& request)
     // One pass more than the fade needs, at the film's full share: pixels that stopped sampling
     // are not written again by the path tracer.
     const bool blending = blendSamples > 0u && params.sampleIndex < blendSamples;
+    if (params.sampleIndex == 0)
+        _activeTileCount = _totalTileCount;
+    const bool compactTiles =
+        params.sampleIndex > 0 && params.noiseThreshold > 0.0f && _activeTileCount > 0 && _activeTileCount < _totalTileCount;
+    if (compactTiles)
+        params.flags |= UCR_FRAME_COMPACT_TILES;
     if (blending)
         params.blend = std::min(1.0f, float(lastSample) / float(blendSamples));
     std::memcpy(_params.contents, &params, sizeof(params));
@@ -1503,6 +1521,7 @@ bool MetalDevice::render(const FrameRequest& request)
     [_arguments setAddress:_pixelCount.gpuAddress atIndex:kSlotPixelCount];
     [_arguments setAddress:_belowThreshold.gpuAddress atIndex:kSlotBelowThreshold];
     [_arguments setAddress:_activeCounter.gpuAddress atIndex:kSlotActivePixels];
+    [_arguments setAddress:_activeTiles.gpuAddress atIndex:kSlotActiveTiles];
     [_arguments setAddress:_blueNoise.gpuAddress atIndex:kSlotBlueNoise];
 
     // Path guiding: its grid, emptied when the image starts again and otherwise refitted
@@ -1554,7 +1573,11 @@ bool MetalDevice::render(const FrameRequest& request)
     id<MTLComputePipelineState> stopPipeline = check ? _pipelines.plain(@"ucr_adaptive_stop_kernel") : nil;
     const bool checking = errorPipeline && stopPipeline;
     if (checking)
-        *static_cast<uint32_t*>(_activeCounter.contents) = 0u;
+    {
+        auto* counters = static_cast<uint32_t*>(_activeCounter.contents);
+        counters[0] = 0u;
+        counters[1] = 0u;
+    }
 
     id<MTLComputePipelineState> blendPipeline = blending ? _pipelines.plain(@"ucr_blend_kernel") : nil;
     if (blendPipeline)
@@ -1566,6 +1589,11 @@ bool MetalDevice::render(const FrameRequest& request)
     id<MTL4ArgumentTable> arguments = _arguments;
     const MTLSize grid = MTLSizeMake(NSUInteger(_width), NSUInteger(_height), 1);
     const MTLSize group = MTLSizeMake(kGroupWidth, kGroupHeight, 1);
+    const MTLSize traceGrid =
+        compactTiles ? MTLSizeMake(NSUInteger(_activeTileCount) * kGroupWidth, kGroupHeight, 1) : grid;
+    const MTLSize stopGrid =
+        MTLSizeMake(((NSUInteger(_width) + kGroupWidth - 1) / kGroupWidth) * kGroupWidth,
+                    ((NSUInteger(_height) + kGroupHeight - 1) / kGroupHeight) * kGroupHeight, 1);
     const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
         if (guidePipeline)
         {
@@ -1578,7 +1606,7 @@ bool MetalDevice::render(const FrameRequest& request)
         }
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:arguments];
-        [encoder dispatchThreads:grid threadsPerThreadgroup:group];
+        [encoder dispatchThreads:traceGrid threadsPerThreadgroup:group];
         if (blendPipeline)
         {
             [encoder barrierAfterEncoderStages:MTLStageDispatch
@@ -1600,12 +1628,16 @@ bool MetalDevice::render(const FrameRequest& request)
                        beforeEncoderStages:MTLStageDispatch
                          visibilityOptions:MTL4VisibilityOptionDevice];
         [encoder setComputePipelineState:stopPipeline];
-        [encoder dispatchThreads:grid threadsPerThreadgroup:group];
+        [encoder dispatchThreads:stopGrid threadsPerThreadgroup:group];
     });
     if (!ok)
         return false;
     if (checking)
-        _activePixels = int64_t(*static_cast<const uint32_t*>(_activeCounter.contents));
+    {
+        const auto* counters = static_cast<const uint32_t*>(_activeCounter.contents);
+        _activePixels = int64_t(counters[0]);
+        _activeTileCount = counters[1];
+    }
     else if (params.sampleIndex == 0)
         _activePixels = params.noiseThreshold > 0.0f ? int64_t(_width) * _height : -1;
     return true;

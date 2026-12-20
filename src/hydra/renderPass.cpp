@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -37,6 +38,56 @@ constexpr double kDenoiseSeconds = 1.0, kDenoiseSecondsShare = 0.2;
 // From so many samples on, and for images so far apart, noisy guides are cleaned first.
 constexpr uint32_t kCarefulSamples = 8;
 constexpr double kCarefulSeconds = 0.3;
+
+// Compares two consecutive denoised viewport frames (tone-mapped RGB) over 16x16 tiles.
+// Stopping only when both the whole-image RMS and the worst 16x16 tile RMS fall below scaled
+// noiseThreshold prevents premature convergence when a small glossy/shadow patch is still noisy.
+bool DenoisedImagesConverged(const float* prev, const float* curr, int width, int height, float threshold)
+{
+    constexpr int kTile = 16;
+    const int tilesX = (width + kTile - 1) / kTile;
+    const int tilesY = (height + kTile - 1) / kTile;
+    const size_t tileCount = size_t(tilesX) * size_t(tilesY);
+    std::vector<double> tileSum(tileCount, 0.0);
+    std::vector<double> tileMax(tileCount, 0.0);
+    WorkParallelForN(tileCount, [&](size_t begin, size_t end) {
+        const auto tone = [](float v) -> double {
+            const double x = v > 0.0f ? double(v) : 0.0;
+            return x / (1.0 + x);
+        };
+        for (size_t t = begin; t < end; ++t)
+        {
+            const int tx = int(t % size_t(tilesX)) * kTile;
+            const int ty = int(t / size_t(tilesX)) * kTile;
+            const int xEnd = std::min(tx + kTile, width);
+            const int yEnd = std::min(ty + kTile, height);
+            double sum = 0.0;
+            size_t count = 0;
+            for (int y = ty; y < yEnd; ++y)
+                for (int x = tx; x < xEnd; ++x)
+                {
+                    const size_t p = (size_t(y) * size_t(width) + size_t(x)) * 4;
+                    for (size_t c = 0; c < 3; ++c)
+                    {
+                        const double d = tone(curr[p + c]) - tone(prev[p + c]);
+                        sum += d * d;
+                    }
+                    ++count;
+                }
+            tileSum[t] = sum;
+            tileMax[t] = count > 0 ? std::sqrt(sum / double(count * 3)) : 0.0;
+        }
+    }, 16);
+    double totalSum = 0.0, worstTile = 0.0;
+    for (size_t t = 0; t < tileCount; ++t)
+    {
+        totalSum += tileSum[t];
+        worstTile = std::max(worstTile, tileMax[t]);
+    }
+    const double pixels = double(size_t(width) * size_t(height));
+    const double imageRms = pixels > 0.0 ? std::sqrt(totalSum / (pixels * 3.0)) : 0.0;
+    return imageRms < 0.15 * double(threshold) && worstTile < 0.6 * double(threshold);
+}
 
 bool IsAverage(uint32_t type)
 {
@@ -331,7 +382,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         ++_image;
         _viewport = nullptr;
         _viewportSamples = _submittedSamples = 0;
+        _viewportCare = _submittedCare = ucr::Denoiser::Care::Quick;
         _submittedFinished = false;
+        _denoisedConverged = false;
         _samples = 0;
         _allStopped = false;
         _renderSeconds = 0.0;
@@ -437,7 +490,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _fades = _fadeFromInteractive && !(viewportDenoise && _viewportDenoiser->state() == ucr::ViewportDenoiser::State::Ready);
     request.blendSamples =
         _fades ? std::min({kFadeSamples, maxSamples, noiseThreshold > 0.0f ? minSamples : maxSamples}) : 0u;
-    while (!interactiveFrame && _samples < maxSamples && !_allStopped)
+    while (!interactiveFrame && _samples < maxSamples && !_allStopped && !_denoisedConverged)
     {
         request.sampleIndex = _samples;
         request.samplesPerPixel = 1;
@@ -455,18 +508,21 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
             break;
     }
     const bool wasConverged = _converged && !restart;
-    const bool sampled = _samples >= maxSamples || _allStopped;
-    _converged = sampled && _refinedView == _lastView;
+    const bool canFinish = _refinedView == _lastView;
+    const bool sampled = _samples >= maxSamples || _allStopped || _denoisedConverged;
+    _converged = sampled && canFinish;
     const ucr::FilmView film = device->film();
     bool newlyDenoised = false;
     if (viewportDenoise && !interactiveFrame && _samples >= request.blendSamples)
     {
         const bool noisyGuides = std::any_of(lens, lens + 4, [](float axis) { return axis != 0.0f; }) ||
                                  !scene->motion.empty() || !cameraMotion.empty() || !scene->volumeInstances.empty();
-        newlyDenoised = _DenoiseViewport(film, albedoChannel, normalChannel, noisyGuides, _converged && !denoising);
+        newlyDenoised = _DenoiseViewport(film, albedoChannel, normalChannel, noisyGuides, noiseThreshold, minSamples,
+                                         canFinish && !denoising, _converged && !denoising);
         // The image is not finished before it has been denoised for good.
         if (!denoising && _viewportDenoiser->state() != ucr::ViewportDenoiser::State::Failed)
-            _converged = _converged && _submittedFinished && _viewport && _viewportSamples == _samples;
+            _converged = (_samples >= maxSamples || _allStopped || _denoisedConverged) && canFinish &&
+                         _submittedFinished && _viewport && _viewportSamples == _samples;
     }
     if (denoising && _converged && _denoised.empty() && film.aovs && request.debugView == UCR_DEBUG_VIEW_NONE)
         _Denoise(film, channels, albedoChannel, normalChannel, denoise == "all");
@@ -555,18 +611,35 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
 }
 
 bool HdUcrRenderPass::_DenoiseViewport(ucr::FilmView const& film, size_t albedo, size_t normal, bool noisyGuides,
-                                        bool finished)
+                                        float noiseThreshold, uint32_t minSamples, bool canFinish, bool finished)
 {
     using State = ucr::ViewportDenoiser::State;
+    using Care = ucr::Denoiser::Care;
     ucr::ViewportDenoiser& denoiser = *_viewportDenoiser;
     bool fresh = false;
     const auto take = [&] {
         const float* image = denoiser.take(_image);
         if (!image || image == _viewport)
             return;
+        const float* previous = _viewport;
+        const uint32_t previousSamples = _viewportSamples;
+        const Care previousCare = _viewportCare;
         _viewport = image;
         _viewportSamples = _submittedSamples;
+        _viewportCare = _submittedCare;
         fresh = true;
+        // Stop early when two consecutive denoised viewport frames of the same Care mode agree
+        // across every 16x16 tile after a meaningful jump in samples.
+        if (!finished && !_denoisedConverged && canFinish && noiseThreshold > 0.0f && previous &&
+            previousCare == _viewportCare && _viewportCare != Care::Finished &&
+            previousSamples >= std::max(minSamples, 16u) &&
+            _viewportSamples >= std::max(minSamples * 2u, 32u) &&
+            double(_viewportSamples) >= 1.4 * double(previousSamples) &&
+            DenoisedImagesConverged(previous, image, film.width, film.height, noiseThreshold))
+        {
+            _denoisedConverged = true;
+            finished = true;
+        }
     };
     // The first image is worth a short wait, and so is the last: there is nothing else to do then.
     const auto wait = [&] { return !_viewport || finished ? kDenoiseWait : std::chrono::milliseconds(0); };
@@ -610,9 +683,9 @@ bool HdUcrRenderPass::_DenoiseViewport(ucr::FilmView const& film, size_t albedo,
     }, 4096);
     _submittedSamples = _samples;
     _submittedFinished = finished;
+    _submittedCare = finished ? Care::Finished : noisyGuides && careful ? Care::NoisyGuides : Care::Quick;
     _submitted = now;
-    using Care = ucr::Denoiser::Care;
-    denoiser.submit(_image, finished ? Care::Finished : noisyGuides && careful ? Care::NoisyGuides : Care::Quick);
+    denoiser.submit(_image, _submittedCare);
     if (denoiser.idle(wait()))
         take();
     return fresh;
