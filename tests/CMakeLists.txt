@@ -125,7 +125,7 @@ add_dependencies(exr_test ucr)
 set_target_properties(exr_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 if(UCR_ENABLE_METAL)
-    if(UCR_METAL AND UCR_METALLIB_TOOL AND TARGET MaterialXGenMsl AND TARGET MaterialXRenderMsl)
+    if(UCR_METAL_KERNELS STREQUAL "OFFLINE" AND TARGET MaterialXGenMsl AND TARGET MaterialXRenderMsl)
         set(_mat_eval_air "${CMAKE_CURRENT_BINARY_DIR}/material_eval_kernel.air")
         set(_mat_eval_lib "${CMAKE_CURRENT_BINARY_DIR}/material_eval_kernel.metallib")
         add_custom_command(

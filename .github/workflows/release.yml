@@ -1,0 +1,378 @@
+# Builds and tests usdcc-render across all supported OS variants against olihey/usdcc's
+# pinned OpenUSD install. When a GitHub Release is published (or manually dispatched with
+# bump_usdcc=true), and ONLY after every OS build succeeds, opens a PR in olihey/usdcc
+# updating deps/usd-plugins/usdcc-render.json so the next usdcc release ships the new build.
+name: Release
+
+on:
+  release:
+    types: [published]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Tag, branch, or commit SHA to build (empty = current ref)
+        type: string
+        default: ''
+      bump_usdcc:
+        description: Open a PR in olihey/usdcc after all OS builds succeed
+        type: boolean
+        default: false
+      auto_merge:
+        description: Enable squash auto-merge on the olihey/usdcc PR
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Resolves the exact commit SHA, pin version, and whether to bump olihey/usdcc, and
+  # runs unit tests for the CI helper script.
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+      short_commit: ${{ steps.meta.outputs.short_commit }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      branch: ${{ steps.meta.outputs.branch }}
+      should_bump: ${{ steps.meta.outputs.should_bump }}
+      auto_merge: ${{ steps.meta.outputs.auto_merge }}
+      release_url: ${{ steps.meta.outputs.release_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || (github.event_name == 'workflow_dispatch' && (inputs.ref || github.ref) || github.sha) }}
+
+      - name: Test CI scripts
+        run: python3 -m unittest discover -s tests/ci -p "*_test.py" -v
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
+          RELEASE_DRAFT: ${{ github.event.release.draft || false }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease || false }}
+          RELEASE_URL: ${{ github.event.release.html_url || '' }}
+          INPUT_REF: ${{ inputs.ref || '' }}
+          INPUT_BUMP: ${{ inputs.bump_usdcc || false }}
+          INPUT_AUTO_MERGE: ${{ inputs.auto_merge || false }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          tag=""
+          should_bump="false"
+          auto_merge="false"
+
+          if [ "$EVENT_NAME" = "release" ]; then
+            tag="$RELEASE_TAG"
+            if [ "$RELEASE_DRAFT" != "true" ] && [ "$RELEASE_PRERELEASE" != "true" ]; then
+              should_bump="true"
+              auto_merge="true"
+            else
+              echo "::notice::Skipping olihey/usdcc pin bump for draft/prerelease '$RELEASE_TAG'."
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$INPUT_REF" ] && git rev-parse --verify "refs/tags/${INPUT_REF#refs/tags/}" >/dev/null 2>&1; then
+              tag="${INPUT_REF#refs/tags/}"
+            fi
+            should_bump="$INPUT_BUMP"
+            auto_merge="$INPUT_AUTO_MERGE"
+          fi
+
+          python3 tools/ci/bump_usdcc_pin.py \
+            --commit "$commit" \
+            --tag "$tag" \
+            --cmake-lists CMakeLists.txt \
+            --resolve-only \
+            --github-output
+
+          {
+            echo "tag=$tag"
+            echo "should_bump=$should_bump"
+            echo "auto_merge=$auto_merge"
+            echo "release_url=$RELEASE_URL"
+          } >> "$GITHUB_OUTPUT"
+
+  # Builds and tests every supported OS variant against olihey/usdcc's pinned OpenUSD
+  # install. `bump-usdcc` depends on this job, so any OS failure blocks the usdcc PR.
+  build:
+    needs: [resolve]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-26
+          # Add future OS variants here (e.g. linux-x64 on ubuntu-24.04, win64 on
+          # windows-2022) once usdcc-render and usdcc support them.
+    name: build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - name: Checkout usdcc-render
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+
+      # Sparse checkout of olihey/usdcc to read its pinned OpenUSD asset name and check scene.
+      - name: Checkout usdcc build pins
+        uses: actions/checkout@v7
+        with:
+          repository: olihey/usdcc
+          ref: master
+          path: _usdcc
+          sparse-checkout: |
+            deps
+            tools
+            test_data/usdcc-render
+
+      - name: Name the pinned OpenUSD asset
+        id: asset
+        run: python3 _usdcc/tools/ci/usd_asset.py --github-output
+
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: brew install --quiet ninja uv
+
+      # uv's Python matches olihey/usdcc's macOS workflows (non-framework build).
+      - name: Set up Python (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          uv python install '${{ steps.asset.outputs.python }}'
+          python=$(uv python find --no-project --managed-python '${{ steps.asset.outputs.python }}')
+          dirname "$python" >> "$GITHUB_PATH"
+          python_root=$("$python" -c "import sys; print(sys.prefix)")
+          echo "PYTHON_ROOT=$python_root" >> "$GITHUB_ENV"
+          "$python" -c "import platform, sys; print(sys.version, platform.machine(), sys.prefix)"
+
+      - name: Fetch OpenUSD from olihey/usdcc
+        run: |
+          if ! gh release download '${{ steps.asset.outputs.tag }}' --repo olihey/usdcc \
+            --pattern '${{ steps.asset.outputs.zip }}' --dir "$RUNNER_TEMP"; then
+            echo "::error::No ${{ steps.asset.outputs.zip }} in olihey/usdcc release ${{ steps.asset.outputs.tag }}."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/deps"
+          unzip -q "$RUNNER_TEMP/${{ steps.asset.outputs.zip }}" -d "$RUNNER_TEMP/deps/usd"
+          rm "$RUNNER_TEMP/${{ steps.asset.outputs.zip }}"
+          echo "USD_INSTALL=$RUNNER_TEMP/deps/usd" >> "$GITHUB_ENV"
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$USD_INSTALL" \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/install" \
+            -DPython3_ROOT_DIR="$PYTHON_ROOT" \
+            -DUCR_PXR_ROOT="$USD_INSTALL" \
+            -DUCR_BUILD_CLI=ON \
+            -DBUILD_TESTING=ON \
+            -DUCR_METAL_KERNELS=SOURCE \
+            -DUCR_BUILD_PIPELINE_ARCHIVE=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build build --parallel
+          cmake --install build --prefix "$RUNNER_TEMP/install"
+
+      # Hosted macOS runners do not expose a Metal 4 GPU, so run the full CPU test suite.
+      - name: Run CPU tests
+        env:
+          UCR_BACKEND: cpu
+          UCR_VIEWPORT_DENOISE: '0'
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 600 \
+            -R '^(material_tests|lpe_test|render_stats_test|exr_test|mesh_sharing_test|subdivision_test|displacement_test|cpu_(curves|motion|dof|light|aov|bsdf|shading_env|lookdev|volume)_test)$'
+
+      # Smoke-check the installed plugin over OpenUSD using usdcc's own check.usda scene.
+      - name: Verify installed plugin against usdcc check scene
+        env:
+          UCR_BACKEND: cpu
+          UCR_VIEWPORT_DENOISE: '0'
+        run: |
+          test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr.dylib"
+          test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/plugInfo.json"
+          cp -R "$RUNNER_TEMP/install/plugin/usd/." "$USD_INSTALL/plugin/usd/"
+          pxr_python=""
+          for candidate in "$USD_INSTALL"/lib/site-packages "$USD_INSTALL"/lib/python "$USD_INSTALL"/lib/python*/site-packages; do
+            if [ -f "$candidate/pxr/__init__.py" ]; then
+              pxr_python="$candidate"
+              break
+            fi
+          done
+          if [ -z "$pxr_python" ]; then
+            echo "::error::Could not find pxr Python bindings under $USD_INSTALL/lib"
+            exit 1
+          fi
+          PYTHONPATH="$pxr_python" \
+          DYLD_LIBRARY_PATH="$USD_INSTALL/lib" \
+          "$PYTHON_ROOT/bin/python3" - "$USD_INSTALL" "$PWD/_usdcc/test_data/usdcc-render/check.usda" <<'PY'
+          import os, struct, sys, tempfile, time, zlib
+          from pxr import Plug, Tf, Usd, UsdAppUtils, UsdGeom
+
+          install, scene = sys.argv[1], sys.argv[2]
+          plugin = Plug.Registry().GetPluginWithName("hdUcr")
+          assert plugin is not None, "OpenUSD did not find hdUcr"
+          assert plugin.Load(), "hdUcr failed to load"
+          listed = {t.typeName for t in Plug.Registry.GetAllDerivedTypes(Tf.Type.FindByName("HdRendererPlugin"))}
+          assert "HdUcrRendererPlugin" in listed, f"HdUcrRendererPlugin missing from {listed}"
+
+          picture = os.path.join(tempfile.mkdtemp(), "check.png")
+          stage = Usd.Stage.Open(scene)
+          camera = next(UsdGeom.Camera(p) for p in stage.Traverse() if p.IsA(UsdGeom.Camera))
+          recorder = UsdAppUtils.FrameRecorder("HdUcrRendererPlugin", False)
+          recorder.SetImageWidth(320)
+          t0 = time.time()
+          recorder.Record(stage, camera, Usd.TimeCode.Default(), picture)
+          dt = time.time() - t0
+
+          data = open(picture, "rb").read()
+          offset, chunks, header = 8, b"", None
+          while offset < len(data):
+              length, kind = struct.unpack(">I4s", data[offset:offset + 8])
+              body = data[offset + 8:offset + 8 + length]
+              header = body if kind == b"IHDR" else header
+              chunks += body if kind == b"IDAT" else b""
+              offset += 12 + length
+          width, height, _depth, colour = struct.unpack(">IIBB", header[:10])
+          channels = {0: 1, 2: 3, 4: 2, 6: 4}[colour]
+          raw, stride, rows, prev = zlib.decompress(chunks), width * channels, [], bytearray(width * channels)
+          for row in range(height):
+              filt = raw[row * (stride + 1)]
+              line = bytearray(raw[row * (stride + 1) + 1:(row + 1) * (stride + 1)])
+              for i in range(stride):
+                  left = line[i - channels] if i >= channels else 0
+                  up = prev[i]
+                  corner = prev[i - channels] if i >= channels else 0
+                  p = left + up - corner
+                  pa, pb, pc = abs(p - left), abs(p - up), abs(p - corner)
+                  paeth = left if (pa <= pb and pa <= pc) else (up if pb <= pc else corner)
+                  line[i] = (line[i] + (0, left, up, (left + up) // 2, paeth)[filt]) & 255
+              rows.append(line)
+              prev = line
+          colour_ch = min(channels, 3)
+          mean = sum(line[i] for line in rows for i in range(stride) if i % channels < colour_ch) / (width * height * colour_ch * 255.0)
+          red = sum(line[i] for line in rows for i in range(0, stride, channels))
+          green = sum(line[i] for line in rows for i in range(1, stride, channels))
+          ratio = red / max(green, 1)
+          print(f"check.usda rendered {width}x{height} in {dt:.1f}s: mean={mean:.3f}, red/green={ratio:.2f}")
+          assert mean >= 0.05, f"Rendered image too dark: mean={mean:.3f}"
+          assert ratio >= 1.1, f"Rendered material not red enough: ratio={ratio:.2f}"
+          PY
+
+  # Runs ONLY after every OS variant in `build` has succeeded. Creates a branch and PR
+  # in olihey/usdcc updating deps/usd-plugins/usdcc-render.json so the next usdcc release
+  # ships the new usdcc-render build.
+  bump-usdcc:
+    needs: [resolve, build]
+    if: needs.resolve.outputs.should_bump == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.USDCC_BUMP_TOKEN }}
+      TARGET_COMMIT: ${{ needs.resolve.outputs.commit }}
+      TARGET_SHORT_COMMIT: ${{ needs.resolve.outputs.short_commit }}
+      TARGET_TAG: ${{ needs.resolve.outputs.tag }}
+      TARGET_VERSION: ${{ needs.resolve.outputs.version }}
+      TARGET_BRANCH: ${{ needs.resolve.outputs.branch }}
+      AUTO_MERGE: ${{ needs.resolve.outputs.auto_merge }}
+      RELEASE_URL: ${{ needs.resolve.outputs.release_url }}
+    steps:
+      - name: Check USDCC_BUMP_TOKEN secret
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Secret USDCC_BUMP_TOKEN is not set. Add a fine-grained PAT with Contents (Read & Write) and Pull requests (Read & Write) on olihey/usdcc."
+            exit 1
+          fi
+
+      - name: Checkout usdcc-render CI script
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: usdcc-render
+          sparse-checkout: |
+            tools/ci
+
+      - name: Checkout olihey/usdcc
+        uses: actions/checkout@v7
+        with:
+          repository: olihey/usdcc
+          ref: master
+          token: ${{ secrets.USDCC_BUMP_TOKEN }}
+          path: usdcc
+
+      - name: Update deps/usd-plugins/usdcc-render.json
+        id: bump
+        run: |
+          python3 usdcc-render/tools/ci/bump_usdcc_pin.py \
+            --pin usdcc/deps/usd-plugins/usdcc-render.json \
+            --commit "$TARGET_COMMIT" \
+            --version "$TARGET_VERSION" \
+            --github-output
+
+      - name: Push branch and open PR in olihey/usdcc
+        if: steps.bump.outputs.changed == 'true'
+        working-directory: usdcc
+        env:
+          OLD_VERSION: ${{ steps.bump.outputs.old_version }}
+          OLD_COMMIT: ${{ steps.bump.outputs.old_commit }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin "$TARGET_BRANCH" || true
+          git checkout -B "$TARGET_BRANCH"
+          git add deps/usd-plugins/usdcc-render.json
+          git commit -m "USD plugins: update usdcc-render to $TARGET_VERSION"
+          git push --force-with-lease origin "HEAD:refs/heads/$TARGET_BRANCH"
+
+          title="USD plugins: update usdcc-render to $TARGET_VERSION"
+          release_line=""
+          if [ -n "$RELEASE_URL" ]; then
+            release_line=$'\n'"- **Release:** $RELEASE_URL"
+          fi
+          body="Updates the pinned \`usdcc-render\` commit in \`deps/usd-plugins/usdcc-render.json\`.
+
+          - **Version:** \`$OLD_VERSION\` → \`$TARGET_VERSION\`
+          - **Commit:** \`$OLD_COMMIT\` → \`$TARGET_COMMIT\`${release_line}
+          - **Verified by:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          Once merged to \`master\`, \`.github/workflows/deps-usd-plugins.yml\` will automatically build and publish the new \`usdcc-render\` pack against the pinned OpenUSD release for the next \`usdcc\` release."
+
+          existing=$(gh pr list --repo olihey/usdcc --head "$TARGET_BRANCH" --state open --json url --jq '.[0].url // empty')
+          if [ -n "$existing" ]; then
+            echo "Updating existing PR: $existing"
+            gh pr edit "$existing" --repo olihey/usdcc --title "$title" --body "$body"
+            pr_url="$existing"
+          else
+            pr_url=$(gh pr create --repo olihey/usdcc \
+              --base master \
+              --head "$TARGET_BRANCH" \
+              --title "$title" \
+              --body "$body" \
+              --label build)
+            echo "Created PR: $pr_url"
+          fi
+
+          if [ "$AUTO_MERGE" = "true" ]; then
+            gh pr merge "$pr_url" --repo olihey/usdcc --squash --auto \
+              || echo "::warning::Could not enable auto-merge on $pr_url; merge manually once checks pass."
+          fi
+
+      - name: Nothing to update
+        if: steps.bump.outputs.changed != 'true'
+        run: |
+          echo "::notice::olihey/usdcc already pins usdcc-render at $TARGET_VERSION ($TARGET_SHORT_COMMIT)."
