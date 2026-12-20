@@ -13,7 +13,7 @@
 
 namespace ucr {
 
-class InteractiveFrame
+class API_AVAILABLE(macos(26.0)) InteractiveFrame
 {
 public:
     // Makes the textures and the scaler for an output size and scale. The scaler compiles its

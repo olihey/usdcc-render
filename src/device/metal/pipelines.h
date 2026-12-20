@@ -18,7 +18,7 @@ namespace ucr {
 
 constexpr const char* kPipelineArchiveName = "ucr_pipelines.mtl4archive";
 
-class PipelineCache
+class API_AVAILABLE(macos(26.0)) PipelineCache
 {
 public:
     // archive may be nil; what it lacks is compiled (and kept by the system's own cache).

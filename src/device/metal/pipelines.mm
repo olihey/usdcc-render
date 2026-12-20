@@ -23,6 +23,7 @@ NSArray<NSString*>* plainKernels()
     ];
 }
 
+API_AVAILABLE(macos(26.0))
 MTL4ComputePipelineDescriptor* pathTraceDescriptor(id<MTLLibrary> library, uint32_t features)
 {
     MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
@@ -42,6 +43,7 @@ MTL4ComputePipelineDescriptor* pathTraceDescriptor(id<MTLLibrary> library, uint3
     return descriptor;
 }
 
+API_AVAILABLE(macos(26.0))
 MTL4ComputePipelineDescriptor* plainDescriptor(id<MTLLibrary> library, NSString* name)
 {
     MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];

@@ -32,6 +32,8 @@ else()
 endif()
 
 if(UCR_ENABLE_METAL)
+    option(UCR_BUILD_PIPELINE_ARCHIVE
+           "Precompile generic Metal pipelines for this machine's GPU" ON)
     set(_kernel_entry "${CMAKE_CURRENT_SOURCE_DIR}/device/metal/kernels.metal")
     target_sources(ucr_device PRIVATE device/metal/metal_device.mm device/metal/pipelines.mm
         device/metal/interactive.mm)
@@ -67,18 +69,22 @@ if(UCR_ENABLE_METAL)
             VERBATIM
         )
         # The generic pipelines compiled for this machine's GPU, for a first image without compiles.
-        add_executable(ucr_archive_tool device/metal/archive_tool.mm device/metal/pipelines.mm)
-        target_compile_options(ucr_archive_tool PRIVATE -fobjc-arc)
-        target_link_libraries(ucr_archive_tool PRIVATE ucr_kernel "-framework Metal" "-framework Foundation")
-        set(UCR_PIPELINE_ARCHIVE "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_pipelines.mtl4archive")
-        add_custom_command(
-            OUTPUT "${UCR_PIPELINE_ARCHIVE}"
-            COMMAND ucr_archive_tool "${UCR_METALLIB}" "${UCR_PIPELINE_ARCHIVE}"
-            DEPENDS ucr_archive_tool "${UCR_METALLIB}"
-            COMMENT "Compiling the generic pipelines"
-            VERBATIM
-        )
-        add_custom_target(ucr_metallib ALL DEPENDS "${UCR_METALLIB}" "${UCR_PIPELINE_ARCHIVE}")
+        set(_metallib_deps "${UCR_METALLIB}")
+        if(UCR_BUILD_PIPELINE_ARCHIVE)
+            add_executable(ucr_archive_tool device/metal/archive_tool.mm device/metal/pipelines.mm)
+            target_compile_options(ucr_archive_tool PRIVATE -fobjc-arc)
+            target_link_libraries(ucr_archive_tool PRIVATE ucr_kernel "-framework Metal" "-framework Foundation")
+            set(UCR_PIPELINE_ARCHIVE "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_pipelines.mtl4archive")
+            add_custom_command(
+                OUTPUT "${UCR_PIPELINE_ARCHIVE}"
+                COMMAND ucr_archive_tool "${UCR_METALLIB}" "${UCR_PIPELINE_ARCHIVE}"
+                DEPENDS ucr_archive_tool "${UCR_METALLIB}"
+                COMMENT "Compiling the generic pipelines"
+                VERBATIM
+            )
+            list(APPEND _metallib_deps "${UCR_PIPELINE_ARCHIVE}")
+        endif()
+        add_custom_target(ucr_metallib ALL DEPENDS ${_metallib_deps})
         add_dependencies(ucr_device ucr_metallib)
         target_compile_definitions(ucr_device PRIVATE UCR_METAL_KERNELS_OFFLINE=1)
     else()
@@ -119,8 +125,10 @@ if(UCR_OIDN_LIBRARY)
 endif()
 
 # And the file writer, for the command line renderer and the tests.
-add_library(ucr_exr STATIC output/exr_writer.cpp)
-target_link_libraries(ucr_exr PUBLIC ucr_kernel OpenEXR::OpenEXR)
+if(UCR_BUILD_CLI OR BUILD_TESTING)
+    add_library(ucr_exr STATIC output/exr_writer.cpp)
+    target_link_libraries(ucr_exr PUBLIC ucr_kernel OpenEXR::OpenEXR)
+endif()
 
 # The Hydra render delegate, a USD plugin.
 add_library(hdUcr SHARED
@@ -169,9 +177,12 @@ configure_file(hydra/plugInfo.json.in "${UCR_PLUGIN_DIR}/hdUcr/resources/plugInf
 # at the plugin's own. It is not installed: an OpenUSD install's plugin/usd has its own.
 file(WRITE "${UCR_PLUGIN_DIR}/plugInfo.json" "{ \"Includes\": [ \"*/resources/\" ] }\n")
 
-install(TARGETS hdUcr LIBRARY DESTINATION plugin/usd)
+install(TARGETS hdUcr LIBRARY DESTINATION plugin/usd RUNTIME DESTINATION plugin/usd)
 install(FILES "${UCR_PLUGIN_DIR}/hdUcr/resources/plugInfo.json"
         DESTINATION plugin/usd/hdUcr/resources)
 if(UCR_METALLIB)
-    install(FILES "${UCR_METALLIB}" "${UCR_PIPELINE_ARCHIVE}" DESTINATION plugin/usd/hdUcr/resources)
+    install(FILES "${UCR_METALLIB}" DESTINATION plugin/usd/hdUcr/resources)
+    if(UCR_PIPELINE_ARCHIVE)
+        install(FILES "${UCR_PIPELINE_ARCHIVE}" DESTINATION plugin/usd/hdUcr/resources)
+    endif()
 endif()

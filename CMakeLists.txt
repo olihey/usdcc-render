@@ -23,8 +23,14 @@ message(STATUS "usdcc-render: OpenUSD ${PXR_VERSION} from ${UCR_PXR_ROOT}")
 
 # Subdivision surfaces.
 find_package(OpenSubdiv CONFIG REQUIRED)
-# The final frames' files.
-find_package(OpenEXR CONFIG REQUIRED)
+
+option(UCR_BUILD_CLI "Build the ucr command line renderer" ON)
+include(CTest)
+
+# The final frames' files (used by the ucr CLI and tests).
+if(UCR_BUILD_CLI OR BUILD_TESTING)
+    find_package(OpenEXR CONFIG REQUIRED)
+endif()
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
@@ -69,9 +75,9 @@ endif()
 set(UCR_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugin/usd")
 
 add_subdirectory(src)
-add_subdirectory(tools/ucr)
-
-include(CTest)
+if(UCR_BUILD_CLI)
+    add_subdirectory(tools/ucr)
+endif()
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()

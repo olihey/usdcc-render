@@ -111,6 +111,7 @@ struct MeshEntry
     id<MTLAccelerationStructure> blas = nil;
 };
 
+API_AVAILABLE(macos(26.0))
 MTL4AccelerationStructureGeometryDescriptor* triangleGeometry(const MeshEntry& entry)
 {
     const MeshDesc& mesh = *entry.desc;
@@ -129,6 +130,7 @@ MTL4AccelerationStructureGeometryDescriptor* triangleGeometry(const MeshEntry& e
 }
 
 // The buffers of every key of count elements, stride bytes each, from address on: a run of entry.keyTable.
+API_AVAILABLE(macos(26.0))
 MTL4BufferRange keyRanges(const MeshEntry& entry, size_t run, uint64_t address, size_t count, size_t stride)
 {
     const size_t keys = entry.desc->keys;
@@ -139,6 +141,7 @@ MTL4BufferRange keyRanges(const MeshEntry& entry, size_t run, uint64_t address, 
                                keys * sizeof(MTL4BufferRange));
 }
 
+API_AVAILABLE(macos(26.0))
 MTL4AccelerationStructureGeometryDescriptor* movingTriangleGeometry(const MeshEntry& entry)
 {
     const MeshDesc& mesh = *entry.desc;
@@ -155,6 +158,7 @@ MTL4AccelerationStructureGeometryDescriptor* movingTriangleGeometry(const MeshEn
     return geometry;
 }
 
+API_AVAILABLE(macos(26.0))
 MTL4AccelerationStructureGeometryDescriptor* movingCurveGeometry(const MeshEntry& entry)
 {
     const MeshDesc& mesh = *entry.desc;
@@ -181,6 +185,7 @@ MTL4AccelerationStructureGeometryDescriptor* movingCurveGeometry(const MeshEntry
     return geometry;
 }
 
+API_AVAILABLE(macos(26.0))
 MTL4AccelerationStructureGeometryDescriptor* curveGeometry(const MeshEntry& entry)
 {
     const MeshDesc& mesh = *entry.desc;
@@ -208,7 +213,7 @@ MTL4AccelerationStructureGeometryDescriptor* curveGeometry(const MeshEntry& entr
 }
 
 // A mesh whose acceleration structure is still to be built.
-struct MeshBuild
+struct API_AVAILABLE(macos(26.0)) MeshBuild
 {
     MeshEntry entry;
     MTL4PrimitiveAccelerationStructureDescriptor* descriptor = nil;
@@ -218,7 +223,7 @@ struct MeshBuild
 // Acceleration structures and scratch memory built at a time.
 constexpr size_t kMeshBatchBytes = size_t(256) << 20;
 
-class MetalDevice final : public Device
+class API_AVAILABLE(macos(26.0)) MetalDevice final : public Device
 {
 public:
     // An upscaler still being made is waited for: a process that ends meanwhile would take the
@@ -1699,15 +1704,21 @@ std::unique_ptr<Device> createMetalDevice(const DeviceOptions& options, std::str
 {
     @autoreleasepool
     {
-        auto device = std::make_unique<MetalDevice>();
-        std::string why;
-        if (!device->init(options, &why))
+        if (@available(macOS 26.0, *))
         {
-            if (reason)
-                *reason = why;
-            return nullptr;
+            auto device = std::make_unique<MetalDevice>();
+            std::string why;
+            if (!device->init(options, &why))
+            {
+                if (reason)
+                    *reason = why;
+                return nullptr;
+            }
+            return device;
         }
-        return device;
+        if (reason)
+            *reason = "Metal 4 requires macOS 26 or later";
+        return nullptr;
     }
 }
 

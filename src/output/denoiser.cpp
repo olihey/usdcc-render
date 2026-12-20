@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
 #include <utility>
 #include <vector>
 
@@ -327,7 +328,10 @@ std::unique_ptr<Denoiser> Denoiser::create(const std::string& directory, std::st
     if (const char* named = std::getenv("UCR_OIDN_LIBRARY"))
         candidates.push_back(named);
     if (!directory.empty())
+    {
         candidates.push_back(directory + "/" + file);
+        candidates.push_back((std::filesystem::path(directory).parent_path() / "lib" / file).string());
+    }
 #ifdef UCR_OIDN_LIBRARY_PATH
     candidates.push_back(UCR_OIDN_LIBRARY_PATH);
 #endif

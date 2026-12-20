@@ -106,7 +106,19 @@ void InteractiveFrame::make(id<MTLDevice> device, id<MTL4Compiler> compiler, int
     _normal = texture(kNormalFormat, w, h, _scaler.normalTextureUsage, @"interactive normal");
     _roughness = texture(kScalarFormat, w, h, _scaler.roughnessTextureUsage, @"interactive roughness");
     _hitDistance = texture(kScalarFormat, w, h, _scaler.specularHitDistanceTextureUsage, @"interactive hit distance");
-    _reactive = texture(kScalarFormat, w, h, _scaler.reactiveMaskTextureUsage, @"interactive reactive mask");
+    MTLTextureUsage reactiveUsage = 0;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    if (@available(macOS 27.0, *))
+        reactiveUsage = _scaler.reactiveMaskTextureUsage;
+    else
+#endif
+    {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        reactiveUsage = _scaler.reactiveTextureUsage;
+#pragma clang diagnostic pop
+    }
+    _reactive = texture(kScalarFormat, w, h, reactiveUsage, @"interactive reactive mask");
     _noiseFree = texture(kScalarFormat, w, h, _scaler.denoiseStrengthMaskTextureUsage, @"interactive denoise mask");
     _output = texture(kColorFormat, NSUInteger(width), NSUInteger(height), _scaler.outputTextureUsage,
                       @"interactive output");

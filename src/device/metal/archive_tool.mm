@@ -17,18 +17,21 @@ int main(int argc, char** argv)
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         NSError* error = nil;
         bool ok = false;
-        if (device && [device supportsFamily:MTLGPUFamilyMetal4])
+        if (@available(macOS 26.0, *))
         {
-            MTL4PipelineDataSetSerializerDescriptor* capture = [MTL4PipelineDataSetSerializerDescriptor new];
-            capture.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
-            id<MTL4PipelineDataSetSerializer> serializer =
-                [device newPipelineDataSetSerializerWithDescriptor:capture];
-            MTL4CompilerDescriptor* descriptor = [MTL4CompilerDescriptor new];
-            descriptor.pipelineDataSetSerializer = serializer;
-            id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:descriptor error:&error];
-            id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error];
-            ok = compiler && library && ucr::PipelineCache::compileForArchive(compiler, library) &&
-                 [serializer serializeAsArchiveAndFlushToURL:output error:&error];
+            if (device && [device supportsFamily:MTLGPUFamilyMetal4])
+            {
+                MTL4PipelineDataSetSerializerDescriptor* capture = [MTL4PipelineDataSetSerializerDescriptor new];
+                capture.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+                id<MTL4PipelineDataSetSerializer> serializer =
+                    [device newPipelineDataSetSerializerWithDescriptor:capture];
+                MTL4CompilerDescriptor* descriptor = [MTL4CompilerDescriptor new];
+                descriptor.pipelineDataSetSerializer = serializer;
+                id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:descriptor error:&error];
+                id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error];
+                ok = compiler && library && ucr::PipelineCache::compileForArchive(compiler, library) &&
+                     [serializer serializeAsArchiveAndFlushToURL:output error:&error];
+            }
         }
         if (!ok)
         {
