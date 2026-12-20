@@ -1,0 +1,103 @@
+# Runs the Metal 4 + CPU parity & MaterialX GPU verification suite on a Metal 4-capable
+# Apple Silicon runner (self-hosted), complementing .github/workflows/release.yml which runs
+# the full CPU suite on hosted macos-26 runners on every PR.
+#
+# Enable automatically on PRs/pushes by setting repository variable UCR_METAL_RUNNER
+# (e.g. "self-hosted") or run on demand via workflow_dispatch.
+name: Metal + CPU Parity
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label with Metal 4 GPU (default self-hosted)
+        type: string
+        default: self-hosted
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metal-parity-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  metal-parity:
+    name: Metal 4 + CPU Parity (macos-arm64)
+    if: github.event_name == 'workflow_dispatch' || vars.UCR_METAL_RUNNER != ''
+    runs-on: ${{ inputs.runner || vars.UCR_METAL_RUNNER || 'self-hosted' }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - name: Checkout usdcc-render
+        uses: actions/checkout@v7
+
+      - name: Checkout usdcc build pins
+        uses: actions/checkout@v7
+        with:
+          repository: olihey/usdcc
+          ref: master
+          path: _usdcc
+          sparse-checkout: |
+            deps
+            tools
+
+      - name: Name the pinned OpenUSD asset
+        id: asset
+        run: python3 _usdcc/tools/ci/usd_asset.py --github-output
+
+      - name: Set up Python (macOS)
+        run: |
+          uv python install '${{ steps.asset.outputs.python }}'
+          python=$(uv python find --no-project --managed-python '${{ steps.asset.outputs.python }}')
+          dirname "$python" >> "$GITHUB_PATH"
+          python_root=$("$python" -c "import sys; print(sys.prefix)")
+          echo "PYTHON_ROOT=$python_root" >> "$GITHUB_ENV"
+
+      - name: Fetch OpenUSD from olihey/usdcc
+        run: |
+          if [ -n "${UCR_PXR_ROOT:-}" ] && [ -f "${UCR_PXR_ROOT}/pxrConfig.cmake" ]; then
+            echo "USD_INSTALL=${UCR_PXR_ROOT}" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          gh release download '${{ steps.asset.outputs.tag }}' --repo olihey/usdcc \
+            --pattern '${{ steps.asset.outputs.zip }}' --dir "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/deps"
+          unzip -q "$RUNNER_TEMP/${{ steps.asset.outputs.zip }}" -d "$RUNNER_TEMP/deps/usd"
+          rm "$RUNNER_TEMP/${{ steps.asset.outputs.zip }}"
+          echo "USD_INSTALL=$RUNNER_TEMP/deps/usd" >> "$GITHUB_ENV"
+
+      - name: Configure and build (Metal offline + CPU Embree)
+        run: |
+          cmake -S . -B build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$USD_INSTALL" \
+            -DPython3_ROOT_DIR="$PYTHON_ROOT" \
+            -DUCR_PXR_ROOT="$USD_INSTALL" \
+            -DUCR_ENABLE_METAL=ON \
+            -DUCR_METAL_KERNELS=OFFLINE \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build build --parallel
+
+      - name: Run MaterialX oracle, testsuite & texture sampler parity
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 600 \
+            -R '^(material_tests|texture_parity_test|material_oracle_test|material_testsuite_test|lpe_test)$'
+
+      - name: Run CPU vs Metal parity & paired rendering tests
+        env:
+          UCR_VIEWPORT_DENOISE: '0'
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 600 \
+            -R '^(cpu_test|bsdf_test|cpu_bsdf_test|shading_env_test|cpu_shading_env_test|lookdev_test|cpu_lookdev_test|light_test|cpu_light_test|aov_test|cpu_aov_test|curves_test|cpu_curves_test|motion_test|cpu_motion_test|dof_test|cpu_dof_test|volume_test|cpu_volume_test|subdivision_test|displacement_test|mesh_sharing_test|exr_test)$'
