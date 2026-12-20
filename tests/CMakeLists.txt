@@ -153,6 +153,19 @@ if(UCR_ENABLE_METAL)
                  COMMAND material_oracle_test "${UCR_PXR_ROOT}/libraries" "${_mat_eval_lib}")
         set_tests_properties(material_oracle_test PROPERTIES
             ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib")
+
+        if(EXISTS "${UCR_PXR_ROOT}/resources/Materials/TestSuite")
+            add_executable(material_testsuite_test material_testsuite_test.mm)
+            target_link_libraries(material_testsuite_test PRIVATE
+                ucr_material MaterialXGenMsl MaterialXRenderMsl MaterialXRender MaterialXGenShader
+                "-framework Metal" "-framework Foundation")
+            add_dependencies(material_testsuite_test material_eval_kernel_metallib)
+            set_target_properties(material_testsuite_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+            add_test(NAME material_testsuite_test
+                     COMMAND material_testsuite_test "${UCR_PXR_ROOT}/libraries" "${UCR_PXR_ROOT}/resources" "${_mat_eval_lib}")
+            set_tests_properties(material_testsuite_test PROPERTIES
+                ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib")
+        endif()
     endif()
 
     add_test(NAME exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${CMAKE_CURRENT_SOURCE_DIR}/scenes/m5_products.usda")

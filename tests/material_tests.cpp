@@ -224,6 +224,20 @@ void valueTests(const ucr::MaterialCompiler& c)
                   {{UCR_SLOT_BASE_METALNESS, 1.0f}, {UCR_SLOT_COAT_WEIGHT, 0.0f}});  // coat tints the metal
     expectSurface(c, "ND_standard_surface_surfaceshader", {{"coat", floats({0.5f})}},
                   {{UCR_SLOT_COAT_WEIGHT, 0.5f}});
+    expectSurface(c, "ND_gltf_pbr_surfaceshader",
+                  {{"base_color", floats({0.8f, 0.2f, 0.1f})}, {"metallic", floats({0.0f})},
+                   {"roughness", floats({0.4f})}, {"iridescence", floats({0.5f})},
+                   {"iridescence_thickness", floats({300.0f})}, {"alpha", floats({0.3f})},
+                   {"alpha_mode", floats({1.0f})}, {"alpha_cutoff", floats({0.5f})}},
+                  {{UCR_SLOT_BASE_COLOR, 0.8f}, {UCR_SLOT_BASE_METALNESS, 0.0f},
+                   {UCR_SLOT_SPECULAR_ROUGHNESS, 0.4f}, {UCR_SLOT_THIN_FILM_WEIGHT, 0.5f},
+                   {UCR_SLOT_THIN_FILM_THICKNESS, 0.3f}, {UCR_SLOT_GEOMETRY_OPACITY, 0.0f}});
+    expectSurface(c, "ND_surface_unlit",
+                  {{"emission", floats({2.5f})}, {"emission_color", floats({0.2f, 0.4f, 0.8f})},
+                   {"opacity", floats({0.75f})}},
+                  {{UCR_SLOT_BASE_WEIGHT, 0.0f}, {UCR_SLOT_SPECULAR_WEIGHT, 0.0f},
+                   {UCR_SLOT_EMISSION_LUMINANCE, 2.5f}, {UCR_SLOT_EMISSION_COLOR + 2, 0.8f},
+                   {UCR_SLOT_GEOMETRY_OPACITY, 0.75f}});
 
     // Noise. Perlin noise is zero on the lattice; one octave of fractal noise is noise.
     expect(c, "ND_noise3d_float", {{"position", floats({2, -3, 5})}}, {0});

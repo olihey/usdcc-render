@@ -237,6 +237,7 @@ private:
     // Surfaces
     void surfaceOpenPbr(const InputFn& in, const std::function<bool(const std::string&)>& connected);
     void surfaceUsdPreview(const InputFn& in, const std::function<bool(const std::string&)>& connected);
+    void surfaceGltfPbr(const InputFn& in, const std::function<bool(const std::string&)>& connected);
     void geometryDirections(const InputFn& in, const std::function<bool(const std::string&)>& connected,
                             const char* normal, const char* tangent, const char* coatNormal,
                             const char* coatTangent = nullptr);
@@ -800,8 +801,173 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         {"sqrt", UCR_OP_SQRT}, {"exp", UCR_OP_EXP}, {"ln", UCR_OP_LN}, {"sin", UCR_OP_SIN},
         {"cos", UCR_OP_COS}, {"tan", UCR_OP_TAN}, {"asin", UCR_OP_ASIN}, {"acos", UCR_OP_ACOS}};
 
-    if (cat == "constant" && isMatrixType(type))
-        return out(in("value"));
+    if (isMatrixType(type))
+    {
+        const int n = type == "matrix33" ? 3 : 4;
+        auto makeMat = [&](std::vector<float> data) {
+            Val r;
+            r.valid = true;
+            r.matrix = std::move(data);
+            return r;
+        };
+        auto invertMat = [&](const std::vector<float>& src, std::vector<float>* dst) -> bool {
+            // Gauss-Jordan elimination in double precision on column-major n x n matrix.
+            double a[4][8] = {};
+            for (int r = 0; r < n; ++r)
+            {
+                for (int c = 0; c < n; ++c)
+                    a[r][c] = src[size_t(c * n + r)];
+                a[r][n + r] = 1.0;
+            }
+            for (int col = 0; col < n; ++col)
+            {
+                int pivot = col;
+                for (int r = col + 1; r < n; ++r)
+                    if (std::fabs(a[r][col]) > std::fabs(a[pivot][col]))
+                        pivot = r;
+                if (std::fabs(a[pivot][col]) < 1e-20)
+                    return false;
+                if (pivot != col)
+                    for (int k = 0; k < 2 * n; ++k)
+                        std::swap(a[col][k], a[pivot][k]);
+                const double invP = 1.0 / a[col][col];
+                for (int k = 0; k < 2 * n; ++k)
+                    a[col][k] *= invP;
+                for (int r = 0; r < n; ++r)
+                    if (r != col)
+                    {
+                        const double f = a[r][col];
+                        for (int k = 0; k < 2 * n; ++k)
+                            a[r][k] -= f * a[col][k];
+                    }
+            }
+            dst->assign(size_t(n * n), 0.0f);
+            for (int r = 0; r < n; ++r)
+                for (int c = 0; c < n; ++c)
+                    (*dst)[size_t(c * n + r)] = float(a[r][n + c]);
+            return true;
+        };
+        auto mulMat = [&](const std::vector<float>& lhs, const std::vector<float>& rhs) {
+            // Standard column-major matrix product lhs * rhs.
+            std::vector<float> res(size_t(n * n), 0.0f);
+            for (int c = 0; c < n; ++c)
+                for (int r = 0; r < n; ++r)
+                {
+                    double sum = 0.0;
+                    for (int k = 0; k < n; ++k)
+                        sum += double(lhs[size_t(k * n + r)]) * double(rhs[size_t(c * n + k)]);
+                    res[size_t(c * n + r)] = float(sum);
+                }
+            return res;
+        };
+
+        if (cat == "constant")
+            return out(in("value"));
+        if (cat == "dot")
+            return out(in("in"));
+        if (cat == "add" || cat == "subtract")
+        {
+            const Val a = in("in1"), b = in("in2");
+            if (a.matrix.size() != size_t(n * n))
+                return false;
+            const float sign = cat == "add" ? 1.0f : -1.0f;
+            std::vector<float> res(size_t(n * n), 0.0f);
+            if (b.matrix.size() == size_t(n * n))
+                for (size_t i = 0; i < res.size(); ++i)
+                    res[i] = a.matrix[i] + sign * b.matrix[i];
+            else if (b.isConst && b.width == 1)
+                for (size_t i = 0; i < res.size(); ++i)
+                    res[i] = a.matrix[i] + sign * b.c[0];
+            else
+                return false;
+            return out(makeMat(std::move(res)));
+        }
+        if (cat == "multiply")
+        {
+            const Val a = in("in1"), b = in("in2");
+            if (a.matrix.size() != size_t(n * n))
+                return false;
+            if (b.matrix.size() == size_t(n * n))
+                // MaterialX multiply(in1, in2) = mx_matrix_mul(in2, in1)
+                return out(makeMat(mulMat(b.matrix, a.matrix)));
+            if (b.isConst && b.width == 1)
+            {
+                std::vector<float> res(a.matrix.size());
+                for (size_t i = 0; i < res.size(); ++i)
+                    res[i] = a.matrix[i] * b.c[0];
+                return out(makeMat(std::move(res)));
+            }
+            return false;
+        }
+        if (cat == "divide")
+        {
+            const Val a = in("in1"), b = in("in2");
+            if (a.matrix.size() != size_t(n * n))
+                return false;
+            if (b.matrix.size() == size_t(n * n))
+            {
+                std::vector<float> invB;
+                if (!invertMat(b.matrix, &invB))
+                    invB.assign(size_t(n * n), 0.0f);
+                // MaterialX divide(in1, in2) = mx_matrix_mul(mx_inverse(in2), in1)
+                return out(makeMat(mulMat(invB, a.matrix)));
+            }
+            if (b.isConst && b.width == 1)
+            {
+                std::vector<float> res(a.matrix.size());
+                for (size_t i = 0; i < res.size(); ++i)
+                    res[i] = a.matrix[i] / b.c[0];
+                return out(makeMat(std::move(res)));
+            }
+            return false;
+        }
+        if (cat == "transpose")
+        {
+            const Val a = in("in");
+            if (a.matrix.size() != size_t(n * n))
+                return false;
+            std::vector<float> res(size_t(n * n), 0.0f);
+            for (int r = 0; r < n; ++r)
+                for (int c = 0; c < n; ++c)
+                    res[size_t(c * n + r)] = a.matrix[size_t(r * n + c)];
+            return out(makeMat(std::move(res)));
+        }
+        if (cat == "invertmatrix")
+        {
+            const Val a = in("in");
+            if (a.matrix.size() != size_t(n * n))
+                return false;
+            std::vector<float> res;
+            if (!invertMat(a.matrix, &res))
+                res.assign(size_t(n * n), 0.0f);
+            return out(makeMat(std::move(res)));
+        }
+        if (cat == "creatematrix")
+        {
+            std::vector<float> res(size_t(n * n), 0.0f);
+            const char* names[4] = {"in1", "in2", "in3", "in4"};
+            for (int c = 0; c < n; ++c)
+            {
+                const Val col = in(names[c]);
+                if (!col.isConst || col.width == 0)
+                    return false;
+                for (int r = 0; r < col.width && r < n; ++r)
+                    res[size_t(c * n + r)] = col.c[r];
+                if (n == 4 && col.width == 3)
+                    res[size_t(c * 4 + 3)] = (c == 3) ? 1.0f : 0.0f;
+            }
+            return out(makeMat(std::move(res)));
+        }
+        if (cat == "ifgreater" || cat == "ifgreatereq" || cat == "ifequal")
+        {
+            const Val v1 = in("value1"), v2 = in("value2"), a = in("in1"), b = in("in2");
+            if (!v1.isConst || !v2.isConst || a.matrix.empty() || b.matrix.empty())
+                return false;
+            const bool take = cat == "ifgreater" ? (v1.c[0] > v2.c[0])
+                              : cat == "ifgreatereq" ? (v1.c[0] >= v2.c[0]) : (v1.c[0] == v2.c[0]);
+            return out(take ? a : b);
+        }
+    }
     if (cat == "transformmatrix" || cat == "determinant")
     {
         const Val m = in(cat == "determinant" ? "in" : "mat");
@@ -1358,6 +1524,104 @@ void Compilation::surfaceUsdPreview(const InputFn& in,
     }
 }
 
+// glTF PBR 2.0 (ND_gltf_pbr_surfaceshader) onto OpenPBR 1.1.
+void Compilation::surfaceGltfPbr(const InputFn& in,
+                                 const std::function<bool(const std::string&)>& connected)
+{
+    const Val baseColor = in("base_color");
+    store(UCR_SLOT_BASE_WEIGHT, Val::scalar(1.0f), 1);
+    store(UCR_SLOT_BASE_COLOR, baseColor, 3);
+    store(UCR_SLOT_BASE_METALNESS, in("metallic"), 1);
+    store(UCR_SLOT_SPECULAR_WEIGHT, in("specular"), 1);
+    store(UCR_SLOT_SPECULAR_COLOR, in("specular_color"), 3);
+    store(UCR_SLOT_SPECULAR_ROUGHNESS, in("roughness"), 1);
+    store(UCR_SLOT_SPECULAR_ROUGHNESS_ANISOTROPY, in("anisotropy_strength"), 1);
+    store(UCR_SLOT_SPECULAR_IOR, in("ior"), 1);
+
+    // Clearcoat (glTF clearcoat uses IOR 1.5 and no coat darkening).
+    store(UCR_SLOT_COAT_WEIGHT, in("clearcoat"), 1);
+    store(UCR_SLOT_COAT_ROUGHNESS, in("clearcoat_roughness"), 1);
+    store(UCR_SLOT_COAT_IOR, Val::scalar(1.5f), 1);
+    store(UCR_SLOT_COAT_DARKENING, Val::scalar(0.0f), 1);
+
+    // Sheen -> OpenPBR fuzz: derive weight from max channel so black sheen keeps fuzz off.
+    const Val sheen = in("sheen_color");
+    Val sheenMax = emit(UCR_OP_MAX, 1, {emit(UCR_OP_EXTRACT, 1, {sheen}, 0),
+                                        emit(UCR_OP_MAX, 1, {emit(UCR_OP_EXTRACT, 1, {sheen}, 1),
+                                                             emit(UCR_OP_EXTRACT, 1, {sheen}, 2)})});
+    if (sheenMax.isConst && sheenMax.c[0] <= 0.0f)
+    {
+        store(UCR_SLOT_FUZZ_WEIGHT, Val::scalar(0.0f), 1);
+    }
+    else
+    {
+        Val denom = emit(UCR_OP_MAX, 1, {sheenMax, Val::scalar(1e-6f)});
+        store(UCR_SLOT_FUZZ_WEIGHT, emit(UCR_OP_CLAMP, 1, {sheenMax, Val::scalar(0.0f), Val::scalar(1.0f)}), 1);
+        store(UCR_SLOT_FUZZ_COLOR, emit(UCR_OP_DIV, 3, {sheen, broadcast(denom, 3)}), 3);
+        store(UCR_SLOT_FUZZ_ROUGHNESS, in("sheen_roughness"), 1);
+    }
+
+    // Iridescence -> thin film (glTF thickness is in nm, OpenPBR in micrometers).
+    store(UCR_SLOT_THIN_FILM_WEIGHT, in("iridescence"), 1);
+    store(UCR_SLOT_THIN_FILM_IOR, in("iridescence_ior"), 1);
+    store(UCR_SLOT_THIN_FILM_THICKNESS, emit(UCR_OP_MUL, 1, {in("iridescence_thickness"), Val::scalar(0.001f)}), 1);
+
+    // Transmission & volume: thickness == 0 is thin-walled tinted by base_color; thickness > 0 uses
+    // volumetric attenuation_color and attenuation_distance.
+    store(UCR_SLOT_TRANSMISSION_WEIGHT, in("transmission"), 1);
+    const Val thickness = in("thickness");
+    const Val attDist = in("attenuation_distance");
+    const Val attColor = in("attenuation_color");
+    if (thickness.isConst && thickness.c[0] <= 0.0f)
+    {
+        store(UCR_SLOT_GEOMETRY_THIN_WALLED, Val::scalar(1.0f), 1);
+        store(UCR_SLOT_TRANSMISSION_COLOR, baseColor, 3);
+        store(UCR_SLOT_TRANSMISSION_DEPTH, Val::scalar(0.0f), 1);
+    }
+    else
+    {
+        store(UCR_SLOT_GEOMETRY_THIN_WALLED,
+              emit(UCR_OP_SELECT_GT, 1, {thickness, Val::scalar(0.0f), Val::scalar(0.0f), Val::scalar(1.0f)}), 1);
+        store(UCR_SLOT_TRANSMISSION_DEPTH, attDist, 1);
+        store(UCR_SLOT_TRANSMISSION_COLOR,
+              emit(UCR_OP_SELECT_GT, 3, {thickness, Val::scalar(0.0f), attColor, baseColor}), 3);
+    }
+
+    // Dispersion: glTF dispersion = 20 / abbe_number.
+    const Val disp = in("dispersion");
+    if (!disp.isConst || disp.c[0] > 0.0f)
+    {
+        Val safeDisp = emit(UCR_OP_MAX, 1, {disp, Val::scalar(1e-4f)});
+        store(UCR_SLOT_TRANSMISSION_DISPERSION_SCALE,
+              emit(UCR_OP_SELECT_GT, 1, {disp, Val::scalar(0.0f), Val::scalar(1.0f), Val::scalar(0.0f)}), 1);
+        store(UCR_SLOT_TRANSMISSION_DISPERSION_ABBE_NUMBER,
+              emit(UCR_OP_DIV, 1, {Val::scalar(20.0f), safeDisp}), 1);
+    }
+
+    // Emission.
+    store(UCR_SLOT_EMISSION_LUMINANCE, in("emissive_strength"), 1);
+    store(UCR_SLOT_EMISSION_COLOR, in("emissive"), 3);
+
+    // Alpha mode: 0 = OPAQUE, 1 = MASK, 2 = BLEND.
+    const Val alpha = in("alpha");
+    const Val alphaMode = in("alpha_mode");
+    const Val cutoff = in("alpha_cutoff");
+    int mode = 0;
+    if (alphaMode.isString)
+        mode = alphaMode.str == "MASK" ? 1 : (alphaMode.str == "BLEND" ? 2 : 0);
+    else if (alphaMode.isConst)
+        mode = int(std::lround(alphaMode.c[0]));
+    if (mode == 0)
+        store(UCR_SLOT_GEOMETRY_OPACITY, Val::scalar(1.0f), 1);
+    else if (mode == 1)
+        store(UCR_SLOT_GEOMETRY_OPACITY,
+              emit(UCR_OP_SELECT_GE, 1, {alpha, cutoff, Val::scalar(1.0f), Val::scalar(0.0f)}), 1);
+    else
+        store(UCR_SLOT_GEOMETRY_OPACITY, alpha, 1);
+
+    geometryDirections(in, connected, "normal", "tangent", "clearcoat_normal");
+}
+
 InputFn Compilation::inputsOf(const NetworkNode& node, const mx::ConstNodeDefPtr& def)
 {
     return [this, &node, def](const std::string& name) -> Val {
@@ -1546,6 +1810,21 @@ bool Compilation::run()
         surfaceOpenPbr(in, connected);
     else if (cat == "UsdPreviewSurface")
         surfaceUsdPreview(in, connected);
+    else if (cat == "gltf_pbr")
+        surfaceGltfPbr(in, connected);
+    else if (cat == "surface_unlit")
+    {
+        store(UCR_SLOT_BASE_WEIGHT, Val::scalar(0.0f), 1);
+        store(UCR_SLOT_SPECULAR_WEIGHT, Val::scalar(0.0f), 1);
+        store(UCR_SLOT_SPECULAR_IOR, Val::scalar(1.0f), 1);
+        store(UCR_SLOT_SPECULAR_ROUGHNESS, Val::scalar(0.0f), 1);
+        store(UCR_SLOT_EMISSION_LUMINANCE, in("emission"), 1);
+        store(UCR_SLOT_EMISSION_COLOR, in("emission_color"), 3);
+        store(UCR_SLOT_TRANSMISSION_WEIGHT, in("transmission"), 1);
+        store(UCR_SLOT_TRANSMISSION_COLOR, in("transmission_color"), 3);
+        store(UCR_SLOT_GEOMETRY_THIN_WALLED, Val::scalar(1.0f), 1);
+        store(UCR_SLOT_GEOMETRY_OPACITY, in("opacity"), 1);
+    }
     else if (cat == "standard_surface")
     {
         mx::ConstNodeDefPtr translation = _library->getNodeDef("ND_standard_surface_to_open_pbr_surface");
