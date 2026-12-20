@@ -749,6 +749,7 @@ int main(int argc, char** argv)
         "Materials/Examples/StandardSurface",
         "Materials/Examples/GltfPbr",
         "Materials/Examples/UsdPreviewSurface",
+        "Materials/Examples/DisneyPrincipled",
     };
 
     struct ExampleJob
@@ -780,12 +781,6 @@ int main(int argc, char** argv)
         for (const fs::path& file : files)
         {
             const std::string fname = file.filename().string();
-            // Known unsupported example: hextiledimage.
-            if (fname.find("hextiled") != std::string::npos)
-            {
-                ++exampleSkipped;
-                continue;
-            }
             mx::DocumentPtr doc = mx::createDocument();
             try
             {

@@ -303,3 +303,132 @@ ucr_device_fn void ucr_mx_worley(int dims, int width, ucr_private const float* p
     for (int k = 0; k < width && k < 3; ++k)
         out[k] = sqrt(sqdist[k]);
 }
+
+ucr_device_fn uint32_t ucr_mx_hash(int32_t x, int32_t y, int32_t z, int32_t w)
+{
+    uint32_t a = ucr_mx_seed(4u), b = a, c = a;
+    a += uint32_t(x);
+    b += uint32_t(y);
+    c += uint32_t(z);
+    ucr_mx_bjmix(a, b, c);
+    a += uint32_t(w);
+    return ucr_mx_bjfinal(a, b, c);
+}
+
+ucr_device_fn float ucr_mx_cell_noise4(float x, float y, float z, float w)
+{
+    return ucr_mx_bits_to_01(ucr_mx_hash(ucr_mx_floor(x), ucr_mx_floor(y), ucr_mx_floor(z), ucr_mx_floor(w)));
+}
+
+ucr_device_fn void ucr_mx_cell_noise_vec3_4d(float x, float y, float z, float w, ucr_private float* out)
+{
+    uint32_t a = ucr_mx_seed(5u), b = a, c = a;
+    a += uint32_t(ucr_mx_floor(x));
+    b += uint32_t(ucr_mx_floor(y));
+    c += uint32_t(ucr_mx_floor(z));
+    ucr_mx_bjmix(a, b, c);
+    a += uint32_t(ucr_mx_floor(w));
+    out[0] = ucr_mx_bits_to_01(ucr_mx_bjfinal(a, b, c));
+    out[1] = ucr_mx_bits_to_01(ucr_mx_bjfinal(a, b + 1u, c));
+    out[2] = ucr_mx_bits_to_01(ucr_mx_bjfinal(a, b + 2u, c));
+}
+
+// MaterialX mx_flake.glsl: Arvo random rotation + 3x3x3 cell flake overlap test.
+ucr_device_fn void ucr_mx_rotate_flake(ucr_private const float* p, ucr_private const float* i, ucr_private float* out)
+{
+    const float twoPi = 6.28318530717958647692f;
+    const float theta = twoPi * i[0];
+    const float phi = twoPi * i[1];
+    const float z = i[2] * 2.0f;
+    const float r = sqrt(z);
+    const float vx = sin(phi) * r;
+    const float vy = cos(phi) * r;
+    const float vz = sqrt(2.0f - z);
+    const float s_theta = sin(theta);
+    const float c_theta = cos(theta);
+    const float sx = vx * c_theta - vy * s_theta;
+    const float sy = vx * s_theta + vy * c_theta;
+    // Column-major mat3 * p matching GLSL/MSL mx_rotate_flake.
+    out[0] = (vx * sx - c_theta) * p[0] + (vy * sx + s_theta) * p[1] + (vz * sx) * p[2];
+    out[1] = (vx * sy - s_theta) * p[0] + (vy * sy - c_theta) * p[1] + (vz * sy) * p[2];
+    out[2] = (vx * vz) * p[0] + (vy * vz) * p[1] + (1.0f - z) * p[2];
+}
+
+ucr_device_fn float ucr_mx_flake_density_to_probability(float x)
+{
+    const float xx = x * x;
+    return (-26.19771808f * xx + 26.39663835f * x) /
+           (85.53857017f * xx * x - 102.35069432f * xx - 101.42634862f * x + 118.45082288f);
+}
+
+// mode 0: (float(id), rand, presence, 0.0f)
+// mode 1: local tangent-space normal (cos(phi)*sin_theta, sin(phi)*sin_theta, cos_theta, presence)
+ucr_device_fn void ucr_mx_flake(ucr_private const float* position, float size, float roughness, float coverage,
+                                int mode, ucr_private float* out)
+{
+    const float probability = ucr_mx_flake_density_to_probability(clamp(coverage, 0.0f, 1.0f));
+    const float flake_diameter = 1.5f / sqrt(3.0f);
+    const float diamSq3 = flake_diameter * flake_diameter * 3.0f;
+    float P[3] = {position[0] / size, position[1] / size, position[2] / size};
+    float base_P[3] = {floor(P[0]), floor(P[1]), floor(P[2])};
+
+    float flake_priority = 0.0f;
+    float flake_cell[3] = {0.0f, 0.0f, 0.0f};
+    for (int i = -1; i < 2; ++i)
+        for (int j = -1; j < 2; ++j)
+            for (int k = -1; k < 2; ++k)
+            {
+                float cell_pos[3] = {base_P[0] + float(i), base_P[1] + float(j), base_P[2] + float(k)};
+                float PP[3] = {P[0] - cell_pos[0] - 0.5f, P[1] - cell_pos[1] - 0.5f, P[2] - cell_pos[2] - 0.5f};
+                if (PP[0] * PP[0] + PP[1] * PP[1] + PP[2] * PP[2] >= diamSq3)
+                    continue;
+                if (ucr_mx_cell_noise(3, cell_pos) > probability)
+                    continue;
+                const float priority = ucr_mx_cell_noise4(cell_pos[0], cell_pos[1], cell_pos[2], 3.0f);
+                if (priority < flake_priority)
+                    continue;
+                float rot[3];
+                ucr_mx_cell_noise_vec3(3, cell_pos, rot);
+                float rpp[3];
+                ucr_mx_rotate_flake(PP, rot, rpp);
+                if (fabs(rpp[0]) <= flake_diameter && fabs(rpp[1]) <= flake_diameter &&
+                    fabs(rpp[2]) <= flake_diameter)
+                {
+                    flake_priority = priority;
+                    flake_cell[0] = cell_pos[0];
+                    flake_cell[1] = cell_pos[1];
+                    flake_cell[2] = cell_pos[2];
+                }
+            }
+
+    if (flake_priority <= 0.0f)
+    {
+        out[0] = 0.0f;
+        out[1] = 0.0f;
+        out[2] = mode == 1 ? 1.0f : 0.0f;
+        out[3] = 0.0f;
+        return;
+    }
+
+    float flake_noise[3];
+    ucr_mx_cell_noise_vec3_4d(flake_cell[0], flake_cell[1], flake_cell[2], 2.0f, flake_noise);
+    const float xi0 = flake_noise[0];
+    const float xi1 = flake_noise[1];
+    const float rand = flake_noise[2];
+    if (mode == 0)
+    {
+        out[0] = float(int32_t(rand * 16777215.0f));
+        out[1] = rand;
+        out[2] = flake_priority;
+        out[3] = 0.0f;
+        return;
+    }
+    const float phi = 6.28318530717958647692f * xi0;
+    const float tan_theta = roughness * roughness * sqrt(xi1) / sqrt(1.0f - xi1);
+    const float sin_theta = tan_theta / sqrt(1.0f + tan_theta * tan_theta);
+    const float cos_theta = sqrt(1.0f - sin_theta * sin_theta);
+    out[0] = cos(phi) * sin_theta;
+    out[1] = sin(phi) * sin_theta;
+    out[2] = cos_theta;
+    out[3] = flake_priority;
+}

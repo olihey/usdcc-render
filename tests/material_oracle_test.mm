@@ -863,6 +863,32 @@ void addEdgeCases(std::vector<TestCase>* cases)
     for (float aniso : {-0.5f, 0.0f, 0.5f, 0.99f})
         add("rough_aniso_" + formatFloat(aniso), "ND_roughness_anisotropy", "out", "vector2",
             {{"roughness", f1(0.4f)}, {"anisotropy", f1(aniso)}});
+
+    // Hair helpers & flake2d/flake3d explicit edge cases
+    add("deon_hair_dark", "ND_deon_hair_absorption_from_melanin", "absorption", "vector3",
+        {{"melanin_concentration", f1(0.8f)}, {"melanin_redness", f1(0.25f)},
+         {"eumelanin_color", c3(0.657704f, 0.498077f, 0.254107f)},
+         {"pheomelanin_color", c3(0.829444f, 0.67032f, 0.349938f)}});
+    add("chiang_hair_abs", "ND_chiang_hair_absorption_from_color", "absorption", "vector3",
+        {{"color", c3(0.45f, 0.22f, 0.11f)}, {"azimuthal_roughness", f1(0.35f)}});
+    add("chiang_hair_rough_R", "ND_chiang_hair_roughness", "roughness_R", "vector2",
+        {{"longitudinal", f1(0.25f)}, {"azimuthal", f1(0.4f)}, {"scale_TT", f1(0.5f)}, {"scale_TRT", f1(2.0f)}});
+    add("chiang_hair_rough_TT", "ND_chiang_hair_roughness", "roughness_TT", "vector2",
+        {{"longitudinal", f1(0.25f)}, {"azimuthal", f1(0.4f)}, {"scale_TT", f1(0.5f)}, {"scale_TRT", f1(2.0f)}});
+    add("chiang_hair_rough_TRT", "ND_chiang_hair_roughness", "roughness_TRT", "vector2",
+        {{"longitudinal", f1(0.25f)}, {"azimuthal", f1(0.4f)}, {"scale_TT", f1(0.5f)}, {"scale_TRT", f1(2.0f)}});
+    add("flake2d_normal", "ND_flake2d", "flakenormal", "vector3",
+        {{"size", f1(0.1f)}, {"roughness", f1(0.25f)}, {"coverage", f1(0.9f)},
+         {"texcoord", v2(0.37f, 0.61f)},
+         {"normal", v3(0.26726124f, 0.53452248f, 0.80178373f)},
+         {"tangent", v3(0.96362411f, -0.14824986f, -0.22237479f)},
+         {"bitangent", v3(0.0f, 0.83205029f, -0.55470020f)}});
+    add("flake3d_normal", "ND_flake3d", "flakenormal", "vector3",
+        {{"size", f1(0.1f)}, {"roughness", f1(0.25f)}, {"coverage", f1(0.9f)},
+         {"position", v3(0.37f, -0.61f, 0.83f)},
+         {"normal", v3(0.26726124f, 0.53452248f, 0.80178373f)},
+         {"tangent", v3(0.96362411f, -0.14824986f, -0.22237479f)},
+         {"bitangent", v3(0.0f, 0.83205029f, -0.55470020f)}});
 }
 
 }  // namespace
@@ -908,11 +934,8 @@ int main(int argc, char** argv)
         "surfaceshader", "displacementshader", "volumeshader", "lightshader", "material",
         "BSDF", "EDF", "VDF", "matrix33", "matrix44", "string", "filename"};
 
-    // Expected unsupported categories (ratchet: fail if any previously supported category regresses).
-    static const std::set<std::string> kKnownUnsupported = {
-        "bump", "chiang_hair_absorption_from_color", "chiang_hair_roughness",
-        "deon_hair_absorption_from_melanin", "flake2d", "flake3d",
-        "heighttonormal", "hextiledimage", "hextilednormalmap"};
+    // Expected unsupported categories (ratchet: 100% of value nodedefs must be supported).
+    static const std::set<std::string> kKnownUnsupported = {};
 
     std::vector<TestCase> cases;
     std::set<std::string> unsupportedCategories;

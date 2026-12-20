@@ -55,6 +55,8 @@ struct FrameRequest
     // clipToWorld at even times of the shutter, 16 floats each (up to UCR_MAX_CAMERA_KEYS); empty
     // when the camera stands still. The scene's meshes and instances have their own keys.
     float frameTime = 0.0f;
+    // Current scene frame number (USD timeCode / MaterialX frame and time nodes).
+    float frame = 0.0f;
     std::vector<float> cameraMotion;
     // Depth of field: how far a ray through the edge of the lens is from the one through its centre on
     // the near and the far plane, in NDC, x and y each; 0 for a pinhole.

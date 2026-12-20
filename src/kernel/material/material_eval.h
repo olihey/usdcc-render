@@ -336,6 +336,9 @@ ucr_device_fn void ucr_material_run(ucr_global const UcrInstr* code,
         case UCR_OP_BLACKBODY:
             ucr_mat_blackbody(r[a][0], t);
             break;
+        case UCR_OP_FLAKE:
+            ucr_mx_flake(r[a], r[b][0], r[b][1], r[b][2], int(in.imm), t);
+            break;
         case UCR_OP_IMAGE:
             if (!env.texture(in.imm, r[a][0], r[a][1], c, e, t))
                 for (uint32_t k = 0; k < 4; ++k)

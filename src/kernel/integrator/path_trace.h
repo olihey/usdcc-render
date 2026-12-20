@@ -926,7 +926,7 @@ ucr_device_fn float ucr_shadow_transmittance(ucr_constant UcrFrameParams& params
                 ucr_move_instance(scene, env.instance);
             env.surface = surface;
             env.textures = &textures;
-            env.timeCode = 0.0f;
+            env.timeCode = params.frame;
             ucr_material_run(scene.materialCode + material.codeOffset, material.codeCount,
                              scene.materialConstants + material.constOffset, slots, env);
             opacity = slots[UCR_SLOT_GEOMETRY_OPACITY];
@@ -1433,7 +1433,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 ucr_move_instance(scene, env.instance);
             env.surface = surface;
             env.textures = &textures;
-            env.timeCode = 0.0f;
+            env.timeCode = params.frame;
             ucr_material_run(scene.materialCode + material.codeOffset, material.codeCount,
                              scene.materialConstants + material.constOffset, slots, env);
         }

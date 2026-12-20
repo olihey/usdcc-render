@@ -42,7 +42,9 @@ class HdCamera;
     ((interactiveCache, "ucr:interactiveCache")) \
     ((viewportDenoise, "ucr:viewportDenoise")) \
     ((denoise, "ucr:denoise"))            \
-    ((debugView, "ucr:debugView"))
+    ((debugView, "ucr:debugView"))        \
+    ((frame, "ucr:frame"))                \
+    ((renderingColorSpace, "ucr:renderingColorSpace"))
 
 TF_DECLARE_PUBLIC_TOKENS(HdUcrSettingsTokens, HDUCR_SETTINGS_TOKENS);
 
@@ -134,7 +136,13 @@ public:
 
     // The scene as of now, rebuilt if the scene index changed.
     std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex, bool named = false,
-                                                   HdUcrShutter const& shutter = {}, HdUcrView const& view = {});
+                                                   HdUcrShutter const& shutter = {}, HdUcrView const& view = {},
+                                                   std::string const& workingColorSpace = {});
+    // Current frame number (ucr:frame override if set, else scene globals currentFrame).
+    float GetCurrentFrame();
+    // Active scene-linear working color space (ucr:renderingColorSpace override, else active
+    // RenderSettings prim's renderingColorSpace, else lin_rec709_scene).
+    std::string GetRenderingColorSpace();
     // When the camera's shutter is open; closed where motion blur is off.
     HdUcrShutter GetShutter(HdCamera const* camera);
     std::vector<GfMatrix4d> GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter);

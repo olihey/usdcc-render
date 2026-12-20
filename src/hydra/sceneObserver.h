@@ -63,7 +63,8 @@ public:
     // named asks for Cryptomatte's ids and names too.
     // Things that move while the shutter is open have their places and shapes over that time.
     std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex, bool named = false,
-                                                   HdUcrShutter const& shutter = {}, HdUcrView const& view = {});
+                                                   HdUcrShutter const& shutter = {}, HdUcrView const& view = {},
+                                                   std::string const& workingColorSpace = {});
 
     // Where a camera prim goes while the shutter is open, as what takes its place at the frame to
     // the one at even times, at most UCR_MAX_CAMERA_KEYS. Empty when it stands still.
@@ -73,6 +74,10 @@ public:
     bool IsMotionBlurDisabled();
     // And depth of field.
     bool IsDepthOfFieldDisabled();
+    // Current frame from the scene index's scene globals (0 when absent).
+    float GetCurrentFrame();
+    // Rendering color space from the active RenderSettings prim (empty when absent).
+    std::string GetRenderingColorSpace();
 
     // The namespaced settings of the RenderSettings prim the scene globals name as active,
     // read straight from the scene index. Empty when there is none.
@@ -190,6 +195,7 @@ private:
     std::unordered_map<TfToken, uint32_t, TfToken::HashFunctor> _linkBits;
     bool _linkOverflow = false;
     bool _named = false;  // the scene has Cryptomatte's names
+    std::string _workingColorSpace = "lin_rec709_scene";
     HdUcrShutter _shutter;
     std::shared_ptr<const ucr::SceneDesc> _scene;
 

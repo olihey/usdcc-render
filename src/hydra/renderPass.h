@@ -56,6 +56,7 @@ private:
     unsigned int _settingsVersion = ~0u;
     GfMatrix4d _worldToClip;
     HdUcrShutter _shutter;
+    float _frame = 0.0f;
     float _lens[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // FrameRequest::lensNear and lensFar
     std::vector<float> _cameraMotion;  // ucr::FrameRequest::cameraMotion
     float _ndc[4] = {0.0f, 0.0f, 0.0f, 0.0f};

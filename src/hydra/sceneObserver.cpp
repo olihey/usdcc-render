@@ -847,7 +847,8 @@ ucr::ParamValue ToParam(VtValue const& value)
 // The network of a material, as the compiler takes it. Hydra's node types are MaterialX
 // nodedef names, or the ids of UsdPreviewSurface's shaders.
 // Only the terminal asked for is read, and the other left empty.
-bool ReadNetwork(HdMaterialNetworkInterface const& network, TfToken const& terminalName, ucr::NetworkDesc* desc)
+bool ReadNetwork(HdMaterialNetworkInterface const& network, TfToken const& terminalName, ucr::NetworkDesc* desc,
+                 std::string const& workingColorSpace)
 {
     const HdMaterialNetworkInterface::InputConnectionResult terminal = network.GetTerminalConnection(terminalName);
     if (!terminal.first)
@@ -879,6 +880,18 @@ bool ReadNetwork(HdMaterialNetworkInterface const& network, TfToken const& termi
             ucr::NetworkInput& input = node.inputs[param.GetString()];
             input.value = ToParam(data.value);
             input.value.colorSpace = data.colorSpace.GetString();
+            if (param != _tokens->file && input.value.kind == ucr::ParamValue::Kind::Floats &&
+                !input.value.colorSpace.empty() &&
+                (data.value.IsHolding<GfVec3f>() || data.value.IsHolding<GfVec3d>() ||
+                 data.value.IsHolding<GfVec4f>() || data.value.IsHolding<GfVec4d>()))
+            {
+                const GfVec3f converted = HdUcrConvertColor(
+                    GfVec3f(input.value.floats[0], input.value.floats[1], input.value.floats[2]),
+                    input.value.colorSpace, workingColorSpace);
+                input.value.floats[0] = converted[0];
+                input.value.floats[1] = converted[1];
+                input.value.floats[2] = converted[2];
+            }
             if (param == _tokens->file && !sourceColorSpace.empty())
                 input.value.colorSpace = sourceColorSpace;
             // USD's names for the two colour spaces UsdUVTexture knows.
@@ -1564,6 +1577,32 @@ bool HdUcrSceneObserver::IsDepthOfFieldDisabled()
                                       false);
 }
 
+float HdUcrSceneObserver::GetCurrentFrame()
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!_sceneIndex)
+        return 0.0f;
+    HdDoubleDataSourceHandle frame = HdSceneGlobalsSchema::GetFromSceneIndex(_sceneIndex).GetCurrentFrame();
+    if (!frame)
+        return 0.0f;
+    const double v = frame->GetTypedValue(0.0f);
+    return std::isfinite(v) ? float(v) : 0.0f;
+}
+
+std::string HdUcrSceneObserver::GetRenderingColorSpace()
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!_sceneIndex)
+        return {};
+    HdPathDataSourceHandle active = HdSceneGlobalsSchema::GetFromSceneIndex(_sceneIndex).GetActiveRenderSettingsPrim();
+    if (!active)
+        return {};
+    HdTokenDataSourceHandle cs =
+        HdRenderSettingsSchema::GetFromParent(_sceneIndex->GetPrim(active->GetTypedValue(0.0f)).dataSource)
+            .GetRenderingColorSpace();
+    return cs ? cs->GetTypedValue(0.0f).GetString() : std::string();
+}
+
 std::vector<GfMatrix4d> HdUcrSceneObserver::GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter)
 {
     std::lock_guard<std::mutex> lock(_mutex);
@@ -1594,9 +1633,17 @@ std::vector<GfMatrix4d> HdUcrSceneObserver::GetCameraMotion(SdfPath const& camer
 }
 
 std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex* renderIndex, bool named,
-                                                                   HdUcrShutter const& shutter, HdUcrView const& view)
+                                                                   HdUcrShutter const& shutter, HdUcrView const& view,
+                                                                   std::string const& workingColorSpace)
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    const TfToken resolvedCs = HdUcrResolveColorSpace(workingColorSpace);
+    const std::string targetCs = resolvedCs.IsEmpty() ? std::string("lin_rec709_scene") : resolvedCs.GetString();
+    if (targetCs != _workingColorSpace)
+    {
+        _workingColorSpace = targetCs;
+        _dirty = true;
+    }
     if (_view != view)
     {
         _view = view;
@@ -2254,7 +2301,8 @@ void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
     std::vector<size_t> toLoad;
     for (size_t k = 0; k < files.size(); ++k)
     {
-        auto cached = _textureCache.find(textures[files[k].texture].colorSpace + "|" + files[k].path);
+        auto cached =
+            _textureCache.find(_workingColorSpace + "|" + textures[files[k].texture].colorSpace + "|" + files[k].path);
         if (cached != _textureCache.end())
             files[k].image = cached->second;
         else
@@ -2264,14 +2312,15 @@ void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
         for (size_t k = begin; k < end; ++k)
         {
             FileToLoad& file = files[toLoad[k]];
-            file.image = HdUcrLoadTexture(file.path, textures[file.texture].colorSpace, &file.error);
+            file.image =
+                HdUcrLoadTexture(file.path, textures[file.texture].colorSpace, &file.error, _workingColorSpace);
         }
     });
     for (size_t k : toLoad)
     {
         const FileToLoad& file = files[k];
         const std::string& colorSpace = textures[file.texture].colorSpace;
-        _textureCache[colorSpace + "|" + file.path] = file.image;
+        _textureCache[_workingColorSpace + "|" + colorSpace + "|" + file.path] = file.image;
         if (!file.image)
             TF_WARN("usdcc Render: texture %s: %s", file.path.c_str(), file.error.c_str());
         else if (verbose)
@@ -2303,7 +2352,7 @@ std::shared_ptr<const HdUcrSceneObserver::Displacement> HdUcrSceneObserver::_Rea
         return nullptr;
     ucr::NetworkDesc desc;
     HdDataSourceMaterialNetworkInterface interface(materialPath, container, prim.dataSource);
-    if (!ReadNetwork(interface, HdMaterialTerminalTokens->displacement, &desc))
+    if (!ReadNetwork(interface, HdMaterialTerminalTokens->displacement, &desc, _workingColorSpace))
         return nullptr;
     auto result = std::make_shared<Displacement>();
     SceneResources resources(&result->textures);
@@ -2392,7 +2441,7 @@ void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& 
             if (HdContainerDataSourceHandle container = network.GetContainer())
             {
                 HdDataSourceMaterialNetworkInterface interface(materialPath, container, material.dataSource);
-                compiled = ReadNetwork(interface, HdMaterialTerminalTokens->volume, &desc) &&
+                compiled = ReadNetwork(interface, HdMaterialTerminalTokens->volume, &desc, _workingColorSpace) &&
                            Compiler().compileVolume(desc, resources, &program);
             }
             for (const std::string& warning : program.warnings)
@@ -3065,7 +3114,7 @@ bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMateri
         return false;
     ucr::NetworkDesc desc;
     HdDataSourceMaterialNetworkInterface interface(materialPath, container, prim.dataSource);
-    if (!ReadNetwork(interface, HdMaterialTerminalTokens->surface, &desc))
+    if (!ReadNetwork(interface, HdMaterialTerminalTokens->surface, &desc, _workingColorSpace))
         return false;
 
     SceneResources resources(&_building->textures);

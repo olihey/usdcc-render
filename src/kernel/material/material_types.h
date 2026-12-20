@@ -185,6 +185,8 @@ struct UcrInstr
 #define UCR_OP_CELLNOISE 62
 #define UCR_OP_WORLEY 63      // jitter b, style c
 #define UCR_OP_BLACKBODY 64   // linear Rec.709 colour of temperature a in kelvin
+#define UCR_OP_FLAKE 65       // MaterialX flake2d/flake3d: a = pos, b = (size, roughness, coverage),
+                              // imm = 0: (id, rand, presence, 0), imm = 1: local normal (lx, ly, lz, presence)
 // Surface context
 #define UCR_OP_POSITION 70    // imm: UCR_SPACE_*
 #define UCR_OP_NORMAL 71

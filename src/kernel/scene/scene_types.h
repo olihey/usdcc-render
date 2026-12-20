@@ -304,4 +304,7 @@ struct UcrFrameParams
     // for a pinhole.
     float lensNear[2];
     float lensFar[2];
+
+    // Current scene frame number (USD timeCode / MaterialX frame and time nodes).
+    float frame;
 };

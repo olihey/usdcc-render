@@ -307,8 +307,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _refinedView = view;
     _lastView = view;
     const auto sceneStart = std::chrono::steady_clock::now();
+    const std::string workingColorSpace = _renderDelegate->GetRenderingColorSpace();
     std::shared_ptr<const ucr::SceneDesc> scene =
-        _renderDelegate->GetScene(GetRenderIndex(), cryptoMask != 0u, shutter, _refinedView);
+        _renderDelegate->GetScene(GetRenderIndex(), cryptoMask != 0u, shutter, _refinedView, workingColorSpace);
     device->setScene(scene);
     const auto deviceStart = std::chrono::steady_clock::now();
     device->prepareScene();
@@ -370,9 +371,10 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     }
 
     const unsigned int settingsVersion = _renderDelegate->GetRenderSettingsVersion();
+    const float frame = _renderDelegate->GetCurrentFrame();
     const bool restart = device != _device || scene->version != _sceneVersion ||
                          settingsVersion != _settingsVersion || worldToClip != _worldToClip ||
-                         shutter != _shutter || cameraMotion != _cameraMotion ||
+                         shutter != _shutter || frame != _frame || cameraMotion != _cameraMotion ||
                          !std::equal(lens, lens + 4, _lens) ||
                          region != _region || _filmAovs != gathered ||
                          !std::equal(ndc, ndc + 4, _ndc);
@@ -387,6 +389,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _settingsVersion = settingsVersion;
         _worldToClip = worldToClip;
         _shutter = shutter;
+        _frame = frame;
         _cameraMotion = cameraMotion;
         std::copy(lens, lens + 4, _lens);
         std::copy(ndc, ndc + 4, _ndc);
@@ -427,6 +430,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     std::copy(worldToClip.data(), worldToClip.data() + 16, request.worldToClip);
     std::copy(clipToWorld.data(), clipToWorld.data() + 16, request.clipToWorld);
     request.frameTime = shutter.Frame();
+    request.frame = frame;
     request.cameraMotion = cameraMotion;
     std::copy(lens, lens + 2, request.lensNear);
     std::copy(lens + 2, lens + 4, request.lensFar);

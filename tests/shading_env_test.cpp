@@ -11,6 +11,7 @@
 //   4. UsdPreviewSurface opacityThreshold cut-outs.
 #include "viewport.h"
 
+#include <pxr/base/gf/colorSpace.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/rotation.h>
 #include <pxr/imaging/hio/image.h>
@@ -99,7 +100,8 @@ std::string writeExrFloat4(const std::string& name, int w, int h, const std::vec
 // Renders a single quad facing +Z in [-1, 1]^2 with custom UVs, and returns the float RGBA image.
 // Using an orthographic-like narrow camera at (0, 0, 10) or looking straight at origin;
 // helper maps normalized quad coords (qx, qy) in [-1, 1]^2 to image pixel.
-Image renderStage(UsdStageRefPtr stage, const GfVec3d& eye, const GfVec3d& target, const GfVec3d& up, int samples = 1)
+Image renderStage(UsdStageRefPtr stage, const GfVec3d& eye, const GfVec3d& target, const GfVec3d& up, int samples = 1,
+                  double frame = 0.0, const std::string& renderingColorSpace = {})
 {
     UsdGeomCamera camera = UsdGeomCamera::Define(stage, SdfPath("/Camera"));
     camera.CreateFocalLengthAttr().Set(50.0f);
@@ -114,11 +116,16 @@ Image renderStage(UsdStageRefPtr stage, const GfVec3d& eye, const GfVec3d& targe
     engine.SetRendererSetting(TfToken("ucr:noiseThreshold"), VtValue(0.0f));
     engine.SetRendererSetting(TfToken("ucr:interactiveDenoise"), VtValue(false));
     engine.SetRendererSetting(TfToken("ucr:clampIndirect"), VtValue(0.0f));
+    if (frame != 0.0)
+        engine.SetRendererSetting(TfToken("ucr:frame"), VtValue(float(frame)));
+    if (!renderingColorSpace.empty())
+        engine.SetRendererSetting(TfToken("ucr:renderingColorSpace"), VtValue(renderingColorSpace));
     engine.SetCameraPath(SdfPath("/Camera"));
     engine.SetRenderViewport(GfVec4d(0, 0, kSize, kSize));
     engine.SetRendererAovs({HdAovTokens->color});
 
     UsdImagingGLRenderParams params;
+    params.frame = UsdTimeCode(frame);
     for (int i = 0; i < 100000 && (i == 0 || !engine.IsConverged()); ++i)
         engine.Render(stage->GetPseudoRoot(), params);
 
@@ -727,6 +734,88 @@ void testOpacityThreshold()
     check(near3(opaque, GfVec3f(1.0f, 0.0f, 0.0f)), "opacityThreshold opaque got " + fmt3(opaque));
 }
 
+// ================================================================================================
+// 5. Frame/timeCode plumbing, ACEScg working color space, and hextiledimage end-to-end
+// ================================================================================================
+void testFrameColorSpaceAndHextile()
+{
+    // 5a. ND_frame_float and ND_time_float evaluated at frame = 48.0 (fps = 24 -> time = 2.0).
+    {
+        UsdStageRefPtr stage = makeQuadStage(0.0f, 1.0f, 0.0f, 1.0f);
+        UsdShadeShader surf = makeEmissiveOpenPbr(stage);
+        UsdShadeShader fNode = UsdShadeShader::Define(stage, SdfPath("/Mat/Frame"));
+        fNode.CreateIdAttr().Set(TfToken("ND_frame_float"));
+        UsdShadeShader tNode = UsdShadeShader::Define(stage, SdfPath("/Mat/Time"));
+        tNode.CreateIdAttr().Set(TfToken("ND_time_float"));
+        tNode.CreateInput(TfToken("fps"), SdfValueTypeNames->Float).Set(24.0f);
+        UsdShadeShader comb = UsdShadeShader::Define(stage, SdfPath("/Mat/Comb"));
+        comb.CreateIdAttr().Set(TfToken("ND_combine3_color3"));
+        comb.CreateInput(TfToken("in1"), SdfValueTypeNames->Float)
+            .ConnectToSource(fNode.CreateOutput(TfToken("out"), SdfValueTypeNames->Float));
+        comb.CreateInput(TfToken("in2"), SdfValueTypeNames->Float)
+            .ConnectToSource(tNode.CreateOutput(TfToken("out"), SdfValueTypeNames->Float));
+        comb.CreateInput(TfToken("in3"), SdfValueTypeNames->Float).Set(0.25f);
+        surf.CreateInput(TfToken("emission_color"), SdfValueTypeNames->Color3f)
+            .ConnectToSource(comb.CreateOutput(TfToken("out"), SdfValueTypeNames->Color3f));
+        const GfVec3f px = centerPixel(renderStage(stage, GfVec3d(0, 0, 5), GfVec3d(0, 0, 0), GfVec3d(0, 1, 0), 1, 48.0));
+        check(near3(px, GfVec3f(48.0f, 2.0f, 0.25f), 0.02f),
+              "frame/time at frame 48 got " + fmt3(px) + " exp (48, 2, 0.25)");
+    }
+
+    // 5b. ACEScg (lin_ap1_scene) renderingColorSpace conversion for both sRGB textures and tagged constants.
+    {
+        const std::vector<uint8_t> red = {255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255};
+        const std::string redPng = writePng8("aces_red.png", 2, 2, 4, red);
+        // Textbook Rec.709 pure red (1, 0, 0) in ACEScg (AP1 D60-adapted): (0.6131, 0.0702, 0.0206).
+        const GfVec3f expAp1(0.6131f, 0.0702f, 0.0206f);
+
+        // Texture conversion: srgb_texture -> lin_ap1_scene.
+        {
+            UsdStageRefPtr stage = makeQuadStage(0.0f, 1.0f, 0.0f, 1.0f);
+            UsdShadeShader surf = makeEmissiveOpenPbr(stage);
+            UsdShadeShader img = UsdShadeShader::Define(stage, SdfPath("/Mat/Img"));
+            img.CreateIdAttr().Set(TfToken("ND_image_color3"));
+            UsdShadeInput fIn = img.CreateInput(TfToken("file"), SdfValueTypeNames->Asset);
+            fIn.Set(SdfAssetPath(redPng));
+            fIn.GetAttr().SetColorSpace(TfToken("srgb_texture"));
+            surf.CreateInput(TfToken("emission_color"), SdfValueTypeNames->Color3f)
+                .ConnectToSource(img.CreateOutput(TfToken("out"), SdfValueTypeNames->Color3f));
+            const GfVec3f px =
+                centerPixel(renderStage(stage, GfVec3d(0, 0, 5), GfVec3d(0, 0, 0), GfVec3d(0, 1, 0), 1, 0.0, "lin_ap1_scene"));
+            check(near3(px, expAp1, 0.01f), "ACEScg texture got " + fmt3(px) + " exp " + fmt3(expAp1));
+        }
+
+        // Constant color conversion: colorSpace="lin_rec709_scene" -> lin_ap1_scene.
+        {
+            UsdStageRefPtr stage = makeQuadStage(0.0f, 1.0f, 0.0f, 1.0f);
+            UsdShadeShader surf = makeEmissiveOpenPbr(stage);
+            UsdShadeInput cIn = surf.CreateInput(TfToken("emission_color"), SdfValueTypeNames->Color3f);
+            cIn.Set(GfVec3f(1.0f, 0.0f, 0.0f));
+            cIn.GetAttr().SetColorSpace(TfToken("lin_rec709_scene"));
+            const GfVec3f px =
+                centerPixel(renderStage(stage, GfVec3d(0, 0, 5), GfVec3d(0, 0, 0), GfVec3d(0, 1, 0), 1, 0.0, "lin_ap1_scene"));
+            check(near3(px, expAp1, 0.01f), "ACEScg constant color got " + fmt3(px) + " exp " + fmt3(expAp1));
+        }
+    }
+
+    // 5c. ND_hextiledimage_color3 on a solid texture must reproduce the exact constant color.
+    {
+        const std::vector<uint8_t> solid = {102, 204, 51, 255, 102, 204, 51, 255, 102, 204, 51, 255, 102, 204, 51, 255};
+        const std::string png = writePng8("hextile_solid.png", 2, 2, 4, solid);
+        UsdStageRefPtr stage = makeQuadStage(0.0f, 1.0f, 0.0f, 1.0f);
+        UsdShadeShader surf = makeEmissiveOpenPbr(stage);
+        UsdShadeShader hex = UsdShadeShader::Define(stage, SdfPath("/Mat/Hex"));
+        hex.CreateIdAttr().Set(TfToken("ND_hextiledimage_color3"));
+        hex.CreateInput(TfToken("file"), SdfValueTypeNames->Asset).Set(SdfAssetPath(png));
+        hex.CreateInput(TfToken("tiling"), SdfValueTypeNames->Float2).Set(GfVec2f(3.0f, 3.0f));
+        surf.CreateInput(TfToken("emission_color"), SdfValueTypeNames->Color3f)
+            .ConnectToSource(hex.CreateOutput(TfToken("out"), SdfValueTypeNames->Color3f));
+        const GfVec3f px = centerPixel(renderStage(stage, GfVec3d(0, 0, 5), GfVec3d(0, 0, 0), GfVec3d(0, 1, 0), 1));
+        const GfVec3f exp(102.0f / 255.0f, 204.0f / 255.0f, 51.0f / 255.0f);
+        check(near3(px, exp, 0.015f), "hextiledimage solid got " + fmt3(px) + " exp " + fmt3(exp));
+    }
+}
+
 }  // namespace
 
 int main()
@@ -750,6 +839,7 @@ int main()
 
     testPrimvars();
     testOpacityThreshold();
+    testFrameColorSpaceAndHextile();
 
     cleanupTempFiles();
     return failures == 0 ? 0 : 1;

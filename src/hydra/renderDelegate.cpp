@@ -129,6 +129,8 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
          VtValue(std::string("off"))},
         {"Debug view (none, shadingNormal, geometricNormal, baseColor, sampleCount)",
          HdUcrSettingsTokens->debugView, VtValue(TfGetenv("UCR_DEBUG_VIEW", "none"))},
+        {"Rendering color space (empty = RenderSettings prim, e.g. lin_rec709_scene, lin_ap1_scene)",
+         HdUcrSettingsTokens->renderingColorSpace, VtValue(std::string())},
     };
 }
 
@@ -292,9 +294,37 @@ void HdUcrRenderDelegate::ApplySceneRenderSettings()
 }
 
 std::shared_ptr<const ucr::SceneDesc> HdUcrRenderDelegate::GetScene(HdRenderIndex* renderIndex, bool named,
-                                                                   HdUcrShutter const& shutter, HdUcrView const& view)
+                                                                   HdUcrShutter const& shutter, HdUcrView const& view,
+                                                                   std::string const& workingColorSpace)
 {
-    return _sceneObserver.GetScene(renderIndex, named, shutter, view);
+    return _sceneObserver.GetScene(renderIndex, named, shutter, view, workingColorSpace);
+}
+
+float HdUcrRenderDelegate::GetCurrentFrame()
+{
+    const VtValue v = GetRenderSetting(HdUcrSettingsTokens->frame);
+    if (v.IsHolding<float>())
+    {
+        const float f = v.UncheckedGet<float>();
+        return std::isfinite(f) ? f : 0.0f;
+    }
+    if (v.IsHolding<double>())
+    {
+        const double d = v.UncheckedGet<double>();
+        return std::isfinite(d) ? float(d) : 0.0f;
+    }
+    if (v.IsHolding<int>())
+        return float(v.UncheckedGet<int>());
+    return _sceneObserver.GetCurrentFrame();
+}
+
+std::string HdUcrRenderDelegate::GetRenderingColorSpace()
+{
+    const std::string overrideSpace =
+        GetRenderSetting<std::string>(HdUcrSettingsTokens->renderingColorSpace, std::string());
+    if (!overrideSpace.empty())
+        return overrideSpace;
+    return _sceneObserver.GetRenderingColorSpace();
 }
 
 HdUcrShutter HdUcrRenderDelegate::GetShutter(HdCamera const* camera)

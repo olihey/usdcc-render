@@ -285,10 +285,17 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
     struct EvalEnv
     {
         float frame = 48.0f;
+        float st[2] = {0.5f, 0.5f};
+        uint32_t stId = ~0u;
         std::vector<float> pvs;
         bool texture(uint32_t, float, float, uint32_t, uint32_t, float*) { return false; }
         bool primvar(uint32_t id, float* out)
         {
+            if (id == stId)
+            {
+                out[0] = st[0]; out[1] = st[1]; out[2] = out[3] = 0.0f;
+                return true;
+            }
             if (id >= pvs.size()) return false;
             out[0] = pvs[id]; out[1] = out[2] = out[3] = 0.0f;
             return true;
@@ -307,6 +314,14 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         {
             ++failures;
             std::printf("FAIL %s: got %g, expected %g\n", name, got, exp);
+        }
+    };
+    auto checkBool = [](const char* name, bool ok) {
+        ++checks;
+        if (!ok)
+        {
+            ++failures;
+            std::printf("FAIL %s\n", name);
         }
     };
 
@@ -472,6 +487,252 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         checkNear("volume_scat_r", mat.slots[UCR_VOLUME_SLOT_SCATTERING + 0], 0.25f * 0.6f);
         checkNear("volume_aniso", mat.slots[UCR_VOLUME_SLOT_ANISOTROPY], 0.5f);
         checkNear("volume_emit_r", mat.slots[UCR_VOLUME_SLOT_EMISSION + 0], 1.5f);
+    }
+
+    // 5. disney_principled surface translation onto OpenPBR 1.1.
+    {
+        ucr::NetworkDesc net;
+        net.surfaceNode = "s";
+        ucr::NetworkNode& s = net.nodes["s"];
+        s.nodeDef = "ND_disney_principled";
+        s.inputs["baseColor"].value = floats({0.8f, 0.2f, 0.1f});
+        s.inputs["metallic"].value = floats({0.25f});
+        s.inputs["roughness"].value = floats({0.4f});
+        s.inputs["specular"].value = floats({0.75f});
+        s.inputs["specularTint"].value = floats({0.5f});
+        s.inputs["sheen"].value = floats({0.6f});
+        s.inputs["sheenTint"].value = floats({0.5f});
+        s.inputs["clearcoat"].value = floats({0.8f});
+        s.inputs["clearcoatGloss"].value = floats({0.7f});
+        s.inputs["specTrans"].value = floats({0.3f});
+        s.inputs["subsurface"].value = floats({0.2f});
+        Resources res;
+        ucr::CompiledMaterial mat;
+        const bool ok = c.compile(net, res, &mat);
+        checkBool("disney_principled_ok", ok && mat.warnings.empty());
+        checkNear("disney_base_r", mat.slots[UCR_SLOT_BASE_COLOR + 0], 0.8f);
+        checkNear("disney_metal", mat.slots[UCR_SLOT_BASE_METALNESS], 0.25f);
+        checkNear("disney_spec_w", mat.slots[UCR_SLOT_SPECULAR_WEIGHT], 1.5f);
+        checkNear("disney_spec_tint_r", mat.slots[UCR_SLOT_SPECULAR_COLOR + 0], 0.9f);
+        checkNear("disney_coat_w", mat.slots[UCR_SLOT_COAT_WEIGHT], 0.8f);
+        checkNear("disney_coat_r", mat.slots[UCR_SLOT_COAT_ROUGHNESS], 0.3f);
+        checkNear("disney_fuzz_w", mat.slots[UCR_SLOT_FUZZ_WEIGHT], 0.6f);
+        checkNear("disney_trans_w", mat.slots[UCR_SLOT_TRANSMISSION_WEIGHT], 0.3f);
+        checkNear("disney_sss_w", mat.slots[UCR_SLOT_SUBSURFACE_WEIGHT], 0.2f);
+    }
+
+    // 6. Custom MaterialX BSDF closure graph (ND_surface over layer(dielectric, oren_nayar) + uniform_edf).
+    {
+        ucr::NetworkDesc net;
+        net.surfaceNode = "surf";
+        auto& diff = net.nodes["diff"];
+        diff.nodeDef = "ND_oren_nayar_diffuse_bsdf";
+        diff.inputs["weight"].value = floats({0.9f});
+        diff.inputs["color"].value = floats({0.2f, 0.5f, 0.7f});
+        diff.inputs["roughness"].value = floats({0.3f});
+
+        auto& spec = net.nodes["spec"];
+        spec.nodeDef = "ND_dielectric_bsdf";
+        spec.inputs["weight"].value = floats({0.8f});
+        spec.inputs["tint"].value = floats({1.0f, 0.9f, 0.8f});
+        spec.inputs["ior"].value = floats({1.6f});
+        spec.inputs["roughness"].value = floats({0.09f, 0.09f});
+
+        auto& lay = net.nodes["lay"];
+        lay.nodeDef = "ND_layer_bsdf";
+        lay.inputs["top"].upstreamNode = "spec";
+        lay.inputs["base"].upstreamNode = "diff";
+
+        auto& edf = net.nodes["edf"];
+        edf.nodeDef = "ND_uniform_edf";
+        edf.inputs["color"].value = floats({0.5f, 0.25f, 0.1f});
+
+        auto& surf = net.nodes["surf"];
+        surf.nodeDef = "ND_surface";
+        surf.inputs["bsdf"].upstreamNode = "lay";
+        surf.inputs["edf"].upstreamNode = "edf";
+        surf.inputs["opacity"].value = floats({0.75f});
+
+        Resources res;
+        ucr::CompiledMaterial mat;
+        const bool ok = c.compile(net, res, &mat);
+        checkBool("bsdf_closure_ok", ok && mat.warnings.empty());
+        checkNear("bsdf_base_w", mat.slots[UCR_SLOT_BASE_WEIGHT], 0.9f);
+        checkNear("bsdf_base_g", mat.slots[UCR_SLOT_BASE_COLOR + 1], 0.5f);
+        checkNear("bsdf_spec_w", mat.slots[UCR_SLOT_SPECULAR_WEIGHT], 0.8f);
+        checkNear("bsdf_spec_r", mat.slots[UCR_SLOT_SPECULAR_ROUGHNESS], 0.3f);  // sqrt(0.09)
+        checkNear("bsdf_spec_ior", mat.slots[UCR_SLOT_SPECULAR_IOR], 1.6f);
+        checkNear("bsdf_emit_r", mat.slots[UCR_SLOT_EMISSION_COLOR + 0], 0.5f);
+        checkNear("bsdf_opacity", mat.slots[UCR_SLOT_GEOMETRY_OPACITY], 0.75f);
+    }
+
+    // 7. UsdPreviewSurface explicit opacityMode="transparent" vs default stochastic cut-out.
+    {
+        auto compileUsdOpacity = [&](bool authorMode, const std::string& modeStr) {
+            ucr::NetworkDesc net;
+            net.surfaceNode = "s";
+            auto& s = net.nodes["s"];
+            s.nodeDef = "ND_UsdPreviewSurface_surfaceshader";
+            s.inputs["opacity"].value = floats({0.3f});
+            if (authorMode)
+            {
+                s.inputs["opacityMode"].value.kind = ucr::ParamValue::Kind::String;
+                s.inputs["opacityMode"].value.string = modeStr;
+            }
+            Resources res;
+            ucr::CompiledMaterial mat;
+            c.compile(net, res, &mat);
+            return mat;
+        };
+        ucr::CompiledMaterial defMat = compileUsdOpacity(false, "");
+        checkNear("usd_opacity_default_cutout", defMat.slots[UCR_SLOT_GEOMETRY_OPACITY], 0.3f);
+        checkNear("usd_opacity_default_trans", defMat.slots[UCR_SLOT_TRANSMISSION_WEIGHT], 0.0f);
+
+        ucr::CompiledMaterial trMat = compileUsdOpacity(true, "transparent");
+        checkNear("usd_opacity_transparent_opac", trMat.slots[UCR_SLOT_GEOMETRY_OPACITY], 1.0f);
+        checkNear("usd_opacity_transparent_trans", trMat.slots[UCR_SLOT_TRANSMISSION_WEIGHT], 0.7f);
+        checkNear("usd_opacity_transparent_tw", trMat.slots[UCR_SLOT_GEOMETRY_THIN_WALLED], 1.0f);
+    }
+
+    // 8. UsdUVTexture 2.2 rgba output on ND_UsdUVTexture_23.
+    {
+        ucr::NetworkDesc net;
+        net.surfaceNode = "s";
+        auto& tex = net.nodes["tex"];
+        tex.nodeDef = "ND_UsdUVTexture_23";
+        tex.inputs["fallback"].value = floats({0.2f, 0.4f, 0.6f, 0.8f});
+        auto& ext = net.nodes["ext"];
+        ext.nodeDef = "ND_extract_color4";
+        ext.inputs["in"].upstreamNode = "tex";
+        ext.inputs["in"].upstreamOutput = "rgba";
+        ext.inputs["index"].value = floats({3.0f});
+        auto& s = net.nodes["s"];
+        s.nodeDef = "ND_open_pbr_surface_surfaceshader";
+        s.inputs["base_weight"].upstreamNode = "ext";
+        Resources res;
+        ucr::CompiledMaterial mat;
+        const bool ok = c.compile(net, res, &mat);
+        checkBool("usduvtex_rgba_ok", ok && mat.warnings.empty());
+        checkNear("usduvtex_rgba_alpha", mat.slots[UCR_SLOT_BASE_WEIGHT], 0.8f);
+    }
+
+    // 9. gltf_pbr anisotropy_rotation rotates tangent around normal by pi/2.
+    {
+        ucr::NetworkDesc net;
+        net.surfaceNode = "s";
+        auto& s = net.nodes["s"];
+        s.nodeDef = "ND_gltf_pbr_surfaceshader";
+        s.inputs["anisotropy_strength"].value = floats({0.8f});
+        s.inputs["anisotropy_rotation"].value = floats({1.57079632679f});  // pi/2
+        Resources res;
+        ucr::CompiledMaterial mat;
+        const bool ok = c.compile(net, res, &mat);
+        checkBool("gltf_aniso_rot_ok", ok && mat.warnings.empty());
+        float slots[UCR_SLOT_STORAGE];
+        std::copy(mat.slots, mat.slots + UCR_SLOT_STORAGE, slots);
+        EvalEnv env;
+        if (!mat.code.empty())
+            ucr_material_run(mat.code.data(), uint32_t(mat.code.size()), mat.constants.data(), slots, env);
+        // EvalEnv has N=(0,0,1), T=(1,0,0), so rotating T by +pi/2 around N gives (0,1,0).
+        checkNear("gltf_aniso_rot_tx", slots[UCR_SLOT_GEOMETRY_TANGENT + 0], 0.0f);
+        checkNear("gltf_aniso_rot_ty", slots[UCR_SLOT_GEOMETRY_TANGENT + 1], 1.0f);
+        checkNear("gltf_aniso_rot_tz", slots[UCR_SLOT_GEOMETRY_TANGENT + 2], 0.0f);
+    }
+
+    // 10. heighttonormal on a linear ramp height(u, v) = u gives exact analytical normal.
+    {
+        ucr::NetworkDesc net;
+        net.surfaceNode = "s";
+        auto& ramp = net.nodes["ramp"];
+        ramp.nodeDef = "ND_ramplr_float";
+        ramp.inputs["valuel"].value = floats({0.0f});
+        ramp.inputs["valuer"].value = floats({16.0f});  // dH/du = 16 -> dH/du * (1/16) = 1.0
+        auto& h2n = net.nodes["h2n"];
+        h2n.nodeDef = "ND_heighttonormal_vector3";
+        h2n.inputs["in"].upstreamNode = "ramp";
+        h2n.inputs["scale"].value = floats({1.0f});
+        auto& s = net.nodes["s"];
+        s.nodeDef = "ND_open_pbr_surface_surfaceshader";
+        s.inputs["base_color"].upstreamNode = "h2n";
+        Resources res;
+        ucr::CompiledMaterial mat;
+        const bool ok = c.compile(net, res, &mat);
+        checkBool("heighttonormal_ok", ok && mat.warnings.empty());
+        float slots[UCR_SLOT_STORAGE];
+        std::copy(mat.slots, mat.slots + UCR_SLOT_STORAGE, slots);
+        EvalEnv env;
+        env.stId = res.ids.count("st") ? res.ids["st"] : ~0u;
+        env.st[0] = 0.5f;
+        env.st[1] = 0.5f;
+        if (!mat.code.empty())
+            ucr_material_run(mat.code.data(), uint32_t(mat.code.size()), mat.constants.data(), slots, env);
+        // dH/du = 16, scale = 1 -> n = normalize(-1, 0, 1) = (-0.7071, 0, 0.7071) -> encoded (0.14645, 0.5, 0.85355)
+        const float invSqrt2 = 0.70710678f;
+        checkNear("h2n_nx", slots[UCR_SLOT_BASE_COLOR + 0], -invSqrt2 * 0.5f + 0.5f);
+        checkNear("h2n_ny", slots[UCR_SLOT_BASE_COLOR + 1], 0.5f);
+        checkNear("h2n_nz", slots[UCR_SLOT_BASE_COLOR + 2], invSqrt2 * 0.5f + 0.5f);
+    }
+
+    // 11. Analytic numerical checks for the 3 MaterialX hair helper nodedefs.
+    {
+        // deon_hair_absorption_from_melanin
+        ucr::NetworkDesc net = probeNetwork("ND_deon_hair_absorption_from_melanin", "absorption", 3);
+        net.nodes["n"].inputs["melanin_concentration"].value = floats({0.8f});
+        net.nodes["n"].inputs["melanin_redness"].value = floats({0.25f});
+        net.nodes["n"].inputs["eumelanin_color"].value = floats({0.657704f, 0.498077f, 0.254107f});
+        net.nodes["n"].inputs["pheomelanin_color"].value = floats({0.829444f, 0.67032f, 0.349938f});
+        Resources res;
+        ucr::CompiledMaterial mat;
+        c.compile(net, res, &mat);
+        const float mel = -std::log(0.2f);
+        const float eu = mel * 0.75f, ph = mel * 0.25f;
+        checkNear("deon_abs_x", mat.slots[UCR_SLOT_BASE_COLOR + 0], eu * (-std::log(0.657704f)) + ph * (-std::log(0.829444f)));
+        checkNear("deon_abs_y", mat.slots[UCR_SLOT_BASE_COLOR + 1], eu * (-std::log(0.498077f)) + ph * (-std::log(0.67032f)));
+        checkNear("deon_abs_z", mat.slots[UCR_SLOT_BASE_COLOR + 2], eu * (-std::log(0.254107f)) + ph * (-std::log(0.349938f)));
+    }
+    {
+        // chiang_hair_absorption_from_color
+        ucr::NetworkDesc net = probeNetwork("ND_chiang_hair_absorption_from_color", "absorption", 3);
+        net.nodes["n"].inputs["color"].value = floats({0.45f, 0.22f, 0.11f});
+        net.nodes["n"].inputs["azimuthal_roughness"].value = floats({0.35f});
+        Resources res;
+        ucr::CompiledMaterial mat;
+        c.compile(net, res, &mat);
+        const float bn = 0.35f, b2 = bn * bn, b4 = b2 * b2;
+        const float bf = 5.969f - 0.215f * bn + 2.532f * b2 - 10.73f * b2 * bn + 5.574f * b4 + 0.245f * b4 * bn;
+        auto sq = [bf](float v) { const float s = std::log(v) / bf; return s * s; };
+        checkNear("chiang_abs_x", mat.slots[UCR_SLOT_BASE_COLOR + 0], sq(0.45f));
+        checkNear("chiang_abs_y", mat.slots[UCR_SLOT_BASE_COLOR + 1], sq(0.22f));
+        checkNear("chiang_abs_z", mat.slots[UCR_SLOT_BASE_COLOR + 2], sq(0.11f));
+    }
+    {
+        // chiang_hair_roughness (R, TT, TRT)
+        const float lr = 0.25f, ar = 0.4f;
+        const float vr = 0.726f * lr + 0.812f * lr * lr + 3.7f * std::pow(lr, 20.0f);
+        const float v = vr * vr;
+        const float s = 0.265f * ar + 1.194f * ar * ar + 5.372f * std::pow(ar, 22.0f);
+        auto evalHairRough = [&](const std::string& outName, float* rx, float* ry) {
+            ucr::NetworkDesc net = probeNetwork("ND_chiang_hair_roughness", outName, 2);
+            net.nodes["n"].inputs["longitudinal"].value = floats({lr});
+            net.nodes["n"].inputs["azimuthal"].value = floats({ar});
+            net.nodes["n"].inputs["scale_TT"].value = floats({0.5f});
+            net.nodes["n"].inputs["scale_TRT"].value = floats({2.0f});
+            Resources res;
+            ucr::CompiledMaterial mat;
+            c.compile(net, res, &mat);
+            *rx = mat.slots[UCR_SLOT_BASE_COLOR + 0];
+            *ry = mat.slots[UCR_SLOT_BASE_COLOR + 1];
+        };
+        float x = 0, y = 0;
+        evalHairRough("roughness_R", &x, &y);
+        checkNear("chiang_rough_R_x", x, v);
+        checkNear("chiang_rough_R_y", y, s);
+        evalHairRough("roughness_TT", &x, &y);
+        checkNear("chiang_rough_TT_x", x, v * 0.25f);
+        checkNear("chiang_rough_TT_y", y, s);
+        evalHairRough("roughness_TRT", &x, &y);
+        checkNear("chiang_rough_TRT_x", x, v * 4.0f);
+        checkNear("chiang_rough_TRT_y", y, s);
     }
 }
 

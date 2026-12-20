@@ -194,6 +194,7 @@ UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, 
     params.minSamples = std::max<uint32_t>(request.minSamples, 2);
     params.maxSamples = request.maxSamples;
     params.frameTime = request.frameTime;
+    params.frame = request.frame;
     params.cameraKeys = uint32_t(std::min<size_t>(request.cameraMotion.size() / 16, UCR_MAX_CAMERA_KEYS));
     std::copy_n(request.cameraMotion.begin(), params.cameraKeys * 16, params.cameraMotion);
     return params;

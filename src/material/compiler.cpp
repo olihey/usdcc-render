@@ -236,11 +236,28 @@ private:
 
     // Surfaces
     void surfaceOpenPbr(const InputFn& in, const std::function<bool(const std::string&)>& connected);
-    void surfaceUsdPreview(const InputFn& in, const std::function<bool(const std::string&)>& connected);
+    void surfaceUsdPreview(const NetworkNode& surface, const InputFn& in,
+                           const std::function<bool(const std::string&)>& connected);
     void surfaceGltfPbr(const InputFn& in, const std::function<bool(const std::string&)>& connected);
+    void surfaceDisneyPrincipled(const InputFn& in);
+    bool surfaceClosure(const NetworkNode& surface, const InputFn& in);
     void geometryDirections(const InputFn& in, const std::function<bool(const std::string&)>& connected,
                             const char* normal, const char* tangent, const char* coatNormal,
                             const char* coatTangent = nullptr);
+
+    // Hextile helpers (MaterialX mx_hextile.glsl)
+    struct HextileCoords
+    {
+        Val coords[3];
+        Val weights;    // vector3
+        Val rotations;  // vector3 (radians)
+    };
+    HextileCoords hextileCoord(const Val& coord, const Val& rotation, const Val& rotationRange,
+                               const Val& scale, const Val& scaleRange, const Val& offset,
+                               const Val& offsetRange);
+    Val hextileBlendWeights(const Val& lumaWeights, const Val& tileWeights, const Val& falloff);
+    Val rotateAroundAxis(const Val& v, const Val& axis, const Val& angleRad);
+    std::string shiftTag() const;
 
     void warn(const std::string& message)
     {
@@ -269,7 +286,16 @@ private:
     std::map<std::string, int> _scopes;
     int _nextScope = 1;
     int _depth = 0;
+    float _uvShift[2] = {0.0f, 0.0f};
+    bool _hasUvShift = false;
 };
+
+std::string Compilation::shiftTag() const
+{
+    if (!_hasUvShift)
+        return {};
+    return "@s" + std::to_string(_uvShift[0]) + "," + std::to_string(_uvShift[1]);
+}
 
 Val Compilation::constant(int width, std::initializer_list<float> values)
 {
@@ -517,7 +543,10 @@ void Compilation::allocateRegisters()
 Val Compilation::texcoord(int set)
 {
     const std::string name = set <= 0 ? "st" : "st" + std::to_string(set);
-    return resize(emit(UCR_OP_PRIMVAR, 4, {constant(4, {0.0f})}, _resources.primvarId(name)), 2);
+    Val uv = resize(emit(UCR_OP_PRIMVAR, 4, {constant(4, {0.0f})}, _resources.primvarId(name)), 2);
+    if (_hasUvShift)
+        uv = emit(UCR_OP_ADD, 2, {uv, constant(2, {_uvShift[0], _uvShift[1]})});
+    return uv;
 }
 
 Val Compilation::geomProp(const std::string& name, int width)
@@ -532,7 +561,18 @@ Val Compilation::geomProp(const std::string& name, int width)
     const uint32_t space = def->getSpace() == "object" ? UCR_SPACE_OBJECT : UCR_SPACE_WORLD;
     Val r;
     if (prop == "position")
+    {
         r = emit(UCR_OP_POSITION, 3, {}, space);
+        if (_hasUvShift)
+        {
+            if (_uvShift[0] != 0.0f)
+                r = emit(UCR_OP_ADD, 3,
+                         {r, emit(UCR_OP_MUL, 3, {emit(UCR_OP_TANGENT, 3, {}, space), constant(3, {_uvShift[0]})})});
+            if (_uvShift[1] != 0.0f)
+                r = emit(UCR_OP_ADD, 3,
+                         {r, emit(UCR_OP_MUL, 3, {emit(UCR_OP_BITANGENT, 3, {}, space), constant(3, {_uvShift[1]})})});
+        }
+    }
     else if (prop == "normal")
         r = emit(UCR_OP_NORMAL, 3, {}, space);
     else if (prop == "tangent")
@@ -571,7 +611,7 @@ Val Compilation::inputDefault(const mx::ConstNodeDefPtr& def, const std::string&
 
 Val Compilation::networkOutput(const std::string& nodeName, const std::string& output)
 {
-    const std::string key = nodeName + "." + output;
+    const std::string key = nodeName + "." + output + shiftTag();
     auto memo = _networkMemo.find(key);
     if (memo != _networkMemo.end())
         return memo->second;
@@ -581,6 +621,9 @@ Val Compilation::networkOutput(const std::string& nodeName, const std::string& o
         return Val();
     const NetworkNode& node = found->second;
     mx::ConstNodeDefPtr def = _library->getNodeDef(node.nodeDef);
+    if (def && def->getName() == "ND_UsdUVTexture_23" && output == "rgba")
+        if (mx::ConstNodeDefPtr v22 = _library->getNodeDef("ND_UsdUVTexture"))
+            def = v22;
     if (!def && node.nodeDef.rfind("ND_", 0) == 0)
     {
         // MaterialX 1.38 named some nodedefs without their type ("ND_normalmap"), as files
@@ -644,7 +687,7 @@ Val Compilation::networkOutput(const std::string& nodeName, const std::string& o
     std::string outputName = output;
     if (!def->getActiveOutput(outputName) && def->getActiveOutputs().size() == 1)
         outputName = def->getActiveOutputs()[0]->getName();
-    Val r = nodeOutput(def, outputName, in, "network/" + nodeName);
+    Val r = nodeOutput(def, outputName, in, "network/" + nodeName + shiftTag());
     _networkMemo[key] = r;
     return r;
 }
@@ -714,7 +757,7 @@ Val Compilation::graphOutput(const mx::ConstNodeGraphPtr& graph, const std::stri
 Val Compilation::graphNode(const mx::ConstNodePtr& node, const std::string& output,
                            const InputFn& iface, int scope)
 {
-    const std::string key = std::to_string(scope) + "/" + node->getName() + "." + output;
+    const std::string key = std::to_string(scope) + "/" + node->getName() + "." + output + shiftTag();
     auto memo = _graphMemo.find(key);
     if (memo != _graphMemo.end())
         return memo->second;
@@ -763,7 +806,7 @@ Val Compilation::graphNode(const mx::ConstNodePtr& node, const std::string& outp
             return geomProp(input->getDefaultGeomPropString(), width);
         return inputDefault(def, name);
     };
-    Val r = nodeOutput(def, output, in, std::to_string(scope) + "/" + node->getName());
+    Val r = nodeOutput(def, output, in, std::to_string(scope) + "/" + node->getName() + shiftTag());
     _graphMemo[key] = r;
     return r;
 }
@@ -1163,7 +1206,17 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         const uint32_t op = cat == "position" ? UCR_OP_POSITION
                             : cat == "normal" ? UCR_OP_NORMAL
                             : cat == "tangent" ? UCR_OP_TANGENT : UCR_OP_BITANGENT;
-        return out(resize(emit(op, 3, {}, s), w));
+        Val r = emit(op, 3, {}, s);
+        if (cat == "position" && _hasUvShift)
+        {
+            if (_uvShift[0] != 0.0f)
+                r = emit(UCR_OP_ADD, 3,
+                         {r, emit(UCR_OP_MUL, 3, {emit(UCR_OP_TANGENT, 3, {}, s), constant(3, {_uvShift[0]})})});
+            if (_uvShift[1] != 0.0f)
+                r = emit(UCR_OP_ADD, 3,
+                         {r, emit(UCR_OP_MUL, 3, {emit(UCR_OP_BITANGENT, 3, {}, s), constant(3, {_uvShift[1]})})});
+        }
+        return out(resize(r, w));
     }
     if (cat == "time")
     {
@@ -1429,7 +1482,379 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         }
         return out(emit(UCR_OP_COMBINE, 2, {x, y}));
     }
+    if (cat == "deon_hair_absorption_from_melanin")
+    {
+        // pbrlib/genglsl/mx_chiang_hair_bsdf.glsl
+        Val conc = in("melanin_concentration");
+        Val red = in("melanin_redness");
+        Val melanin = emit(UCR_OP_SUB, 1,
+                           {Val::scalar(0.0f),
+                            emit(UCR_OP_LN, 1,
+                                 {emit(UCR_OP_MAX, 1,
+                                       {emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), conc}), Val::scalar(0.0001f)})})});
+        Val eu = emit(UCR_OP_MUL, 1, {melanin, emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), red})});
+        Val pheo = emit(UCR_OP_MUL, 1, {melanin, red});
+        Val euAbs = emit(UCR_OP_SUB, 3, {constant(3, {0.0f}), emit(UCR_OP_LN, 3, {resize(in("eumelanin_color"), 3)})});
+        Val pheoAbs =
+            emit(UCR_OP_SUB, 3, {constant(3, {0.0f}), emit(UCR_OP_LN, 3, {resize(in("pheomelanin_color"), 3)})});
+        Val sum = emit(UCR_OP_ADD, 3,
+                       {emit(UCR_OP_MUL, 3, {broadcast(eu, 3), euAbs}),
+                        emit(UCR_OP_MUL, 3, {broadcast(pheo, 3), pheoAbs})});
+        return out(emit(UCR_OP_MAX, 3, {sum, constant(3, {0.0f})}));
+    }
+    if (cat == "chiang_hair_absorption_from_color")
+    {
+        Val bn = in("azimuthal_roughness");
+        Val b2 = emit(UCR_OP_MUL, 1, {bn, bn});
+        Val b4 = emit(UCR_OP_MUL, 1, {b2, b2});
+        Val b3 = emit(UCR_OP_MUL, 1, {b2, bn});
+        Val b5 = emit(UCR_OP_MUL, 1, {b4, bn});
+        Val bfac = Val::scalar(5.969f);
+        bfac = emit(UCR_OP_ADD, 1, {bfac, emit(UCR_OP_MUL, 1, {Val::scalar(-0.215f), bn})});
+        bfac = emit(UCR_OP_ADD, 1, {bfac, emit(UCR_OP_MUL, 1, {Val::scalar(2.532f), b2})});
+        bfac = emit(UCR_OP_ADD, 1, {bfac, emit(UCR_OP_MUL, 1, {Val::scalar(-10.73f), b3})});
+        bfac = emit(UCR_OP_ADD, 1, {bfac, emit(UCR_OP_MUL, 1, {Val::scalar(5.574f), b4})});
+        bfac = emit(UCR_OP_ADD, 1, {bfac, emit(UCR_OP_MUL, 1, {Val::scalar(0.245f), b5})});
+        Val c = emit(UCR_OP_CLAMP, 3, {resize(in("color"), 3), constant(3, {0.001f}), constant(3, {1.0f})});
+        Val sigma = emit(UCR_OP_DIV, 3, {emit(UCR_OP_LN, 3, {c}), broadcast(bfac, 3)});
+        return out(emit(UCR_OP_MUL, 3, {sigma, sigma}));
+    }
+    if (cat == "chiang_hair_roughness")
+    {
+        Val lr = emit(UCR_OP_CLAMP, 1, {in("longitudinal"), Val::scalar(0.001f), Val::scalar(1.0f)});
+        Val ar = emit(UCR_OP_CLAMP, 1, {in("azimuthal"), Val::scalar(0.001f), Val::scalar(1.0f)});
+        Val lr2 = emit(UCR_OP_MUL, 1, {lr, lr});
+        Val lr20 = emit(UCR_OP_POW, 1, {lr, Val::scalar(20.0f)});
+        Val vRoot = emit(UCR_OP_ADD, 1,
+                         {emit(UCR_OP_ADD, 1,
+                               {emit(UCR_OP_MUL, 1, {Val::scalar(0.726f), lr}),
+                                emit(UCR_OP_MUL, 1, {Val::scalar(0.812f), lr2})}),
+                          emit(UCR_OP_MUL, 1, {Val::scalar(3.7f), lr20})});
+        Val v = emit(UCR_OP_MUL, 1, {vRoot, vRoot});
+        Val ar2 = emit(UCR_OP_MUL, 1, {ar, ar});
+        Val ar22 = emit(UCR_OP_POW, 1, {ar, Val::scalar(22.0f)});
+        Val s = emit(UCR_OP_ADD, 1,
+                     {emit(UCR_OP_ADD, 1,
+                           {emit(UCR_OP_MUL, 1, {Val::scalar(0.265f), ar}),
+                            emit(UCR_OP_MUL, 1, {Val::scalar(1.194f), ar2})}),
+                      emit(UCR_OP_MUL, 1, {Val::scalar(5.372f), ar22})});
+        if (output == "roughness_TT")
+        {
+            Val st = in("scale_TT");
+            v = emit(UCR_OP_MUL, 1, {v, emit(UCR_OP_MUL, 1, {st, st})});
+        }
+        else if (output == "roughness_TRT")
+        {
+            Val st = in("scale_TRT");
+            v = emit(UCR_OP_MUL, 1, {v, emit(UCR_OP_MUL, 1, {st, st})});
+        }
+        return out(emit(UCR_OP_COMBINE, 2, {v, s}));
+    }
+    if (cat == "flake2d" || cat == "flake3d")
+    {
+        Val pos;
+        if (cat == "flake2d")
+        {
+            Val tc = resize(in("texcoord"), 2);
+            pos = emit(UCR_OP_COMBINE, 3,
+                       {emit(UCR_OP_EXTRACT, 1, {tc}, 0), emit(UCR_OP_EXTRACT, 1, {tc}, 1), Val::scalar(0.0f)});
+        }
+        else
+            pos = resize(in("position"), 3);
+        Val params = emit(UCR_OP_COMBINE, 3, {in("size"), in("roughness"), in("coverage")});
+        if (output == "flakenormal")
+        {
+            Val ln = emit(UCR_OP_FLAKE, 4, {pos, params}, 1u);
+            Val lx = emit(UCR_OP_EXTRACT, 1, {ln}, 0);
+            Val ly = emit(UCR_OP_EXTRACT, 1, {ln}, 1);
+            Val lz = emit(UCR_OP_EXTRACT, 1, {ln}, 2);
+            Val pres = emit(UCR_OP_EXTRACT, 1, {ln}, 3);
+            Val T = resize(in("tangent"), 3);
+            Val B = resize(in("bitangent"), 3);
+            Val N = resize(in("normal"), 3);
+            Val fn = emit(UCR_OP_NORMALIZE, 3,
+                          {emit(UCR_OP_ADD, 3,
+                                {emit(UCR_OP_ADD, 3,
+                                      {emit(UCR_OP_MUL, 3, {T, broadcast(lx, 3)}),
+                                       emit(UCR_OP_MUL, 3, {B, broadcast(ly, 3)})}),
+                                 emit(UCR_OP_MUL, 3, {N, broadcast(lz, 3)})})});
+            return out(emit(UCR_OP_SELECT_GT, 3, {pres, Val::scalar(0.0f), fn, N}));
+        }
+        Val res = emit(UCR_OP_FLAKE, 4, {pos, params}, 0u);
+        const uint32_t idx = output == "rand" ? 1u : (output == "presence" ? 2u : 0u);
+        return out(emit(UCR_OP_EXTRACT, 1, {res}, idx));
+    }
+    if (cat == "hextiledimage")
+    {
+        const Val file = in("file");
+        Val fallback = resize(in("default"), 4);
+        if (!file.valid || file.str.empty())
+            return out(resize(fallback, w));
+        Val coord = emit(UCR_OP_MUL, 2, {resize(in("texcoord"), 2), resize(in("tiling"), 2)});
+        HextileCoords hc = hextileCoord(coord, in("rotation"), resize(in("rotationrange"), 2),
+                                        in("scale"), resize(in("scalerange"), 2),
+                                        in("offset"), resize(in("offsetrange"), 2));
+        const uint32_t id = _resources.textureId(file.str, file.colorSpace);
+        const uint32_t modes = (UCR_ADDRESS_PERIODIC << 16) | (UCR_ADDRESS_PERIODIC << 24);
+        Val c[3];
+        for (int i = 0; i < 3; ++i)
+            c[i] = emit(UCR_OP_IMAGE, 4, {hc.coords[i], fallback}, id, modes);
+        Val luma = resize(in("lumacoeffs"), 3);
+        Val cw = emit(UCR_OP_COMBINE, 3,
+                      {emit(UCR_OP_DOT, 3, {resize(c[0], 3), luma}),
+                       emit(UCR_OP_DOT, 3, {resize(c[1], 3), luma}),
+                       emit(UCR_OP_DOT, 3, {resize(c[2], 3), luma})});
+        cw = emit(UCR_OP_MIX, 3, {constant(3, {1.0f}), cw, broadcast(in("falloffcontrast"), 3)});
+        Val falloff = in("falloff");
+        Val bw = hextileBlendWeights(cw, hc.weights, falloff);
+        Val rgb = emit(UCR_OP_ADD, 3,
+                       {emit(UCR_OP_ADD, 3,
+                             {emit(UCR_OP_MUL, 3, {resize(c[0], 3), broadcast(emit(UCR_OP_EXTRACT, 1, {bw}, 0), 3)}),
+                              emit(UCR_OP_MUL, 3, {resize(c[1], 3), broadcast(emit(UCR_OP_EXTRACT, 1, {bw}, 1), 3)})}),
+                        emit(UCR_OP_MUL, 3, {resize(c[2], 3), broadcast(emit(UCR_OP_EXTRACT, 1, {bw}, 2), 3)})});
+        if (w == 3)
+            return out(rgb);
+        Val aw = hextileBlendWeights(constant(3, {1.0f}), hc.weights, falloff);
+        Val a = emit(UCR_OP_ADD, 1,
+                     {emit(UCR_OP_ADD, 1,
+                           {emit(UCR_OP_MUL, 1, {emit(UCR_OP_EXTRACT, 1, {c[0]}, 3), emit(UCR_OP_EXTRACT, 1, {aw}, 0)}),
+                            emit(UCR_OP_MUL, 1, {emit(UCR_OP_EXTRACT, 1, {c[1]}, 3), emit(UCR_OP_EXTRACT, 1, {aw}, 1)})}),
+                      emit(UCR_OP_MUL, 1, {emit(UCR_OP_EXTRACT, 1, {c[2]}, 3), emit(UCR_OP_EXTRACT, 1, {aw}, 2)})});
+        return out(emit(UCR_OP_COMBINE, 4,
+                        {emit(UCR_OP_EXTRACT, 1, {rgb}, 0), emit(UCR_OP_EXTRACT, 1, {rgb}, 1),
+                         emit(UCR_OP_EXTRACT, 1, {rgb}, 2), a}));
+    }
+    if (cat == "hextilednormalmap")
+    {
+        const Val file = in("file");
+        Val fallback = resize(in("default"), 4);
+        Val N = resize(in("normal"), 3);
+        Val T = resize(in("tangent"), 3);
+        Val B = resize(in("bitangent"), 3);
+        if (!file.valid || file.str.empty())
+            return out(emit(UCR_OP_NORMALIZE, 3, {N}));
+        Val coord = emit(UCR_OP_MUL, 2, {resize(in("texcoord"), 2), resize(in("tiling"), 2)});
+        HextileCoords hc = hextileCoord(coord, in("rotation"), resize(in("rotationrange"), 2),
+                                        in("scale"), resize(in("scalerange"), 2),
+                                        in("offset"), resize(in("offsetrange"), 2));
+        Val bw = hextileBlendWeights(constant(3, {1.0f}), hc.weights, in("falloff"));
+        Val strength = in("strength");
+        Val flipG = in("flip_g");
+        const uint32_t id = _resources.textureId(file.str, file.colorSpace);
+        const uint32_t modes = (UCR_ADDRESS_PERIODIC << 16) | (UCR_ADDRESS_PERIODIC << 24);
+        Val gg = constant(3, {0.0f});
+        for (int i = 0; i < 3; ++i)
+        {
+            Val nm = resize(emit(UCR_OP_IMAGE, 4, {hc.coords[i], fallback}, id, modes), 3);
+            Val ny = emit(UCR_OP_EXTRACT, 1, {nm}, 1);
+            Val nyFlipped = emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), ny});
+            ny = emit(UCR_OP_SELECT_GT, 1, {flipG, Val::scalar(0.5f), nyFlipped, ny});
+            nm = emit(UCR_OP_COMBINE, 3, {emit(UCR_OP_EXTRACT, 1, {nm}, 0), ny, emit(UCR_OP_EXTRACT, 1, {nm}, 2)});
+            nm = emit(UCR_OP_SUB, 3, {emit(UCR_OP_MUL, 3, {nm, constant(3, {2.0f})}), constant(3, {1.0f})});
+            Val rot = emit(UCR_OP_EXTRACT, 1, {hc.rotations}, uint32_t(i));
+            Val Ti = emit(UCR_OP_MUL, 3, {rotateAroundAxis(T, N, rot), broadcast(strength, 3)});
+            Val Bi = emit(UCR_OP_MUL, 3, {rotateAroundAxis(B, N, rot), broadcast(strength, 3)});
+            Val Ni = emit(UCR_OP_NORMALIZE, 3,
+                          {emit(UCR_OP_ADD, 3,
+                                {emit(UCR_OP_ADD, 3,
+                                      {emit(UCR_OP_MUL, 3, {Ti, broadcast(emit(UCR_OP_EXTRACT, 1, {nm}, 0), 3)}),
+                                       emit(UCR_OP_MUL, 3, {Bi, broadcast(emit(UCR_OP_EXTRACT, 1, {nm}, 1), 3)})}),
+                                 emit(UCR_OP_MUL, 3, {N, broadcast(emit(UCR_OP_EXTRACT, 1, {nm}, 2), 3)})})});
+            Val d = emit(UCR_OP_DOT, 3, {N, Ni});
+            Val denom = emit(UCR_OP_MAX, 1, {emit(UCR_OP_ABS, 1, {d}), Val::scalar(1.1920929e-7f)});
+            Val gi = emit(UCR_OP_DIV, 3,
+                          {emit(UCR_OP_SUB, 3, {emit(UCR_OP_MUL, 3, {N, broadcast(d, 3)}), Ni}),
+                           broadcast(denom, 3)});
+            Val wi = emit(UCR_OP_CLAMP, 1, {emit(UCR_OP_EXTRACT, 1, {bw}, uint32_t(i)), Val::scalar(0.0f), Val::scalar(1.0f)});
+            gg = emit(UCR_OP_ADD, 3, {gg, emit(UCR_OP_MUL, 3, {gi, broadcast(wi, 3)})});
+        }
+        return out(emit(UCR_OP_NORMALIZE, 3, {emit(UCR_OP_SUB, 3, {N, gg})}));
+    }
+    if (cat == "heighttonormal")
+    {
+        // Guard against nested finite-difference evaluation.
+        if (_hasUvShift)
+            return out(constant(3, {0.5f, 0.5f, 1.0f}));
+        Val h0 = in("in");
+        if (h0.isConst)
+            return out(constant(3, {0.5f, 0.5f, 1.0f}));
+        Val scale = in("scale");
+        Val tc0 = resize(in("texcoord"), 2);
+        const float eps = 1e-3f;
+        const float invEps = 1.0f / eps;
+        _hasUvShift = true;
+        _uvShift[0] = eps;
+        _uvShift[1] = 0.0f;
+        Val hx = in("in");
+        Val tcx = resize(in("texcoord"), 2);
+        _uvShift[0] = 0.0f;
+        _uvShift[1] = eps;
+        Val hy = in("in");
+        Val tcy = resize(in("texcoord"), 2);
+        _hasUvShift = false;
+        _uvShift[0] = 0.0f;
+        _uvShift[1] = 0.0f;
+
+        // MaterialX mx_heighttonormal_vector3: Sobel parity scale 1/16.
+        Val k = emit(UCR_OP_MUL, 1, {scale, Val::scalar(invEps / 16.0f)});
+        Val dhx = emit(UCR_OP_MUL, 1, {emit(UCR_OP_SUB, 1, {hx, h0}), k});
+        Val dhy = emit(UCR_OP_MUL, 1, {emit(UCR_OP_SUB, 1, {hy, h0}), k});
+        Val dtx = emit(UCR_OP_MUL, 2, {emit(UCR_OP_SUB, 2, {tcx, tc0}), constant(2, {invEps})});
+        Val dty = emit(UCR_OP_MUL, 2, {emit(UCR_OP_SUB, 2, {tcy, tc0}), constant(2, {invEps})});
+        Val tangent = emit(UCR_OP_COMBINE, 3,
+                           {emit(UCR_OP_EXTRACT, 1, {dtx}, 0), emit(UCR_OP_EXTRACT, 1, {dtx}, 1), dhx});
+        Val bitangent = emit(UCR_OP_COMBINE, 3,
+                             {emit(UCR_OP_EXTRACT, 1, {dty}, 0), emit(UCR_OP_EXTRACT, 1, {dty}, 1), dhy});
+        Val n = emit(UCR_OP_CROSS, 3, {tangent, bitangent});
+        Val len2 = emit(UCR_OP_DOT, 3, {n, n});
+        Val nz = emit(UCR_OP_EXTRACT, 1, {n}, 2);
+        Val negN = emit(UCR_OP_SUB, 3, {constant(3, {0.0f}), n});
+        n = emit(UCR_OP_SELECT_GT, 3, {Val::scalar(0.0f), nz, negN, n});
+        n = emit(UCR_OP_SELECT_GT, 3, {len2, Val::scalar(1e-12f), emit(UCR_OP_NORMALIZE, 3, {n}),
+                                       constant(3, {0.0f, 0.0f, 1.0f})});
+        return out(emit(UCR_OP_ADD, 3, {emit(UCR_OP_MUL, 3, {n, constant(3, {0.5f})}), constant(3, {0.5f})}));
+    }
     return false;
+}
+
+Val Compilation::rotateAroundAxis(const Val& v, const Val& axis, const Val& angleRad)
+{
+    Val a = emit(UCR_OP_NORMALIZE, 3, {axis});
+    Val cs = emit(UCR_OP_COS, 1, {angleRad});
+    Val sn = emit(UCR_OP_SIN, 1, {angleRad});
+    Val oc = emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), cs});
+    Val d = emit(UCR_OP_MUL, 1, {emit(UCR_OP_DOT, 3, {a, v}), oc});
+    Val r = emit(UCR_OP_ADD, 3,
+                 {emit(UCR_OP_MUL, 3, {v, broadcast(cs, 3)}),
+                  emit(UCR_OP_MUL, 3, {emit(UCR_OP_CROSS, 3, {a, v}), broadcast(sn, 3)})});
+    return emit(UCR_OP_ADD, 3, {r, emit(UCR_OP_MUL, 3, {a, broadcast(d, 3)})});
+}
+
+Compilation::HextileCoords Compilation::hextileCoord(const Val& coord, const Val& rotation,
+                                                     const Val& rotationRange, const Val& scale,
+                                                     const Val& scaleRange, const Val& offset,
+                                                     const Val& offsetRange)
+{
+    const float sqrt3_2 = 3.4641016151377544f;
+    Val st = emit(UCR_OP_MUL, 2, {coord, constant(2, {sqrt3_2})});
+    Val stX = emit(UCR_OP_EXTRACT, 1, {st}, 0);
+    Val stY = emit(UCR_OP_EXTRACT, 1, {st}, 1);
+    // to_skewed = mat2(1.0, 0.0, -0.57735027, 1.15470054) (column-major)
+    Val skX = emit(UCR_OP_ADD, 1, {stX, emit(UCR_OP_MUL, 1, {Val::scalar(-0.57735027f), stY})});
+    Val skY = emit(UCR_OP_MUL, 1, {Val::scalar(1.15470054f), stY});
+    Val stSkewed = emit(UCR_OP_COMBINE, 2, {skX, skY});
+
+    Val stFrac = emit(UCR_OP_FRACT, 2, {stSkewed});
+    Val fx = emit(UCR_OP_EXTRACT, 1, {stFrac}, 0);
+    Val fy = emit(UCR_OP_EXTRACT, 1, {stFrac}, 1);
+    Val fz = emit(UCR_OP_SUB, 1, {emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), fx}), fy});
+    Val negFz = emit(UCR_OP_SUB, 1, {Val::scalar(0.0f), fz});
+    Val s = emit(UCR_OP_SELECT_GE, 1, {negFz, Val::scalar(0.0f), Val::scalar(1.0f), Val::scalar(0.0f)});
+    Val s2 = emit(UCR_OP_SUB, 1, {emit(UCR_OP_MUL, 1, {Val::scalar(2.0f), s}), Val::scalar(1.0f)});
+    Val w1 = emit(UCR_OP_MUL, 1, {negFz, s2});
+    Val w2 = emit(UCR_OP_SUB, 1, {s, emit(UCR_OP_MUL, 1, {fy, s2})});
+    Val w3 = emit(UCR_OP_SUB, 1, {s, emit(UCR_OP_MUL, 1, {fx, s2})});
+
+    Val baseId = emit(UCR_OP_FLOOR, 2, {stSkewed});
+    Val bx = emit(UCR_OP_EXTRACT, 1, {baseId}, 0);
+    Val by = emit(UCR_OP_EXTRACT, 1, {baseId}, 1);
+    Val oneMinusS = emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), s});
+    Val ids[3] = {
+        emit(UCR_OP_COMBINE, 2, {emit(UCR_OP_ADD, 1, {bx, s}), emit(UCR_OP_ADD, 1, {by, s})}),
+        emit(UCR_OP_COMBINE, 2, {emit(UCR_OP_ADD, 1, {bx, s}), emit(UCR_OP_ADD, 1, {by, oneMinusS})}),
+        emit(UCR_OP_COMBINE, 2, {emit(UCR_OP_ADD, 1, {bx, oneMinusS}), emit(UCR_OP_ADD, 1, {by, s})}),
+    };
+
+    auto hash2 = [&](const Val& p) {
+        Val px = emit(UCR_OP_EXTRACT, 1, {p}, 0);
+        Val py = emit(UCR_OP_EXTRACT, 1, {p}, 1);
+        Val p3 = emit(UCR_OP_FRACT, 3,
+                      {emit(UCR_OP_MUL, 3,
+                            {emit(UCR_OP_COMBINE, 3, {px, py, px}),
+                             constant(3, {0.1031f, 0.1030f, 0.0973f})})});
+        Val a = emit(UCR_OP_EXTRACT, 1, {p3}, 0);
+        Val b = emit(UCR_OP_EXTRACT, 1, {p3}, 1);
+        Val c = emit(UCR_OP_EXTRACT, 1, {p3}, 2);
+        Val yzx = emit(UCR_OP_ADD, 3, {emit(UCR_OP_COMBINE, 3, {b, c, a}), constant(3, {33.33f})});
+        Val d = emit(UCR_OP_DOT, 3, {p3, yzx});
+        p3 = emit(UCR_OP_ADD, 3, {p3, broadcast(d, 3)});
+        Val q0 = emit(UCR_OP_EXTRACT, 1, {p3}, 0);
+        Val q1 = emit(UCR_OP_EXTRACT, 1, {p3}, 1);
+        Val q2 = emit(UCR_OP_EXTRACT, 1, {p3}, 2);
+        return emit(UCR_OP_FRACT, 2,
+                    {emit(UCR_OP_COMBINE, 2,
+                          {emit(UCR_OP_MUL, 1, {emit(UCR_OP_ADD, 1, {q0, q1}), q2}),
+                           emit(UCR_OP_MUL, 1, {emit(UCR_OP_ADD, 1, {q0, q2}), q1})})});
+    };
+
+    Val rrx = emit(UCR_OP_MUL, 1, {emit(UCR_OP_EXTRACT, 1, {rotationRange}, 0), Val::scalar(UCR_MAT_PI / 180.0f)});
+    Val rry = emit(UCR_OP_MUL, 1, {emit(UCR_OP_EXTRACT, 1, {rotationRange}, 1), Val::scalar(UCR_MAT_PI / 180.0f)});
+    Val srx = emit(UCR_OP_EXTRACT, 1, {scaleRange}, 0);
+    Val sry = emit(UCR_OP_EXTRACT, 1, {scaleRange}, 1);
+    Val orx = emit(UCR_OP_EXTRACT, 1, {offsetRange}, 0);
+    Val ory = emit(UCR_OP_EXTRACT, 1, {offsetRange}, 1);
+
+    HextileCoords out;
+    out.weights = emit(UCR_OP_COMBINE, 3, {w1, w2, w3});
+    Val rotList[3];
+    for (int i = 0; i < 3; ++i)
+    {
+        Val ix = emit(UCR_OP_DIV, 1, {emit(UCR_OP_EXTRACT, 1, {ids[i]}, 0), Val::scalar(sqrt3_2)});
+        Val iy = emit(UCR_OP_DIV, 1, {emit(UCR_OP_EXTRACT, 1, {ids[i]}, 1), Val::scalar(sqrt3_2)});
+        // inv_skewed = mat2(1.0, 0.0, 0.5, 1.0 / 1.15470054)
+        Val ctr = emit(UCR_OP_COMBINE, 2,
+                       {emit(UCR_OP_ADD, 1, {ix, emit(UCR_OP_MUL, 1, {Val::scalar(0.5f), iy})}),
+                        emit(UCR_OP_MUL, 1, {Val::scalar(1.0f / 1.15470054f), iy})});
+        Val rand = hash2(emit(UCR_OP_ADD, 2, {ids[i], constant(2, {0.12345f})}));
+        Val rx = emit(UCR_OP_EXTRACT, 1, {rand}, 0);
+        Val ry = emit(UCR_OP_EXTRACT, 1, {rand}, 1);
+        Val rot = emit(UCR_OP_MIX, 1, {rrx, rry, emit(UCR_OP_MUL, 1, {rx, rotation})});
+        rotList[i] = rot;
+        Val sn = emit(UCR_OP_SIN, 1, {rot});
+        Val cs = emit(UCR_OP_COS, 1, {rot});
+        Val sc = emit(UCR_OP_MIX, 1, {Val::scalar(1.0f), emit(UCR_OP_MIX, 1, {srx, sry, ry}), scale});
+        Val off = emit(UCR_OP_MIX, 2,
+                       {broadcast(orx, 2), broadcast(ory, 2), emit(UCR_OP_MUL, 2, {rand, broadcast(offset, 2)})});
+        Val d = emit(UCR_OP_SUB, 2, {coord, ctr});
+        Val dx = emit(UCR_OP_EXTRACT, 1, {d}, 0);
+        Val dy = emit(UCR_OP_EXTRACT, 1, {d}, 1);
+        // mx_matrix_mul(d, mat2(cs, -sn, sn, cs))
+        Val rotated = emit(UCR_OP_COMBINE, 2,
+                           {emit(UCR_OP_SUB, 1, {emit(UCR_OP_MUL, 1, {dx, cs}), emit(UCR_OP_MUL, 1, {dy, sn})}),
+                            emit(UCR_OP_ADD, 1, {emit(UCR_OP_MUL, 1, {dx, sn}), emit(UCR_OP_MUL, 1, {dy, cs})})});
+        out.coords[i] = emit(UCR_OP_ADD, 2,
+                             {emit(UCR_OP_ADD, 2, {emit(UCR_OP_DIV, 2, {rotated, broadcast(sc, 2)}), ctr}), off});
+    }
+    out.rotations = emit(UCR_OP_COMBINE, 3, {rotList[0], rotList[1], rotList[2]});
+    return out;
+}
+
+Val Compilation::hextileBlendWeights(const Val& lumaWeights, const Val& tileWeights, const Val& falloff)
+{
+    Val twPow = emit(UCR_OP_POW, 3, {tileWeights, constant(3, {7.0f})});
+    Val w = emit(UCR_OP_MUL, 3, {lumaWeights, twPow});
+    Val sum = emit(UCR_OP_DOT, 3, {w, constant(3, {1.0f})});
+    Val safeSum = emit(UCR_OP_MAX, 1, {sum, Val::scalar(1e-6f)});
+    Val twSum = emit(UCR_OP_MAX, 1, {emit(UCR_OP_DOT, 3, {twPow, constant(3, {1.0f})}), Val::scalar(1e-6f)});
+    Val fallbackW = emit(UCR_OP_DIV, 3, {twPow, broadcast(twSum, 3)});
+    w = emit(UCR_OP_SELECT_GT, 3, {sum, Val::scalar(1e-6f), emit(UCR_OP_DIV, 3, {w, broadcast(safeSum, 3)}), fallbackW});
+    if (falloff.isConst && falloff.c[0] == 0.5f)
+        return w;
+    Val rr = emit(UCR_OP_CLAMP, 1, {falloff, Val::scalar(0.001f), Val::scalar(0.999f)});
+    Val k = emit(UCR_OP_SUB, 1, {emit(UCR_OP_DIV, 1, {Val::scalar(1.0f), rr}), Val::scalar(2.0f)});
+    Val gain[3];
+    for (int i = 0; i < 3; ++i)
+    {
+        Val x = emit(UCR_OP_EXTRACT, 1, {w}, uint32_t(i));
+        Val a = emit(UCR_OP_MUL, 1, {k, emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), emit(UCR_OP_MUL, 1, {Val::scalar(2.0f), x})})});
+        Val lo = emit(UCR_OP_DIV, 1, {x, emit(UCR_OP_ADD, 1, {a, Val::scalar(1.0f)})});
+        Val hi = emit(UCR_OP_DIV, 1, {emit(UCR_OP_SUB, 1, {a, x}), emit(UCR_OP_SUB, 1, {a, Val::scalar(1.0f)})});
+        gain[i] = emit(UCR_OP_SELECT_GT, 1, {Val::scalar(0.5f), x, lo, hi});
+    }
+    Val gw = emit(UCR_OP_COMBINE, 3, {gain[0], gain[1], gain[2]});
+    Val gsum = emit(UCR_OP_MAX, 1, {emit(UCR_OP_DOT, 3, {gw, constant(3, {1.0f})}), Val::scalar(1e-6f)});
+    gw = emit(UCR_OP_DIV, 3, {gw, broadcast(gsum, 3)});
+    return emit(UCR_OP_SELECT_EQ, 3, {falloff, Val::scalar(0.5f), w, gw});
 }
 
 void Compilation::geometryDirections(const InputFn& in,
@@ -1457,7 +1882,7 @@ void Compilation::surfaceOpenPbr(const InputFn& in,
 }
 
 // UsdPreviewSurface 2.6 onto OpenPBR.
-void Compilation::surfaceUsdPreview(const InputFn& in,
+void Compilation::surfaceUsdPreview(const NetworkNode& surface, const InputFn& in,
                                     const std::function<bool(const std::string&)>& connected)
 {
     const Val specularWorkflow = in("useSpecularWorkflow");
@@ -1513,10 +1938,30 @@ void Compilation::surfaceUsdPreview(const InputFn& in,
     store(UCR_SLOT_EMISSION_LUMINANCE, Val::scalar(1.0f), 1);
     store(UCR_SLOT_EMISSION_COLOR, in("emissiveColor"), 3);
 
-    // opacityThreshold > 0 makes opacity a cut-out mask.
+    // opacityThreshold > 0 makes opacity a cut-out mask. Explicit opacityMode == "transparent"
+    // (0) with threshold <= 0 uses thin-walled transmission so specular highlights remain intact;
+    // unauthored opacityMode or "presence" (1) uses stochastic cut-out geometry_opacity.
     const Val opacity = in("opacity");
     const Val threshold = in("opacityThreshold");
-    if (threshold.isConst && threshold.c[0] <= 0.0f)
+    bool explicitTransparent = false;
+    if (auto it = surface.inputs.find("opacityMode"); it != surface.inputs.end())
+    {
+        const Val mode = in("opacityMode");
+        if (mode.isString)
+            explicitTransparent = (mode.str == "transparent");
+        else if (mode.isConst)
+            explicitTransparent = (int(std::lround(mode.c[0])) == 0);
+    }
+    if (explicitTransparent && threshold.isConst && threshold.c[0] <= 0.0f)
+    {
+        Val clamped = emit(UCR_OP_CLAMP, 1, {opacity, Val::scalar(0.0f), Val::scalar(1.0f)});
+        Val trans = emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), clamped});
+        store(UCR_SLOT_GEOMETRY_THIN_WALLED, Val::scalar(1.0f), 1);
+        store(UCR_SLOT_TRANSMISSION_WEIGHT, trans, 1);
+        store(UCR_SLOT_TRANSMISSION_COLOR, constant(3, {1.0f}), 3);
+        store(UCR_SLOT_GEOMETRY_OPACITY, Val::scalar(1.0f), 1);
+    }
+    else if (threshold.isConst && threshold.c[0] <= 0.0f)
         store(UCR_SLOT_GEOMETRY_OPACITY, opacity, 1);
     else
         store(UCR_SLOT_GEOMETRY_OPACITY,
@@ -1632,7 +2077,596 @@ void Compilation::surfaceGltfPbr(const InputFn& in,
     else
         store(UCR_SLOT_GEOMETRY_OPACITY, alpha, 1);
 
-    geometryDirections(in, connected, "normal", "tangent", "clearcoat_normal");
+    const Val anisoRot = in("anisotropy_rotation");
+    if (!anisoRot.isConst || anisoRot.c[0] != 0.0f)
+    {
+        Val N = connected("normal") ? resize(in("normal"), 3) : geomProp("Nworld", 3);
+        Val T = connected("tangent") ? resize(in("tangent"), 3) : geomProp("Tworld", 3);
+        store(UCR_SLOT_GEOMETRY_TANGENT, emit(UCR_OP_NORMALIZE, 3, {rotateAroundAxis(T, N, anisoRot)}), 3);
+        geometryDirections(in, connected, "normal", nullptr, "clearcoat_normal");
+    }
+    else
+    {
+        geometryDirections(in, connected, "normal", "tangent", "clearcoat_normal");
+    }
+}
+
+// Disney Principled BSDF (ND_disney_principled) onto OpenPBR 1.1.
+void Compilation::surfaceDisneyPrincipled(const InputFn& in)
+{
+    const Val baseColor = resize(in("baseColor"), 3);
+    const Val roughness = in("roughness");
+    store(UCR_SLOT_BASE_WEIGHT, Val::scalar(1.0f), 1);
+    store(UCR_SLOT_BASE_COLOR, baseColor, 3);
+    store(UCR_SLOT_BASE_DIFFUSE_ROUGHNESS, roughness, 1);
+    store(UCR_SLOT_BASE_METALNESS, in("metallic"), 1);
+
+    // Dielectric F0 = 0.08 * specular (at default ior 1.5, OpenPBR F0 = 0.04 * specular_weight).
+    store(UCR_SLOT_SPECULAR_WEIGHT, emit(UCR_OP_MAX, 1, {emit(UCR_OP_MUL, 1, {in("specular"), Val::scalar(2.0f)}), Val::scalar(0.0f)}), 1);
+    store(UCR_SLOT_SPECULAR_COLOR,
+          emit(UCR_OP_MIX, 3, {constant(3, {1.0f}), baseColor, broadcast(in("specularTint"), 3)}), 3);
+    store(UCR_SLOT_SPECULAR_ROUGHNESS, roughness, 1);
+    store(UCR_SLOT_SPECULAR_ROUGHNESS_ANISOTROPY, in("anisotropic"), 1);
+    store(UCR_SLOT_SPECULAR_IOR, in("ior"), 1);
+
+    // Subsurface.
+    store(UCR_SLOT_SUBSURFACE_WEIGHT, in("subsurface"), 1);
+    store(UCR_SLOT_SUBSURFACE_COLOR, baseColor, 3);
+    store(UCR_SLOT_SUBSURFACE_RADIUS, Val::scalar(1.0f), 1);
+    store(UCR_SLOT_SUBSURFACE_RADIUS_SCALE, resize(in("subsurfaceDistance"), 3), 3);
+
+    // Sheen -> fuzz.
+    store(UCR_SLOT_FUZZ_WEIGHT, in("sheen"), 1);
+    store(UCR_SLOT_FUZZ_COLOR,
+          emit(UCR_OP_MIX, 3, {constant(3, {1.0f}), baseColor, broadcast(in("sheenTint"), 3)}), 3);
+    store(UCR_SLOT_FUZZ_ROUGHNESS, Val::scalar(0.5f), 1);
+
+    // Clearcoat (clearcoatGloss = 1 -> smooth, 0 -> rough).
+    store(UCR_SLOT_COAT_WEIGHT, in("clearcoat"), 1);
+    store(UCR_SLOT_COAT_ROUGHNESS,
+          emit(UCR_OP_CLAMP, 1, {emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), in("clearcoatGloss")}),
+                                 Val::scalar(0.0f), Val::scalar(1.0f)}),
+          1);
+    store(UCR_SLOT_COAT_IOR, Val::scalar(1.5f), 1);
+    store(UCR_SLOT_COAT_DARKENING, Val::scalar(0.0f), 1);
+
+    // Specular transmission.
+    store(UCR_SLOT_TRANSMISSION_WEIGHT, in("specTrans"), 1);
+    store(UCR_SLOT_TRANSMISSION_COLOR, baseColor, 3);
+}
+
+// Custom MaterialX BSDF/EDF closure graphs (ND_surface) onto OpenPBR 1.1.
+bool Compilation::surfaceClosure(const NetworkNode& surface, const InputFn& in)
+{
+    struct Closure
+    {
+        Val baseWeight = Val::scalar(0.0f);
+        Val baseColor = Val::constant(3, (const float[3]){0.8f, 0.8f, 0.8f});
+        Val baseDiffuseRoughness = Val::scalar(0.0f);
+        Val baseMetalness = Val::scalar(0.0f);
+        Val specWeight = Val::scalar(0.0f);
+        Val specColor = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val specRoughness = Val::scalar(0.0f);
+        Val specAnisotropy = Val::scalar(0.0f);
+        Val specIor = Val::scalar(1.5f);
+        Val transWeight = Val::scalar(0.0f);
+        Val transColor = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val sssWeight = Val::scalar(0.0f);
+        Val sssColor = Val::constant(3, (const float[3]){0.8f, 0.8f, 0.8f});
+        Val sssRadiusScale = Val::constant(3, (const float[3]){1.0f, 0.5f, 0.25f});
+        Val sssAniso = Val::scalar(0.0f);
+        Val fuzzWeight = Val::scalar(0.0f);
+        Val fuzzColor = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val fuzzRoughness = Val::scalar(0.5f);
+        Val coatWeight = Val::scalar(0.0f);
+        Val coatColor = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val coatRoughness = Val::scalar(0.0f);
+        Val coatAnisotropy = Val::scalar(0.0f);
+        Val coatIor = Val::scalar(1.5f);
+        Val thinFilmWeight = Val::scalar(0.0f);
+        Val thinFilmThickness = Val::scalar(0.5f);
+        Val thinFilmIor = Val::scalar(1.4f);
+        Val normal, tangent, coatNormal;
+        bool hasBase = false, hasSpec = false, hasMetal = false, hasTrans = false;
+        bool hasSss = false, hasFuzz = false, hasCoat = false, hasThinFilm = false;
+        bool hasNormal = false, hasTangent = false, hasCoatNormal = false;
+        bool thinWalled = false;
+    };
+
+    auto unpackRoughness = [&](const Val& roughVec, Val* outR, Val* outAniso) {
+        Val rx = roughVec.width >= 2 ? emit(UCR_OP_EXTRACT, 1, {roughVec}, 0) : roughVec;
+        Val ry = roughVec.width >= 2 ? emit(UCR_OP_EXTRACT, 1, {roughVec}, 1) : roughVec;
+        rx = emit(UCR_OP_CLAMP, 1, {rx, Val::scalar(0.0f), Val::scalar(1.0f)});
+        ry = emit(UCR_OP_CLAMP, 1, {ry, Val::scalar(0.0f), Val::scalar(1.0f)});
+        // MaterialX BSDF roughness is alpha (squared perceptual roughness in OpenPBR).
+        Val alpha = emit(UCR_OP_SQRT, 1, {emit(UCR_OP_MUL, 1, {rx, ry})});
+        *outR = emit(UCR_OP_SQRT, 1, {alpha});
+        Val hi = emit(UCR_OP_MAX, 1, {emit(UCR_OP_MAX, 1, {rx, ry}), Val::scalar(1e-6f)});
+        Val lo = emit(UCR_OP_MIN, 1, {rx, ry});
+        *outAniso = emit(UCR_OP_CLAMP, 1,
+                         {emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), emit(UCR_OP_DIV, 1, {lo, hi})}),
+                          Val::scalar(0.0f), Val::scalar(1.0f)});
+    };
+
+    std::function<bool(const std::string&, Closure*)> evalBsdf = [&](const std::string& nodeName,
+                                                                     Closure* out) -> bool {
+        *out = Closure();
+        const auto found = _network.nodes.find(nodeName);
+        if (found == _network.nodes.end() || ++_depth > 128)
+            return false;
+        const NetworkNode& node = found->second;
+        const mx::ConstNodeDefPtr def = _library->getNodeDef(node.nodeDef);
+        bool ok = def != nullptr;
+        if (ok)
+        {
+            const std::string cat = def->getNodeString();
+            const InputFn nin = inputsOf(node, def);
+            auto conn = [&node](const char* name) {
+                auto i = node.inputs.find(name);
+                return i != node.inputs.end() && i->second.connected();
+            };
+            auto child = [&](const char* name, Closure* c) {
+                auto i = node.inputs.find(name);
+                if (i == node.inputs.end() || !i->second.connected())
+                {
+                    *c = Closure();
+                    return true;
+                }
+                return evalBsdf(i->second.upstreamNode, c);
+            };
+            auto copyDirs = [&]() {
+                if (conn("normal"))
+                {
+                    out->normal = resize(nin("normal"), 3);
+                    out->hasNormal = true;
+                }
+                if (conn("tangent"))
+                {
+                    out->tangent = resize(nin("tangent"), 3);
+                    out->hasTangent = true;
+                }
+            };
+
+            if (cat == "oren_nayar_diffuse_bsdf" || cat == "burley_diffuse_bsdf")
+            {
+                out->hasBase = true;
+                out->baseWeight = nin("weight");
+                out->baseColor = resize(nin("color"), 3);
+                out->baseDiffuseRoughness = nin("roughness");
+                copyDirs();
+            }
+            else if (cat == "translucent_bsdf")
+            {
+                out->hasTrans = true;
+                out->thinWalled = true;
+                out->transWeight = nin("weight");
+                out->transColor = resize(nin("color"), 3);
+                out->specRoughness = Val::scalar(1.0f);
+                copyDirs();
+            }
+            else if (cat == "dielectric_bsdf")
+            {
+                Val r, aniso;
+                unpackRoughness(nin("roughness"), &r, &aniso);
+                const std::string mode = nin("scatter_mode").str;
+                const Val w = nin("weight");
+                const Val tint = resize(nin("tint"), 3);
+                out->specRoughness = r;
+                out->specAnisotropy = aniso;
+                out->specIor = nin("ior");
+                if (mode == "T")
+                {
+                    out->hasTrans = true;
+                    out->transWeight = w;
+                    out->transColor = tint;
+                }
+                else if (mode == "RT")
+                {
+                    out->hasSpec = true;
+                    out->hasTrans = true;
+                    out->specWeight = w;
+                    out->specColor = tint;
+                    out->transWeight = w;
+                    out->transColor = tint;
+                }
+                else
+                {
+                    out->hasSpec = true;
+                    out->specWeight = w;
+                    out->specColor = tint;
+                }
+                copyDirs();
+            }
+            else if (cat == "conductor_bsdf")
+            {
+                Val r, aniso;
+                unpackRoughness(nin("roughness"), &r, &aniso);
+                Val n = resize(nin("ior"), 3);
+                Val k = resize(nin("extinction"), 3);
+                Val nm1 = emit(UCR_OP_SUB, 3, {n, constant(3, {1.0f})});
+                Val np1 = emit(UCR_OP_ADD, 3, {n, constant(3, {1.0f})});
+                Val k2 = emit(UCR_OP_MUL, 3, {k, k});
+                Val num = emit(UCR_OP_ADD, 3, {emit(UCR_OP_MUL, 3, {nm1, nm1}), k2});
+                Val den = emit(UCR_OP_MAX, 3,
+                               {emit(UCR_OP_ADD, 3, {emit(UCR_OP_MUL, 3, {np1, np1}), k2}), constant(3, {1e-6f})});
+                Val f0 = emit(UCR_OP_CLAMP, 3, {emit(UCR_OP_DIV, 3, {num, den}), constant(3, {0.0f}), constant(3, {1.0f})});
+                out->hasMetal = true;
+                out->baseWeight = nin("weight");
+                out->baseColor = f0;
+                out->baseMetalness = Val::scalar(1.0f);
+                out->specWeight = nin("weight");
+                out->specColor = constant(3, {1.0f});
+                out->specRoughness = r;
+                out->specAnisotropy = aniso;
+                copyDirs();
+            }
+            else if (cat == "generalized_schlick_bsdf")
+            {
+                Val r, aniso;
+                unpackRoughness(nin("roughness"), &r, &aniso);
+                const std::string mode = nin("scatter_mode").str;
+                Val c0 = resize(nin("color0"), 3);
+                Val w = nin("weight");
+                out->specRoughness = r;
+                out->specAnisotropy = aniso;
+                if (mode == "T")
+                {
+                    out->hasTrans = true;
+                    out->transWeight = w;
+                    out->transColor = c0;
+                }
+                else
+                {
+                    Val c0Max = emit(UCR_OP_MAX, 1,
+                                     {emit(UCR_OP_EXTRACT, 1, {c0}, 0),
+                                      emit(UCR_OP_MAX, 1,
+                                           {emit(UCR_OP_EXTRACT, 1, {c0}, 1), emit(UCR_OP_EXTRACT, 1, {c0}, 2)})});
+                    if (c0Max.isConst && c0Max.c[0] >= 0.5f)
+                    {
+                        out->hasMetal = true;
+                        out->baseWeight = w;
+                        out->baseColor = c0;
+                        out->baseMetalness = Val::scalar(1.0f);
+                        out->specWeight = w;
+                        out->specColor = resize(nin("color82"), 3);
+                    }
+                    else
+                    {
+                        Val m = emit(UCR_OP_CLAMP, 1, {c0Max, Val::scalar(1e-4f), Val::scalar(0.98f)});
+                        Val sq = emit(UCR_OP_SQRT, 1, {m});
+                        out->hasSpec = true;
+                        out->specWeight = w;
+                        out->specIor = emit(UCR_OP_DIV, 1,
+                                            {emit(UCR_OP_ADD, 1, {Val::scalar(1.0f), sq}),
+                                             emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), sq})});
+                        out->specColor = emit(UCR_OP_DIV, 3, {c0, broadcast(m, 3)});
+                    }
+                }
+                copyDirs();
+            }
+            else if (cat == "sheen_bsdf")
+            {
+                out->hasFuzz = true;
+                out->fuzzWeight = nin("weight");
+                out->fuzzColor = resize(nin("color"), 3);
+                out->fuzzRoughness = nin("roughness");
+                copyDirs();
+            }
+            else if (cat == "subsurface_bsdf")
+            {
+                out->hasSss = true;
+                out->sssWeight = nin("weight");
+                out->sssColor = resize(nin("color"), 3);
+                out->sssRadiusScale = resize(nin("radius"), 3);
+                out->sssAniso = nin("anisotropy");
+                copyDirs();
+            }
+            else if (cat == "thin_film_bsdf")
+            {
+                out->hasThinFilm = true;
+                out->thinFilmWeight = Val::scalar(1.0f);
+                out->thinFilmThickness = emit(UCR_OP_MUL, 1, {nin("thickness"), Val::scalar(0.001f)});
+                out->thinFilmIor = nin("ior");
+            }
+            else if (cat == "layer")
+            {
+                Closure top, base;
+                ok = child("top", &top) && child("base", &base);
+                *out = base;
+                if (top.hasFuzz)
+                {
+                    out->hasFuzz = true;
+                    out->fuzzWeight = top.fuzzWeight;
+                    out->fuzzColor = top.fuzzColor;
+                    out->fuzzRoughness = top.fuzzRoughness;
+                }
+                if (top.hasThinFilm)
+                {
+                    out->hasThinFilm = true;
+                    out->thinFilmWeight = top.thinFilmWeight;
+                    out->thinFilmThickness = top.thinFilmThickness;
+                    out->thinFilmIor = top.thinFilmIor;
+                }
+                if (top.hasSpec)
+                {
+                    if (!base.hasSpec && !base.hasMetal)
+                    {
+                        out->hasSpec = true;
+                        out->specWeight = top.specWeight;
+                        out->specColor = top.specColor;
+                        out->specRoughness = top.specRoughness;
+                        out->specAnisotropy = top.specAnisotropy;
+                        out->specIor = top.specIor;
+                        if (top.hasNormal && !out->hasNormal)
+                        {
+                            out->normal = top.normal;
+                            out->hasNormal = true;
+                        }
+                        if (top.hasTangent && !out->hasTangent)
+                        {
+                            out->tangent = top.tangent;
+                            out->hasTangent = true;
+                        }
+                    }
+                    else
+                    {
+                        out->hasCoat = true;
+                        out->coatWeight = top.specWeight;
+                        out->coatColor = top.specColor;
+                        out->coatRoughness = top.specRoughness;
+                        out->coatAnisotropy = top.specAnisotropy;
+                        out->coatIor = top.specIor;
+                        if (top.hasNormal)
+                        {
+                            out->coatNormal = top.normal;
+                            out->hasCoatNormal = true;
+                        }
+                    }
+                }
+            }
+            else if (cat == "mix")
+            {
+                Closure fg, bg;
+                ok = child("fg", &fg) && child("bg", &bg);
+                Val m = emit(UCR_OP_CLAMP, 1, {nin("mix"), Val::scalar(0.0f), Val::scalar(1.0f)});
+                if (m.isConst && m.c[0] <= 0.0f)
+                {
+                    *out = bg;
+                }
+                else if (m.isConst && m.c[0] >= 1.0f)
+                {
+                    *out = fg;
+                }
+                else
+                {
+                    auto mix1 = [&](const Val& a, const Val& b) { return emit(UCR_OP_MIX, 1, {a, b, m}); };
+                    auto mix3 = [&](const Val& a, const Val& b) { return emit(UCR_OP_MIX, 3, {a, b, broadcast(m, 3)}); };
+                    *out = bg;
+                    out->hasBase = bg.hasBase || fg.hasBase;
+                    out->hasSpec = bg.hasSpec || fg.hasSpec;
+                    out->hasMetal = bg.hasMetal || fg.hasMetal;
+                    out->hasTrans = bg.hasTrans || fg.hasTrans;
+                    out->hasSss = bg.hasSss || fg.hasSss;
+                    out->hasFuzz = bg.hasFuzz || fg.hasFuzz;
+                    out->hasCoat = bg.hasCoat || fg.hasCoat;
+                    out->hasThinFilm = bg.hasThinFilm || fg.hasThinFilm;
+                    out->thinWalled = bg.thinWalled || fg.thinWalled;
+                    if (fg.hasMetal && !bg.hasMetal)
+                    {
+                        out->baseMetalness = mix1(bg.baseMetalness, fg.baseMetalness);
+                        out->baseColor = bg.hasBase ? mix3(bg.baseColor, fg.baseColor) : fg.baseColor;
+                        out->baseWeight = bg.hasBase ? mix1(bg.baseWeight, fg.baseWeight) : fg.baseWeight;
+                        out->specRoughness = bg.hasSpec ? mix1(bg.specRoughness, fg.specRoughness) : fg.specRoughness;
+                        out->specAnisotropy = bg.hasSpec ? mix1(bg.specAnisotropy, fg.specAnisotropy) : fg.specAnisotropy;
+                    }
+                    else if (fg.hasTrans && !bg.hasTrans)
+                    {
+                        out->transWeight = mix1(bg.transWeight, fg.transWeight);
+                        out->transColor = fg.transColor;
+                        if (!bg.hasSpec)
+                        {
+                            out->specIor = fg.specIor;
+                            out->specRoughness = fg.specRoughness;
+                        }
+                    }
+                    else if (fg.hasSss && !bg.hasSss)
+                    {
+                        out->sssWeight = mix1(bg.sssWeight, fg.sssWeight);
+                        out->sssColor = fg.sssColor;
+                        out->sssRadiusScale = fg.sssRadiusScale;
+                        out->sssAniso = fg.sssAniso;
+                    }
+                    else
+                    {
+                        out->baseWeight = mix1(bg.baseWeight, fg.baseWeight);
+                        out->baseColor = mix3(bg.baseColor, fg.baseColor);
+                        out->baseDiffuseRoughness = mix1(bg.baseDiffuseRoughness, fg.baseDiffuseRoughness);
+                        out->baseMetalness = mix1(bg.baseMetalness, fg.baseMetalness);
+                        out->specWeight = mix1(bg.specWeight, fg.specWeight);
+                        out->specColor = mix3(bg.specColor, fg.specColor);
+                        out->specRoughness = mix1(bg.specRoughness, fg.specRoughness);
+                        out->specAnisotropy = mix1(bg.specAnisotropy, fg.specAnisotropy);
+                        out->specIor = mix1(bg.specIor, fg.specIor);
+                        out->transWeight = mix1(bg.transWeight, fg.transWeight);
+                        out->transColor = mix3(bg.transColor, fg.transColor);
+                        out->sssWeight = mix1(bg.sssWeight, fg.sssWeight);
+                        out->sssColor = mix3(bg.sssColor, fg.sssColor);
+                        out->fuzzWeight = mix1(bg.fuzzWeight, fg.fuzzWeight);
+                        out->fuzzColor = mix3(bg.fuzzColor, fg.fuzzColor);
+                        out->coatWeight = mix1(bg.coatWeight, fg.coatWeight);
+                        out->coatColor = mix3(bg.coatColor, fg.coatColor);
+                        out->coatRoughness = mix1(bg.coatRoughness, fg.coatRoughness);
+                    }
+                    if (!out->hasNormal && fg.hasNormal)
+                    {
+                        out->normal = fg.normal;
+                        out->hasNormal = true;
+                    }
+                    if (!out->hasTangent && fg.hasTangent)
+                    {
+                        out->tangent = fg.tangent;
+                        out->hasTangent = true;
+                    }
+                }
+            }
+            else if (cat == "multiply")
+            {
+                ok = child("in1", out);
+                Val s = nin("in2");
+                if (s.width == 1)
+                {
+                    if (out->hasBase || out->hasMetal)
+                        out->baseWeight = emit(UCR_OP_MUL, 1, {out->baseWeight, s});
+                    if (out->hasSpec)
+                        out->specWeight = emit(UCR_OP_MUL, 1, {out->specWeight, s});
+                    if (out->hasTrans)
+                        out->transWeight = emit(UCR_OP_MUL, 1, {out->transWeight, s});
+                    if (out->hasSss)
+                        out->sssWeight = emit(UCR_OP_MUL, 1, {out->sssWeight, s});
+                    if (out->hasFuzz)
+                        out->fuzzWeight = emit(UCR_OP_MUL, 1, {out->fuzzWeight, s});
+                    if (out->hasCoat)
+                        out->coatWeight = emit(UCR_OP_MUL, 1, {out->coatWeight, s});
+                }
+                else
+                {
+                    Val sc = resize(s, 3);
+                    if (out->hasBase || out->hasMetal)
+                        out->baseColor = emit(UCR_OP_MUL, 3, {out->baseColor, sc});
+                    if (out->hasSpec)
+                        out->specColor = emit(UCR_OP_MUL, 3, {out->specColor, sc});
+                    if (out->hasTrans)
+                        out->transColor = emit(UCR_OP_MUL, 3, {out->transColor, sc});
+                    if (out->hasSss)
+                        out->sssColor = emit(UCR_OP_MUL, 3, {out->sssColor, sc});
+                    if (out->hasFuzz)
+                        out->fuzzColor = emit(UCR_OP_MUL, 3, {out->fuzzColor, sc});
+                    if (out->hasCoat)
+                        out->coatColor = emit(UCR_OP_MUL, 3, {out->coatColor, sc});
+                }
+            }
+            else if (cat == "add")
+            {
+                Closure a, b;
+                ok = child("in1", &a) && child("in2", &b);
+                *out = a;
+                if (b.hasBase)
+                {
+                    out->baseWeight = a.hasBase ? emit(UCR_OP_ADD, 1, {a.baseWeight, b.baseWeight}) : b.baseWeight;
+                    out->baseColor = a.hasBase ? emit(UCR_OP_ADD, 3, {a.baseColor, b.baseColor}) : b.baseColor;
+                    out->hasBase = true;
+                }
+                if (b.hasSpec)
+                {
+                    out->specWeight = a.hasSpec ? emit(UCR_OP_ADD, 1, {a.specWeight, b.specWeight}) : b.specWeight;
+                    out->specColor = a.hasSpec ? emit(UCR_OP_ADD, 3, {a.specColor, b.specColor}) : b.specColor;
+                    if (!a.hasSpec)
+                    {
+                        out->specRoughness = b.specRoughness;
+                        out->specAnisotropy = b.specAnisotropy;
+                        out->specIor = b.specIor;
+                    }
+                    out->hasSpec = true;
+                }
+                if (b.hasTrans && !a.hasTrans)
+                {
+                    out->transWeight = b.transWeight;
+                    out->transColor = b.transColor;
+                    out->hasTrans = true;
+                    out->thinWalled = out->thinWalled || b.thinWalled;
+                }
+                if (b.hasFuzz && !a.hasFuzz)
+                {
+                    out->fuzzWeight = b.fuzzWeight;
+                    out->fuzzColor = b.fuzzColor;
+                    out->fuzzRoughness = b.fuzzRoughness;
+                    out->hasFuzz = true;
+                }
+                if (b.hasCoat && !a.hasCoat)
+                {
+                    out->coatWeight = b.coatWeight;
+                    out->coatColor = b.coatColor;
+                    out->coatRoughness = b.coatRoughness;
+                    out->coatIor = b.coatIor;
+                    out->hasCoat = true;
+                }
+                if (!out->hasNormal && b.hasNormal)
+                {
+                    out->normal = b.normal;
+                    out->hasNormal = true;
+                }
+            }
+            else
+            {
+                ok = false;
+            }
+        }
+        if (!ok)
+            warn("unsupported BSDF " + node.nodeDef);
+        --_depth;
+        return ok;
+    };
+
+    bool ok = true;
+    Closure c;
+    if (auto it = surface.inputs.find("bsdf"); it != surface.inputs.end() && it->second.connected())
+        ok = evalBsdf(it->second.upstreamNode, &c);
+
+    // Emit closure onto OpenPBR slots (starting from zeroed weights so unused lobes stay off).
+    store(UCR_SLOT_BASE_WEIGHT, c.baseWeight, 1);
+    store(UCR_SLOT_BASE_COLOR, c.baseColor, 3);
+    store(UCR_SLOT_BASE_DIFFUSE_ROUGHNESS, c.baseDiffuseRoughness, 1);
+    store(UCR_SLOT_BASE_METALNESS, c.baseMetalness, 1);
+    store(UCR_SLOT_SPECULAR_WEIGHT, c.specWeight, 1);
+    store(UCR_SLOT_SPECULAR_COLOR, c.specColor, 3);
+    store(UCR_SLOT_SPECULAR_ROUGHNESS, c.specRoughness, 1);
+    store(UCR_SLOT_SPECULAR_ROUGHNESS_ANISOTROPY, c.specAnisotropy, 1);
+    store(UCR_SLOT_SPECULAR_IOR, c.specIor, 1);
+    store(UCR_SLOT_TRANSMISSION_WEIGHT, c.transWeight, 1);
+    store(UCR_SLOT_TRANSMISSION_COLOR, c.transColor, 3);
+    store(UCR_SLOT_SUBSURFACE_WEIGHT, c.sssWeight, 1);
+    store(UCR_SLOT_SUBSURFACE_COLOR, c.sssColor, 3);
+    store(UCR_SLOT_SUBSURFACE_RADIUS, Val::scalar(1.0f), 1);
+    store(UCR_SLOT_SUBSURFACE_RADIUS_SCALE, c.sssRadiusScale, 3);
+    store(UCR_SLOT_SUBSURFACE_SCATTER_ANISOTROPY, c.sssAniso, 1);
+    store(UCR_SLOT_FUZZ_WEIGHT, c.fuzzWeight, 1);
+    store(UCR_SLOT_FUZZ_COLOR, c.fuzzColor, 3);
+    store(UCR_SLOT_FUZZ_ROUGHNESS, c.fuzzRoughness, 1);
+    store(UCR_SLOT_COAT_WEIGHT, c.coatWeight, 1);
+    store(UCR_SLOT_COAT_COLOR, c.coatColor, 3);
+    store(UCR_SLOT_COAT_ROUGHNESS, c.coatRoughness, 1);
+    store(UCR_SLOT_COAT_ROUGHNESS_ANISOTROPY, c.coatAnisotropy, 1);
+    store(UCR_SLOT_COAT_IOR, c.coatIor, 1);
+    store(UCR_SLOT_COAT_DARKENING, Val::scalar(0.0f), 1);
+    store(UCR_SLOT_THIN_FILM_WEIGHT, c.thinFilmWeight, 1);
+    store(UCR_SLOT_THIN_FILM_THICKNESS, c.thinFilmThickness, 1);
+    store(UCR_SLOT_THIN_FILM_IOR, c.thinFilmIor, 1);
+    if (c.hasNormal)
+        store(UCR_SLOT_GEOMETRY_NORMAL, c.normal, 3);
+    if (c.hasTangent)
+        store(UCR_SLOT_GEOMETRY_TANGENT, c.tangent, 3);
+    if (c.hasCoatNormal)
+        store(UCR_SLOT_GEOMETRY_COAT_NORMAL, c.coatNormal, 3);
+
+    if (auto it = surface.inputs.find("edf"); it != surface.inputs.end() && it->second.connected())
+    {
+        Medium edf;
+        if (medium(it->second.upstreamNode, &edf))
+        {
+            store(UCR_SLOT_EMISSION_LUMINANCE, Val::scalar(1.0f), 1);
+            store(UCR_SLOT_EMISSION_COLOR, edf.first, 3);
+        }
+        else
+            ok = false;
+    }
+
+    store(UCR_SLOT_GEOMETRY_OPACITY, in("opacity"), 1);
+    Val tw = in("thin_walled");
+    if (c.thinWalled)
+        store(UCR_SLOT_GEOMETRY_THIN_WALLED, Val::scalar(1.0f), 1);
+    else if (tw.valid)
+        store(UCR_SLOT_GEOMETRY_THIN_WALLED, tw, 1);
+    return ok;
 }
 
 InputFn Compilation::inputsOf(const NetworkNode& node, const mx::ConstNodeDefPtr& def)
@@ -1646,8 +2680,10 @@ InputFn Compilation::inputsOf(const NetworkNode& node, const mx::ConstNodeDefPtr
         if (i->second.connected())
         {
             Val v = networkOutput(i->second.upstreamNode, i->second.upstreamOutput);
-            return v.valid ? resize(v, width ? width : v.width) : inputDefault(def, name);
+            return v.valid ? (v.isString ? v : resize(v, width ? width : v.width)) : inputDefault(def, name);
         }
+        if (i->second.value.kind == ParamValue::Kind::String)
+            return Val::string(i->second.value.string, i->second.value.colorSpace);
         if (i->second.value.kind == ParamValue::Kind::Floats)
         {
             float v[4] = {0, 0, 0, 0};
@@ -1822,9 +2858,13 @@ bool Compilation::run()
     if (cat == "open_pbr_surface")
         surfaceOpenPbr(in, connected);
     else if (cat == "UsdPreviewSurface")
-        surfaceUsdPreview(in, connected);
+        surfaceUsdPreview(surface, in, connected);
     else if (cat == "gltf_pbr")
         surfaceGltfPbr(in, connected);
+    else if (cat == "disney_principled")
+        surfaceDisneyPrincipled(in);
+    else if (cat == "surface")
+        known = surfaceClosure(surface, in);
     else if (cat == "surface_unlit")
     {
         store(UCR_SLOT_BASE_WEIGHT, Val::scalar(0.0f), 1);
@@ -1930,7 +2970,7 @@ std::string disassemble(const CompiledMaterial& material)
         {UCR_OP_TANGENT, "tangent"}, {UCR_OP_BITANGENT, "bitangent"}, {UCR_OP_PRIMVAR, "primvar"},
         {UCR_OP_TIME, "time"}, {UCR_OP_IMAGE, "image"}, {UCR_OP_NOISE, "noise"},
         {UCR_OP_FRACTAL, "fractal"}, {UCR_OP_CELLNOISE, "cellnoise"}, {UCR_OP_WORLEY, "worley"},
-        {UCR_OP_BLACKBODY, "blackbody"}, {UCR_OP_TRANSFORM, "transform"}};
+        {UCR_OP_BLACKBODY, "blackbody"}, {UCR_OP_FLAKE, "flake"}, {UCR_OP_TRANSFORM, "transform"}};
     std::ostringstream out;
     for (size_t pc = 0; pc < material.code.size(); ++pc)
     {

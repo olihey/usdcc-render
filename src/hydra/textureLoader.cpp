@@ -1,16 +1,27 @@
 #include "hydra/textureLoader.h"
 
+#include <pxr/base/gf/colorSpace.h>
 #include <pxr/base/gf/half.h>
+#include <pxr/base/tf/span.h>
 #include <pxr/imaging/hio/image.h>
 #include <pxr/imaging/hio/types.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
 namespace {
+
+std::string LowerAscii(const std::string& s)
+{
+    std::string out = s;
+    for (char& c : out)
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
 
 float SrgbToLinear(float c)
 {
@@ -38,9 +49,73 @@ float Component(const uint8_t* p, HioType type)
 
 }  // namespace
 
+TfToken HdUcrResolveColorSpace(const std::string& name)
+{
+    if (name.empty())
+        return TfToken();
+    const std::string low = LowerAscii(name);
+    if (low == "raw" || low == "data" || low == "identity" || low == "none" || low == "unknown")
+        return TfToken();
+    if (low == "lin_rec709" || low == "lin_rec709_scene" || low == "lin_srgb" || low == "linear" ||
+        low == "rec709" || low == "lin_srgb_scene")
+        return GfColorSpaceNames->LinearRec709;
+    if (low == "srgb_texture" || low == "srgb" || low == "srgb_rec709" || low == "srgb_rec709_scene" ||
+        low == "srgb_display")
+        return GfColorSpaceNames->SRGBRec709;
+    if (low == "acescg" || low == "lin_ap1" || low == "lin_ap1_scene")
+        return GfColorSpaceNames->LinearAP1;
+    if (low == "aces2065_1" || low == "aces2065-1" || low == "lin_ap0" || low == "lin_ap0_scene")
+        return GfColorSpaceNames->LinearAP0;
+    if (low == "lin_displayp3" || low == "lin_p3d65" || low == "lin_p3d65_scene")
+        return GfColorSpaceNames->LinearP3D65;
+    if (low == "srgb_displayp3" || low == "srgb_p3d65" || low == "srgb_p3d65_scene")
+        return GfColorSpaceNames->SRGBP3D65;
+    if (low == "lin_rec2020" || low == "lin_rec2020_scene")
+        return GfColorSpaceNames->LinearRec2020;
+    if (low == "lin_adobergb" || low == "lin_adobergb_scene")
+        return GfColorSpaceNames->LinearAdobeRGB;
+    if (low == "g18_rec709" || low == "g18_rec709_scene")
+        return GfColorSpaceNames->G18Rec709;
+    if (low == "g22_rec709" || low == "g22_rec709_scene")
+        return GfColorSpaceNames->G22Rec709;
+    if (low == "g24_rec709" || low == "g24_rec709_scene")
+        return GfColorSpaceNames->G24Rec709;
+    if (low == "g22_ap1" || low == "g22_ap1_scene")
+        return GfColorSpaceNames->G22AP1;
+    if (low == "srgb_ap1" || low == "srgb_ap1_scene")
+        return GfColorSpaceNames->SRGBAP1;
+    if (low == "g22_adobergb" || low == "g22_adobergb_scene")
+        return GfColorSpaceNames->G22AdobeRGB;
+    if (low == "lin_ciexyzd65" || low == "lin_ciexyzd65_scene" || low == "ciexyz")
+        return GfColorSpaceNames->LinearCIEXYZD65;
+    const TfToken tok(name);
+    if (GfColorSpace::IsValid(tok))
+        return tok;
+    const TfToken lowTok(low);
+    if (GfColorSpace::IsValid(lowTok))
+        return lowTok;
+    return TfToken();
+}
+
+GfVec3f HdUcrConvertColor(GfVec3f rgb, const std::string& srcColorSpace, const std::string& dstColorSpace)
+{
+    const TfToken srcTok = HdUcrResolveColorSpace(srcColorSpace);
+    if (srcTok.IsEmpty())
+        return rgb;
+    TfToken dstTok = HdUcrResolveColorSpace(dstColorSpace);
+    if (dstTok.IsEmpty())
+        dstTok = GfColorSpaceNames->LinearRec709;
+    if (srcTok == dstTok)
+        return rgb;
+    float v[3] = {rgb[0], rgb[1], rgb[2]};
+    GfColorSpace(srcTok).ConvertRGBSpan(GfColorSpace(dstTok), TfSpan<float>(v, 3));
+    return GfVec3f(v[0], v[1], v[2]);
+}
+
 std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& path,
                                                          const std::string& colorSpace,
-                                                         std::string* error)
+                                                         std::string* error,
+                                                         const std::string& workingColorSpace)
 {
     HioImage::SourceColorSpace source = HioImage::Raw;
     if (colorSpace == "srgb_texture" || colorSpace == "sRGB")
@@ -80,8 +155,28 @@ std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& pat
         return nullptr;
     }
 
-    // A linear colour space other than the file's own needs OpenColorIO (M5); until then the
-    // values are taken as they are.
+    TfToken dstToken = HdUcrResolveColorSpace(workingColorSpace);
+    if (dstToken.IsEmpty())
+        dstToken = GfColorSpaceNames->LinearRec709;
+    TfToken srcToken;
+    if (colorSpace == "auto")
+    {
+        if (image->IsColorSpaceSRGB())
+            srcToken = GfColorSpaceNames->SRGBRec709;
+        else if (channels >= 3)
+            srcToken = GfColorSpaceNames->LinearRec709;
+    }
+    else
+    {
+        srcToken = HdUcrResolveColorSpace(colorSpace);
+    }
+
+    // Fast path when working in Linear Rec.709 with raw, linear Rec.709, or sRGB inputs (the GPU
+    // decodes 8-bit sRGB on sample). Any other source/working space pair runs GfColorSpace conversion.
+    const bool needsColorTransform =
+        !srcToken.IsEmpty() && srcToken != dstToken &&
+        !(dstToken == GfColorSpaceNames->LinearRec709 && srcToken == GfColorSpaceNames->SRGBRec709);
+
     const bool srgb = image->IsColorSpaceSRGB() && source != HioImage::Raw;
     auto result = std::make_shared<ucr::TextureImage>();
     result->width = width;
@@ -91,7 +186,40 @@ std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& pat
     using Format = ucr::TextureImage::Format;
     std::vector<uint8_t> texels;
 
-    if (type == HioTypeUnsignedByte || type == HioTypeUnsignedByteSRGB)
+    if (needsColorTransform)
+    {
+        std::vector<float> rgba(pixels * 4);
+        for (size_t i = 0; i < pixels; ++i)
+        {
+            float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            for (int c = 0; c < channels && c < 4; ++c)
+                v[c] = Component(raw.data() + i * stride + size_t(c) * componentSize, type);
+            if (channels == 1)
+                v[1] = v[2] = v[0];
+            else if (channels == 2)
+                v[3] = v[1], v[1] = v[2] = v[0];
+            std::memcpy(rgba.data() + i * 4, v, 4 * sizeof(float));
+        }
+        GfColorSpace(srcToken).ConvertRGBASpan(GfColorSpace(dstToken), TfSpan<float>(rgba.data(), rgba.size()));
+        bool fitsHalf = true;
+        for (size_t i = 0; i < rgba.size() && fitsHalf; ++i)
+            fitsHalf = std::fabs(rgba[i]) <= 65504.0f;
+        if (!fitsHalf)
+        {
+            result->format = Format::Rgba32Float;
+            texels.resize(pixels * 16);
+            std::memcpy(texels.data(), rgba.data(), texels.size());
+        }
+        else
+        {
+            result->format = Format::Rgba16Float;
+            texels.resize(pixels * 8);
+            GfHalf* o = reinterpret_cast<GfHalf*>(texels.data());
+            for (size_t i = 0; i < rgba.size(); ++i)
+                o[i] = GfHalf(rgba[i]);
+        }
+    }
+    else if (type == HioTypeUnsignedByte || type == HioTypeUnsignedByteSRGB)
     {
         // 8-bit stays 8-bit, grey as one channel; the GPU decodes sRGB when it samples. Grey
         // and alpha in sRGB becomes RGBA, as only the grey is to be decoded.
@@ -172,9 +300,10 @@ std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& pat
     result->setPixels(std::move(texels));
     // Read again on demand, once a device has its own copy.
     const Format format0 = result->format;
-    result->reload = [path, colorSpace, format0]() {
+    result->reload = [path, colorSpace, workingColorSpace, format0]() {
         std::string ignored;
-        std::shared_ptr<const ucr::TextureImage> again = HdUcrLoadTexture(path, colorSpace, &ignored);
+        std::shared_ptr<const ucr::TextureImage> again =
+            HdUcrLoadTexture(path, colorSpace, &ignored, workingColorSpace);
         std::shared_ptr<const std::vector<uint8_t>> texels = again ? again->pixels() : nullptr;
         return texels && again->format == format0 ? *texels : std::vector<uint8_t>();
     };
