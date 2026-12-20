@@ -206,9 +206,20 @@ jobs:
           test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr.dylib"
           test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/plugInfo.json"
           cp -R "$RUNNER_TEMP/install/plugin/usd/." "$USD_INSTALL/plugin/usd/"
-          PYTHONPATH="$USD_INSTALL/lib/python" \
+          pxr_python=""
+          for candidate in "$USD_INSTALL"/lib/site-packages "$USD_INSTALL"/lib/python "$USD_INSTALL"/lib/python*/site-packages; do
+            if [ -f "$candidate/pxr/__init__.py" ]; then
+              pxr_python="$candidate"
+              break
+            fi
+          done
+          if [ -z "$pxr_python" ]; then
+            echo "::error::Could not find pxr Python bindings under $USD_INSTALL/lib"
+            exit 1
+          fi
+          PYTHONPATH="$pxr_python" \
           DYLD_LIBRARY_PATH="$USD_INSTALL/lib" \
-          python3 - "$USD_INSTALL" "$PWD/_usdcc/test_data/usdcc-render/check.usda" <<'PY'
+          "$PYTHON_ROOT/bin/python3" - "$USD_INSTALL" "$PWD/_usdcc/test_data/usdcc-render/check.usda" <<'PY'
           import os, struct, sys, tempfile, time, zlib
           from pxr import Plug, Tf, Usd, UsdAppUtils, UsdGeom
 
