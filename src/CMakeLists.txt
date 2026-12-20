@@ -10,6 +10,7 @@ add_library(ucr_device STATIC
     core/lpe.cpp
     core/light_tree.cpp
     core/ies.cpp
+    core/blue_noise.cpp
     device/device.cpp
     device/scene_tables.cpp
     device/cpu/cpu_device.cpp

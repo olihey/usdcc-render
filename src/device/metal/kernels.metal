@@ -21,6 +21,7 @@ using UcrMovingTriangleIntersector = intersector<triangle_data, instancing, prim
 using UcrMovingCurveIntersector =
     intersector<triangle_data, curve_data, instancing, primitive_motion, instance_motion>;
 constant bool ucr_feature_still = !ucr_feature_motion;
+constant bool ucr_feature_film = !ucr_feature_interactive;
 
 template <typename Intersector>
 void ucr_set_up(thread Intersector& isect, bool curves)
@@ -188,6 +189,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const UcrVolumeGpu* volumes [[buffer(29)]],
                                   constant UcrCacheFrame& cacheFrame [[buffer(17), function_constant(ucr_feature_cache)]],
                                   constant UcrReuseFrame& reuseFrame [[buffer(30), function_constant(ucr_feature_reuse)]],
+                                  device const uint32_t* blueNoise [[buffer(30), function_constant(ucr_feature_film)]],
                                   UCR_INTERACTIVE_TEXTURE(colorOut, 0),
                                   UCR_INTERACTIVE_TEXTURE(depthOut, 1),
                                   UCR_INTERACTIVE_TEXTURE(motionOut, 2),
@@ -232,6 +234,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
         tracer.accel = accel;
     scene.motion = motionKeys;
     scene.volumes = volumes;
+    scene.blueNoise = ucr_feature_film ? blueNoise : nullptr;
     scene.time = tracer.time = params.frameTime;
     tracer.empty = params.instanceCount == 0;
 

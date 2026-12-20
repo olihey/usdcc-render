@@ -225,8 +225,17 @@ GuideStep guideStep(const UcrFrameParams& params)
     const uint32_t s = params.sampleIndex, previous = s - std::min(s, params.samplesPerPixel);
     if (s == 0u)
         return GuideStep::Clear;
-    return s <= 32u || (previous < UCR_GUIDE_TRAIN_SAMPLES && s / 8u != previous / 8u) ? GuideStep::Build
-                                                                                      : GuideStep::None;
+    if (previous >= UCR_GUIDE_TRAIN_SAMPLES)
+        return GuideStep::None;
+    // Exponential early refits (1, 2, 4, 8, 16, 32), then every 16 samples up to UCR_GUIDE_TRAIN_SAMPLES.
+    if (s <= 32u)
+    {
+        for (uint32_t k = 1u; k <= 32u; k <<= 1u)
+            if (previous < k && s >= k)
+                return GuideStep::Build;
+        return GuideStep::None;
+    }
+    return s / 16u != previous / 16u ? GuideStep::Build : GuideStep::None;
 }
 
 bool checksNoise(const UcrFrameParams& params)

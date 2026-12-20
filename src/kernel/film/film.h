@@ -29,6 +29,16 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
     if ((counted & UCR_PIXEL_STOPPED) != 0u)
         return;
 
+    // Prior-sample pixel luminance estimate for adjoint-driven Russian roulette (independent of
+    // every sample drawn in this dispatch, preserving unbiasedness).
+    const uint32_t prevSamples = counted & UCR_PIXEL_COUNT_MASK;
+    float pixelEstimate = 0.0f;
+    if (prevSamples >= 8u)
+    {
+        const ucr_float4 prev = film.accum[pixel];
+        pixelEstimate = ucr_luminance(ucr_make_float3(prev.x, prev.y, prev.z)) / float(prevSamples);
+    }
+
     ucr_float3 sum = ucr_make_float3(0.0f, 0.0f, 0.0f);
     ucr_float3 halfSum = ucr_make_float3(0.0f, 0.0f, 0.0f);
     float alpha = 0.0f;
@@ -39,7 +49,7 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
     for (uint32_t s = 0; s < params.samplesPerPixel;)
     {
         const uint32_t sample = params.sampleIndex + s;
-        UcrRng rng = ucr_rng_init(x + params.pixelOffsetX, y + params.pixelOffsetY, sample, params.seed);
+        UcrRng rng = ucr_rng_init(x + params.pixelOffsetX, y + params.pixelOffsetY, sample, params.seed, scene.blueNoise);
         // The first sample goes through the pixel centre, so depth and ids are stable.
         const bool first = sample == 0 && !guided;
         if (ucr_feature_aovs && first)
@@ -68,7 +78,8 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         aovs.primId = -1;
         aovs.instanceId = -1;
         aovs.elementId = -1;
-        ucr_float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs, aov);
+        ucr_float3 l =
+            ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs, aov, pixelEstimate);
         if (first)
         {
             film.depth[pixel] = aovs.depth;

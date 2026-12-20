@@ -1,5 +1,6 @@
 #include "device/cpu/cpu_device.h"
 
+#include "core/blue_noise.h"
 #include "device/cpu/embree_scene.h"
 #include "device/scene_tables.h"
 #include "kernel/film/film.h"
@@ -358,6 +359,7 @@ bool CpuDevice::render(const FrameRequest& request)
     scene.materialConstants = _scene->materialConstants.data();
     scene.motion = _scene->motion.data();
     scene.volumes = _volumes.data();
+    scene.blueNoise = sobolBlueNoiseTable();
     scene.time = params.frameTime;
     if (request.pathGuiding)
     {

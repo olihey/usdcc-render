@@ -4,14 +4,16 @@
 //
 // What arrives is learnt per cell of a world-space hash grid. A cell's size grows with its
 // distance from the camera (a fixed fraction of it, rounded down to a power of two), so the
-// grid is fine where the image sees detail. Each cell models incident luminance times the
-// cosine to the shading normal as a mixture of von Mises-Fisher lobes (a direction, a
-// sharpness kappa and a weight each; Vorba et al. 2014, Ruppert et al. 2020), mixed with the
-// uniform distribution so no direction is left out. Paths add what they brought back over
-// the pdf of the direction they took to the statistics of the lobes that direction belongs
-// to (its responsibilities under the current mixture); between dispatches a pass refits
-// every cell from them, one step of weighted expectation-maximisation, and the statistics
-// decay so later, better fitted samples count more.
+// grid is fine where the image sees detail. Each cell models incident indirect luminance as a
+// mixture of von Mises-Fisher lobes (a direction, a sharpness kappa and a weight each; Vorba
+// et al. 2014, Ruppert et al. 2020), mixed with the uniform distribution so no direction is
+// left out. At shading time the mixture is multiplied analytically by a vMF fit to the clamped
+// cosine hemisphere around the local shading normal, so curved surfaces never waste guided rays
+// behind the hemisphere, and cells whose incoming radiance is nearly uniform stay off. Paths
+// add what they brought back over the pdf of the direction they took to the statistics of the
+// lobes that direction belongs to (its responsibilities under the current mixture); between
+// dispatches a pass refits every cell from them, one step of weighted expectation-maximisation,
+// and the statistics decay so later, better fitted samples count more.
 #pragma once
 
 #include "kernel/compat/compat.h"
@@ -46,7 +48,7 @@ constant bool ucr_feature_guiding =
 // What the statistics keep at each refit.
 #define UCR_GUIDE_DECAY 0.75f
 // A splat adds to the lobes that take at least this share of it.
-#define UCR_GUIDE_MIN_RESPONSIBILITY 0.02f
+#define UCR_GUIDE_MIN_RESPONSIBILITY 0.05f
 // Vertices of one path that train the grid (the first ones, which matter most).
 #define UCR_GUIDE_VERTICES 4u
 
@@ -59,13 +61,17 @@ struct UcrGuideView
 };
 
 // One lobe of a cell's model, 8 floats: direction (3), kappa, its share of the whole
-// distribution (with the uniform's taken out), the cumulative share up to and including it
-// (the uniform's first), its normalisation kappa / (2 pi (1 - exp(-2 kappa))), and in the
-// last lobe a flag: 1 once the cell guides.
+// distribution (with the uniform's taken out), pre-multiplied weight * normalisation,
+// its normalisation kappa / (2 pi (1 - exp(-2 kappa))), and in the last lobe the cell's
+// adaptive guiding probability (0 when unready or nearly uniform).
 #define UCR_GUIDE_KAPPA 3u
 #define UCR_GUIDE_WEIGHT 4u
-#define UCR_GUIDE_CUMULATIVE 5u
+#define UCR_GUIDE_WEIGHT_NORM 5u
 #define UCR_GUIDE_NORM 6u
+// Unused slot 7 of lobes 0..2 stores per-cell incident irradiance state for adjoint-driven RR.
+#define UCR_GUIDE_PREV_SAMPLES (0u * 8u + 7u)
+#define UCR_GUIDE_DECAY_COUNT (1u * 8u + 7u)
+#define UCR_GUIDE_IRRADIANCE (2u * 8u + 7u)
 #define UCR_GUIDE_READY (UCR_GUIDE_MODEL - 1u)
 
 ucr_device_fn uint32_t ucr_guide_mix(uint32_t h)
@@ -134,68 +140,130 @@ ucr_device_fn uint32_t ucr_guide_claim(UcrGuideView g, ucr_float3 p, ucr_float3 
     return UCR_GUIDE_NO_CELL;
 }
 
-// Whether the cell has a distribution to sample.
-ucr_device_fn bool ucr_guide_ready(UcrGuideView g, uint32_t cell)
+// Whether the cell has a distribution to sample, and its adaptive selection probability.
+ucr_device_fn float ucr_guide_prob(UcrGuideView g, uint32_t cell)
 {
-    return cell != UCR_GUIDE_NO_CELL && g.model[cell * UCR_GUIDE_MODEL + UCR_GUIDE_READY] > 0.0f;
+    return cell != UCR_GUIDE_NO_CELL ? g.model[cell * UCR_GUIDE_MODEL + UCR_GUIDE_READY] : 0.0f;
+}
+
+// Estimated mean incident radiance at the cell for adjoint-driven Russian roulette (< 0 if unready).
+ucr_device_fn float ucr_guide_irradiance(UcrGuideView g, uint32_t cell)
+{
+    return cell != UCR_GUIDE_NO_CELL ? g.model[cell * UCR_GUIDE_MODEL + UCR_GUIDE_IRRADIANCE] : -1.0f;
 }
 
 ucr_device_fn float ucr_guide_vmf_norm(float kappa)
 {
-    return kappa / (2.0f * 3.14159265f * (1.0f - exp(-2.0f * kappa)));
+    if (kappa < 1e-3f)
+        return 0.25f * UCR_INV_PI;
+    return kappa / (2.0f * UCR_PI * (1.0f - exp(-2.0f * kappa)));
 }
 
-// The solid-angle pdf of direction d in a ready cell.
+// Clamped-cosine hemisphere fitted as a single vMF lobe (Herholz/Ruppert/OpenPGL).
+#define UCR_GUIDE_COS_KAPPA 2.18853f
+#define UCR_GUIDE_COS_NORM 0.35275417f
+
+ucr_device_fn ucr_float3 ucr_guide_sample_vmf(ucr_float3 axis, float kappa, float xi, float phi)
+{
+    const float w = kappa < 1e-3f
+                        ? 1.0f - 2.0f * xi
+                        : clamp(1.0f + log(xi + (1.0f - xi) * exp(-2.0f * kappa)) / kappa, -1.0f, 1.0f);
+    const float r = sqrt(max(0.0f, 1.0f - w * w));
+    // An orthonormal frame around the axis (Duff et al. 2017).
+    const float sign = axis.z >= 0.0f ? 1.0f : -1.0f;
+    const float a = -1.0f / (sign + axis.z);
+    const float b = axis.x * axis.y * a;
+    const ucr_float3 t = ucr_make_float3(1.0f + sign * axis.x * axis.x * a, sign * b, -sign * axis.x);
+    const ucr_float3 s = ucr_make_float3(b, sign + axis.y * axis.y * a, -axis.y);
+    return normalize(axis * w + (t * cos(phi) + s * sin(phi)) * r);
+}
+
+// The solid-angle pdf of direction d in a ready cell (incident radiance mixture).
 ucr_device_fn float ucr_guide_pdf(UcrGuideView g, uint32_t cell, ucr_float3 d)
 {
     ucr_global const float* m = g.model + cell * UCR_GUIDE_MODEL;
-    float pdf = UCR_GUIDE_UNIFORM / (4.0f * 3.14159265f);
+    float pdf = UCR_GUIDE_UNIFORM / (4.0f * UCR_PI);
     for (uint32_t k = 0; k < UCR_GUIDE_LOBES; ++k, m += 8)
     {
         const float c = m[0] * d.x + m[1] * d.y + m[2] * d.z;
-        pdf += m[UCR_GUIDE_WEIGHT] * m[UCR_GUIDE_NORM] * exp(m[UCR_GUIDE_KAPPA] * (c - 1.0f));
+        pdf += m[UCR_GUIDE_WEIGHT_NORM] * exp(m[UCR_GUIDE_KAPPA] * (c - 1.0f));
     }
     return pdf;
 }
 
-// A direction from a ready cell's distribution, and its pdf. u0 picks the uniform or a lobe
-// and, stretched back to [0, 1), the angle to its axis; u1 the angle around it.
-ucr_device_fn ucr_float3 ucr_guide_sample(UcrGuideView g, uint32_t cell, float u0, float u1, float u2,
-                                          ucr_private float& pdf)
+// Product integral of one weighted vMF lobe with vMF(d; n, UCR_GUIDE_COS_KAPPA) given dot(mu, n).
+// By the triangle inequality kp - kappa - UCR_GUIDE_COS_KAPPA <= 0, so exp() never overflows.
+ucr_device_fn float ucr_guide_lobe_prod_weight(float weightNorm, float kappa, float c, ucr_private float& kp)
 {
-    (void)u2;
+    const float cosK2 = UCR_GUIDE_COS_KAPPA * UCR_GUIDE_COS_KAPPA;
+    kp = sqrt(max(0.0f, kappa * kappa + cosK2 + (2.0f * UCR_GUIDE_COS_KAPPA) * kappa * c));
+    const float invNp = kp < 1e-3f ? 4.0f * UCR_PI
+                                   : (2.0f * UCR_PI / kp) * (kp > 6.5f ? 1.0f : 1.0f - exp(-2.0f * kp));
+    return weightNorm * (UCR_GUIDE_COS_NORM * invNp) * exp(kp - kappa - UCR_GUIDE_COS_KAPPA);
+}
+
+// Normalisation integral Z of g(d) * vMF(d; n, UCR_GUIDE_COS_KAPPA) over the sphere.
+ucr_device_fn float ucr_guide_product_z(UcrGuideView g, uint32_t cell, ucr_float3 n)
+{
     ucr_global const float* m = g.model + cell * UCR_GUIDE_MODEL;
-    const float phi = u1 * (2.0f * 3.14159265f);
-    ucr_float3 d;
-    if (u0 < UCR_GUIDE_UNIFORM)
+    float z = UCR_GUIDE_UNIFORM * (0.25f * UCR_INV_PI);
+    for (uint32_t k = 0; k < UCR_GUIDE_LOBES; ++k, m += 8)
     {
-        const float z = 1.0f - 2.0f * (u0 / UCR_GUIDE_UNIFORM);
-        const float r = sqrt(max(0.0f, 1.0f - z * z));
-        d = ucr_make_float3(r * cos(phi), r * sin(phi), z);
+        const float c = m[0] * n.x + m[1] * n.y + m[2] * n.z;
+        float kp;
+        z += ucr_guide_lobe_prod_weight(m[UCR_GUIDE_WEIGHT_NORM], m[UCR_GUIDE_KAPPA], c, kp);
+    }
+    return z;
+}
+
+// Exact solid-angle pdf of the cosine-product guiding distribution.
+ucr_device_fn float ucr_guide_product_pdf(UcrGuideView g, uint32_t cell, ucr_float3 n, float invZ, ucr_float3 d)
+{
+    const float cosPdf = UCR_GUIDE_COS_NORM * exp(UCR_GUIDE_COS_KAPPA * (dot(n, d) - 1.0f));
+    return ucr_guide_pdf(g, cell, d) * cosPdf * invZ;
+}
+
+// Samples directly from the exact analytical product g(d) * vMF(d; n, UCR_GUIDE_COS_KAPPA) / Z.
+ucr_device_fn ucr_float3 ucr_guide_product_sample(UcrGuideView g, uint32_t cell, ucr_float3 n, float z,
+                                                  float u0, float u1, ucr_private float& pdf)
+{
+    ucr_global const float* m = g.model + cell * UCR_GUIDE_MODEL;
+    const float phi = u1 * (2.0f * UCR_PI);
+    const float target = u0 * z;
+    float accum = UCR_GUIDE_UNIFORM * (0.25f * UCR_INV_PI);
+    ucr_float3 d;
+    if (target < accum)
+    {
+        const float xi = clamp(target / max(accum, 1e-12f), 0.0f, 0.99999994f);
+        d = ucr_guide_sample_vmf(n, UCR_GUIDE_COS_KAPPA, xi, phi);
     }
     else
     {
-        uint32_t k = 0;
-        while (k + 1u < UCR_GUIDE_LOBES && m[k * 8u + UCR_GUIDE_CUMULATIVE] <= u0)
-            ++k;
-        const float lower = k > 0u ? m[(k - 1u) * 8u + UCR_GUIDE_CUMULATIVE] : UCR_GUIDE_UNIFORM;
-        const float upper = m[k * 8u + UCR_GUIDE_CUMULATIVE];
-        const float xi = clamp((u0 - lower) / max(upper - lower, 1e-12f), 0.0f, 0.99999994f);
-        ucr_global const float* l = m + k * 8u;
-        const float kappa = l[UCR_GUIDE_KAPPA];
-        // The cosine to the axis, by inverting the lobe's CDF in it.
-        const float w = clamp(1.0f + log(xi + (1.0f - xi) * exp(-2.0f * kappa)) / kappa, -1.0f, 1.0f);
-        const float r = sqrt(max(0.0f, 1.0f - w * w));
-        const ucr_float3 axis = ucr_make_float3(l[0], l[1], l[2]);
-        // An orthonormal frame around the axis (Duff et al. 2017).
-        const float sign = axis.z >= 0.0f ? 1.0f : -1.0f;
-        const float a = -1.0f / (sign + axis.z);
-        const float b = axis.x * axis.y * a;
-        const ucr_float3 t = ucr_make_float3(1.0f + sign * axis.x * axis.x * a, sign * b, -sign * axis.x);
-        const ucr_float3 s = ucr_make_float3(b, sign + axis.y * axis.y * a, -axis.y);
-        d = normalize(axis * w + (t * cos(phi) + s * sin(phi)) * r);
+        ucr_float3 chosenAxis = n;
+        float chosenKappa = UCR_GUIDE_COS_KAPPA;
+        float xi = 0.5f;
+        for (uint32_t k = 0; k < UCR_GUIDE_LOBES; ++k, m += 8)
+        {
+            const float kappa = m[UCR_GUIDE_KAPPA];
+            const float c = m[0] * n.x + m[1] * n.y + m[2] * n.z;
+            float kp;
+            const float w = ucr_guide_lobe_prod_weight(m[UCR_GUIDE_WEIGHT_NORM], kappa, c, kp);
+            const float next = accum + w;
+            if (target < next || k + 1u == UCR_GUIDE_LOBES)
+            {
+                const ucr_float3 r = ucr_make_float3(m[0] * kappa + n.x * UCR_GUIDE_COS_KAPPA,
+                                                     m[1] * kappa + n.y * UCR_GUIDE_COS_KAPPA,
+                                                     m[2] * kappa + n.z * UCR_GUIDE_COS_KAPPA);
+                chosenAxis = kp > 1e-6f ? r / kp : n;
+                chosenKappa = kp;
+                xi = clamp((target - accum) / max(w, 1e-12f), 0.0f, 0.99999994f);
+                break;
+            }
+            accum = next;
+        }
+        d = ucr_guide_sample_vmf(chosenAxis, chosenKappa, xi, phi);
     }
-    pdf = ucr_guide_pdf(g, cell, d);
+    pdf = ucr_guide_product_pdf(g, cell, n, 1.0f / z, d);
     return d;
 }
 
@@ -211,7 +279,7 @@ ucr_device_fn void ucr_guide_add(UcrGuideView g, uint32_t cell, ucr_float3 d, fl
     {
         ucr_global const float* l = m + k * 8u;
         const float c = l[0] * d.x + l[1] * d.y + l[2] * d.z;
-        share[k] = l[UCR_GUIDE_WEIGHT] * l[UCR_GUIDE_NORM] * exp(l[UCR_GUIDE_KAPPA] * (c - 1.0f));
+        share[k] = l[UCR_GUIDE_WEIGHT_NORM] * exp(l[UCR_GUIDE_KAPPA] * (c - 1.0f));
         total += share[k];
     }
     if (!(total > 0.0f))
@@ -249,12 +317,15 @@ ucr_device_fn void ucr_guide_reset(ucr_global float* model, uint32_t cell)
         l[0] = (k & 1u) ? c : -c;
         l[1] = (k & 2u) ? c : -c;
         l[2] = (k & 4u) ? c : -c;
+        const float weight = (1.0f - UCR_GUIDE_UNIFORM) / float(UCR_GUIDE_LOBES);
+        const float norm = ucr_guide_vmf_norm(kappa);
         l[UCR_GUIDE_KAPPA] = kappa;
-        l[UCR_GUIDE_WEIGHT] = (1.0f - UCR_GUIDE_UNIFORM) / float(UCR_GUIDE_LOBES);
-        l[UCR_GUIDE_CUMULATIVE] = UCR_GUIDE_UNIFORM + (1.0f - UCR_GUIDE_UNIFORM) * float(k + 1u) / float(UCR_GUIDE_LOBES);
-        l[UCR_GUIDE_NORM] = ucr_guide_vmf_norm(kappa);
+        l[UCR_GUIDE_WEIGHT] = weight;
+        l[UCR_GUIDE_WEIGHT_NORM] = weight * norm;
+        l[UCR_GUIDE_NORM] = norm;
         l[7] = 0.0f;
     }
+    m[UCR_GUIDE_IRRADIANCE] = -1.0f;
 }
 
 // One cell refitted from its statistics (the pass between dispatches): each lobe's weight is
@@ -271,6 +342,13 @@ ucr_device_fn void ucr_guide_build(ucr_global const uint32_t* keys, ucr_global f
     float total = 0.0f;
     for (uint32_t k = 0; k < UCR_GUIDE_LOBES; ++k)
         total += max(t[k * 4u], 0.0f);
+    const float seen = counts[cell * 2u];
+    const float deltaN = max(seen - m[UCR_GUIDE_PREV_SAMPLES], 0.0f);
+    const float decayedN = m[UCR_GUIDE_DECAY_COUNT] + deltaN;
+    m[UCR_GUIDE_PREV_SAMPLES] = seen;
+    m[UCR_GUIDE_DECAY_COUNT] = decayedN * UCR_GUIDE_DECAY;
+    if (seen >= UCR_GUIDE_MIN_SAMPLES && decayedN > 0.0f && isfinite(total))
+        m[UCR_GUIDE_IRRADIANCE] = max(0.0f, (total / decayedN) * (0.5f * UCR_INV_PI));
     if (!(total > 0.0f) || !isfinite(total))
         return;
     float weights[UCR_GUIDE_LOBES];
@@ -296,14 +374,21 @@ ucr_device_fn void ucr_guide_build(ucr_global const uint32_t* keys, ucr_global f
         for (uint32_t i = 0; i < 4u; ++i)
             t[k * 4u + i] *= UCR_GUIDE_DECAY;
     }
-    float cumulative = UCR_GUIDE_UNIFORM;
+    float peak = 0.0f;
     for (uint32_t k = 0; k < UCR_GUIDE_LOBES; ++k)
     {
         ucr_global float* l = m + k * 8u;
-        l[UCR_GUIDE_WEIGHT] = (1.0f - UCR_GUIDE_UNIFORM) * weights[k] / weightSum;
-        cumulative += l[UCR_GUIDE_WEIGHT];
-        l[UCR_GUIDE_CUMULATIVE] = k + 1u == UCR_GUIDE_LOBES ? 1.0f : cumulative;
+        const float weight = (1.0f - UCR_GUIDE_UNIFORM) * weights[k] / weightSum;
+        const float wn = weight * l[UCR_GUIDE_NORM];
+        l[UCR_GUIDE_WEIGHT] = weight;
+        l[UCR_GUIDE_WEIGHT_NORM] = wn;
+        peak = max(peak, wn * (4.0f * UCR_PI));
     }
     const bool ready = counts[cell * 2u] >= UCR_GUIDE_MIN_SAMPLES && counts[cell * 2u + 1u] >= UCR_GUIDE_MIN_LIT;
-    m[UCR_GUIDE_READY] = ready ? 1.0f : 0.0f;
+    // Adaptive guiding probability: 0 when incoming radiance is nearly uniform (open sky/HDRI),
+    // ramping up to 0.5 when concentrated (slits, windows, bright indirect patches).
+    float prob = ready ? clamp((peak - 3.0f) / 10.0f, 0.0f, 0.5f) : 0.0f;
+    if (prob < 0.12f)
+        prob = 0.0f;
+    m[UCR_GUIDE_READY] = prob;
 }

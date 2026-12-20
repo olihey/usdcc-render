@@ -57,6 +57,7 @@ struct UcrSceneView
     ucr_global const float* motion;
     float time;
     ucr_global const UcrVolumeGpu* volumes;  // UcrFrameParams::volumeCount of them
+    ucr_global const uint32_t* blueNoise;    // 256x256 SobolBn keys + ranks (nullptr for interactive)
 };
 
 // The variant for interactive frames (material_types.h); the CPU backend has none.
@@ -1156,7 +1157,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                                         ucr_private UcrRng& rng,
                                         bool writeAovs,
                                         ucr_private UcrPrimaryAovs& aovs,
-                                        ucr_private UcrAovPixel& aov)
+                                        ucr_private UcrAovPixel& aov,
+                                        float pixelEstimate = 0.0f)
 {
     if (ucr_feature_aovs)
         aov.beginPath();
@@ -1186,10 +1188,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     const UcrLightPicker picker = ucr_light_picker(params, scene);
     // Path guiding: the camera the grid's cells are sized from, and the vertices that will
     // teach it what came back along the directions they took: their cell and direction,
-    // the luminance gathered by then, and the cosine to the shading normal over the throughput's
-    // luminance after the bounce and the direction's pdf. The grid learns incident luminance
-    // times that cosine (the shape of a diffuse surface's integrand: radiance alone would send
-    // a floor's samples to grazing bright spots that hardly light it), over its pdf.
+    // the luminance gathered by then, and the reciprocal of throughput luminance times pdf.
+    // The grid learns incident indirect luminance alone, and each shading point multiplies
+    // the learned vMF mixture analytically by its local cosine hemisphere (guiding.h).
     const ucr_float3 camera = origin;
     uint32_t guideCount = 0, guideVertices = 0;
     const bool guideTraining = params.sampleIndex < UCR_GUIDE_TRAIN_SAMPLES;
@@ -1209,6 +1210,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
 
     for (uint32_t bounce = 0; bounce <= params.maxBounces;)
     {
+        // Fixed per-bounce QMC domain base so neighbouring pixels stay on the same blue-noise
+        // and Sobol domains across cutouts, volumes and varying materials.
+        const uint32_t bounceBase = 16u + bounce * 16u;
         const UcrHit hit = tracer.intersect(origin, direction, UCR_RAY_FAR);
 
         // Volumes before the next surface; not within a surface's own medium.
@@ -1218,7 +1222,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         if (volumes)
         {
             float u, seed;
-            ucr_rng_next2(rng, u, seed);
+            ucr_rng_at2(rng, bounceBase + 5u + passThrough * 0x10000u, u, seed);
             volumeRng.state = uint32_t(seed * 16777216.0f) * 2654435761u + bounce * 977u + passThrough;
             if (!inVolume)
                 event = ucr_volume_track(scene.volumes, params.volumeCount, origin, direction,
@@ -1279,6 +1283,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             const ucr_float3 none = ucr_make_float3(0.0f, 0.0f, 0.0f);
             if (params.infiniteLightCount + params.emitterCount > 0u)
             {
+                rng.dimension = bounceBase + 0u;
                 float pickPdf;
                 uint32_t shadowMask = UCR_LINK_ALL, lightEnd = UCR_LPE_END_EMISSION;
                 const UcrLightSample ls = ucr_sample_a_light(params, scene, textures, picker, at, none, true,
@@ -1305,12 +1310,12 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 }
             }
             float r0, r1;
-            ucr_rng_next2(rng, r0, r1);
+            ucr_rng_at2(rng, bounceBase + 1u, r0, r1);
             direction = ucr_phase_sample(medium.anisotropy, direction, r0, r1, scatterPdf);
             if (bounce >= 2u)
             {
                 const float survive = clamp(ucr_max3(throughput), 0.05f, 1.0f);
-                if (ucr_rng_next(rng) >= survive)
+                if (ucr_rng_at(rng, bounceBase + 2u) >= survive)
                     break;
                 throughput *= 1.0f / survive;
             }
@@ -1330,13 +1335,13 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         {
             const float tSurface = hit.hit ? hit.t : UCR_RAY_FAR;
             float tEvent = UCR_RAY_FAR;
-            openpbr_sample_event_distance(volume, throughput, min(ucr_rng_next(rng), 0.99999994f), tEvent);
+            openpbr_sample_event_distance(volume, throughput, min(ucr_rng_at(rng, bounceBase + 3u), 0.99999994f), tEvent);
             if (tEvent < tSurface)
             {
                 throughput *= openpbr_calculate_weight_for_event_at_distance(volume, throughput, tEvent);
                 origin = origin + direction * tEvent;
                 float r0, r1;
-                ucr_rng_next2(rng, r0, r1);
+                ucr_rng_at2(rng, bounceBase + 4u, r0, r1);
                 direction = openpbr_sample_anisotropic_phase_function(volume, -direction, vec2(r0, r1));
                 guides.on = false;
                 if (ucr_feature_aovs)
@@ -1355,11 +1360,19 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
 
         if (!hit.hit)
         {
-            // Nothing but the sky in the mirror: no edge to keep, white of the mirror's colour.
+            // Sky/HDRI seen in a mirror or clear glass: preserve textured dome edges in the
+            // denoiser's albedo guide (matching ucr_write_dome_aovs at the silhouette).
             if (ucr_feature_aovs && guides.on)
             {
+                ucr_float3 dome = ucr_make_float3(0.0f, 0.0f, 0.0f);
+                for (uint32_t l = 0; l < params.lightCount; ++l)
+                    if (scene.lights[l].type == UCR_LIGHT_DOME)
+                    {
+                        float pdf;
+                        dome += ucr_dome_eval(scene.lights[l], scene.lightData, textures, direction, pdf);
+                    }
                 UcrPrimaryAovs seen = aovs;
-                seen.diffuseAlbedo = ucr_make_float3(1.0f, 1.0f, 1.0f);
+                seen.diffuseAlbedo = ucr_make_float3(min(dome.x, 1.0f), min(dome.y, 1.0f), min(dome.z, 1.0f));
                 seen.specularAlbedo = seen.normal = ucr_make_float3(0.0f, 0.0f, 0.0f);
                 ucr_follow_guides(guides, seen, false, aov);
             }
@@ -1406,7 +1419,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         if ((material.flags & UCR_MATERIAL_HAS_OPACITY) != 0u)
         {
             const float opacity = clamp(slots[UCR_SLOT_GEOMETRY_OPACITY], 0.0f, 1.0f);
-            if (opacity < 1.0f && ucr_rng_next(rng) >= opacity)
+            if (opacity < 1.0f && ucr_rng_at(rng, bounceBase + 6u + passThrough * 0x10000u) >= opacity)
             {
                 if (++passThrough > UCR_MAX_PASS_THROUGH)
                     break;
@@ -1500,18 +1513,28 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             inputs, throughput, OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
 
         // Guiding where the surface scatters widely (diffuse or rough, not transmissive), from
-        // the vertices that still train the grid; it samples once its cell has learnt enough.
+        // the vertices that still train the grid; it samples once its cell has learnt enough
+        // directional concentration in the local upper hemisphere.
         const float diffuseShare = inputs.base_weight * (1.0f - inputs.base_metalness);
         const bool rough = diffuseShare > 0.2f || inputs.specular_roughness >= 0.25f;
         uint32_t guideCell = UCR_GUIDE_NO_CELL;
         float guideProb = 0.0f;
+        float guideZ = 0.0f, guideInvZ = 0.0f;
         if (ucr_feature_guiding && rough && !transmissive && guideVertices < UCR_GUIDE_VERTICES)
         {
             guideCell = guideTraining ? ucr_guide_claim(scene.guide, surface.position, camera)
                                       : ucr_guide_find(scene.guide, surface.position, camera);
             guideVertices += guideCell != UCR_GUIDE_NO_CELL ? 1u : 0u;
-            if (ucr_guide_ready(scene.guide, guideCell))
-                guideProb = 0.5f;
+            const float cellProb = ucr_guide_prob(scene.guide, guideCell);
+            if (cellProb > 0.0f)
+            {
+                guideZ = ucr_guide_product_z(scene.guide, guideCell, n);
+                if (guideZ > 1.5f * UCR_GUIDE_UNIFORM * (0.25f * UCR_INV_PI))
+                {
+                    guideProb = cellProb;
+                    guideInvZ = 1.0f / guideZ;
+                }
+            }
         }
 
         // Emission, weighted against next event estimation when it samples this triangle.
@@ -1580,9 +1603,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         uint32_t shadowMask = UCR_LINK_ALL;
         ucr_float3 lightDiffuse = ucr_make_float3(0.0f, 0.0f, 0.0f);  // the contribution's diffuse part
         uint32_t lightEnd = UCR_LPE_END_EMISSION;
-        float guideLight = 0.0f;  // what the light sample teaches the grid, before its shadow
         if (params.infiniteLightCount + params.emitterCount > 0u)
         {
+            rng.dimension = bounceBase + 0u;
             float pickPdf, reciprocal;  // of the light for the weight against BSDF rays, and of the sample
             UcrLightSample ls;
             if (ucr_feature_reuse && primary && !transmissive)
@@ -1630,25 +1653,26 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 {
                     // A shadow-linked light only comes through here (ucr_lights_along_ray).
                     // The pdf of reaching the light by the BSDF-or-guide sample below.
-                    float scatterPdfToLight = openpbr_pdf(prepared, toLight);
-                    if (guideProb > 0.0f)
-                        scatterPdfToLight = guideProb * ucr_guide_pdf(scene.guide, guideCell, toLight) +
-                                            (1.0f - guideProb) * scatterPdfToLight;
-                    const float w = ls.delta || shadowMask != UCR_LINK_ALL
-                                        ? 1.0f
-                                        : ucr_power_heuristic(pickPdf * ls.pdf, scatterPdfToLight);
+                    float w = 1.0f;
+                    if (!ls.delta && shadowMask == UCR_LINK_ALL)
+                    {
+                        float scatterPdfToLight = openpbr_pdf(prepared, toLight);
+                        if (guideProb > 0.0f)
+                            scatterPdfToLight =
+                                guideProb * ucr_guide_product_pdf(scene.guide, guideCell, n, guideInvZ, toLight) +
+                                (1.0f - guideProb) * scatterPdfToLight;
+                        w = ucr_power_heuristic(pickPdf * ls.pdf, scatterPdfToLight);
+                    }
                     lightContribution = throughput * f * ls.radiance * (w * reciprocal);
                     if (ucr_feature_aovs)
                         lightDiffuse = throughput * lobes.diffuse * ls.radiance * (w * reciprocal);
-                    if (!ls.delta)
-                        guideLight = ucr_luminance(ls.radiance) * (w * reciprocal);
                 }
             }
         }
 
         // Continue the path.
         float r0, r1, r2;
-        ucr_rng_next3(rng, r0, r1, r2);
+        ucr_rng_at3(rng, bounceBase + 1u, r0, r1, r2);
         ucr_float3 wi;
         ucr_float3 sampleWeight = ucr_make_float3(0.0f, 0.0f, 0.0f);
         float pdf = 0.0f;
@@ -1668,7 +1692,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         if (guided)
         {
             float guidePdf = 0.0f;
-            wi = ucr_guide_sample(scene.guide, guideCell, r0, r1, r2, guidePdf);
+            wi = ucr_guide_product_sample(scene.guide, guideCell, n, guideZ, r0, r1, guidePdf);
             pdf = guideProb * guidePdf + (1.0f - guideProb) * openpbr_pdf(prepared, wi);
             if (pdf > 0.0f)
             {
@@ -1689,7 +1713,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 else
                 {
                     const float mixed =
-                        guideProb * ucr_guide_pdf(scene.guide, guideCell, wi) + (1.0f - guideProb) * pdf;
+                        guideProb * ucr_guide_product_pdf(scene.guide, guideCell, n, guideInvZ, wi) +
+                        (1.0f - guideProb) * pdf;
                     sampleWeight *= pdf / mixed;
                     pdf = mixed;
                 }
@@ -1718,9 +1743,6 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             if (ucr_feature_aovs)
                 aov.addSampled(lightDiffuse * transmittance * scale,
                                (lightContribution - lightDiffuse) * transmittance * scale, !above, lightEnd);
-            if (ucr_feature_guiding && guideTraining && guideCell != UCR_GUIDE_NO_CELL)
-                ucr_guide_add(scene.guide, guideCell, toLight,
-                              guideLight * ucr_luminance(transmittance) * fabs(dot(toLight, n)));
         }
 
         if (!(pdf > 0.0f))
@@ -1748,7 +1770,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             aov.scatter(ucr_make_float3(all.x > 0.0f ? clamp(d.x / all.x, 0.0f, 1.0f) : 0.0f,
                                         all.y > 0.0f ? clamp(d.y / all.y, 0.0f, 1.0f) : 0.0f,
                                         all.z > 0.0f ? clamp(d.z / all.z, 0.0f, 1.0f) : 0.0f),
-                        (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u, through, ucr_rng_aside(rng));
+                        (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u, through,
+                        ucr_rng_at(rng, 0x40000000u + bounceBase + 1u));
         }
         if (volumetric)
         {
@@ -1758,18 +1781,29 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             volume = inside ? nextVolume : openpbr_make_empty_volume();
         }
 
-        // Russian roulette from the third bounce on.
+        // Russian roulette from the third bounce on. With path guiding active, use adjoint-driven
+        // survival probability from the cell's learned incident irradiance and the pixel's prior
+        // luminance estimate (strictly from earlier samples, so unbiased; Vorba & Krivanek 2016).
         if (bounce >= 2)
         {
-            const float survive = clamp(max(max(throughput.x, throughput.y), throughput.z), 0.05f, 1.0f);
-            if (ucr_rng_next(rng) >= survive)
+            float survive = clamp(max(max(throughput.x, throughput.y), throughput.z), 0.05f, 1.0f);
+            if (ucr_feature_guiding && pixelEstimate > 0.0f)
+            {
+                const float cellIrr = ucr_guide_irradiance(scene.guide, guideCell);
+                if (cellIrr >= 0.0f)
+                {
+                    const float expected = ucr_luminance(throughput) * cellIrr;
+                    survive = clamp(expected / max(0.35f * pixelEstimate, 1e-4f), 0.05f, 1.0f);
+                }
+            }
+            if (ucr_rng_at(rng, bounceBase + 2u) >= survive)
                 break;
             throughput *= 1.0f / survive;
         }
 
         if (ucr_feature_guiding && guideTraining && guideCell != UCR_GUIDE_NO_CELL && scatterPdf > 0.0f)
         {
-            const float carried = ucr_luminance(throughput) * pdf / fabs(dot(wi, n));
+            const float carried = ucr_luminance(throughput) * pdf;
             if (carried > 0.0f && isfinite(carried))
             {
                 guideCells[guideCount] = guideCell;

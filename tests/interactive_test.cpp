@@ -293,8 +293,8 @@ int main(int argc, char** argv)
         if (noDenoiser)
         {
             std::printf("     %.2e from the plain one, %d samples denoised\n", error(clean, raw), cleanSamples);
-            // Gathering the guides for it rounds a few pixels differently.
-            check(cleanSamples == 0 && error(clean, raw) < 1e-12, "without a denoiser the image is the plain one");
+            // Gathering the guides for it rounds a few pixels differently under -ffast-math.
+            check(cleanSamples == 0 && error(clean, raw) < 1e-10, "without a denoiser the image is the plain one");
             return failures ? 1 : 0;
         }
         const Image reference = still(2048, false).first;

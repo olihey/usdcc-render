@@ -9,6 +9,7 @@
 // the Metal toolchain embeds their source instead and compiles it here at start-up.
 #include "device/metal/metal_device.h"
 
+#include "core/blue_noise.h"
 #include "device/metal/interactive.h"
 #include "device/metal/pipelines.h"
 #include "device/scene_tables.h"
@@ -71,6 +72,7 @@ enum : NSUInteger
     kSlotMotion = 28,
     kSlotVolumes = 29,
     kSlotReuse = 30,
+    kSlotBlueNoise = 30,  // in progressive/final frames (shares slot with interactive-only kSlotReuse)
     kSlotCount = 31,
 };
 
@@ -295,6 +297,7 @@ private:
     PipelineCache _pipelines;
     uint32_t _sceneFeatures = UCR_FEATURE_GENERIC;
     bool _gathers = false;  // the last image had AOVs beside its colour: so will the next
+    bool _guided = false;   // the last image used path guiding: pre-request its specialised variant
     bool _sceneHasCutouts = false;
 
     // The scene: what setScene gave, and what was built from it.
@@ -330,6 +333,7 @@ private:
 
     // The film. Shared storage: the CPU reads the finished images in place.
     id<MTLBuffer> _params = nil;
+    id<MTLBuffer> _blueNoise = nil;
     id<MTLBuffer> _accum = nil;
     id<MTLBuffer> _color = nil;
     id<MTLBuffer> _depth = nil;
@@ -456,7 +460,8 @@ bool MetalDevice::init(const DeviceOptions& options, std::string* reason)
 
     _params = makeBuffer(nullptr, sizeof(UcrFrameParams), @"frame params");
     _aovFrame = makeBuffer(nullptr, sizeof(UcrAovFrame), @"frame AOVs");
-    if (!_params || !_aovFrame)
+    _blueNoise = makeBuffer(sobolBlueNoiseTable(), kSobolBlueNoiseWords * sizeof(uint32_t), @"Sobol blue noise");
+    if (!_params || !_aovFrame || !_blueNoise)
     {
         *reason = "could not allocate the parameter buffer";
         return false;
@@ -999,7 +1004,8 @@ bool MetalDevice::buildScene()
             return false;
     }
     _builtVersion = _scene->version;
-    _pipelines.requestPathTrace(_sceneFeatures | (_gathers ? UCR_FEATURE_AOVS : 0u));
+    _pipelines.requestPathTrace(_sceneFeatures | (_gathers ? UCR_FEATURE_AOVS : 0u) |
+                                (_guided ? UCR_FEATURE_GUIDING : 0u));
     return true;
 }
 
@@ -1137,6 +1143,7 @@ void MetalDevice::updateResidency()
         add(entry.second.blas);
     }
     add(_params);
+    add(_blueNoise);
     add(_meshTable);
     add(_instanceTable);
     add(_materialTable);
@@ -1496,6 +1503,7 @@ bool MetalDevice::render(const FrameRequest& request)
     [_arguments setAddress:_pixelCount.gpuAddress atIndex:kSlotPixelCount];
     [_arguments setAddress:_belowThreshold.gpuAddress atIndex:kSlotBelowThreshold];
     [_arguments setAddress:_activeCounter.gpuAddress atIndex:kSlotActivePixels];
+    [_arguments setAddress:_blueNoise.gpuAddress atIndex:kSlotBlueNoise];
 
     // Path guiding: its grid, emptied when the image starts again and otherwise refitted
     // before the samples that use it.
@@ -1535,6 +1543,7 @@ bool MetalDevice::render(const FrameRequest& request)
     const MTLSize guideGrid = MTLSizeMake(UCR_GUIDE_CELLS, 1, 1);
 
     _gathers = gathering;
+    _guided = guiding;
     id<MTLComputePipelineState> pipeline =
         _pipelines.pathTrace(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) |
                              (gathering ? UCR_FEATURE_AOVS : 0u));

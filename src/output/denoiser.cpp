@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <utility>
@@ -91,7 +92,10 @@ public:
             _color = _api.newBuffer(_device, bytes);
             _albedo = _api.newBuffer(_device, bytes);
             _normal = _api.newBuffer(_device, bytes);
-            if (!_color || !_albedo || !_normal)
+            if (!_color || !_albedo || !_normal ||
+                !makeFinalFilter(&_albedoFilter, "albedo", _albedo, false, why) ||
+                !makeFinalFilter(&_normalFilter, "normal", _normal, false, why) ||
+                !makeFinalFilter(&_colorFilter, "color", _color, true, why))
             {
                 failed(why);
                 releaseBuffers();
@@ -101,16 +105,33 @@ public:
         _api.writeBuffer(_albedo, 0, bytes, albedo);
         _api.writeBuffer(_normal, 0, bytes, normal);
         // The guides are averages of the same samples: denoised first, they keep more detail.
-        return run("albedo", _albedo, why) && run("normal", _normal, why);
+        // Persistent committed filters avoid recompiling the network graph on every pass.
+        _api.executeFilter(_albedoFilter);
+        if (failed(why))
+            return false;
+        _api.executeFilter(_normalFilter);
+        return !failed(why);
     }
 
     bool denoise(float* rgba, std::string* why) override
     {
-        if (!_color)
+        if (!_color || !_colorFilter)
             return false;
         const size_t pixels = size_t(_width) * size_t(_height);
+        if (float* mapped = static_cast<float*>(_api.getBufferData(_color)))
+        {
+            std::copy(rgba, rgba + pixels * 4, mapped);
+            _api.executeFilter(_colorFilter);
+            if (failed(why))
+                return false;
+            for (size_t p = 0; p < pixels; ++p)
+                for (size_t c = 0; c < 3; ++c)
+                    rgba[p * 4 + c] = mapped[p * 4 + c];
+            return true;
+        }
         _api.writeBuffer(_color, 0, pixels * kPixel, rgba);
-        if (!run("color", _color, why))
+        _api.executeFilter(_colorFilter);
+        if (failed(why))
             return false;
         std::vector<float> out(pixels * 4);
         _api.readBuffer(_color, 0, pixels * kPixel, out.data());
@@ -222,7 +243,7 @@ private:
 
     static constexpr size_t kPixel = 4 * sizeof(float);
 
-    bool run(const char* name, Object image, std::string* why)
+    bool makeFinalFilter(Object* out, const char* name, Object image, bool isColor, std::string* why)
     {
         Object filter = _api.newFilter(_device, "RT");
         if (!filter)
@@ -236,7 +257,7 @@ private:
         };
         set(name, image);
         set("output", image);
-        if (image == _color)
+        if (isColor)
         {
             set("albedo", _albedo);
             set("normal", _normal);
@@ -245,9 +266,13 @@ private:
         }
         _api.setFilterInt(filter, "quality", kQualityHigh);
         _api.commitFilter(filter);
-        _api.executeFilter(filter);
-        _api.releaseFilter(filter);
-        return !failed(why);
+        if (failed(why))
+        {
+            _api.releaseFilter(filter);
+            return false;
+        }
+        *out = filter;
+        return true;
     }
 
     // True, with why, when the device has an error to tell of.
@@ -263,17 +288,18 @@ private:
 
     void releaseBuffers()
     {
+        for (Object* filter : {&_albedoFilter, &_normalFilter, &_colorFilter})
+            if (*filter)
+                _api.releaseFilter(std::exchange(*filter, nullptr));
         for (Object* buffer : {&_color, &_albedo, &_normal})
             if (*buffer)
-            {
-                _api.releaseBuffer(*buffer);
-                *buffer = nullptr;
-            }
+                _api.releaseBuffer(std::exchange(*buffer, nullptr));
     }
 
     Api _api;
     Object _device;
     Object _color = nullptr, _albedo = nullptr, _normal = nullptr;
+    Object _albedoFilter = nullptr, _normalFilter = nullptr, _colorFilter = nullptr;
     int _width = 0, _height = 0;
     Images _images;
     Object _imageBuffers[5] = {};  // colour, albedo, normal, two outputs
