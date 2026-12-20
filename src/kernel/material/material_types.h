@@ -127,7 +127,7 @@ struct UcrInstr
     uint32_t imm;
 };
 
-#define UCR_MAT_MAX_REGISTERS 48
+#define UCR_MAT_MAX_REGISTERS 96
 #define UCR_MAT_NO_REGISTER 255u
 
 // Opcodes. Element-wise ops work on the first `width` floats of their registers; the compiler

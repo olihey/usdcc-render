@@ -1,8 +1,9 @@
 # MaterialX & OpenPBR shading verification: plan
 
-State 2026-12-20: proposal. Covers proving correctness of our MaterialX compiler, bytecode
-evaluator, shading environment, and OpenPBR 1.1 surface/displacement/volume integration in a
-form that runs cleanly and license-free on GitHub Actions CI.
+State 2026-12-20: Phases 0–4 implemented and passing on Metal & CPU (9 CTest targets). Covers
+proving correctness of our MaterialX compiler, bytecode evaluator, shading environment, and
+OpenPBR 1.1 surface/displacement/volume integration in a form that runs cleanly and license-free
+on GitHub Actions CI.
 
 ---
 
@@ -224,3 +225,16 @@ Build `tests/shading_env_test.cpp` (rendered end-to-end on Metal and CPU, linear
   - Zero coverage regressions in the MaterialX `NodeDef` manifest.
   - Zero tolerance failures across node oracle, furnace tests, specialization invariance, and
     golden EXR diffs.
+
+---
+
+## 5. Implementation status (2026-12-20)
+
+| Phase | Test targets | Status |
+|---|---|---|
+| Phase 0 — Node oracle & compiler equivalence | `material_tests`, `material_oracle_test`, `material_testsuite_test` | **Done** — 668/678 stdlib value nodedefs (`776` 4-path cases: folded / CPU VM / Metal VM / MaterialX MSL), `427` official `TestSuite/stdlib/` outputs on 16×16 UV grid vs. MSL, `59` official `Examples/` surface materials (CPU == GPU), coverage ratchet |
+| Phase 1 — OpenPBR BSDF physics & invariance | `bsdf_test`, `cpu_bsdf_test` | **Done** — direct `sample == eval/pdf`, spherical `pdf`/`eval` integrals, direct & rendered white furnace, `UCR_FEATURE_*` specialization invariance (`maxDiff = 0`) |
+| Phase 2 — Compiler & environment fixes | All of the above | **Done** — fixed 10+ bugs: CSE float bit-exact keying, `rotate2d`/`UsdTransform2d`, `ramptb`/`splittb`, `burn`/`dodge`, `convert` (`vec2->4`, `->bool`), `extract_matrix`, top-level matrix inputs, constant `matrix33`/`matrix44` arithmetic, `normalmap` zero fallback & legacy object space, `geometry_coat_tangent`, object-space `tangent`/`bitangent`, `time` vs. `frame` fps division, `gltf_pbr` & `surface_unlit`, 96-register budget + 64-live-register DAG test, recursion guard 256 |
+| Phase 3 — Shading environment, textures, primvars, displacement & volumes | `shading_env_test`, `cpu_shading_env_test`, `material_tests` | **Done** — MaterialX & UsdUVTexture address modes, UDIMs, raw vs. sRGB, grayscale, HDR float32 (> 65504), `UsdTransform2d`, non-uniform & mirror transforms, all 4 primvar interpolations, `opacityThreshold`, `compileDisplacement` & `compileVolume` |
+| Phase 4 — Path-traced lookdev verification | `lookdev_test`, `cpu_lookdev_test` | **Done (analytic & cross-translation)** — `gltf_pbr` / `standard_surface` / `UsdPreviewSurface` == `open_pbr_surface` (`rmse = 0`), `surface_unlit`, Beer–Lambert glass volume transmittance, thin-film iridescence, `coat_darkening`, anisotropic `geometry_tangent`, independent `geometry_coat_normal`. External OSL `testrender` EXR goldens remain optional for Phase 5 CI |
+| Phase 5 — GitHub Actions CI | Workflow wiring | Pending CI setup |

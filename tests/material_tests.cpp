@@ -6,12 +6,14 @@
 //
 // Usage: material_tests <MaterialX libraries folder> [--list]
 #include "material/compiler.h"
+#include "kernel/material/material_eval.h"
 
 #include <MaterialXCore/Document.h>
 #include <MaterialXFormat/Util.h>
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
@@ -276,6 +278,203 @@ void valueTests(const ucr::MaterialCompiler& c)
     expect(c, "ND_roughness_anisotropy", {{"roughness", floats({0.5f})}, {"anisotropy", floats({0})}}, {0.25f, 0.25f});
 }
 
+// Runtime tests for time/frame separation, register-pressure DAGs (>48 live regs),
+// compileDisplacement, and compileVolume.
+void extraCompilerTests(const ucr::MaterialCompiler& c)
+{
+    struct EvalEnv
+    {
+        float frame = 48.0f;
+        std::vector<float> pvs;
+        bool texture(uint32_t, float, float, uint32_t, uint32_t, float*) { return false; }
+        bool primvar(uint32_t id, float* out)
+        {
+            if (id >= pvs.size()) return false;
+            out[0] = pvs[id]; out[1] = out[2] = out[3] = 0.0f;
+            return true;
+        }
+        void position(uint32_t, float* o) { o[0] = o[1] = o[2] = o[3] = 0.0f; }
+        void normal(uint32_t, float* o) { o[0] = 0; o[1] = 0; o[2] = 1; o[3] = 0; }
+        void tangent(uint32_t, float* o) { o[0] = 1; o[1] = 0; o[2] = 0; o[3] = 0; }
+        void bitangent(uint32_t, float* o) { o[0] = 0; o[1] = 1; o[2] = 0; o[3] = 0; }
+        float time() { return frame; }
+        void transform(uint32_t, uint32_t, uint32_t, float*) {}
+    };
+
+    auto checkNear = [](const char* name, float got, float exp, float tol = 1e-4f) {
+        ++checks;
+        if (std::fabs(got - exp) > tol)
+        {
+            ++failures;
+            std::printf("FAIL %s: got %g, expected %g\n", name, got, exp);
+        }
+    };
+
+    // 1. frame vs time(fps): at frame 48, frame == 48, time(24) == 2.0, time(30) == 1.6.
+    auto runTimeNode = [&](const std::string& nd, float fps) -> float {
+        ucr::NetworkDesc net = probeNetwork(nd, "out", 1);
+        if (fps > 0.0f)
+            net.nodes["n"].inputs["fps"].value = floats({fps});
+        Resources res;
+        ucr::CompiledMaterial mat;
+        c.compile(net, res, &mat);
+        EvalEnv env;
+        float slots[UCR_SLOT_STORAGE];
+        std::memcpy(slots, mat.slots, sizeof(slots));
+        ucr_material_run(mat.code.data(), uint32_t(mat.code.size()), mat.constants.data(), slots, env);
+        return slots[UCR_SLOT_SPECULAR_ROUGHNESS];
+    };
+    checkNear("frame_48", runTimeNode("ND_frame_float", 0.0f), 48.0f);
+    checkNear("time_48_24fps", runTimeNode("ND_time_float", 24.0f), 2.0f);
+    checkNear("time_48_30fps", runTimeNode("ND_time_float", 30.0f), 1.6f);
+
+    // 2. Register-pressure DAG: 64 simultaneously live varying primvars combined in reverse order
+    //    so all 64 stay live across the first half of the program (>48 regs, tests 96-reg cap).
+    {
+        constexpr int kN = 64;
+        ucr::NetworkDesc net;
+        std::vector<float> vals(kN);
+        for (int i = 0; i < kN; ++i)
+        {
+            vals[size_t(i)] = 0.01f * float(i + 1);
+            ucr::NetworkNode& gp = net.nodes["gp_" + std::to_string(i)];
+            gp.nodeDef = "ND_geompropvalue_float";
+            gp.inputs["geomprop"].value.kind = ucr::ParamValue::Kind::String;
+            gp.inputs["geomprop"].value.string = "v_" + std::to_string(i);
+        }
+        // Build chain that reads gp_0 .. gp_63 first (making all 64 live), then sums in reverse.
+        // Force all 64 to be created before any final use by pairing (i) with (kN-1-i) after
+        // computing a prefix product of 0..31 and then combining with 32..63 + 0..31 again.
+        std::string acc = "gp_0";
+        float expected = vals[0];
+        for (int i = 1; i < kN; ++i)
+        {
+            const std::string addName = "add_" + std::to_string(i);
+            ucr::NetworkNode& n = net.nodes[addName];
+            n.nodeDef = "ND_add_float";
+            n.inputs["in1"].upstreamNode = acc;
+            n.inputs["in1"].upstreamOutput = "out";
+            n.inputs["in2"].upstreamNode = "gp_" + std::to_string(i);
+            n.inputs["in2"].upstreamOutput = "out";
+            acc = addName;
+            expected += vals[size_t(i)];
+        }
+        // Second pass reusing all 64 primvars in reverse order forces all 64 to stay live!
+        for (int i = kN - 1; i >= 0; --i)
+        {
+            const std::string addName = "add2_" + std::to_string(i);
+            ucr::NetworkNode& n = net.nodes[addName];
+            n.nodeDef = "ND_add_float";
+            n.inputs["in1"].upstreamNode = acc;
+            n.inputs["in1"].upstreamOutput = "out";
+            n.inputs["in2"].upstreamNode = "gp_" + std::to_string(i);
+            n.inputs["in2"].upstreamOutput = "out";
+            acc = addName;
+            expected += vals[size_t(i)];
+        }
+        ucr::NetworkNode& surf = net.nodes["s"];
+        surf.nodeDef = "ND_open_pbr_surface_surfaceshader";
+        surf.inputs["specular_roughness"].upstreamNode = acc;
+        surf.inputs["specular_roughness"].upstreamOutput = "out";
+        net.surfaceNode = "s";
+
+        Resources res;
+        ucr::CompiledMaterial mat;
+        c.compile(net, res, &mat);
+        ++checks;
+        if (!mat.warnings.empty() || mat.code.empty())
+        {
+            ++failures;
+            std::printf("FAIL register_pressure_64: warnings=%zu code=%zu\n",
+                        mat.warnings.size(), mat.code.size());
+        }
+        else
+        {
+            EvalEnv env;
+            env.pvs.resize(res.ids.size(), 0.0f);
+            for (int i = 0; i < kN; ++i)
+                env.pvs[res.ids["v_" + std::to_string(i)]] = vals[size_t(i)];
+            float slots[UCR_SLOT_STORAGE];
+            std::memcpy(slots, mat.slots, sizeof(slots));
+            ucr_material_run(mat.code.data(), uint32_t(mat.code.size()), mat.constants.data(), slots, env);
+            checkNear("register_pressure_64", slots[UCR_SLOT_SPECULAR_ROUGHNESS], expected, 1e-3f);
+        }
+    }
+
+    // 3. compileDisplacement (scalar & vector with scale).
+    {
+        ucr::NetworkDesc net;
+        net.nodes["d"].nodeDef = "ND_displacement_float";
+        net.nodes["d"].inputs["displacement"].value = floats({0.25f});
+        net.nodes["d"].inputs["scale"].value = floats({2.0f});
+        net.displacementNode = "d";
+        Resources res;
+        ucr::CompiledMaterial mat;
+        const bool ok = c.compileDisplacement(net, res, &mat);
+        ++checks;
+        if (!ok || !mat.warnings.empty())
+        {
+            ++failures;
+            std::printf("FAIL compileDisplacement scalar\n");
+        }
+        checkNear("displacement_scalar_n", mat.slots[2], 0.5f);
+    }
+    {
+        ucr::NetworkDesc net;
+        net.nodes["d"].nodeDef = "ND_displacement_vector3";
+        net.nodes["d"].inputs["displacement"].value = floats({0.1f, -0.2f, 0.3f});
+        net.nodes["d"].inputs["scale"].value = floats({3.0f});
+        net.displacementNode = "d";
+        Resources res;
+        ucr::CompiledMaterial mat;
+        const bool ok = c.compileDisplacement(net, res, &mat);
+        ++checks;
+        if (!ok || !mat.warnings.empty())
+        {
+            ++failures;
+            std::printf("FAIL compileDisplacement vector3\n");
+        }
+        checkNear("displacement_vec_x", mat.slots[0], 0.3f);
+        checkNear("displacement_vec_y", mat.slots[1], -0.6f);
+        checkNear("displacement_vec_z", mat.slots[2], 0.9f);
+    }
+
+    // 4. compileVolume (anisotropic_vdf + absorption_vdf + uniform_edf + mix).
+    {
+        ucr::NetworkDesc net;
+        net.nodes["v1"].nodeDef = "ND_anisotropic_vdf";
+        net.nodes["v1"].inputs["absorption"].value = floats({0.2f, 0.4f, 0.6f});
+        net.nodes["v1"].inputs["scattering"].value = floats({0.6f, 0.6f, 0.6f});
+        net.nodes["v1"].inputs["anisotropy"].value = floats({0.5f});
+        net.nodes["v2"].nodeDef = "ND_absorption_vdf";
+        net.nodes["v2"].inputs["absorption"].value = floats({1.0f, 0.0f, 0.0f});
+        net.nodes["vmix"].nodeDef = "ND_mix_vdf";
+        net.nodes["vmix"].inputs["fg"].upstreamNode = "v1";
+        net.nodes["vmix"].inputs["bg"].upstreamNode = "v2";
+        net.nodes["vmix"].inputs["mix"].value = floats({0.25f});
+        net.nodes["e"].nodeDef = "ND_uniform_edf";
+        net.nodes["e"].inputs["color"].value = floats({1.5f, 0.5f, 0.25f});
+        net.nodes["vol"].nodeDef = "ND_volume";
+        net.nodes["vol"].inputs["vdf"].upstreamNode = "vmix";
+        net.nodes["vol"].inputs["edf"].upstreamNode = "e";
+        net.volumeNode = "vol";
+        Resources res;
+        ucr::CompiledMaterial mat;
+        const bool ok = c.compileVolume(net, res, &mat);
+        ++checks;
+        if (!ok || !mat.warnings.empty())
+        {
+            ++failures;
+            std::printf("FAIL compileVolume mix\n");
+        }
+        checkNear("volume_abs_r", mat.slots[UCR_VOLUME_SLOT_ABSORPTION + 0], 0.25f * 0.2f + 0.75f * 1.0f);
+        checkNear("volume_abs_g", mat.slots[UCR_VOLUME_SLOT_ABSORPTION + 1], 0.25f * 0.4f);
+        checkNear("volume_scat_r", mat.slots[UCR_VOLUME_SLOT_SCATTERING + 0], 0.25f * 0.6f);
+        checkNear("volume_aniso", mat.slots[UCR_VOLUME_SLOT_ANISOTROPY], 0.5f);
+        checkNear("volume_emit_r", mat.slots[UCR_VOLUME_SLOT_EMISSION + 0], 1.5f);
+    }
+}
+
 void coverage(const ucr::MaterialCompiler& compiler, const mx::DocumentPtr& library, bool list)
 {
     static const std::set<std::string> skipTypes = {
@@ -340,6 +539,7 @@ int main(int argc, char** argv)
     }
     const ucr::MaterialCompiler compiler(library);
     valueTests(compiler);
+    extraCompilerTests(compiler);
     coverage(compiler, library, argc > 2 && std::string(argv[2]) == "--list");
     std::printf("values: %d of %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;

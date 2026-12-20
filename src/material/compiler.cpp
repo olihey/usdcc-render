@@ -653,7 +653,7 @@ Val Compilation::nodeOutput(const mx::ConstNodeDefPtr& def, const std::string& o
                             const InputFn& in, const std::string& scopeKey)
 {
     const std::string& where = scopeKey;
-    if (++_depth > 64)
+    if (++_depth > 256)
     {
         --_depth;
         warn("node graphs nested too deep at " + where);
@@ -1166,7 +1166,14 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         return out(resize(emit(op, 3, {}, s), w));
     }
     if (cat == "time")
-        return out(emit(UCR_OP_TIME, 1, {}));
+    {
+        Val fps = in("fps");
+        if (!fps.valid || (fps.isConst && fps.c[0] <= 0.0f))
+            fps = Val::scalar(24.0f);
+        else
+            fps = emit(UCR_OP_MAX, 1, {fps, Val::scalar(1e-6f)});
+        return out(emit(UCR_OP_DIV, 1, {emit(UCR_OP_TIME, 1, {}), fps}));
+    }
     if (cat == "geompropvalue" || cat == "geompropvalueuniform")
     {
         const Val name = in("geomprop");
@@ -1197,15 +1204,21 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
     }
     if (cat == "normalmap")
     {
-        // mx_normalmap_vector2: zero input falls back to (0, 0, 1); otherwise (value * 2 - 1)
-        // scaled in x and y, into the T, B, N frame.
+        // mx_normalmap_vector2: zero input falls back to (0, 0, 1); otherwise (value * 2 - 1).
+        // Legacy MaterialX 1.38 graphs may specify space="object" (object-space normal -> world).
         Val v = in("in");
-        Val scale = in("scale");
-        Val sx = scale.width >= 2 ? emit(UCR_OP_EXTRACT, 1, {scale}, 0) : scale;
-        Val sy = scale.width >= 2 ? emit(UCR_OP_EXTRACT, 1, {scale}, 1) : scale;
         Val d = emit(UCR_OP_SUB, 3, {emit(UCR_OP_MUL, 3, {v, constant(3, {2.0f})}), constant(3, {1.0f})});
         Val len2 = emit(UCR_OP_DOT, 3, {v, v});
         d = emit(UCR_OP_SELECT_EQ, 3, {len2, Val::scalar(0.0f), constant(3, {0.0f, 0.0f, 1.0f}), d});
+        const Val space = in("space");
+        if (space.isString && space.str == "object")
+        {
+            const uint32_t imm = UCR_TRANSFORM_NORMAL | (UCR_SPACE_OBJECT << 4) | (UCR_SPACE_WORLD << 8);
+            return out(emit(UCR_OP_NORMALIZE, 3, {emit(UCR_OP_TRANSFORM, 3, {d}, imm)}));
+        }
+        Val scale = in("scale");
+        Val sx = scale.width >= 2 ? emit(UCR_OP_EXTRACT, 1, {scale}, 0) : scale;
+        Val sy = scale.width >= 2 ? emit(UCR_OP_EXTRACT, 1, {scale}, 1) : scale;
         Val x = emit(UCR_OP_MUL, 1, {emit(UCR_OP_EXTRACT, 1, {d}, 0), sx});
         Val y = emit(UCR_OP_MUL, 1, {emit(UCR_OP_EXTRACT, 1, {d}, 1), sy});
         Val z = emit(UCR_OP_EXTRACT, 1, {d}, 2);

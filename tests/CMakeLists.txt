@@ -112,6 +112,12 @@ target_link_libraries(shading_env_test PRIVATE usdImagingGL usd usdGeom usdLux u
 add_dependencies(shading_env_test hdUcr)
 set_target_properties(shading_env_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# Phase 4 path-traced lookdev: cross-surface translations, Beer-Lambert glass, thin-film, anisotropy, coat.
+add_executable(lookdev_test lookdev_test.cpp)
+target_link_libraries(lookdev_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade)
+add_dependencies(lookdev_test hdUcr)
+set_target_properties(lookdev_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # The files of the command line renderer.
 add_executable(exr_test exr_test.cpp)
 target_link_libraries(exr_test PRIVATE OpenEXR::OpenEXR)
@@ -181,7 +187,8 @@ if(UCR_ENABLE_METAL)
         add_test(NAME cpu_aov_test COMMAND aov_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
         add_test(NAME cpu_bsdf_test COMMAND bsdf_test)
         add_test(NAME cpu_shading_env_test COMMAND shading_env_test)
-        set(_cpu_tests cpu_curves_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_bsdf_test cpu_shading_env_test)
+        add_test(NAME cpu_lookdev_test COMMAND lookdev_test)
+        set(_cpu_tests cpu_curves_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test)
         if(TARGET volume_test)
             add_test(NAME cpu_volume_test COMMAND volume_test)
             list(APPEND _cpu_tests cpu_volume_test)
@@ -198,6 +205,7 @@ if(UCR_ENABLE_METAL)
     add_test(NAME dof_test COMMAND dof_test)
     add_test(NAME bsdf_test COMMAND bsdf_test)
     add_test(NAME shading_env_test COMMAND shading_env_test)
+    add_test(NAME lookdev_test COMMAND lookdev_test)
     if(TARGET volume_test)
         add_test(NAME volume_test COMMAND volume_test)
         set_tests_properties(volume_test PROPERTIES
@@ -211,7 +219,7 @@ if(UCR_ENABLE_METAL)
              --prim /World/RedPlastic --set interactiveCache=1)
     add_test(NAME interactive_instancer_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
-    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test dof_test bsdf_test shading_env_test latency_test interactive_test interactive_lights_test interactive_instancer_test interactive_cache_test PROPERTIES
+    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test dof_test bsdf_test shading_env_test lookdev_test latency_test interactive_test interactive_lights_test interactive_instancer_test interactive_cache_test PROPERTIES
         ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
     add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
     add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)

@@ -838,19 +838,14 @@ void addEdgeCases(std::vector<TestCase>* cases)
     for (float k : {800.0f, 1500.0f, 2500.0f, 4000.0f, 6504.0f, 12000.0f, 25000.0f})
         add("blackbody_" + std::to_string(int(k)), "ND_blackbody", "out", "color3", {{"temperature", f1(k)}}, 5e-3f);
 
-    // normalmap tangent AND object space + zero fallback
+    // normalmap tangent space + zero fallback (MaterialX 1.39 ND_normalmap_vector2 is tangent-space only)
     add("normalmap_zero", "ND_normalmap_vector2", "out", "vector3",
-        {{"in", v3(0.0f, 0.0f, 0.0f)}, {"space", str("tangent")}, {"scale", v2(0.8f, 1.3f)},
+        {{"in", v3(0.0f, 0.0f, 0.0f)}, {"scale", v2(0.8f, 1.3f)},
          {"normal", v3(0.26726124f, 0.53452248f, 0.80178373f)},
          {"tangent", v3(0.96362411f, -0.14824986f, -0.22237479f)},
          {"bitangent", v3(0.0f, 0.83205029f, -0.55470020f)}});
     add("normalmap_tangent", "ND_normalmap_vector2", "out", "vector3",
-        {{"in", v3(0.7f, 0.25f, 0.9f)}, {"space", str("tangent")}, {"scale", v2(0.8f, 1.3f)},
-         {"normal", v3(0.26726124f, 0.53452248f, 0.80178373f)},
-         {"tangent", v3(0.96362411f, -0.14824986f, -0.22237479f)},
-         {"bitangent", v3(0.0f, 0.83205029f, -0.55470020f)}});
-    add("normalmap_object", "ND_normalmap_vector2", "out", "vector3",
-        {{"in", v3(0.7f, 0.25f, 0.9f)}, {"space", str("object")}, {"scale", v2(0.8f, 1.3f)},
+        {{"in", v3(0.7f, 0.25f, 0.9f)}, {"scale", v2(0.8f, 1.3f)},
          {"normal", v3(0.26726124f, 0.53452248f, 0.80178373f)},
          {"tangent", v3(0.96362411f, -0.14824986f, -0.22237479f)},
          {"bitangent", v3(0.0f, 0.83205029f, -0.55470020f)}});
