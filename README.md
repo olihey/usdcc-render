@@ -279,6 +279,23 @@ OpenUSD installs when it is built with it; without one the CPU backend shows dom
 being USD instances, that the image is the one separate meshes give, and that editing one copy
 leaves the others alone. The render stats carry `meshes` (distinct ones) and `geometryBytes`.
 
+## Releases
+
+Publishing a GitHub Release in this repository runs `.github/workflows/release.yml`:
+
+1. Builds and tests every supported OS variant against `olihey/usdcc`'s currently pinned OpenUSD
+   install, and verifies the installed `hdUcr` plugin against `olihey/usdcc`'s `check.usda` scene.
+2. Only after **all** OS builds succeed (and for non-prerelease releases), opens a pull request in
+   `olihey/usdcc` updating `commit` and `version` in `deps/usd-plugins/usdcc-render.json` and
+   enables squash auto-merge.
+3. Once that PR merges into `olihey/usdcc`'s `master`, its `USD plugins` workflow publishes the
+   new pack zip for the next `usdcc` release.
+
+Requires a repository secret `USDCC_BUMP_TOKEN` in `olihey/usdcc-render`: a fine-grained PAT (or
+GitHub App token) with **Contents (Read & Write)** and **Pull requests (Read & Write)** on
+`olihey/usdcc`. You can also trigger the workflow manually (`workflow_dispatch`) with
+`bump_usdcc=true` for a specific ref or prerelease.
+
 ## Layout
 
 ```
@@ -291,6 +308,7 @@ src/device/    backends behind one interface: metal/, cpu/
 src/hydra/     the render delegate
 src/output/    final frames: denoising, Cryptomatte, OpenEXR files
 cmake/         build helpers
+tools/ci/      CI and release helpers (updating the pin in olihey/usdcc)
 tools/ucr/     the command that renders stages to files
 tests/         tests and benchmarks
 tests/scenes/  test stages
