@@ -1,0 +1,273 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+    renderSettingsPrimPath = "/Render/Settings"
+)
+
+# Dispersion & caustics example showing per-path stochastic RGB wavelength
+# dispersion (CIE 1931 D65 -> linear sRGB) and unidirectional path-traced caustics:
+#
+# - PlainGlassSphere (left):  OpenPBR glass with no dispersion (reference).
+# - DispersionPrism (center): 60 deg equilateral prism with strong dispersion
+#   (IOR 1.65, Abbe 10) producing a smooth continuous spectrum both looking
+#   through the prism at the checkerboard wall and in the refracted caustic
+#   cast onto the floor to its right by PrismBeam.
+# - FlintGlassSphere (right): realistic high-dispersion flint glass (IOR 1.75,
+#   Abbe 20) showing chromatic fringing in direct refraction and its floor caustic.
+#
+# RenderSettings disables glossyFilter and clampIndirect so caustics are neither
+# blurred nor clipped, and enables fireflyReweight for cleaner convergence.
+
+def Scope "Render"
+{
+    def RenderSettings "Settings"
+    {
+        rel camera = </World/Camera>
+        uniform int2 resolution = (1280, 720)
+        custom int ucr:maxSamples = 512
+        custom int ucr:maxBounces = 12
+        custom float ucr:glossyFilter = 0
+        custom float ucr:clampIndirect = 0
+        custom bool ucr:fireflyReweight = 1
+    }
+}
+
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float focalLength = 35
+        float2 clippingRange = (0.1, 1000)
+        double3 xformOp:translate = (0, 2.8, 9.2)
+        float xformOp:rotateX = -13
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+    def Mesh "Ground" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-15, 0, 15), (15, 0, 15), (15, 0, -15), (-15, 0, -15)]
+        normal3f[] normals = [(0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 1, 0)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Looks/MatteFloor>
+    }
+
+    def Mesh "BackWall" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-15, 0, -4.5), (15, 0, -4.5), (15, 10, -4.5), (-15, 10, -4.5)]
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] (
+            interpolation = "vertex"
+        )
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Looks/CheckerWall>
+    }
+
+    # Reference glass sphere (no dispersion).
+    def Sphere "PlainGlassSphere" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 0.85
+        double3 xformOp:translate = (-3.1, 0.85, 1.2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/PlainGlass>
+    }
+
+    # Standing 60 deg equilateral triangular prism (unshared face vertices for crisp flat normals).
+    def Mesh "DispersionPrism" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4, 4, 4, 3, 3]
+        int[] faceVertexIndices = [
+            0, 1, 2, 3,
+            4, 5, 6, 7,
+            8, 9, 10, 11,
+            12, 13, 14,
+            15, 16, 17
+        ]
+        point3f[] points = [
+            # Front-left face: outward normal (-0.866025, 0, 0.5)
+            (-0.866025, 0, -0.5), (0, 0, 1), (0, 2.2, 1), (-0.866025, 2.2, -0.5),
+            # Front-right face: outward normal (0.866025, 0, 0.5)
+            (0, 0, 1), (0.866025, 0, -0.5), (0.866025, 2.2, -0.5), (0, 2.2, 1),
+            # Back face: outward normal (0, 0, -1)
+            (0.866025, 0, -0.5), (-0.866025, 0, -0.5), (-0.866025, 2.2, -0.5), (0.866025, 2.2, -0.5),
+            # Top cap: outward normal (0, 1, 0)
+            (0, 2.2, 1), (0.866025, 2.2, -0.5), (-0.866025, 2.2, -0.5),
+            # Bottom cap: outward normal (0, -1, 0)
+            (0, 0, 1), (-0.866025, 0, -0.5), (0.866025, 0, -0.5)
+        ]
+        normal3f[] normals = [
+            (-0.866025, 0, 0.5), (-0.866025, 0, 0.5), (-0.866025, 0, 0.5), (-0.866025, 0, 0.5),
+            (0.866025, 0, 0.5), (0.866025, 0, 0.5), (0.866025, 0, 0.5), (0.866025, 0, 0.5),
+            (0, 0, -1), (0, 0, -1), (0, 0, -1), (0, 0, -1),
+            (0, 1, 0), (0, 1, 0), (0, 1, 0),
+            (0, -1, 0), (0, -1, 0), (0, -1, 0)
+        ] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        double3 xformOp:translate = (-0.8, 0, 0.4)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/PrismGlass>
+    }
+
+    # Realistic high-dispersion flint glass sphere (Abbe 20).
+    def Sphere "FlintGlassSphere" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 0.85
+        double3 xformOp:translate = (3.3, 0.85, 0.6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/FlintGlass>
+    }
+
+    def Scope "Lights"
+    {
+        # Narrow focused beam aimed into the prism's front-left face so the refracted
+        # light exits the front-right face and projects a 3-band RGB caustic onto the
+        # open matte floor around x = 2.1..2.3, z = -1.0..-0.5.
+        def RectLight "PrismBeam" (
+            prepend apiSchemas = ["ShapingAPI"]
+        )
+        {
+            float inputs:width = 0.25
+            float inputs:height = 1.6
+            float inputs:intensity = 90
+            float inputs:shaping:cone:angle = 25
+            float inputs:shaping:cone:softness = 0.2
+            float inputs:shaping:focus = 6
+            double3 xformOp:translate = (-4.3, 2.5, -1.4)
+            float xformOp:rotateY = -123.7
+            float xformOp:rotateX = -19.4
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY", "xformOp:rotateX"]
+        }
+
+        # Overhead key light casting focused caustics beneath both glass spheres.
+        def DiskLight "KeyDisk"
+        {
+            float inputs:radius = 0.65
+            float inputs:intensity = 10
+            double3 xformOp:translate = (0, 6.0, 1.0)
+            float xformOp:rotateX = -90
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+        }
+
+        # Gentle frontal fill so the high-contrast checkerboard wall reads cleanly
+        # through the glass without washing out the floor caustics.
+        def RectLight "BackdropFill"
+        {
+            float inputs:width = 8
+            float inputs:height = 3
+            float inputs:intensity = 1.2
+            double3 xformOp:translate = (0, 3.2, 5.0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+    }
+
+    def Scope "Looks"
+    {
+        def Material "MatteFloor"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/MatteFloor/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color = (0.72, 0.72, 0.72)
+                float inputs:specular_weight = 0.05
+                float inputs:specular_roughness = 0.85
+                token outputs:out
+            }
+        }
+
+        def Material "CheckerWall"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/CheckerWall/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color.connect = </World/Looks/CheckerWall/Pattern.outputs:out>
+                float inputs:specular_weight = 0.05
+                float inputs:specular_roughness = 0.9
+                token outputs:out
+            }
+
+            def Shader "Pattern"
+            {
+                uniform token info:id = "ND_checkerboard_color3"
+                color3f inputs:color1 = (0.95, 0.95, 0.95)
+                color3f inputs:color2 = (0.04, 0.04, 0.04)
+                float2 inputs:uvtiling = (18, 6)
+                color3f outputs:out
+            }
+        }
+
+        def Material "PlainGlass"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/PlainGlass/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                float inputs:transmission_weight = 1
+                color3f inputs:transmission_color = (1, 1, 1)
+                float inputs:specular_roughness = 0
+                float inputs:specular_ior = 1.65
+                float inputs:transmission_dispersion_scale = 0
+                token outputs:out
+            }
+        }
+
+        def Material "PrismGlass"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/PrismGlass/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                float inputs:transmission_weight = 1
+                color3f inputs:transmission_color = (1, 1, 1)
+                float inputs:specular_roughness = 0
+                float inputs:specular_ior = 1.65
+                float inputs:transmission_dispersion_scale = 1
+                float inputs:transmission_dispersion_abbe_number = 10
+                token outputs:out
+            }
+        }
+
+        def Material "FlintGlass"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/FlintGlass/Surface.outputs:out>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                float inputs:transmission_weight = 1
+                color3f inputs:transmission_color = (1, 1, 1)
+                float inputs:specular_roughness = 0
+                float inputs:specular_ior = 1.75
+                float inputs:transmission_dispersion_scale = 1
+                float inputs:transmission_dispersion_abbe_number = 20
+                token outputs:out
+            }
+        }
+    }
+}

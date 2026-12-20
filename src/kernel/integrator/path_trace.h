@@ -11,6 +11,7 @@
 #pragma once
 
 #include "kernel/closure/openpbr.h"
+#include "kernel/closure/wavelength.h"
 #include "kernel/compat/compat.h"
 #include "kernel/film/aov.h"
 #include "kernel/integrator/cache.h"
@@ -1188,6 +1189,10 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     bool inVolume = false;
     OpenPBR_HomogeneousVolume volume = openpbr_make_empty_volume();
     uint32_t passThrough = 0;
+    // Per-path stochastic RGB wavelengths (nm), sampled lazily on the first dispersive or
+    // thin-film surface and kept across all later bounces so refraction stays reciprocal.
+    bool hasRgbWavelengths = false;
+    ucr_float3 rgbWavelengths = OpenPBR_BaseRgbWavelengths_nm;
     // The radiance cache's vertex, where this path trains it.
     bool cached = false;
     ucr_float3 cacheBefore = radiance, cacheScale = radiance;
@@ -1532,8 +1537,16 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             ucr_follow_guides(guides, seen, false, aov);
         }
 
+        if (ucr_feature_wavelengths && !hasRgbWavelengths && openpbr_needs_rgb_wavelengths(inputs))
+        {
+            float wu0, wu1, wu2;
+            ucr_rng_wavelengths(rng, wu0, wu1, wu2);
+            rgbWavelengths = ucr_sample_rgb_wavelengths(wu0, wu1, wu2);
+            hasRgbWavelengths = true;
+        }
         const OpenPBR_PreparedBsdf prepared = openpbr_prepare(
-            inputs, throughput, OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
+            inputs, throughput, ucr_feature_wavelengths ? rgbWavelengths : OpenPBR_BaseRgbWavelengths_nm,
+            OpenPBR_VacuumIor, wo);
 
         // Guiding where the surface scatters widely (diffuse or rough, not transmissive), from
         // the vertices that still train the grid; it samples once its cell has learnt enough

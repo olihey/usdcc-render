@@ -9,6 +9,7 @@
 //   3. Feature-constant specialization invariance: rendering a simple material with specialized
 //      UCR_FEATURE_* constants vs. all OpenPBR features active must produce identical pixels.
 #include "kernel/closure/openpbr.h"
+#include "kernel/closure/wavelength.h"
 #include "viewport.h"
 
 #include <pxr/usd/usdLux/domeLight.h>
@@ -348,6 +349,7 @@ UsdStageRefPtr makeFurnaceStage(const std::string& shaderId,
         fsh.CreateInput(TfToken("fuzz_weight"), SdfValueTypeNames->Float).Set(0.5f);
         fsh.CreateInput(TfToken("transmission_weight"), SdfValueTypeNames->Float).Set(0.5f);
         fsh.CreateInput(TfToken("transmission_dispersion_scale"), SdfValueTypeNames->Float).Set(0.5f);
+        fsh.CreateInput(TfToken("thin_film_weight"), SdfValueTypeNames->Float).Set(0.5f);
         fmat.CreateSurfaceOutput().ConnectToSource(fsh.ConnectableAPI(), TfToken("out"));
         UsdShadeMaterialBindingAPI::Apply(hidden.GetPrim()).Bind(fmat);
     }
@@ -415,6 +417,11 @@ void runRenderedFurnaceTests()
          {{"transmission_weight", VtValue(1.0f)}, {"transmission_color", VtValue(white)},
           {"specular_color", VtValue(white)}, {"specular_roughness", VtValue(0.15f)},
           {"specular_ior", VtValue(1.5f)}}, 1.0, 0.05},
+        {"openpbr_dispersive_glass", "ND_open_pbr_surface_surfaceshader",
+         {{"transmission_weight", VtValue(1.0f)}, {"transmission_color", VtValue(white)},
+          {"specular_color", VtValue(white)}, {"specular_roughness", VtValue(0.05f)},
+          {"specular_ior", VtValue(1.65f)}, {"transmission_dispersion_scale", VtValue(1.0f)},
+          {"transmission_dispersion_abbe_number", VtValue(15.0f)}}, 1.0, 0.06},
         {"standard_surface_metal", "ND_standard_surface_surfaceshader",
          {{"base", VtValue(1.0f)}, {"base_color", VtValue(white)}, {"specular_color", VtValue(white)},
           {"metalness", VtValue(1.0f)}, {"specular_roughness", VtValue(0.3f)}}, 1.0, 0.02},
@@ -432,6 +439,99 @@ void runRenderedFurnaceTests()
               std::string("furnace ") + rc.name + ": mean=" + std::to_string(mean) +
               " (expected " + std::to_string(rc.expected) + " +/- " + std::to_string(rc.tol) + ")");
     }
+}
+
+void runWavelengthTests()
+{
+    constexpr int kN = 16384;
+    double sum[3] = {0.0, 0.0, 0.0};
+    int violetCount = 0;
+    int gapCount = 0;
+    bool inBounds = true;
+    for (int i = 0; i < kN; ++i)
+    {
+        const float u = (float(i) + 0.5f) / float(kN);
+        const vec3 w = ucr_sample_rgb_wavelengths(u, u, u);
+        for (int c = 0; c < 3; ++c)
+        {
+            if (w[c] < 380.0f || w[c] > 740.0f)
+                inBounds = false;
+            sum[c] += double(w[c]);
+        }
+        if (w.x < 462.0f)
+            ++violetCount;
+        else if (w.x < 550.0f)
+            ++gapCount;
+    }
+    const double meanR = sum[0] / double(kN);
+    const double meanG = sum[1] / double(kN);
+    const double meanB = sum[2] / double(kN);
+    const double violetShare = double(violetCount) / double(kN);
+
+    check(inBounds, "wavelengths stay in [380, 740] nm");
+    check(gapCount == 0, "red wavelength avoids zero-density green gap (462..550 nm): gapCount=" +
+                             std::to_string(gapCount));
+    check(std::fabs(violetShare - double(UCR_WAVELENGTH_RED_VIOLET_WEIGHT)) < 0.002,
+          "red violet lobe share: " + std::to_string(violetShare));
+    check(meanR > 590.0 && meanR < 610.0 && meanG > 532.0 && meanG < 546.0 && meanB > 446.0 && meanB < 460.0,
+          "CIE D65 sRGB wavelength means: R=" + std::to_string(meanR) + " G=" + std::to_string(meanG) +
+              " B=" + std::to_string(meanB));
+
+    // Dispersive glass with stochastic RGB wavelengths must conserve energy, preserve white balance,
+    // and produce a continuous spread of refracted directions (not 3 discrete delta spikes).
+    OpenPBR_ResolvedInputs in = baseWhite();
+    in.transmission_weight = 1.0f;
+    in.specular_roughness = 0.0f;
+    in.specular_ior = 1.65f;
+    in.transmission_dispersion_scale = 1.0f;
+    in.transmission_dispersion_abbe_number = 10.0f;
+    in.geometry_thin_walled = false;
+    check(openpbr_needs_rgb_wavelengths(in), "openpbr_needs_rgb_wavelengths true for dispersive glass");
+
+    const vec3 wo = normalize(vec3(0.8f, 0.0f, 0.6f));
+    Rng rng;
+    double channelSum[3] = {0.0, 0.0, 0.0};
+    constexpr int kAngleBins = 16;
+    int angleHist[kAngleBins] = {};
+    constexpr int kSamples = 16384;
+    for (int i = 0; i < kSamples; ++i)
+    {
+        const vec3 lambdas = ucr_sample_rgb_wavelengths(rng.next(), rng.next(), rng.next());
+        const OpenPBR_PreparedBsdf prepared = openpbr_prepare(in, vec3(1.0f), lambdas, OpenPBR_VacuumIor, wo);
+        vec3 wi;
+        OpenPBR_DiffuseSpecular w;
+        float pdf = 0.0f;
+        OpenPBR_BsdfLobeType lobe = OpenPBR_BsdfLobeTypeNone;
+        openpbr_sample(prepared, vec3(rng.next(), rng.next(), rng.next()), wi, w, pdf, lobe);
+        if (pdf > 0.0f)
+        {
+            const vec3 totalW = openpbr_get_sum_of_diffuse_specular(w);
+            for (int c = 0; c < 3; ++c)
+                channelSum[c] += double(totalW[c]);
+            if (wi.z < 0.0f)
+            {
+                // Map refracted sin(theta_t) in [0.44, 0.51] across bins to verify continuity.
+                const float sinT = std::sqrt(std::max(0.0f, wi.x * wi.x + wi.y * wi.y));
+                const int bin = int((sinT - 0.445f) / 0.055f * float(kAngleBins));
+                if (bin >= 0 && bin < kAngleBins)
+                    ++angleHist[bin];
+            }
+        }
+    }
+    const double rhoR = channelSum[0] / double(kSamples);
+    const double rhoG = channelSum[1] / double(kSamples);
+    const double rhoB = channelSum[2] / double(kSamples);
+    int populatedBins = 0;
+    for (int b = 0; b < kAngleBins; ++b)
+        if (angleHist[b] > 20)
+            ++populatedBins;
+
+    check(std::fabs(rhoR - 1.0) < 0.03 && std::fabs(rhoG - 1.0) < 0.03 && std::fabs(rhoB - 1.0) < 0.03,
+          "dispersive stochastic furnace white balance: R=" + std::to_string(rhoR) + " G=" + std::to_string(rhoG) +
+              " B=" + std::to_string(rhoB));
+    check(populatedBins >= 10,
+          "dispersive refracted spectrum is continuous across angle bins (got " + std::to_string(populatedBins) +
+              "/" + std::to_string(kAngleBins) + ")");
 }
 
 void runSpecializationInvarianceTest()
@@ -463,6 +563,7 @@ void runSpecializationInvarianceTest()
 int main()
 {
     runDirectBsdfTests();
+    runWavelengthTests();
     runRenderedFurnaceTests();
     runSpecializationInvarianceTest();
     return failures == 0 ? 0 : 1;

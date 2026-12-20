@@ -125,6 +125,13 @@ ucr_device_fn void ucr_rng_lens(ucr_private const UcrRng& rng, ucr_private float
     ucr_rng_at2(rng, 0x60000001u, a, b);
 }
 
+// Per-path stochastic RGB wavelength samples, in [0, 1)^3; independent of other path draws.
+ucr_device_fn void ucr_rng_wavelengths(ucr_private const UcrRng& rng, ucr_private float& a, ucr_private float& b,
+                                       ucr_private float& c)
+{
+    ucr_rng_at3(rng, 0x60000002u, a, b, c);
+}
+
 ucr_device_fn void ucr_rng_next2(ucr_private UcrRng& rng, ucr_private float& a, ucr_private float& b)
 {
     ucr_rng_at2(rng, rng.dimension++, a, b);
