@@ -94,9 +94,15 @@ target_link_libraries(aov_test PRIVATE ucr_device usdImagingGL usd kind)
 add_dependencies(aov_test hdUcr)
 set_target_properties(aov_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
-# The CPU backend against the Metal one.
+# The CPU backend against the Metal one: full scenes, AOVs, curves, motion blur, DoF, textures/ACEScg,
+# adaptive sampling, firefly re-weighting, and (when OpenVDB is present) volumes.
 add_executable(cpu_test cpu_test.cpp)
-target_link_libraries(cpu_test PRIVATE usdImagingGL usd usdGeom)
+target_link_libraries(cpu_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade hio)
+if(UCR_OPENVDB_INCLUDE AND UCR_OPENVDB_LIBRARY)
+    target_compile_definitions(cpu_test PRIVATE UCR_HAS_OPENVDB=1)
+    target_include_directories(cpu_test SYSTEM PRIVATE "${UCR_OPENVDB_INCLUDE}" "${UCR_OPENVDB_INCLUDE}/Imath")
+    target_link_libraries(cpu_test PRIVATE usdVol "${UCR_OPENVDB_LIBRARY}" TBB::tbb)
+endif()
 add_dependencies(cpu_test hdUcr)
 set_target_properties(cpu_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
@@ -125,6 +131,39 @@ add_dependencies(exr_test ucr)
 set_target_properties(exr_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 if(UCR_ENABLE_METAL)
+    if(UCR_METAL_KERNELS STREQUAL "OFFLINE")
+        # Direct CPU vs Metal texture-sampler parity across all 9 formats, 4x4 address modes, and UDIMs.
+        set(_tex_parity_air "${CMAKE_CURRENT_BINARY_DIR}/texture_parity_kernel.air")
+        set(_tex_parity_lib "${CMAKE_CURRENT_BINARY_DIR}/texture_parity_kernel.metallib")
+        add_custom_command(
+            OUTPUT "${_tex_parity_air}"
+            COMMAND "${UCR_METAL}" -std=metal4.0 -Wall -Werror -ffast-math
+                    -I "${PROJECT_SOURCE_DIR}/src"
+                    -MD -MF "${_tex_parity_air}.d"
+                    -c "${CMAKE_CURRENT_SOURCE_DIR}/texture_parity_kernel.metal"
+                    -o "${_tex_parity_air}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/texture_parity_kernel.metal"
+                    "${PROJECT_SOURCE_DIR}/src/device/metal/metal_textures.h"
+                    "${PROJECT_SOURCE_DIR}/src/kernel/scene/texture_lookup.h"
+            DEPFILE "${_tex_parity_air}.d"
+            COMMENT "Compiling texture_parity_test Metal kernel"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${_tex_parity_lib}"
+            COMMAND "${UCR_METALLIB_TOOL}" "${_tex_parity_air}" -o "${_tex_parity_lib}"
+            DEPENDS "${_tex_parity_air}"
+            COMMENT "Linking texture_parity_kernel.metallib"
+            VERBATIM
+        )
+        add_custom_target(texture_parity_kernel_metallib DEPENDS "${_tex_parity_lib}")
+
+        add_executable(texture_parity_test texture_parity_test.mm)
+        target_include_directories(texture_parity_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+        target_link_libraries(texture_parity_test PRIVATE ucr_kernel "-framework Metal" "-framework Foundation")
+        add_dependencies(texture_parity_test texture_parity_kernel_metallib)
+        add_test(NAME texture_parity_test COMMAND texture_parity_test "${_tex_parity_lib}")
+    endif()
     if(UCR_METAL_KERNELS STREQUAL "OFFLINE" AND TARGET MaterialXGenMsl AND TARGET MaterialXRenderMsl)
         set(_mat_eval_air "${CMAKE_CURRENT_BINARY_DIR}/material_eval_kernel.air")
         set(_mat_eval_lib "${CMAKE_CURRENT_BINARY_DIR}/material_eval_kernel.metallib")
