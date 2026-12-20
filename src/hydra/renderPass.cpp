@@ -39,22 +39,35 @@ constexpr double kDenoiseSeconds = 1.0, kDenoiseSecondsShare = 0.2;
 constexpr uint32_t kCarefulSamples = 8;
 constexpr double kCarefulSeconds = 0.3;
 
-// Compares two consecutive denoised viewport frames (tone-mapped RGB) over 16x16 tiles.
+void ToneMapRgb(const float* rgba, int width, int height, std::vector<float>& out)
+{
+    const size_t pixels = size_t(width) * size_t(height);
+    out.resize(pixels * 3);
+    WorkParallelForN(pixels, [&](size_t begin, size_t end) {
+        for (size_t p = begin; p < end; ++p)
+            for (size_t c = 0; c < 3; ++c)
+            {
+                const float x = rgba[p * 4 + c] > 0.0f ? rgba[p * 4 + c] : 0.0f;
+                out[p * 3 + c] = x / (1.0f + x);
+            }
+    }, 4096);
+}
+
+// Compares a newly denoised viewport frame against the stored tone-mapped RGB baseline over
+// 16x16 tiles, writing the new frame's tone-mapped RGB into currTone for the next checkpoint.
 // Stopping only when both the whole-image RMS and the worst 16x16 tile RMS fall below scaled
 // noiseThreshold prevents premature convergence when a small glossy/shadow patch is still noisy.
-bool DenoisedImagesConverged(const float* prev, const float* curr, int width, int height, float threshold)
+bool DenoisedImagesConverged(std::vector<float> const& prevTone, const float* currRgba, int width, int height,
+                             float threshold, std::vector<float>& currTone)
 {
     constexpr int kTile = 16;
     const int tilesX = (width + kTile - 1) / kTile;
     const int tilesY = (height + kTile - 1) / kTile;
     const size_t tileCount = size_t(tilesX) * size_t(tilesY);
+    currTone.resize(size_t(width) * size_t(height) * 3);
     std::vector<double> tileSum(tileCount, 0.0);
     std::vector<double> tileMax(tileCount, 0.0);
     WorkParallelForN(tileCount, [&](size_t begin, size_t end) {
-        const auto tone = [](float v) -> double {
-            const double x = v > 0.0f ? double(v) : 0.0;
-            return x / (1.0 + x);
-        };
         for (size_t t = begin; t < end; ++t)
         {
             const int tx = int(t % size_t(tilesX)) * kTile;
@@ -66,10 +79,13 @@ bool DenoisedImagesConverged(const float* prev, const float* curr, int width, in
             for (int y = ty; y < yEnd; ++y)
                 for (int x = tx; x < xEnd; ++x)
                 {
-                    const size_t p = (size_t(y) * size_t(width) + size_t(x)) * 4;
+                    const size_t p = size_t(y) * size_t(width) + size_t(x);
                     for (size_t c = 0; c < 3; ++c)
                     {
-                        const double d = tone(curr[p + c]) - tone(prev[p + c]);
+                        const float v = currRgba[p * 4 + c] > 0.0f ? currRgba[p * 4 + c] : 0.0f;
+                        const float mapped = v / (1.0f + v);
+                        currTone[p * 3 + c] = mapped;
+                        const double d = double(mapped) - double(prevTone[p * 3 + c]);
                         sum += d * d;
                     }
                     ++count;
@@ -385,6 +401,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _viewportCare = _submittedCare = ucr::Denoiser::Care::Quick;
         _submittedFinished = false;
         _denoisedConverged = false;
+        _checkTone.clear();
+        _checkSamples = 0;
+        _checkCare = ucr::Denoiser::Care::Quick;
         _samples = 0;
         _allStopped = false;
         _renderSeconds = 0.0;
@@ -623,24 +642,43 @@ bool HdUcrRenderPass::_DenoiseViewport(ucr::FilmView const& film, size_t albedo,
         const float* image = denoiser.take(_image);
         if (!image || image == _viewport)
             return;
-        const float* previous = _viewport;
-        const uint32_t previousSamples = _viewportSamples;
-        const Care previousCare = _viewportCare;
         _viewport = image;
         _viewportSamples = _submittedSamples;
         _viewportCare = _submittedCare;
         fresh = true;
-        // Stop early when two consecutive denoised viewport frames of the same Care mode agree
-        // across every 16x16 tile after a meaningful jump in samples.
-        if (!finished && !_denoisedConverged && canFinish && noiseThreshold > 0.0f && previous &&
-            previousCare == _viewportCare && _viewportCare != Care::Finished &&
-            previousSamples >= std::max(minSamples, 16u) &&
-            _viewportSamples >= std::max(minSamples * 2u, 32u) &&
-            double(_viewportSamples) >= 1.4 * double(previousSamples) &&
-            DenoisedImagesConverged(previous, image, film.width, film.height, noiseThreshold))
+        // Stop early when the denoised image agrees with the last checkpoint across every 16x16
+        // tile after at least a 1.4x sample jump. Keeping _checkTone separate from _viewport ensures
+        // 1-second "late" refreshes on heavy scenes never reset the baseline before 1.4x is reached.
+        if (!finished && !_denoisedConverged && canFinish && noiseThreshold > 0.0f &&
+            _viewportCare != Care::Finished)
         {
-            _denoisedConverged = true;
-            finished = true;
+            const size_t expectedSize = size_t(film.width) * size_t(film.height) * 3;
+            if (_checkSamples == 0 || _checkCare != _viewportCare || _checkTone.size() != expectedSize)
+            {
+                if (_viewportSamples >= std::max(minSamples, 16u))
+                {
+                    ToneMapRgb(image, film.width, film.height, _checkTone);
+                    _checkSamples = _viewportSamples;
+                    _checkCare = _viewportCare;
+                }
+            }
+            else if (_viewportSamples >= std::max(minSamples * 2u, 32u) &&
+                     double(_viewportSamples) >= 1.4 * double(_checkSamples))
+            {
+                std::vector<float> currTone;
+                if (DenoisedImagesConverged(_checkTone, image, film.width, film.height, noiseThreshold, currTone))
+                {
+                    _denoisedConverged = true;
+                    finished = true;
+                    _checkTone.clear();
+                    _checkSamples = 0;
+                }
+                else
+                {
+                    _checkTone = std::move(currTone);
+                    _checkSamples = _viewportSamples;
+                }
+            }
         }
     };
     // The first image is worth a short wait, and so is the last: there is nothing else to do then.

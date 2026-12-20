@@ -1011,6 +1011,17 @@ So `ucr:pathGuiding` stays off by default: it pays in interiors and costs on obj
 environment. Next: guiding only cells whose mixture is far from the BSDF's (most shaderball
 cells), and a cheaper light-sampling MIS (the BSDF pdf alone where the guide is near uniform).
 
+**Update 2026-12-20 (cosine-product vMF, ADRRS, blue noise, tile compaction, firefly re-weighting):**
+See `docs/CONVERGENCE_PLAN.md` Phases 1–3 for the full tables. Analytical vMF × clamped-cosine
+product guiding with indirect-only training, adaptive per-cell `guideProb`, spaced refits and
+adjoint-driven Russian roulette cuts 256-spp `t × relMSE` by **35%** on `slit_room`, **30%** on
+`guiding_room` and **11%** on `m3_lights` (while `m2_materials` drops from +198% to +9.5% warm).
+Progressive and final frames now use OpenQMC 256×256 `SobolBn` blue noise with fixed per-bounce
+domains, Metal adaptive sampling compacts active 8×8 tiles (`UCR_FRAME_COMPACT_TILES`), denoised
+viewports stop early when consecutive 16×16-tile denoised frames agree within `ucr:noiseThreshold`,
+and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. firefly re-weighting
+(20–641× lower unclamped `relMSE` at ~3–4% cost).
+
 ## 14. Milestones
 
 | # | Content | Done when |

@@ -93,8 +93,9 @@ A light joins a light group with the attribute `inputs:ucr:lightGroup` (or Rende
 
 `ucr:viewportDenoise` and `ucr:denoise` use Open Image Denoise 2, which is not part of this repository and is loaded when
 it is first needed. `UCR_OIDN_LIBRARY` names its library, as an environment variable or when
-configuring with CMake; a copy beside the plugin's kernels is found by itself. Without it images
-stay as rendered, with a warning if `ucr:denoise` asked for it.
+configuring with CMake; a copy beside the plugin's kernels is found by itself, and on macOS
+common Homebrew (`/opt/homebrew/lib`, `/usr/local/lib`) and Blender installs are checked as fallbacks.
+Without it images stay as rendered, with a warning if `ucr:denoise` asked for it.
 An application that renders an image in tiles gets each tile denoised alone,
 which may show at their edges: render whole frames with it.
 
@@ -110,12 +111,13 @@ bytecode of every compiled material.
 |---|---|---|
 | `ucr:backend` | `auto` | `auto` (Metal where available), `metal` or `cpu` (Embree; final quality only, no frames while navigating) |
 | `ucr:maxSamples` | 256 | Samples per pixel; the image is converged after these |
-| `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off). Lower is cleaner and slower; 0.01 is a final-frame level |
+| `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off), with 8×8 tile compaction on Metal and 16×16-tile denoiser-aware early stopping in denoised viewports. Lower is cleaner and slower; 0.01 is a final-frame level |
 | `ucr:minSamples` | 16 | Samples every pixel takes before adaptive sampling may stop it |
 | `ucr:maxBounces` | 8 | Path length |
 | `ucr:clampIndirect` | 10 | Largest channel one sample may add by indirect light, against fireflies (0 = off, unbiased). Darkens bright indirect light a little; 30 or more keeps more of it |
+| `ucr:fireflyReweight` | off | Asymptotically unbiased firefly re-weighting (Zirr et al. 2018): 5 logarithmic high-energy cascades corroborated over a 5×5 neighbourhood. Pair with `clampIndirect=0` to suppress fireflies without permanent clamp darkening (~3–4% cost) |
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
-| `ucr:pathGuiding` | off | Learns where light comes from as the image renders and sends half of the rough bounces there. 20-30% faster to equal noise in interiors lit through small openings, as fast in open rooms, slower on objects under an HDRI (it costs 20-60% per sample), so off by default (design doc, §13.2) |
+| `ucr:pathGuiding` | off | Cosine-product vMF path guiding with indirect-only training, per-cell adaptive guiding probability, and adjoint-driven Russian roulette (ADRRS). ~30–35% faster to equal noise in rooms/slits and ~11% faster on `m3_lights`; off by default to preserve bit-identical determinism (design doc, §13.2) |
 | `ucr:motionBlur` | on | Motion blur while the camera's shutter is open (`shutter:open`, `shutter:close`) |
 | `ucr:depthOfField` | on | Depth of field from the camera's `fStop` and `focusDistance` (none while either is 0). Frames while navigating stay sharp. Applications that pass a view as matrices only give no lens |
 | `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |

@@ -1210,6 +1210,10 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
 
     for (uint32_t bounce = 0; bounce <= params.maxBounces;)
     {
+        // Screen-space blue noise only correlates on primary/first-bounce surfaces; drop the
+        // table lookup on deeper bounces to avoid L1 cache pressure without losing quality.
+        if (bounce == 2u)
+            ucr_rng_drop_blue_noise(rng);
         // Fixed per-bounce QMC domain base so neighbouring pixels stay on the same blue-noise
         // and Sobol domains across cutouts, volumes and varying materials.
         const uint32_t bounceBase = 16u + bounce * 16u;

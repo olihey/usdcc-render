@@ -1,6 +1,6 @@
 # Faster convergence and denoising all the way: research and plan
 
-State 2026-12-19: phases 0 and 1 are built (see there); the rest is a proposal. Numbers marked *measured* are from this renderer on
+State 2026-12-20: phases 0, 1, 2 and 3 are built (see below); phase 4 remains a proposal. Numbers marked *measured* are from this renderer on
 an M5 Pro; the others are the sources' own.
 
 ## 1. In short
@@ -151,6 +151,11 @@ while denoising runs, and final frames without denoising keep their pixels exact
 - All samples take 11-29% longer, which the goals left out.
 - Not built: `ucr:denoiseStart`, as the first sample was best everywhere, and one copy is left, as the film
   is sums and the denoiser wants averages.
+- **Polish (2026-12-20):** final-frame OIDN (`output/denoiser.cpp`) caches persistent committed filters across
+  AOV passes and uses host-mapped unified-memory copies when available (`aov_test` denoises both `color` and
+  `lpe:C.*L` in 368 ms combined); mirror/glass sky reflections evaluate scene dome lights instead of hardcoding
+  white in `denoiseAlbedo`; on macOS, OIDN auto-discovers Homebrew (`/opt/homebrew/lib`, `/usr/local/lib`) and
+  Blender installs when `UCR_OIDN_LIBRARY` and a bundled copy are absent.
 
 ### Phase 2: less noise from bounced light
 
@@ -165,6 +170,38 @@ In this order, each kept only if it lowers error × time over the six stages wit
 **Done when** error × time is down by at least 30% on `guiding_room` and `m3_lights`, and the irradiance checks
 of `light_test` still hold with the biased settings off.
 
+**Built (2026-12-20, measured on M5 Pro, Metal 4):**
+- **Cosine-product vMF guiding + adaptive per-cell probability + indirect-only training** (`guiding.h`, `path_trace.h`):
+  removed baked `|dot(wi, n)|` and NEE splatting so cells learn pure indirect incident luminance, multiplied
+  analytically at shading time by a vMF fit to the clamped-cosine hemisphere, gated per cell by peak directional
+  concentration (`0` in open-sky cells, up to `0.5` in concentrated interiors), spaced refits to 1/2/4/8/16/32
+  then every 16 samples, skipped dead NEE MIS pdfs on delta/shadow-linked lights, and pre-requested the guided
+  specialised Metal pipeline on scene rebuilds.
+- **Adjoint-driven Russian roulette (ADRRS)** (`guiding.h`, `film.h`, `path_trace.h`): tracks decaying per-cell
+  mean incident radiance in unused lobe `l[7]` slots and scales `bounce >= 2` survival probability against each
+  pixel's strictly prior-dispatch luminance estimate (unbiased; `light_test` and `cpu_light_test` pass).
+  At 640×467, 256 spp vs. 2048-spp independent-seed references:
+  - `slit_room`: `relMSE` **−52.8%**, `t × relMSE` **−34.7%** (bias −0.0025)
+  - `guiding_room`: `relMSE` **−37.1%**, time +11.3%, `t × relMSE` **−30.0%** (bias −0.0002)
+  - `m3_lights`: `relMSE` **−27.2%**, `t × relMSE` **−10.7%** (previously +133% worse)
+  - `m2_materials`: `relMSE` **−3.9%**, warm time +13.9% (previously +198% worse)
+  - `ucr:pathGuiding` stays off by default to preserve bit-identical determinism across non-guiding tests and
+    avoid any open-HDRI overhead (capping per-cell training at 4096 samples was tested and reverted: it froze
+    lobes before EM converged and hurt error by 8–26% without saving time).
+- **OpenQMC `SobolBn` blue noise + fixed per-bounce QMC domains** (`core/blue_noise.{h,cpp}`, `util/random.h`,
+  `path_trace.h`): 256×256 Owen-scrambled Sobol blue-noise tables on progressive viewport and final frames
+  (white-noise Sobol retained for MetalFX interactive frames), with fixed per-bounce domains (`16 + bounce * 16`)
+  so blue-noise and QMC stratification survive cutouts, volumes and material branches.
+- **Unbiased cascade firefly re-weighting** (`ucr:fireflyReweight`, `film.h`, `ucr_reweight_kernel`): 5
+  logarithmic high-energy cascades above luminance 1 (base 4), lazily allocated, weighted by 5×5 neighbourhood
+  corroboration (Zirr et al. 2018) on both Metal and CPU (`0.03%` mean relative Metal/CPU diff, ~3–4% runtime
+  cost). With `clampIndirect=0, glossyFilter=0` vs. unbiased 2048-spp references:
+  - `m2_materials` (64 / 256 spp): `relMSE` `0.930 → 0.00214` (**434×** lower; beats `clampIndirect=10`'s `0.00616`) /
+    `0.500 → 0.00078` (**641×** lower; beats `clampIndirect=10`'s `0.00107`).
+  - `m3_lights` (64 / 256 spp): `relMSE` `0.309 → 0.0149` (**20.8×** lower; beats `clampIndirect=10`'s `0.0198`) /
+    `0.0408 → 0.00561` (**7.3×** lower), with bias halving from `−0.0251` to `−0.0114` while `clampIndirect=10`
+    stays fixed at `−0.0132`. Off by default so LPE additive sums and tile borders stay exact unless requested.
+
 ### Phase 3: stop when it looks done
 
 1. Compact stopped pixels out of the dispatch.
@@ -172,6 +209,22 @@ of `light_test` still hold with the biased settings off.
 
 **Done when** `m2_materials` at threshold 0.05 takes at most 40% of uniform sampling's time (55% today), and the
 image is no darker than ARCHITECTURE §7.3 allows.
+
+**Built (2026-12-20, measured on M5 Pro, Metal 4):**
+- **2D 8×8 tile compaction** (`kernels.metal`, `metal_device.mm`, `UCR_FRAME_COMPACT_TILES`): `ucr_adaptive_stop_kernel`
+  reduces active counts in threadgroup memory (64× fewer global atomics) and compacts active 8×8 tiles so
+  fully converged tiles are never dispatched while active tiles keep full 2D SIMD ray coherence and bit-identical
+  pixels (1D unordered pixel compaction was prototyped and dropped: it lost SIMD coherence and slowed `m2_materials`
+  from 2.82 s to 2.91 s). On `m2_materials` (640×467, 512 spp, `noiseThreshold=0.05`), runtime drops from 4.003 s
+  to 2.756 s (68.8% of uniform, 75k of 299k pixels active, bias `−0.0004` vs `−0.0003`); on `m3_lights` where 98.7%
+  of pixels stay active, overhead is +1.4%.
+- **Denoiser-aware viewport convergence stopping** (`renderPass.{h,cpp}`): compares consecutive ping-pong OIDN
+  viewport outputs of the same `Care` mode over 16×16 tiles once samples reach `max(2 * minSamples, 32)` and grew
+  by ≥1.4×, triggering the final `Care::Finished` pass early when whole-image RMS `< 0.15 × noiseThreshold` and
+  worst-tile RMS `< 0.6 × noiseThreshold` (disabled when `noiseThreshold == 0`). On `guiding_room` (640×467,
+  `maxSamples=256, noiseThreshold=0.01`), viewport settles at **54 spp in 0.49 s** (`0.019e-4` error vs `0.258e-4`
+  in 1.69 s raw), while scenes with unconverged mirror/glass/DoF patches (`m3_lights`, `m2_materials`, `denoise_hard`)
+  keep refining cleanly to 256 spp. Final-frame denoiser stopping remains open.
 
 ### Phase 4: experiments
 

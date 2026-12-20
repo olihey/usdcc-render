@@ -102,8 +102,15 @@ public:
                 return false;
             }
         }
-        _api.writeBuffer(_albedo, 0, bytes, albedo);
-        _api.writeBuffer(_normal, 0, bytes, normal);
+        const size_t floats = size_t(width) * size_t(height) * 4;
+        if (float* dst = static_cast<float*>(_api.getBufferData(_albedo)))
+            std::copy(albedo, albedo + floats, dst);
+        else
+            _api.writeBuffer(_albedo, 0, bytes, albedo);
+        if (float* dst = static_cast<float*>(_api.getBufferData(_normal)))
+            std::copy(normal, normal + floats, dst);
+        else
+            _api.writeBuffer(_normal, 0, bytes, normal);
         // The guides are averages of the same samples: denoised first, they keep more detail.
         // Persistent committed filters avoid recompiling the network graph on every pass.
         _api.executeFilter(_albedoFilter);
@@ -325,6 +332,12 @@ std::unique_ptr<Denoiser> Denoiser::create(const std::string& directory, std::st
     candidates.push_back(UCR_OIDN_LIBRARY_PATH);
 #endif
     candidates.push_back(file);
+#ifdef __APPLE__
+    // Common local installs when neither UCR_OIDN_LIBRARY nor a bundled copy beside hdUcr is present.
+    candidates.push_back("/opt/homebrew/lib/" + file);
+    candidates.push_back("/usr/local/lib/" + file);
+    candidates.push_back("/Applications/Blender.app/Contents/Resources/lib/" + file);
+#endif
 
     void* library = nullptr;
     for (const std::string& candidate : candidates)

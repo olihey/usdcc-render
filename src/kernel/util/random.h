@@ -37,6 +37,16 @@ ucr_device_fn UcrRng ucr_rng_init(uint32_t x, uint32_t y, uint32_t sample, uint3
     return rng;
 }
 
+// Drops blue-noise table lookups for deeper bounces (>= 2), where neighbouring pixels have
+// already diverged spatially: switches to zero-memory Owen-scrambled Sobol.
+ucr_device_fn void ucr_rng_drop_blue_noise(ucr_private UcrRng& rng)
+{
+    if (!rng.bnTable)
+        return;
+    rng.state = rng.state.pixelDecorrelate();
+    rng.bnTable = nullptr;
+}
+
 template <int N>
 ucr_device_fn void ucr_rng_draw(ucr_private const UcrRng& rng, uint32_t domain, ucr_private float out[N])
 {
@@ -45,13 +55,13 @@ ucr_device_fn void ucr_rng_draw(ucr_private const UcrRng& rng, uint32_t domain, 
     uint32_t raw[N];
     if (rng.bnTable)
     {
-        // Matches oqmc::SobolBnImpl::drawSample bit-for-bit: 2D toroidal shift into the 256x256
-        // key and rank tables.
+        // Matches oqmc::SobolBnImpl::drawSample bit-for-bit: 2D toroidal shift into interleaved
+        // (key, rank) pairs so each lookup touches a single cache line.
         const uint32_t px = uint32_t(d.pixelId) & 0xffu;
         const uint32_t py = (uint32_t(d.pixelId) >> 8u) & 0xffu;
         const uint32_t idx = ((px + (h & 0xffu)) & 0xffu) | (((py + ((h >> 8u) & 0xffu)) & 0xffu) << 8u);
-        const uint32_t key = rng.bnTable[idx];
-        const uint32_t rank = rng.bnTable[UCR_BN_TABLE_SIZE + idx];
+        const uint32_t key = rng.bnTable[idx * 2u + 0u];
+        const uint32_t rank = rng.bnTable[idx * 2u + 1u];
         oqmc::shuffledScrambledSobol<N>(uint32_t(d.sampleId) ^ rank, key, raw);
     }
     else

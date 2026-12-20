@@ -88,7 +88,10 @@ private:
     uint32_t _submittedSamples = 0;     // handed over last
     ucr::Denoiser::Care _submittedCare = ucr::Denoiser::Care::Quick;
     bool _submittedFinished = false;
-    bool _denoisedConverged = false;    // consecutive denoised viewport frames agreed within noiseThreshold
+    bool _denoisedConverged = false;    // denoised viewport converged within noiseThreshold
+    std::vector<float> _checkTone;      // tone-mapped RGB baseline for convergence check (survives 1s refreshes)
+    uint32_t _checkSamples = 0;         // samples in _checkTone
+    ucr::Denoiser::Care _checkCare = ucr::Denoiser::Care::Quick;
     std::chrono::steady_clock::time_point _submitted;
     double _renderSeconds = 0.0;  // GPU-side time spent on the samples in the film
 };

@@ -18,7 +18,8 @@ NSArray<NSString*>* plainKernels()
 {
     return @[
         @"ucr_guide_clear_kernel", @"ucr_guide_build_kernel", @"ucr_adaptive_error_kernel",
-        @"ucr_adaptive_stop_kernel", @"ucr_present_kernel", @"ucr_blend_kernel", @"ucr_cache_gradient_kernel", @"ucr_cache_update_kernel"
+        @"ucr_adaptive_stop_kernel", @"ucr_present_kernel", @"ucr_blend_kernel", @"ucr_reweight_kernel",
+        @"ucr_cache_gradient_kernel", @"ucr_cache_update_kernel"
     ];
 }
 

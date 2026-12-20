@@ -61,7 +61,7 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
     // every sample drawn in this dispatch, preserving unbiasedness).
     const uint32_t prevSamples = counted & UCR_PIXEL_COUNT_MASK;
     float pixelEstimate = 0.0f;
-    if (prevSamples >= 8u)
+    if (ucr_feature_guiding && prevSamples >= 8u)
     {
         const ucr_float4 prev = film.accum[pixel];
         pixelEstimate = ucr_luminance(ucr_make_float3(prev.x, prev.y, prev.z)) / float(prevSamples);
