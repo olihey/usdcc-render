@@ -121,7 +121,8 @@ void CpuDevice::buildTextures()
         if (at == known.size())
         {
             known.push_back(images[i]);
-            _images.push_back({images[i]->pixels(), images[i]->width, images[i]->height, images[i]->format});
+            _images.push_back({images[i]->pixels(), images[i]->width, images[i]->height, images[i]->format,
+                               buildTextureMipChain(*images[i])});
         }
         if (!_images[at].pixels)
             continue;

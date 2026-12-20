@@ -190,7 +190,7 @@ struct VoxelEnv
     GfVec3i at;
     GfVec3f p;
 
-    bool texture(uint32_t, float, float, uint32_t, uint32_t, float*) { return false; }
+    bool texture(uint32_t, float, float, uint32_t, uint32_t, float*, float = 0.0f) { return false; }
     bool primvar(uint32_t id, float* out)
     {
         for (size_t i = 0; i < fields->size(); ++i)

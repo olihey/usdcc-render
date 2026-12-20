@@ -3,7 +3,7 @@
 // value and a value computed per hit cannot differ.
 //
 // Env supplies what depends on the backend and the hit:
-//   bool env.texture(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV, float out[4])
+//   bool env.texture(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV, float out[4], float lodBias)
 //   bool env.primvar(uint32_t id, float out[4])
 //   void env.position(uint32_t space, float out[4])   and normal, tangent, bitangent alike
 //   void env.transform(uint32_t kind, uint32_t from, uint32_t to, float v[4])
@@ -340,7 +340,7 @@ ucr_device_fn void ucr_material_run(ucr_global const UcrInstr* code,
             ucr_mx_flake(r[a], r[b][0], r[b][1], r[b][2], int(in.imm), t);
             break;
         case UCR_OP_IMAGE:
-            if (!env.texture(in.imm, r[a][0], r[a][1], c, e, t))
+            if (!env.texture(in.imm, r[a][0], r[a][1], c, e, t, ucr_instr_lod_bias(in)))
                 for (uint32_t k = 0; k < 4; ++k)
                     t[k] = r[b][k];
             break;

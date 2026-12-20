@@ -125,6 +125,8 @@ struct Val
     bool isString = false;
     std::string str;
     std::string colorSpace;
+    float uvScale[2] = {1.0f, 1.0f};
+    bool hasUvScale = false;
     bool valid = false;  // false: unknown (no input, unsupported node)
 
     static Val constant(int width, const float* v)
@@ -161,7 +163,7 @@ struct Val
 // Folding runs ops through the interpreter with an environment that has nothing.
 struct NullEnv
 {
-    bool texture(uint32_t, float, float, uint32_t, uint32_t, float*) { return false; }
+    bool texture(uint32_t, float, float, uint32_t, uint32_t, float*, float = 0.0f) { return false; }
     bool primvar(uint32_t, float*) { return false; }
     void position(uint32_t, float* o) { o[0] = o[1] = o[2] = o[3] = 0.0f; }
     void normal(uint32_t, float* o) { o[0] = o[1] = o[3] = 0.0f; o[2] = 1.0f; }
@@ -211,7 +213,7 @@ private:
     InputFn inputsOf(const NetworkNode& node, const mx::ConstNodeDefPtr& def);
     // Emission
     Val emit(uint32_t op, int width, std::initializer_list<Val> args, uint32_t imm = 0,
-             uint32_t extraArgs = 0);
+             uint32_t extraArgs = 0, uint32_t extraOp = 0);
     int materialise(const Val& v);
     Val broadcast(const Val& v, int width);
     Val resize(const Val& v, int width, bool alphaOne = false);
@@ -349,7 +351,7 @@ bool allEqual(const Val& v, int width, float x)
 }  // namespace
 
 Val Compilation::emit(uint32_t op, int width, std::initializer_list<Val> args, uint32_t imm,
-                      uint32_t extraArgs)
+                      uint32_t extraArgs, uint32_t extraOp)
 {
     bool allConst = isFoldable(op);
     for (const Val& a : args)
@@ -371,12 +373,92 @@ Val Compilation::emit(uint32_t op, int width, std::initializer_list<Val> args, u
             ++reg;
         }
         packed |= extraArgs;
-        program[n++] = UcrInstr{encodeOp(op, width), 7, packed, imm};
+        program[n++] = UcrInstr{encodeOp(op, width) | extraOp, 7, packed, imm};
         program[n++] = UcrInstr{encodeOp(UCR_OP_STORE, 4), 0, 7, 0};
         float out[UCR_SLOT_STORAGE] = {};
         NullEnv env;
         ucr_material_run(program, uint32_t(n), constants, out, env);
         return Val::constant(width, out);
+    }
+
+    // Propagate constant UV scale factors so UCR_OP_IMAGE carries an accurate mip LOD bias.
+    bool outHasUvScale = false;
+    float outUvScale[2] = {1.0f, 1.0f};
+    if (args.size() >= 1)
+    {
+        const Val& a = *args.begin();
+        if (op == UCR_OP_MOVE || op == UCR_OP_SPLAT)
+        {
+            outHasUvScale = a.hasUvScale;
+            outUvScale[0] = a.uvScale[0];
+            outUvScale[1] = a.uvScale[1];
+        }
+        else if (op == UCR_OP_EXTRACT && a.hasUvScale)
+        {
+            outHasUvScale = true;
+            outUvScale[0] = outUvScale[1] = a.uvScale[imm & 1u];
+        }
+        else if (op == UCR_OP_COMBINE && width >= 2 && args.size() >= 2)
+        {
+            const Val& b = *(args.begin() + 1);
+            if (a.hasUvScale || b.hasUvScale)
+            {
+                outHasUvScale = true;
+                outUvScale[0] = a.hasUvScale ? a.uvScale[0] : 0.0f;
+                outUvScale[1] = b.hasUvScale ? b.uvScale[0] : 0.0f;
+            }
+        }
+        else if (args.size() == 2)
+        {
+            const Val& b = *(args.begin() + 1);
+            if (op == UCR_OP_ADD || op == UCR_OP_SUB)
+            {
+                if (a.hasUvScale && b.isConst)
+                {
+                    outHasUvScale = true;
+                    outUvScale[0] = a.uvScale[0];
+                    outUvScale[1] = a.uvScale[1];
+                }
+                else if (b.hasUvScale && a.isConst)
+                {
+                    outHasUvScale = true;
+                    outUvScale[0] = b.uvScale[0];
+                    outUvScale[1] = b.uvScale[1];
+                }
+                else if (a.hasUvScale && b.hasUvScale)
+                {
+                    outHasUvScale = true;
+                    outUvScale[0] = std::max(a.uvScale[0], b.uvScale[0]);
+                    outUvScale[1] = std::max(a.uvScale[1], b.uvScale[1]);
+                }
+            }
+            else if (op == UCR_OP_MUL)
+            {
+                if (a.hasUvScale && b.isConst)
+                {
+                    outHasUvScale = true;
+                    outUvScale[0] = a.uvScale[0] * std::fabs(b.c[0]);
+                    outUvScale[1] = a.uvScale[1] * std::fabs(b.c[b.width > 1 ? 1 : 0]);
+                }
+                else if (b.hasUvScale && a.isConst)
+                {
+                    outHasUvScale = true;
+                    outUvScale[0] = b.uvScale[0] * std::fabs(a.c[0]);
+                    outUvScale[1] = b.uvScale[1] * std::fabs(a.c[a.width > 1 ? 1 : 0]);
+                }
+            }
+            else if (op == UCR_OP_DIV && a.hasUvScale && b.isConst)
+            {
+                const float bx = std::fabs(b.c[0]);
+                const float by = std::fabs(b.c[b.width > 1 ? 1 : 0]);
+                if (bx > 1e-6f && by > 1e-6f)
+                {
+                    outHasUvScale = true;
+                    outUvScale[0] = a.uvScale[0] / bx;
+                    outUvScale[1] = a.uvScale[1] / by;
+                }
+            }
+        }
     }
 
     // Identities: x * 1, x + 0, x - 0, x / 1.
@@ -394,7 +476,7 @@ Val Compilation::emit(uint32_t op, int width, std::initializer_list<Val> args, u
     }
 
     VInstr in;
-    in.instr.op = encodeOp(op, width);
+    in.instr.op = encodeOp(op, width) | extraOp;
     in.instr.imm = imm;
     uint32_t packed = extraArgs;
     int k = 0;
@@ -414,6 +496,9 @@ Val Compilation::emit(uint32_t op, int width, std::initializer_list<Val> args, u
         r.width = width;
         r.isConst = false;
         r.vreg = known->second;
+        r.hasUvScale = outHasUvScale;
+        r.uvScale[0] = outUvScale[0];
+        r.uvScale[1] = outUvScale[1];
         r.valid = true;
         return r;
     }
@@ -424,6 +509,9 @@ Val Compilation::emit(uint32_t op, int width, std::initializer_list<Val> args, u
     r.width = width;
     r.isConst = false;
     r.vreg = in.dst;
+    r.hasUvScale = outHasUvScale;
+    r.uvScale[0] = outUvScale[0];
+    r.uvScale[1] = outUvScale[1];
     r.valid = true;
     return r;
 }
@@ -544,6 +632,8 @@ Val Compilation::texcoord(int set)
 {
     const std::string name = set <= 0 ? "st" : "st" + std::to_string(set);
     Val uv = resize(emit(UCR_OP_PRIMVAR, 4, {constant(4, {0.0f})}, _resources.primvarId(name)), 2);
+    uv.hasUvScale = true;
+    uv.uvScale[0] = uv.uvScale[1] = 1.0f;
     if (_hasUvShift)
         uv = emit(UCR_OP_ADD, 2, {uv, constant(2, {_uvShift[0], _uvShift[1]})});
     return uv;
@@ -820,6 +910,17 @@ uint32_t addressMode(const std::string& s)
     if (s == "constant" || s == "black")
         return UCR_ADDRESS_CONSTANT;
     return UCR_ADDRESS_PERIODIC;
+}
+
+uint32_t encodeLodBias(const Val& uv)
+{
+    if (!uv.hasUvScale)
+        return 0u;
+    const float s = std::max(uv.uvScale[0], uv.uvScale[1]);
+    if (!(s > 0.0f) || !std::isfinite(s))
+        return 0u;
+    const int q = std::clamp(int(std::lround(std::log2(s) * 16.0f)), -128, 127);
+    return uint32_t(q & 0xff) << 20;
 }
 
 bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& output,
@@ -1232,7 +1333,13 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         const Val name = in("geomprop");
         Val fallback = resize(in("default"), 4);
         const uint32_t id = _resources.primvarId(name.str);
-        return out(resize(emit(UCR_OP_PRIMVAR, 4, {fallback}, id), w));
+        Val r = resize(emit(UCR_OP_PRIMVAR, 4, {fallback}, id), w);
+        if (name.str == "st" || name.str == "uv")
+        {
+            r.hasUvScale = true;
+            r.uvScale[0] = r.uvScale[1] = 1.0f;
+        }
+        return out(r);
     }
     if (cat == "image")
     {
@@ -1252,7 +1359,7 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         const uint32_t modes = (addressMode(in("uaddressmode").str) << 16) |
                                (addressMode(in("vaddressmode").str) << 24);
         const uint32_t id = _resources.textureId(file.str, file.colorSpace);
-        Val r = emit(UCR_OP_IMAGE, 4, {uv, fallback}, id, modes);
+        Val r = emit(UCR_OP_IMAGE, 4, {uv, fallback}, id, modes, encodeLodBias(uv));
         return out(resize(r, w));
     }
     if (cat == "normalmap")
@@ -1289,7 +1396,13 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         Val x = emit(UCR_OP_EXTRACT, 1, {v}, 0), y = emit(UCR_OP_EXTRACT, 1, {v}, 1);
         Val nx = emit(UCR_OP_ADD, 1, {emit(UCR_OP_MUL, 1, {c, x}), emit(UCR_OP_MUL, 1, {s, y})});
         Val ny = emit(UCR_OP_SUB, 1, {emit(UCR_OP_MUL, 1, {c, y}), emit(UCR_OP_MUL, 1, {s, x})});
-        return out(emit(UCR_OP_COMBINE, 2, {nx, ny}));
+        Val r = emit(UCR_OP_COMBINE, 2, {nx, ny});
+        if (v.hasUvScale)
+        {
+            r.hasUvScale = true;
+            r.uvScale[0] = r.uvScale[1] = std::max(v.uvScale[0], v.uvScale[1]);
+        }
+        return out(r);
     }
     // Compositing operations, as their GLSL source code reads.
     if (cat == "plus" || cat == "minus" || cat == "difference" || cat == "screen" ||
@@ -1596,9 +1709,10 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
                                         in("offset"), resize(in("offsetrange"), 2));
         const uint32_t id = _resources.textureId(file.str, file.colorSpace);
         const uint32_t modes = (UCR_ADDRESS_PERIODIC << 16) | (UCR_ADDRESS_PERIODIC << 24);
+        const uint32_t lodBias = encodeLodBias(coord);
         Val c[3];
         for (int i = 0; i < 3; ++i)
-            c[i] = emit(UCR_OP_IMAGE, 4, {hc.coords[i], fallback}, id, modes);
+            c[i] = emit(UCR_OP_IMAGE, 4, {hc.coords[i], fallback}, id, modes, lodBias);
         Val luma = resize(in("lumacoeffs"), 3);
         Val cw = emit(UCR_OP_COMBINE, 3,
                       {emit(UCR_OP_DOT, 3, {resize(c[0], 3), luma}),
@@ -1642,10 +1756,11 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         Val flipG = in("flip_g");
         const uint32_t id = _resources.textureId(file.str, file.colorSpace);
         const uint32_t modes = (UCR_ADDRESS_PERIODIC << 16) | (UCR_ADDRESS_PERIODIC << 24);
+        const uint32_t lodBias = encodeLodBias(coord);
         Val gg = constant(3, {0.0f});
         for (int i = 0; i < 3; ++i)
         {
-            Val nm = resize(emit(UCR_OP_IMAGE, 4, {hc.coords[i], fallback}, id, modes), 3);
+            Val nm = resize(emit(UCR_OP_IMAGE, 4, {hc.coords[i], fallback}, id, modes, lodBias), 3);
             Val ny = emit(UCR_OP_EXTRACT, 1, {nm}, 1);
             Val nyFlipped = emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), ny});
             ny = emit(UCR_OP_SELECT_GT, 1, {flipG, Val::scalar(0.5f), nyFlipped, ny});
@@ -2171,6 +2286,16 @@ bool Compilation::surfaceClosure(const NetworkNode& surface, const InputFn& in)
         bool hasSss = false, hasFuzz = false, hasCoat = false, hasThinFilm = false;
         bool hasNormal = false, hasTangent = false, hasCoatNormal = false;
         bool thinWalled = false;
+        bool isHair = false;
+        Val hairTintR = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val hairTintTT = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val hairTintTRT = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val hairIor = Val::scalar(1.55f);
+        Val hairRoughR = Val::constant(2, (const float[2]){0.1f, 0.1f});
+        Val hairRoughTT = Val::constant(2, (const float[2]){0.05f, 0.05f});
+        Val hairRoughTRT = Val::constant(2, (const float[2]){0.2f, 0.2f});
+        Val hairCuticle = Val::scalar(0.5f);
+        Val hairAbsorption = Val::constant(3, (const float[3]){0.0f, 0.0f, 0.0f});
     };
 
     auto unpackRoughness = [&](const Val& roughVec, Val* outR, Val* outAniso) {
@@ -2368,6 +2493,29 @@ bool Compilation::surfaceClosure(const NetworkNode& surface, const InputFn& in)
                 out->thinFilmThickness = emit(UCR_OP_MUL, 1, {nin("thickness"), Val::scalar(0.001f)});
                 out->thinFilmIor = nin("ior");
             }
+            else if (cat == "chiang_hair_bsdf")
+            {
+                out->isHair = true;
+                out->hairTintR = resize(nin("tint_R"), 3);
+                out->hairTintTT = resize(nin("tint_TT"), 3);
+                out->hairTintTRT = resize(nin("tint_TRT"), 3);
+                out->hairIor = nin("ior");
+                out->hairRoughR = resize(nin("roughness_R"), 2);
+                out->hairRoughTT = resize(nin("roughness_TT"), 2);
+                out->hairRoughTRT = resize(nin("roughness_TRT"), 2);
+                out->hairCuticle = nin("cuticle_angle");
+                out->hairAbsorption = resize(nin("absorption_coefficient"), 3);
+                if (conn("normal"))
+                {
+                    out->normal = resize(nin("normal"), 3);
+                    out->hasNormal = true;
+                }
+                if (conn("curve_direction"))
+                {
+                    out->tangent = resize(nin("curve_direction"), 3);
+                    out->hasTangent = true;
+                }
+            }
             else if (cat == "layer")
             {
                 Closure top, base;
@@ -2513,7 +2661,14 @@ bool Compilation::surfaceClosure(const NetworkNode& surface, const InputFn& in)
             {
                 ok = child("in1", out);
                 Val s = nin("in2");
-                if (s.width == 1)
+                if (out->isHair)
+                {
+                    Val sc = s.width == 1 ? broadcast(s, 3) : resize(s, 3);
+                    out->hairTintR = emit(UCR_OP_MUL, 3, {out->hairTintR, sc});
+                    out->hairTintTT = emit(UCR_OP_MUL, 3, {out->hairTintTT, sc});
+                    out->hairTintTRT = emit(UCR_OP_MUL, 3, {out->hairTintTRT, sc});
+                }
+                else if (s.width == 1)
                 {
                     if (out->hasBase || out->hasMetal)
                         out->baseWeight = emit(UCR_OP_MUL, 1, {out->baseWeight, s});
@@ -2612,41 +2767,62 @@ bool Compilation::surfaceClosure(const NetworkNode& surface, const InputFn& in)
     if (auto it = surface.inputs.find("bsdf"); it != surface.inputs.end() && it->second.connected())
         ok = evalBsdf(it->second.upstreamNode, &c);
 
-    // Emit closure onto OpenPBR slots (starting from zeroed weights so unused lobes stay off).
-    store(UCR_SLOT_BASE_WEIGHT, c.baseWeight, 1);
-    store(UCR_SLOT_BASE_COLOR, c.baseColor, 3);
-    store(UCR_SLOT_BASE_DIFFUSE_ROUGHNESS, c.baseDiffuseRoughness, 1);
-    store(UCR_SLOT_BASE_METALNESS, c.baseMetalness, 1);
-    store(UCR_SLOT_SPECULAR_WEIGHT, c.specWeight, 1);
-    store(UCR_SLOT_SPECULAR_COLOR, c.specColor, 3);
-    store(UCR_SLOT_SPECULAR_ROUGHNESS, c.specRoughness, 1);
-    store(UCR_SLOT_SPECULAR_ROUGHNESS_ANISOTROPY, c.specAnisotropy, 1);
-    store(UCR_SLOT_SPECULAR_IOR, c.specIor, 1);
-    store(UCR_SLOT_TRANSMISSION_WEIGHT, c.transWeight, 1);
-    store(UCR_SLOT_TRANSMISSION_COLOR, c.transColor, 3);
-    store(UCR_SLOT_SUBSURFACE_WEIGHT, c.sssWeight, 1);
-    store(UCR_SLOT_SUBSURFACE_COLOR, c.sssColor, 3);
-    store(UCR_SLOT_SUBSURFACE_RADIUS, Val::scalar(1.0f), 1);
-    store(UCR_SLOT_SUBSURFACE_RADIUS_SCALE, c.sssRadiusScale, 3);
-    store(UCR_SLOT_SUBSURFACE_SCATTER_ANISOTROPY, c.sssAniso, 1);
-    store(UCR_SLOT_FUZZ_WEIGHT, c.fuzzWeight, 1);
-    store(UCR_SLOT_FUZZ_COLOR, c.fuzzColor, 3);
-    store(UCR_SLOT_FUZZ_ROUGHNESS, c.fuzzRoughness, 1);
-    store(UCR_SLOT_COAT_WEIGHT, c.coatWeight, 1);
-    store(UCR_SLOT_COAT_COLOR, c.coatColor, 3);
-    store(UCR_SLOT_COAT_ROUGHNESS, c.coatRoughness, 1);
-    store(UCR_SLOT_COAT_ROUGHNESS_ANISOTROPY, c.coatAnisotropy, 1);
-    store(UCR_SLOT_COAT_IOR, c.coatIor, 1);
-    store(UCR_SLOT_COAT_DARKENING, Val::scalar(0.0f), 1);
-    store(UCR_SLOT_THIN_FILM_WEIGHT, c.thinFilmWeight, 1);
-    store(UCR_SLOT_THIN_FILM_THICKNESS, c.thinFilmThickness, 1);
-    store(UCR_SLOT_THIN_FILM_IOR, c.thinFilmIor, 1);
-    if (c.hasNormal)
-        store(UCR_SLOT_GEOMETRY_NORMAL, c.normal, 3);
-    if (c.hasTangent)
-        store(UCR_SLOT_GEOMETRY_TANGENT, c.tangent, 3);
-    if (c.hasCoatNormal)
-        store(UCR_SLOT_GEOMETRY_COAT_NORMAL, c.coatNormal, 3);
+    if (c.isHair)
+    {
+        _result->flags |= UCR_MATERIAL_HAIR;
+        std::fill(_result->slots, _result->slots + UCR_SLOT_STORAGE, 0.0f);
+        store(UCR_HAIR_SLOT_TINT_R, c.hairTintR, 3);
+        store(UCR_HAIR_SLOT_TINT_TT, c.hairTintTT, 3);
+        store(UCR_HAIR_SLOT_TINT_TRT, c.hairTintTRT, 3);
+        store(UCR_HAIR_SLOT_IOR, c.hairIor, 1);
+        store(UCR_HAIR_SLOT_ROUGHNESS_R, c.hairRoughR, 2);
+        store(UCR_HAIR_SLOT_ROUGHNESS_TT, c.hairRoughTT, 2);
+        store(UCR_HAIR_SLOT_ROUGHNESS_TRT, c.hairRoughTRT, 2);
+        store(UCR_HAIR_SLOT_CUTICLE_ANGLE, c.hairCuticle, 1);
+        store(UCR_HAIR_SLOT_ABSORPTION, c.hairAbsorption, 3);
+        if (c.hasNormal)
+            store(UCR_SLOT_GEOMETRY_NORMAL, c.normal, 3);
+        if (c.hasTangent)
+            store(UCR_SLOT_GEOMETRY_TANGENT, c.tangent, 3);
+    }
+    else
+    {
+        // Emit closure onto OpenPBR slots (starting from zeroed weights so unused lobes stay off).
+        store(UCR_SLOT_BASE_WEIGHT, c.baseWeight, 1);
+        store(UCR_SLOT_BASE_COLOR, c.baseColor, 3);
+        store(UCR_SLOT_BASE_DIFFUSE_ROUGHNESS, c.baseDiffuseRoughness, 1);
+        store(UCR_SLOT_BASE_METALNESS, c.baseMetalness, 1);
+        store(UCR_SLOT_SPECULAR_WEIGHT, c.specWeight, 1);
+        store(UCR_SLOT_SPECULAR_COLOR, c.specColor, 3);
+        store(UCR_SLOT_SPECULAR_ROUGHNESS, c.specRoughness, 1);
+        store(UCR_SLOT_SPECULAR_ROUGHNESS_ANISOTROPY, c.specAnisotropy, 1);
+        store(UCR_SLOT_SPECULAR_IOR, c.specIor, 1);
+        store(UCR_SLOT_TRANSMISSION_WEIGHT, c.transWeight, 1);
+        store(UCR_SLOT_TRANSMISSION_COLOR, c.transColor, 3);
+        store(UCR_SLOT_SUBSURFACE_WEIGHT, c.sssWeight, 1);
+        store(UCR_SLOT_SUBSURFACE_COLOR, c.sssColor, 3);
+        store(UCR_SLOT_SUBSURFACE_RADIUS, Val::scalar(1.0f), 1);
+        store(UCR_SLOT_SUBSURFACE_RADIUS_SCALE, c.sssRadiusScale, 3);
+        store(UCR_SLOT_SUBSURFACE_SCATTER_ANISOTROPY, c.sssAniso, 1);
+        store(UCR_SLOT_FUZZ_WEIGHT, c.fuzzWeight, 1);
+        store(UCR_SLOT_FUZZ_COLOR, c.fuzzColor, 3);
+        store(UCR_SLOT_FUZZ_ROUGHNESS, c.fuzzRoughness, 1);
+        store(UCR_SLOT_COAT_WEIGHT, c.coatWeight, 1);
+        store(UCR_SLOT_COAT_COLOR, c.coatColor, 3);
+        store(UCR_SLOT_COAT_ROUGHNESS, c.coatRoughness, 1);
+        store(UCR_SLOT_COAT_ROUGHNESS_ANISOTROPY, c.coatAnisotropy, 1);
+        store(UCR_SLOT_COAT_IOR, c.coatIor, 1);
+        store(UCR_SLOT_COAT_DARKENING, Val::scalar(0.0f), 1);
+        store(UCR_SLOT_THIN_FILM_WEIGHT, c.thinFilmWeight, 1);
+        store(UCR_SLOT_THIN_FILM_THICKNESS, c.thinFilmThickness, 1);
+        store(UCR_SLOT_THIN_FILM_IOR, c.thinFilmIor, 1);
+        if (c.hasNormal)
+            store(UCR_SLOT_GEOMETRY_NORMAL, c.normal, 3);
+        if (c.hasTangent)
+            store(UCR_SLOT_GEOMETRY_TANGENT, c.tangent, 3);
+        if (c.hasCoatNormal)
+            store(UCR_SLOT_GEOMETRY_COAT_NORMAL, c.coatNormal, 3);
+    }
 
     if (auto it = surface.inputs.find("edf"); it != surface.inputs.end() && it->second.connected())
     {
@@ -2935,14 +3111,17 @@ bool Compilation::run()
         return false;
     };
     uint32_t features = 0;
-    if (used(UCR_SLOT_COAT_WEIGHT) || used(UCR_SLOT_FUZZ_WEIGHT))
-        features |= UCR_FEATURE_COAT_FUZZ;
-    if (used(UCR_SLOT_TRANSMISSION_WEIGHT) || used(UCR_SLOT_SUBSURFACE_WEIGHT))
-        features |= UCR_FEATURE_TRANSLUCENCY;
-    if ((features & UCR_FEATURE_TRANSLUCENCY) && used(UCR_SLOT_TRANSMISSION_DISPERSION_SCALE))
-        features |= UCR_FEATURE_DISPERSION;
-    if (used(UCR_SLOT_BASE_METALNESS))
-        features |= UCR_FEATURE_METALLIC;
+    if ((_result->flags & UCR_MATERIAL_HAIR) == 0u)
+    {
+        if (used(UCR_SLOT_COAT_WEIGHT) || used(UCR_SLOT_FUZZ_WEIGHT))
+            features |= UCR_FEATURE_COAT_FUZZ;
+        if (used(UCR_SLOT_TRANSMISSION_WEIGHT) || used(UCR_SLOT_SUBSURFACE_WEIGHT))
+            features |= UCR_FEATURE_TRANSLUCENCY;
+        if ((features & UCR_FEATURE_TRANSLUCENCY) && used(UCR_SLOT_TRANSMISSION_DISPERSION_SCALE))
+            features |= UCR_FEATURE_DISPERSION;
+        if (used(UCR_SLOT_BASE_METALNESS))
+            features |= UCR_FEATURE_METALLIC;
+    }
     _result->flags |= features << UCR_MATERIAL_FEATURE_SHIFT;
     return known;
 }

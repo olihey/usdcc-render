@@ -1,5 +1,8 @@
 #include "core/scene.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -112,6 +115,185 @@ uint32_t primvarNameId(const std::string& name)
     const uint32_t id = uint32_t(ids.size());
     ids.emplace(name, id);
     return id;
+}
+
+namespace {
+
+float srgbDecodeByte(uint8_t b)
+{
+    static const std::array<float, 256> table = [] {
+        std::array<float, 256> t;
+        for (int i = 0; i < 256; ++i)
+        {
+            const float c = float(i) / 255.0f;
+            t[size_t(i)] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+        return t;
+    }();
+    return table[b];
+}
+
+uint8_t srgbEncodeByte(float c)
+{
+    c = std::clamp(c, 0.0f, 1.0f);
+    const float s = c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+    return uint8_t(std::clamp(int(std::lround(s * 255.0f)), 0, 255));
+}
+
+uint8_t unormEncodeByte(float c)
+{
+    return uint8_t(std::clamp(int(std::lround(std::clamp(c, 0.0f, 1.0f) * 255.0f)), 0, 255));
+}
+
+uint16_t encodeHalf(float v)
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const int exp = int((bits >> 23) & 0xffu) - 127 + 15;
+    const uint32_t mant = bits & 0x7fffffu;
+    if (exp <= 0)
+    {
+        if (exp < -10)
+            return uint16_t(sign);
+        const uint32_t m = (mant | 0x800000u) >> (1 - exp);
+        return uint16_t(sign | ((m + 0x1000u) >> 13));
+    }
+    if (exp >= 31)
+        return uint16_t(sign | 0x7bffu);
+    return uint16_t(sign | (uint32_t(exp) << 10) | ((mant + 0x1000u) >> 13));
+}
+
+void readTexelLinear(TextureImage::Format fmt, const uint8_t* bytes, size_t idx, float out[4])
+{
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    auto halfAt = [&](size_t i) {
+        uint16_t h;
+        std::memcpy(&h, bytes + i * 2, 2);
+        return ucr_half(h);
+    };
+    switch (fmt)
+    {
+    case TextureImage::Format::R8: out[0] = float(bytes[idx]) / 255.0f; break;
+    case TextureImage::Format::R8Srgb: out[0] = srgbDecodeByte(bytes[idx]); break;
+    case TextureImage::Format::Rg8:
+        out[0] = float(bytes[idx * 2]) / 255.0f;
+        out[1] = float(bytes[idx * 2 + 1]) / 255.0f;
+        break;
+    case TextureImage::Format::Rgba8:
+        for (int c = 0; c < 4; ++c)
+            out[c] = float(bytes[idx * 4 + size_t(c)]) / 255.0f;
+        break;
+    case TextureImage::Format::Rgba8Srgb:
+        for (int c = 0; c < 3; ++c)
+            out[c] = srgbDecodeByte(bytes[idx * 4 + size_t(c)]);
+        out[3] = float(bytes[idx * 4 + 3]) / 255.0f;
+        break;
+    case TextureImage::Format::R16Float: out[0] = halfAt(idx); break;
+    case TextureImage::Format::Rg16Float:
+        out[0] = halfAt(idx * 2);
+        out[1] = halfAt(idx * 2 + 1);
+        break;
+    case TextureImage::Format::Rgba16Float:
+        for (int c = 0; c < 4; ++c)
+            out[c] = halfAt(idx * 4 + size_t(c));
+        break;
+    case TextureImage::Format::Rgba32Float: std::memcpy(out, bytes + idx * 16, 16); break;
+    }
+}
+
+void writeTexelLinear(TextureImage::Format fmt, uint8_t* bytes, size_t idx, const float v[4])
+{
+    auto putHalf = [&](size_t i, float f) {
+        const uint16_t h = encodeHalf(f);
+        std::memcpy(bytes + i * 2, &h, 2);
+    };
+    switch (fmt)
+    {
+    case TextureImage::Format::R8: bytes[idx] = unormEncodeByte(v[0]); break;
+    case TextureImage::Format::R8Srgb: bytes[idx] = srgbEncodeByte(v[0]); break;
+    case TextureImage::Format::Rg8:
+        bytes[idx * 2] = unormEncodeByte(v[0]);
+        bytes[idx * 2 + 1] = unormEncodeByte(v[1]);
+        break;
+    case TextureImage::Format::Rgba8:
+        for (int c = 0; c < 4; ++c)
+            bytes[idx * 4 + size_t(c)] = unormEncodeByte(v[c]);
+        break;
+    case TextureImage::Format::Rgba8Srgb:
+        for (int c = 0; c < 3; ++c)
+            bytes[idx * 4 + size_t(c)] = srgbEncodeByte(v[c]);
+        bytes[idx * 4 + 3] = unormEncodeByte(v[3]);
+        break;
+    case TextureImage::Format::R16Float: putHalf(idx, v[0]); break;
+    case TextureImage::Format::Rg16Float:
+        putHalf(idx * 2, v[0]);
+        putHalf(idx * 2 + 1, v[1]);
+        break;
+    case TextureImage::Format::Rgba16Float:
+        for (int c = 0; c < 4; ++c)
+            putHalf(idx * 4 + size_t(c), v[c]);
+        break;
+    case TextureImage::Format::Rgba32Float: std::memcpy(bytes + idx * 16, v, 16); break;
+    }
+}
+
+}  // namespace
+
+std::vector<TextureImage::MipLevel> buildTextureMipChain(const TextureImage& image)
+{
+    std::vector<TextureImage::MipLevel> mips;
+    if (image.width <= 0 || image.height <= 0 || (image.width == 1 && image.height == 1))
+        return mips;
+    const std::shared_ptr<const std::vector<uint8_t>> basePixels = image.pixels();
+    if (!basePixels || basePixels->size() < size_t(image.width) * size_t(image.height) * image.bytesPerPixel())
+        return mips;
+
+    const size_t bpp = image.bytesPerPixel();
+    int prevW = image.width, prevH = image.height;
+    const uint8_t* prevData = basePixels->data();
+
+    // Downsample in linear float space to avoid compounding 8-bit quantization across mip levels.
+    std::vector<float> prevLin(size_t(prevW) * size_t(prevH) * 4);
+    for (size_t i = 0; i < size_t(prevW) * size_t(prevH); ++i)
+        readTexelLinear(image.format, prevData, i, prevLin.data() + i * 4);
+
+    while (prevW > 1 || prevH > 1)
+    {
+        const int nextW = std::max(1, prevW / 2);
+        const int nextH = std::max(1, prevH / 2);
+        std::vector<float> nextLin(size_t(nextW) * size_t(nextH) * 4, 0.0f);
+        TextureImage::MipLevel level;
+        level.width = nextW;
+        level.height = nextH;
+        level.pixels.resize(size_t(nextW) * size_t(nextH) * bpp);
+
+        for (int y = 0; y < nextH; ++y)
+            for (int x = 0; x < nextW; ++x)
+            {
+                const int x0 = std::min(2 * x, prevW - 1);
+                const int x1 = std::min(2 * x + 1, prevW - 1);
+                const int y0 = std::min(2 * y, prevH - 1);
+                const int y1 = std::min(2 * y + 1, prevH - 1);
+                const float* p00 = prevLin.data() + (size_t(y0) * size_t(prevW) + size_t(x0)) * 4;
+                const float* p10 = prevLin.data() + (size_t(y0) * size_t(prevW) + size_t(x1)) * 4;
+                const float* p01 = prevLin.data() + (size_t(y1) * size_t(prevW) + size_t(x0)) * 4;
+                const float* p11 = prevLin.data() + (size_t(y1) * size_t(prevW) + size_t(x1)) * 4;
+                float avg[4];
+                for (int c = 0; c < 4; ++c)
+                    avg[c] = 0.25f * (p00[c] + p10[c] + p01[c] + p11[c]);
+                const size_t dst = size_t(y) * size_t(nextW) + size_t(x);
+                std::memcpy(nextLin.data() + dst * 4, avg, 16);
+                writeTexelLinear(image.format, level.pixels.data(), dst, avg);
+            }
+
+        mips.push_back(std::move(level));
+        prevLin = std::move(nextLin);
+        prevW = nextW;
+        prevH = nextH;
+    }
+    return mips;
 }
 
 }  // namespace ucr

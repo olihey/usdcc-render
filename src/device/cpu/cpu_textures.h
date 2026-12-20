@@ -22,9 +22,12 @@ struct CpuTexture
     int width = 0;
     int height = 0;
     TextureImage::Format format = TextureImage::Format::Rgba8;
+    std::vector<TextureImage::MipLevel> mips;  // levels 1 .. N-1
+
+    int levelCount() const { return 1 + int(mips.size()); }
 
     // Four floats, as the GPU's formats read: grey as (g, g, g, 1), grey and alpha as (g, g, g, a).
-    void fetch(int x, int y, float out[4]) const
+    void fetchFrom(const uint8_t* bytes, int w, int x, int y, float out[4]) const
     {
         static const std::array<float, 256> srgb = [] {
             std::array<float, 256> table;
@@ -35,8 +38,7 @@ struct CpuTexture
             }
             return table;
         }();
-        const size_t texel = size_t(y) * size_t(width) + size_t(x);
-        const uint8_t* bytes = pixels->data();
+        const size_t texel = size_t(y) * size_t(w) + size_t(x);
         const auto byte = [&](size_t i) { return float(bytes[i]) / 255.0f; };
         const auto half = [&](size_t i) {
             uint16_t h;
@@ -70,6 +72,23 @@ struct CpuTexture
         case TextureImage::Format::Rgba32Float: std::memcpy(out, bytes + texel * 16, 16); return;
         }
     }
+
+    void fetch(int x, int y, float out[4]) const { fetchFrom(pixels->data(), width, x, y, out); }
+    void fetchLevel(int level, int x, int y, float out[4]) const
+    {
+        if (level <= 0 || mips.empty())
+            return fetchFrom(pixels->data(), width, x, y, out);
+        const TextureImage::MipLevel& m = mips[size_t(std::min(level - 1, int(mips.size()) - 1))];
+        fetchFrom(m.pixels.data(), m.width, x, y, out);
+    }
+    int levelWidth(int level) const
+    {
+        return (level <= 0 || mips.empty()) ? width : mips[size_t(std::min(level - 1, int(mips.size()) - 1))].width;
+    }
+    int levelHeight(int level) const
+    {
+        return (level <= 0 || mips.empty()) ? height : mips[size_t(std::min(level - 1, int(mips.size()) - 1))].height;
+    }
 };
 
 inline int wrapTexel(int64_t i, int size, uint32_t edges)
@@ -90,7 +109,27 @@ struct CpuTextures
     uint32_t count;
     const CpuTexture* images;
 
-    bool sample(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV, float* out)
+    static void bilinearLevel(const CpuTexture& image, int level, float u, float v, uint32_t edges, float out[4])
+    {
+        const int w = image.levelWidth(level), h = image.levelHeight(level);
+        const float x = u * float(w) - 0.5f, y = v * float(h) - 0.5f;
+        const float fx = x - std::floor(x), fy = y - std::floor(y);
+        const int64_t x0 = int64_t(std::floor(x)), y0 = int64_t(std::floor(y));
+        float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int k = 0; k < 4; ++k)
+        {
+            const int right = k & 1, up = k >> 1;
+            float texel[4];
+            image.fetchLevel(level, wrapTexel(x0 + right, w, edges), wrapTexel(y0 + up, h, edges), texel);
+            const float wt = (right ? fx : 1.0f - fx) * (up ? fy : 1.0f - fy);
+            for (int c = 0; c < 4; ++c)
+                sum[c] += texel[c] * wt;
+        }
+        std::copy(sum, sum + 4, out);
+    }
+
+    bool sample(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV,
+                ucr_float2 dUvDx, ucr_float2 dUvDy, float lodBias, float* out)
     {
         if (!(std::isfinite(u) && std::isfinite(v)) || !ucr_find_texels(table, count, id, u, v, addrU, addrV))
             return false;
@@ -101,23 +140,37 @@ struct CpuTextures
             u = ucr_wrap(u, addrU);
             v = ucr_wrap(v, addrV);
         }
-        // Between the four texels round the point, whose centres are at half steps.
         const CpuTexture& image = images[table[id].handle];
-        const float x = u * float(image.width) - 0.5f, y = v * float(image.height) - 0.5f;
-        const float fx = x - std::floor(x), fy = y - std::floor(y);
-        const int64_t x0 = int64_t(std::floor(x)), y0 = int64_t(std::floor(y));
-        float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int k = 0; k < 4; ++k)
+        const int maxLevel = image.levelCount() - 1;
+        float lod = 0.0f;
+        if (maxLevel > 0)
         {
-            const int right = k & 1, up = k >> 1;
-            float texel[4];
-            image.fetch(wrapTexel(x0 + right, image.width, edges), wrapTexel(y0 + up, image.height, edges), texel);
-            const float w = (right ? fx : 1.0f - fx) * (up ? fy : 1.0f - fy);
-            for (int c = 0; c < 4; ++c)
-                sum[c] += texel[c] * w;
+            const float fw = float(image.width), fh = float(image.height);
+            const float rx = dUvDx.x * fw, ry = dUvDx.y * fh;
+            const float sx = dUvDy.x * fw, sy = dUvDy.y * fh;
+            const float rho2 = std::max(rx * rx + ry * ry, sx * sx + sy * sy);
+            if (rho2 > 0.0f && std::isfinite(rho2))
+                lod = std::clamp(0.5f * std::log2(rho2) + lodBias, 0.0f, float(maxLevel));
         }
-        std::copy(sum, sum + 4, out);
+        const int l0 = std::min(int(std::floor(lod)), maxLevel);
+        const int l1 = std::min(l0 + 1, maxLevel);
+        const float f = lod - float(l0);
+        if (l0 == l1 || f <= 1e-4f)
+        {
+            bilinearLevel(image, l0, u, v, edges, out);
+            return true;
+        }
+        float c0[4], c1[4];
+        bilinearLevel(image, l0, u, v, edges, c0);
+        bilinearLevel(image, l1, u, v, edges, c1);
+        for (int c = 0; c < 4; ++c)
+            out[c] = c0[c] + (c1[c] - c0[c]) * f;
         return true;
+    }
+
+    bool sample(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV, float* out)
+    {
+        return sample(id, u, v, addrU, addrV, ucr_make_float2(0.0f, 0.0f), ucr_make_float2(0.0f, 0.0f), 0.0f, out);
     }
 };
 

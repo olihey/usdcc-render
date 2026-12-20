@@ -27,7 +27,10 @@ struct TextureSampleJob
     uint32_t pad0;
     float u;
     float v;
-    float pad1[2];
+    float dUvDx[2];
+    float dUvDy[2];
+    float lodBias;
+    float pad1;
 };
 
 struct TextureSampleResult
@@ -84,10 +87,10 @@ const char* addrName(uint32_t m)
     }
 }
 
-// Build a deterministic 4x4 texture with distinct texels per pixel & channel.
+// Build a deterministic 8x8 texture with distinct texels per pixel & channel (4 mip levels: 8, 4, 2, 1).
 std::shared_ptr<ucr::TextureImage> makeTestImage(const FormatSpec& spec, int seedOffset = 0)
 {
-    constexpr int W = 4, H = 4;
+    constexpr int W = 8, H = 8;
     auto img = std::make_shared<ucr::TextureImage>();
     img->width = W;
     img->height = H;
@@ -99,7 +102,7 @@ std::shared_ptr<ucr::TextureImage> makeTestImage(const FormatSpec& spec, int see
         // Include 0 and 1 endpoints plus varied intermediates.
         if (x == 0 && y == 0 && c == 0 && seedOffset == 0)
             return 0.0f;
-        if (x == 3 && y == 3 && c == 0 && seedOffset == 0)
+        if (x == W - 1 && y == H - 1 && c == 0 && seedOffset == 0)
             return 1.0f;
         return float((idx * 37 + 19) % 256) / 255.0f;
     };
@@ -158,13 +161,15 @@ std::shared_ptr<ucr::TextureImage> makeTestImage(const FormatSpec& spec, int see
     return img;
 }
 
-id<MTLTexture> uploadMetalTexture(id<MTLDevice> device, const FormatSpec& spec, const ucr::TextureImage& img)
+id<MTLTexture> uploadMetalTexture(id<MTLDevice> device, const FormatSpec& spec, const ucr::TextureImage& img,
+                                  const std::vector<ucr::TextureImage::MipLevel>& mips)
 {
     MTLTextureDescriptor* desc =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:spec.metalFormat
                                                            width:NSUInteger(img.width)
                                                           height:NSUInteger(img.height)
-                                                       mipmapped:NO];
+                                                       mipmapped:!mips.empty()];
+    desc.mipmapLevelCount = 1u + mips.size();
     desc.storageMode = MTLStorageModeShared;
     desc.usage = MTLTextureUsageShaderRead;
     if (spec.channels == 1)
@@ -179,6 +184,14 @@ id<MTLTexture> uploadMetalTexture(id<MTLDevice> device, const FormatSpec& spec, 
            mipmapLevel:0
              withBytes:px->data()
            bytesPerRow:NSUInteger(img.width) * img.bytesPerPixel()];
+    for (size_t lvl = 0; lvl < mips.size(); ++lvl)
+    {
+        const ucr::TextureImage::MipLevel& m = mips[lvl];
+        [tex replaceRegion:MTLRegionMake2D(0, 0, NSUInteger(m.width), NSUInteger(m.height))
+               mipmapLevel:lvl + 1u
+                 withBytes:m.pixels.data()
+               bytesPerRow:NSUInteger(m.width) * img.bytesPerPixel()];
+    }
     return tex;
 }
 
@@ -227,9 +240,10 @@ int main(int argc, char** argv)
 
         auto addLoadedEntry = [&](const FormatSpec& spec, const std::string& label, int seed) {
             auto img = makeTestImage(spec, seed);
-            id<MTLTexture> mtex = uploadMetalTexture(device, spec, *img);
+            std::vector<ucr::TextureImage::MipLevel> mips = ucr::buildTextureMipChain(*img);
+            id<MTLTexture> mtex = uploadMetalTexture(device, spec, *img, mips);
             const uint64_t cpuIdx = uint64_t(cpuTextures.size());
-            cpuTextures.push_back({img->pixels(), img->width, img->height, img->format});
+            cpuTextures.push_back({img->pixels(), img->width, img->height, img->format, std::move(mips)});
             images.push_back(std::move(img));
             metalTextures.push_back(mtex);
 
@@ -287,7 +301,27 @@ int main(int argc, char** argv)
             for (uint32_t au : modes)
                 for (uint32_t av : modes)
                     for (const auto& [u, v] : uvs)
-                        jobs.push_back({tid, au, av, 0u, u, v, {0.0f, 0.0f}});
+                        jobs.push_back({tid, au, av, 0u, u, v, {0.0f, 0.0f}, {0.0f, 0.0f}, 0.0f, 0.0f});
+
+        // Trilinear mipmap jobs across all 9 formats: integer and fractional LODs + lodBias.
+        struct MipCase { float du; float dv; float bias; };
+        const MipCase mipCases[] = {
+            {0.125f, 0.0f, 0.0f},     // lod = 0.0 (1 texel)
+            {0.17678f, 0.0f, 0.0f},   // lod = 0.5
+            {0.25f, 0.0f, 0.0f},      // lod = 1.0 (2 texels)
+            {0.0f, 0.33f, 0.0f},      // lod ~ 1.4
+            {0.5f, 0.0f, 0.0f},       // lod = 2.0 (4 texels)
+            {0.75f, 0.25f, 0.0f},     // lod ~ 2.66
+            {1.5f, 0.0f, 0.0f},       // lod = 3.0 (clamped max mip)
+            {0.125f, 0.0f, 1.5f},     // lod = 0.0 + 1.5 bias = 1.5
+            {0.5f, 0.0f, -1.0f},      // lod = 2.0 - 1.0 bias = 1.0
+        };
+        const std::pair<float, float> mipUvs[] = {{0.31f, 0.67f}, {0.75f, 0.25f}, {-0.23f, 1.41f}};
+        for (uint32_t tid = 0; tid < uint32_t(std::size(kFormats)); ++tid)
+            for (const MipCase& mc : mipCases)
+                for (const auto& [u, v] : mipUvs)
+                    for (uint32_t m : {UCR_ADDRESS_PERIODIC, UCR_ADDRESS_CLAMP, UCR_ADDRESS_MIRROR})
+                        jobs.push_back({tid, m, m, 0u, u, v, {mc.du, 0.0f}, {0.0f, mc.dv}, mc.bias, 0.0f});
 
         // UDIM queries: tile 1001, tile 1002, boundaries, missing tile 1003, out-of-range.
         const std::vector<std::pair<float, float>> udimUvs = {
@@ -296,7 +330,8 @@ int main(int argc, char** argv)
             {0.5f, 1.2f},   {10.2f, 0.5f},
         };
         for (const auto& [u, v] : udimUvs)
-            jobs.push_back({udimId, UCR_ADDRESS_PERIODIC, UCR_ADDRESS_PERIODIC, 0u, u, v, {0.0f, 0.0f}});
+            jobs.push_back({udimId, UCR_ADDRESS_PERIODIC, UCR_ADDRESS_PERIODIC, 0u, u, v,
+                            {0.0f, 0.0f}, {0.0f, 0.0f}, 0.0f, 0.0f});
 
         const uint32_t texCount = uint32_t(metalTable.size());
         const uint32_t jobCount = uint32_t(jobs.size());
@@ -336,7 +371,10 @@ int main(int argc, char** argv)
         {
             const TextureSampleJob& job = jobs[i];
             float cpuRgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            const bool cpuHit = cpuTex.sample(job.texId, job.u, job.v, job.addrU, job.addrV, cpuRgba);
+            const bool cpuHit = cpuTex.sample(job.texId, job.u, job.v, job.addrU, job.addrV,
+                                              ucr_make_float2(job.dUvDx[0], job.dUvDx[1]),
+                                              ucr_make_float2(job.dUvDy[0], job.dUvDy[1]),
+                                              job.lodBias, cpuRgba);
             const TextureSampleResult& gpu = gpuResults[i];
             const bool gpuHit = gpu.hit != 0u;
 
@@ -353,9 +391,8 @@ int main(int argc, char** argv)
                 continue;
 
             const float tol = entryTols[job.texId];
-            // Apple GPU hardware bilinear filtering uses 8-bit sub-texel weights (1/256 = 0.00390625),
-            // so at fractional UVs the interpolation difference is bounded by (1/256) * local_4texel_span.
-            // Compute the exact 4-neighbor span from the CPU texture for tight per-lookup verification.
+            // Apple GPU hardware trilinear filtering uses 8-bit sub-texel & mip blend weights (1/256),
+            // so compute the exact local neighborhood span across active mip level(s) for tight bounds.
             float span[4] = {1.0f, 1.0f, 1.0f, 1.0f};
             {
                 uint32_t tid = job.texId, au = job.addrU, av = job.addrV;
@@ -370,18 +407,34 @@ int main(int argc, char** argv)
                         lv = ucr_wrap(lv, av);
                     }
                     const ucr::CpuTexture& im = cpuTextures[cpuTable[tid].handle];
-                    const int64_t x0 = int64_t(std::floor(lu * float(im.width) - 0.5f));
-                    const int64_t y0 = int64_t(std::floor(lv * float(im.height) - 0.5f));
-                    float lo[4] = {1e30f, 1e30f, 1e30f, 1e30f}, hi[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
-                    for (int k = 0; k < 4; ++k)
+                    const int maxLvl = im.levelCount() - 1;
+                    float lod = 0.0f;
+                    if (maxLvl > 0)
                     {
-                        float t[4];
-                        im.fetch(ucr::wrapTexel(x0 + (k & 1), im.width, edges),
-                                 ucr::wrapTexel(y0 + (k >> 1), im.height, edges), t);
-                        for (int c = 0; c < 4; ++c)
+                        const float rx = job.dUvDx[0] * float(im.width), ry = job.dUvDx[1] * float(im.height);
+                        const float sx = job.dUvDy[0] * float(im.width), sy = job.dUvDy[1] * float(im.height);
+                        const float rho2 = std::max(rx * rx + ry * ry, sx * sx + sy * sy);
+                        if (rho2 > 0.0f && std::isfinite(rho2))
+                            lod = std::clamp(0.5f * std::log2(rho2) + job.lodBias, 0.0f, float(maxLvl));
+                    }
+                    const int l0 = std::min(int(std::floor(lod)), maxLvl);
+                    const int l1 = std::min(l0 + 1, maxLvl);
+                    float lo[4] = {1e30f, 1e30f, 1e30f, 1e30f}, hi[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+                    for (int lvl : {l0, l1})
+                    {
+                        const int lw = im.levelWidth(lvl), lh = im.levelHeight(lvl);
+                        const int64_t x0 = int64_t(std::floor(lu * float(lw) - 0.5f));
+                        const int64_t y0 = int64_t(std::floor(lv * float(lh) - 0.5f));
+                        for (int k = 0; k < 4; ++k)
                         {
-                            lo[c] = std::min(lo[c], t[c]);
-                            hi[c] = std::max(hi[c], t[c]);
+                            float t[4];
+                            im.fetchLevel(lvl, ucr::wrapTexel(x0 + (k & 1), lw, edges),
+                                          ucr::wrapTexel(y0 + (k >> 1), lh, edges), t);
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                lo[c] = std::min(lo[c], t[c]);
+                                hi[c] = std::max(hi[c], t[c]);
+                            }
                         }
                     }
                     for (int c = 0; c < 4; ++c)
@@ -395,7 +448,7 @@ int main(int argc, char** argv)
                 const float scale = std::max(span[c], std::max(std::fabs(cpuRgba[c]), std::fabs(gpu.rgba[c])));
                 const float rel = std::fabs(cpuRgba[c] - gpu.rgba[c]) / scale;
                 maxDiff = std::max(maxDiff, rel);
-                const float bound = std::max(tol, 0.0045f);
+                const float bound = std::max(tol, 0.0085f);
                 if (!(rel <= bound))
                     ok = false;
             }
@@ -404,9 +457,9 @@ int main(int argc, char** argv)
             {
                 ++failures;
                 if (failures <= 20)
-                    std::printf("FAIL [%s %s/%s uv=(%g,%g)]: cpu=(%.5f,%.5f,%.5f,%.5f) gpu=(%.5f,%.5f,%.5f,%.5f) rel=%g\n",
+                    std::printf("FAIL [%s %s/%s uv=(%g,%g) d=(%g,%g) bias=%g]: cpu=(%.5f,%.5f,%.5f,%.5f) gpu=(%.5f,%.5f,%.5f,%.5f) rel=%g\n",
                                 entryNames[job.texId].c_str(), addrName(job.addrU), addrName(job.addrV),
-                                job.u, job.v,
+                                job.u, job.v, job.dUvDx[0], job.dUvDy[1], job.lodBias,
                                 cpuRgba[0], cpuRgba[1], cpuRgba[2], cpuRgba[3],
                                 gpu.rgba[0], gpu.rgba[1], gpu.rgba[2], gpu.rgba[3], maxDiff);
             }
