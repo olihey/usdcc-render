@@ -1,0 +1,469 @@
+// OpenPBR BSDF physical invariants & rendered white-furnace + specialization invariance tests:
+//   1. Direct C++ verification of our OpenPBR wrapper (kernel/closure/openpbr.h):
+//      - openpbr_sample weight == openpbr_eval(wi) / openpbr_pdf(wi) for every non-delta sample
+//      - PDF integrates to 1 over the sphere (for non-delta BSDFs)
+//      - Directional-hemispherical reflectance matches uniform MC integral of openpbr_eval
+//      - Energy conservation (furnace <= 1.0, and == 1.0 for lossless white materials)
+//   2. End-to-end rendered white furnace test via UsdImagingGL / hdUcr across open_pbr_surface,
+//      standard_surface (translated), and UsdPreviewSurface under a uniform white dome.
+//   3. Feature-constant specialization invariance: rendering a simple material with specialized
+//      UCR_FEATURE_* constants vs. all OpenPBR features active must produce identical pixels.
+#include "kernel/closure/openpbr.h"
+#include "viewport.h"
+
+#include <pxr/usd/usdLux/domeLight.h>
+#include <pxr/usd/usdShade/material.h>
+#include <pxr/usd/usdShade/materialBindingAPI.h>
+#include <pxr/usd/usdShade/shader.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+PXR_NAMESPACE_USING_DIRECTIVE
+
+namespace {
+
+// Deterministic PCG32 for Monte Carlo BSDF checks.
+struct Rng
+{
+    uint64_t state = 0x853c49e6748fea9bull;
+    uint32_t nextU32()
+    {
+        uint64_t old = state;
+        state = old * 6364136223846793005ull + 1442695040888963407ull;
+        uint32_t xorshifted = uint32_t(((old >> 18u) ^ old) >> 27u);
+        uint32_t rot = uint32_t(old >> 59u);
+        return (xorshifted >> rot) | (xorshifted << ((-rot) & 31u));
+    }
+    float next() { return float(nextU32() >> 8) * (1.0f / 16777216.0f); }
+};
+
+vec3 uniformSphere(float u0, float u1)
+{
+    const float z = 1.0f - 2.0f * u0;
+    const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+    const float phi = 2.0f * 3.14159265358979323846f * u1;
+    return vec3(r * std::cos(phi), r * std::sin(phi), z);
+}
+
+// Sample direction around unit axis `dir` with pdf = (n + 1) / (2 pi) * max(0, dot(w, dir))^n.
+vec3 samplePowerCos(const vec3& dir, float n, float u0, float u1)
+{
+    const float cosA = std::pow(std::max(1e-7f, u0), 1.0f / (n + 1.0f));
+    const float sinA = std::sqrt(std::max(0.0f, 1.0f - cosA * cosA));
+    const float phi = 2.0f * 3.14159265358979323846f * u1;
+    const vec3 up = std::fabs(dir.z) < 0.999f ? vec3(0, 0, 1) : vec3(1, 0, 0);
+    const vec3 tx = normalize(cross(up, dir));
+    const vec3 ty = cross(dir, tx);
+    return normalize(tx * (sinA * std::cos(phi)) + ty * (sinA * std::sin(phi)) + dir * cosA);
+}
+
+float pdfPowerCos(const vec3& w, const vec3& dir, float n)
+{
+    const float c = dot(w, dir);
+    if (c <= 0.0f)
+        return 0.0f;
+    return (n + 1.0f) * (1.0f / (2.0f * 3.14159265358979323846f)) * std::pow(c, n);
+}
+
+struct BsdfCase
+{
+    const char* name;
+    OpenPBR_ResolvedInputs inputs;
+    bool expectUnitFurnace;
+    bool hasDelta;
+};
+
+OpenPBR_ResolvedInputs baseWhite()
+{
+    OpenPBR_ResolvedInputs in = openpbr_make_default_resolved_inputs();
+    in.base_weight = 1.0f;
+    in.base_color = vec3(1.0f);
+    in.base_diffuse_roughness = 0.0f;
+    in.base_metalness = 0.0f;
+    in.specular_weight = 1.0f;
+    in.specular_color = vec3(1.0f);
+    in.specular_roughness = 0.3f;
+    in.specular_ior = 1.5f;
+    in.coat_weight = 0.0f;
+    in.coat_color = vec3(1.0f);
+    in.coat_roughness = 0.2f;
+    in.coat_ior = 1.6f;
+    in.coat_darkening = 0.0f;
+    in.fuzz_weight = 0.0f;
+    in.fuzz_color = vec3(1.0f);
+    in.fuzz_roughness = 0.5f;
+    in.transmission_weight = 0.0f;
+    in.transmission_color = vec3(1.0f);
+    in.geometry_opacity = 1.0f;
+    in.geometry_thin_walled = false;
+    in.geometry_basis = openpbr_make_basis(vec3(0, 0, 1), vec3(1, 0, 0), 1.0f);
+    in.geometry_coat_basis = in.geometry_basis;
+    return in;
+}
+
+void runDirectBsdfTests()
+{
+    std::vector<BsdfCase> cases;
+
+    {
+        auto in = baseWhite();
+        in.specular_weight = 0.0f;
+        cases.push_back({"lambert", in, true, false});
+    }
+    {
+        auto in = baseWhite();
+        in.specular_weight = 0.0f;
+        in.base_diffuse_roughness = 0.85f;
+        cases.push_back({"oren_nayar_rough_diffuse", in, true, false});
+    }
+    for (float r : {0.1f, 0.4f, 0.9f})
+    {
+        auto in = baseWhite();
+        in.specular_roughness = r;
+        cases.push_back({r < 0.2f ? "dielectric_r01" : (r < 0.6f ? "dielectric_r04" : "dielectric_r09"),
+                         in, true, false});
+    }
+    for (float r : {0.1f, 0.4f, 0.9f})
+    {
+        auto in = baseWhite();
+        in.base_metalness = 1.0f;
+        in.specular_roughness = r;
+        cases.push_back({r < 0.2f ? "metal_r01" : (r < 0.6f ? "metal_r04" : "metal_r09"),
+                         in, true, false});
+    }
+    {
+        auto in = baseWhite();
+        in.coat_weight = 1.0f;
+        in.coat_roughness = 0.25f;
+        in.coat_darkening = 0.0f;
+        // OpenPBR 1.1 coat-over-substrate does not add full interreflection compensation (~0.92).
+        cases.push_back({"clearcoat_white", in, false, false});
+    }
+    {
+        auto in = baseWhite();
+        in.fuzz_weight = 1.0f;
+        in.fuzz_roughness = 0.5f;
+        // OpenPBR 1.1 LTC fuzz is conservatively energy-conserving (~0.90).
+        cases.push_back({"fuzz_white", in, false, false});
+    }
+    {
+        auto in = baseWhite();
+        in.transmission_weight = 1.0f;
+        in.specular_roughness = 0.25f;
+        in.geometry_thin_walled = true;
+        cases.push_back({"thin_walled_glass", in, true, false});
+    }
+    {
+        auto in = baseWhite();
+        in.transmission_weight = 1.0f;
+        in.specular_roughness = 0.25f;
+        in.geometry_thin_walled = false;
+        cases.push_back({"solid_glass_r025", in, true, false});
+    }
+
+    const float cosThetas[] = {0.95f, 0.5f, 0.2f};
+    const int kSamples = 16384;
+    const int kUniformSamples = 65536;
+
+    for (const BsdfCase& bc : cases)
+    {
+        double worstWeightErr = 0.0;
+        double worstPdfIntErr = 0.0;
+        double worstEvalVsSampleErr = 0.0;
+        double worstFurnaceErr = 0.0;
+        double maxReflectance = 0.0;
+
+        for (float cosT : cosThetas)
+        {
+            const float sinT = std::sqrt(std::max(0.0f, 1.0f - cosT * cosT));
+            const vec3 wo = vec3(sinT, 0.0f, cosT);
+            const OpenPBR_PreparedBsdf prepared = openpbr_prepare(
+                bc.inputs, vec3(1.0f), OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
+
+            // 1. Sample consistency & directional hemispherical reflectance via importance sampling.
+            Rng rng;
+            double sumWeight[3] = {0, 0, 0};
+            int validSamples = 0;
+            for (int i = 0; i < kSamples; ++i)
+            {
+                vec3 wi;
+                OpenPBR_DiffuseSpecular w;
+                float pdf = 0.0f;
+                OpenPBR_BsdfLobeType lobe = OpenPBR_BsdfLobeTypeNone;
+                openpbr_sample(prepared, vec3(rng.next(), rng.next(), rng.next()), wi, w, pdf, lobe);
+                const vec3 totalW = openpbr_get_sum_of_diffuse_specular(w);
+                if (pdf > 0.0f)
+                {
+                    ++validSamples;
+                    sumWeight[0] += totalW.x;
+                    sumWeight[1] += totalW.y;
+                    sumWeight[2] += totalW.z;
+
+                    if (!(lobe & OpenPBR_BsdfLobeTypeSpecular))
+                    {
+                        const OpenPBR_DiffuseSpecular ev = openpbr_eval(prepared, wi);
+                        const vec3 f = openpbr_get_sum_of_diffuse_specular(ev);
+                        const float p = openpbr_pdf(prepared, wi);
+                        if (p > 1e-6f)
+                        {
+                            const vec3 ratio = f / p;
+                            for (int c = 0; c < 3; ++c)
+                            {
+                                const double err = std::fabs(double(totalW[c]) - double(ratio[c])) /
+                                                   std::max(1.0, double(std::fabs(totalW[c])));
+                                worstWeightErr = std::max(worstWeightErr, err);
+                            }
+                            const double pdfRelErr = std::fabs(double(pdf) - double(p)) / std::max(1.0, double(p));
+                            worstWeightErr = std::max(worstWeightErr, pdfRelErr);
+                        }
+                    }
+                }
+            }
+            const double pValid = double(validSamples) / double(kSamples);
+            const double rhoSample = (sumWeight[0] + sumWeight[1] + sumWeight[2]) / (3.0 * double(kSamples));
+            maxReflectance = std::max(maxReflectance, rhoSample);
+            if (bc.expectUnitFurnace)
+                worstFurnaceErr = std::max(worstFurnaceErr, std::fabs(rhoSample - 1.0));
+
+            // 2. Importance-sampled spherical integration of pdf and eval over S^2 using a
+            //    3-component analytic proposal (uniform sphere + power-cosine lobes around the
+            //    specular reflection and refraction axes) so sharp rough=0.1 peaks integrate
+            //    accurately with low variance.
+            if (!bc.hasDelta)
+            {
+                const vec3 reflDir = normalize(vec3(-wo.x, -wo.y, wo.z));
+                // Refracted direction for IOR = 1 / specular_ior (or straight through for thin-walled).
+                vec3 refrDir = -wo;
+                if (!bc.inputs.geometry_thin_walled && bc.inputs.specular_ior > 1.0f)
+                {
+                    const float eta = 1.0f / bc.inputs.specular_ior;
+                    const float sin2T = eta * eta * std::max(0.0f, 1.0f - wo.z * wo.z);
+                    if (sin2T < 1.0f)
+                        refrDir = normalize(vec3(-eta * wo.x, -eta * wo.y, -std::sqrt(1.0f - sin2T)));
+                }
+                const float rEff = std::max(0.05f, bc.inputs.specular_roughness);
+                const float powerCore = std::min(8000.0f, 1.0f / (rEff * rEff * rEff * rEff));
+                const float powerTail = std::min(100.0f, powerCore * 0.1f + 4.0f);
+                const float wUnif = 0.40f, wCore = 0.20f, wTail = 0.20f, wRefr = 0.20f;
+                const float inv4Pi = 1.0f / (4.0f * 3.14159265358979323846f);
+
+                double sumPdf = 0.0;
+                double sumEval = 0.0;
+                for (int i = 0; i < kUniformSamples; ++i)
+                {
+                    const float pick = rng.next();
+                    const float u0 = rng.next(), u1 = rng.next();
+                    vec3 wi;
+                    if (pick < wUnif)
+                        wi = uniformSphere(u0, u1);
+                    else if (pick < wUnif + wCore)
+                        wi = samplePowerCos(reflDir, powerCore, u0, u1);
+                    else if (pick < wUnif + wCore + wTail)
+                        wi = samplePowerCos(reflDir, powerTail, u0, u1);
+                    else
+                        wi = samplePowerCos(refrDir, powerCore, u0, u1);
+                    const double q = double(wUnif * inv4Pi) +
+                                     double(wCore * pdfPowerCos(wi, reflDir, powerCore)) +
+                                     double(wTail * pdfPowerCos(wi, reflDir, powerTail)) +
+                                     double(wRefr * pdfPowerCos(wi, refrDir, powerCore));
+                    sumPdf += double(openpbr_pdf(prepared, wi)) / q;
+                    const vec3 ev = openpbr_get_sum_of_diffuse_specular(openpbr_eval(prepared, wi));
+                    sumEval += ((double(ev.x) + double(ev.y) + double(ev.z)) / 3.0) / q;
+                }
+                const double pdfInt = sumPdf / double(kUniformSamples);
+                const double rhoEval = sumEval / double(kUniformSamples);
+                worstPdfIntErr = std::max(worstPdfIntErr, std::fabs(pdfInt - pValid));
+                worstEvalVsSampleErr = std::max(worstEvalVsSampleErr, std::fabs(rhoEval - rhoSample));
+            }
+        }
+
+        const double mcTol = 0.025;
+
+        check(worstWeightErr < 1e-3,
+              std::string("bsdf ") + bc.name + " sample == eval/pdf (err=" + std::to_string(worstWeightErr) + ")");
+        check(worstPdfIntErr < mcTol,
+              std::string("bsdf ") + bc.name + " pdf integrates to pValid (err=" + std::to_string(worstPdfIntErr) + ")");
+        check(worstEvalVsSampleErr < mcTol,
+              std::string("bsdf ") + bc.name + " eval matches sample (err=" + std::to_string(worstEvalVsSampleErr) + ")");
+        check(maxReflectance <= 1.03,
+              std::string("bsdf ") + bc.name + " energy conserving (max rho=" + std::to_string(maxReflectance) + ")");
+        if (bc.expectUnitFurnace)
+            check(worstFurnaceErr < 0.03,
+                  std::string("bsdf ") + bc.name + " direct white furnace == 1 (err=" + std::to_string(worstFurnaceErr) + ")");
+    }
+}
+
+UsdStageRefPtr makeFurnaceStage(const std::string& shaderId,
+                                const std::vector<std::pair<std::string, VtValue>>& params,
+                                bool addFeatureActivator = false)
+{
+    UsdStageRefPtr stage = UsdStage::CreateInMemory();
+
+    // Uniform white dome light (L = 1 everywhere).
+    UsdLuxDomeLight dome = UsdLuxDomeLight::Define(stage, SdfPath("/Dome"));
+    dome.CreateIntensityAttr().Set(1.0f);
+    dome.CreateColorAttr().Set(GfVec3f(1.0f, 1.0f, 1.0f));
+
+    // Target sphere at origin.
+    UsdGeomSphere sphere = UsdGeomSphere::Define(stage, SdfPath("/Sphere"));
+    sphere.CreateRadiusAttr().Set(1.0);
+
+    UsdShadeMaterial mat = UsdShadeMaterial::Define(stage, SdfPath("/Mat"));
+    UsdShadeShader shader = UsdShadeShader::Define(stage, SdfPath("/Mat/Shader"));
+    shader.CreateIdAttr().Set(TfToken(shaderId));
+    for (const auto& [name, val] : params)
+    {
+        if (val.IsHolding<float>())
+            shader.CreateInput(TfToken(name), SdfValueTypeNames->Float).Set(val.UncheckedGet<float>());
+        else if (val.IsHolding<int>())
+            shader.CreateInput(TfToken(name), SdfValueTypeNames->Int).Set(val.UncheckedGet<int>());
+        else if (val.IsHolding<bool>())
+            shader.CreateInput(TfToken(name), SdfValueTypeNames->Bool).Set(val.UncheckedGet<bool>());
+        else if (val.IsHolding<GfVec3f>())
+            shader.CreateInput(TfToken(name), SdfValueTypeNames->Color3f).Set(val.UncheckedGet<GfVec3f>());
+    }
+    mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), TfToken("out"));
+    if (shaderId == "UsdPreviewSurface")
+        mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), TfToken("surface"));
+    UsdShadeMaterialBindingAPI::Apply(sphere.GetPrim()).Bind(mat);
+
+    if (addFeatureActivator)
+    {
+        // A tiny sphere far behind the camera that activates all OpenPBR feature constants
+        // (coat, fuzz, metallic, translucency, dispersion) without shadowing or affecting the
+        // front sphere.
+        UsdGeomSphere hidden = UsdGeomSphere::Define(stage, SdfPath("/FeatureActivator"));
+        hidden.CreateRadiusAttr().Set(0.01);
+        hidden.AddTranslateOp().Set(GfVec3d(0.0, 0.0, 50.0));
+        UsdShadeMaterial fmat = UsdShadeMaterial::Define(stage, SdfPath("/FeatureMat"));
+        UsdShadeShader fsh = UsdShadeShader::Define(stage, SdfPath("/FeatureMat/Shader"));
+        fsh.CreateIdAttr().Set(TfToken("ND_open_pbr_surface_surfaceshader"));
+        fsh.CreateInput(TfToken("base_metalness"), SdfValueTypeNames->Float).Set(0.5f);
+        fsh.CreateInput(TfToken("coat_weight"), SdfValueTypeNames->Float).Set(0.5f);
+        fsh.CreateInput(TfToken("fuzz_weight"), SdfValueTypeNames->Float).Set(0.5f);
+        fsh.CreateInput(TfToken("transmission_weight"), SdfValueTypeNames->Float).Set(0.5f);
+        fsh.CreateInput(TfToken("transmission_dispersion_scale"), SdfValueTypeNames->Float).Set(0.5f);
+        fmat.CreateSurfaceOutput().ConnectToSource(fsh.ConnectableAPI(), TfToken("out"));
+        UsdShadeMaterialBindingAPI::Apply(hidden.GetPrim()).Bind(fmat);
+    }
+
+    return stage;
+}
+
+double renderSphereMean(UsdStageRefPtr stage, int samples, Image* outColor = nullptr)
+{
+    Viewport vp(stage, GfVec3d(0, 0, 4), samples, {});
+    vp.set("ucr:clampIndirect", VtValue(0.0f));
+    vp.set("ucr:glossyFilter", VtValue(0.0f));
+    vp.set("ucr:maxBounces", VtValue(16));
+    auto frame = vp.at(2);
+    const Image& color = frame.at("color");
+    if (outColor)
+        *outColor = color;
+    // Sample central 32x32 disk inside the sphere silhouette (away from edges).
+    double sum = 0.0;
+    size_t count = 0;
+    const int cx = kSize / 2, cy = kSize / 2;
+    for (int y = cy - 16; y <= cy + 16; ++y)
+        for (int x = cx - 16; x <= cx + 16; ++x)
+        {
+            const size_t p = size_t(y * kSize + x) * 4;
+            for (int c = 0; c < 3; ++c)
+                sum += double(color[p + c]);
+            count += 3;
+        }
+    return count ? sum / double(count) : 0.0;
+}
+
+void runRenderedFurnaceTests()
+{
+    struct RenderedCase
+    {
+        const char* name;
+        const char* shaderId;
+        std::vector<std::pair<std::string, VtValue>> params;
+        double expected;
+        double tol;
+    };
+
+    const GfVec3f white(1.0f, 1.0f, 1.0f);
+    std::vector<RenderedCase> cases = {
+        {"openpbr_lambert", "ND_open_pbr_surface_surfaceshader",
+         {{"base_color", VtValue(white)}, {"specular_weight", VtValue(0.0f)}}, 1.0, 0.02},
+        {"openpbr_dielectric", "ND_open_pbr_surface_surfaceshader",
+         {{"base_color", VtValue(white)}, {"specular_color", VtValue(white)}, {"specular_roughness", VtValue(0.3f)}}, 1.0, 0.02},
+        {"openpbr_metal", "ND_open_pbr_surface_surfaceshader",
+         {{"base_color", VtValue(white)}, {"specular_color", VtValue(white)}, {"base_metalness", VtValue(1.0f)},
+          {"specular_roughness", VtValue(0.35f)}}, 1.0, 0.02},
+        {"openpbr_clearcoat", "ND_open_pbr_surface_surfaceshader",
+         {{"base_color", VtValue(white)}, {"specular_color", VtValue(white)},
+          {"coat_weight", VtValue(1.0f)}, {"coat_color", VtValue(white)},
+          {"coat_roughness", VtValue(0.2f)}, {"coat_darkening", VtValue(0.0f)}}, 0.905, 0.03},
+        {"openpbr_fuzz", "ND_open_pbr_surface_surfaceshader",
+         {{"base_color", VtValue(white)}, {"specular_weight", VtValue(0.0f)},
+          {"fuzz_weight", VtValue(1.0f)}, {"fuzz_color", VtValue(white)}, {"fuzz_roughness", VtValue(0.5f)}}, 0.885, 0.03},
+        {"openpbr_thin_glass", "ND_open_pbr_surface_surfaceshader",
+         {{"transmission_weight", VtValue(1.0f)}, {"transmission_color", VtValue(white)},
+          {"specular_color", VtValue(white)}, {"specular_roughness", VtValue(0.2f)},
+          {"geometry_thin_walled", VtValue(true)}}, 1.0, 0.03},
+        {"openpbr_solid_glass", "ND_open_pbr_surface_surfaceshader",
+         {{"transmission_weight", VtValue(1.0f)}, {"transmission_color", VtValue(white)},
+          {"specular_color", VtValue(white)}, {"specular_roughness", VtValue(0.15f)},
+          {"specular_ior", VtValue(1.5f)}}, 1.0, 0.05},
+        {"standard_surface_metal", "ND_standard_surface_surfaceshader",
+         {{"base", VtValue(1.0f)}, {"base_color", VtValue(white)}, {"specular_color", VtValue(white)},
+          {"metalness", VtValue(1.0f)}, {"specular_roughness", VtValue(0.3f)}}, 1.0, 0.02},
+        {"usd_preview_diffuse", "UsdPreviewSurface",
+         {{"diffuseColor", VtValue(white)}, {"roughness", VtValue(0.4f)}, {"metallic", VtValue(0.0f)}}, 1.0, 0.02},
+        {"usd_preview_metal", "UsdPreviewSurface",
+         {{"diffuseColor", VtValue(white)}, {"roughness", VtValue(0.3f)}, {"metallic", VtValue(1.0f)}}, 1.0, 0.02},
+    };
+
+    for (const RenderedCase& rc : cases)
+    {
+        const double mean = renderSphereMean(makeFurnaceStage(rc.shaderId, rc.params), 32);
+        const double err = std::fabs(mean - rc.expected);
+        check(err <= rc.tol,
+              std::string("furnace ") + rc.name + ": mean=" + std::to_string(mean) +
+              " (expected " + std::to_string(rc.expected) + " +/- " + std::to_string(rc.tol) + ")");
+    }
+}
+
+void runSpecializationInvarianceTest()
+{
+    const GfVec3f albedo(0.65f, 0.35f, 0.25f);
+    const std::vector<std::pair<std::string, VtValue>> params = {
+        {"base_color", VtValue(albedo)},
+        {"specular_roughness", VtValue(0.35f)},
+    };
+    Image imgSpec, imgFull;
+    renderSphereMean(makeFurnaceStage("ND_open_pbr_surface_surfaceshader", params, false), 16, &imgSpec);
+    renderSphereMean(makeFurnaceStage("ND_open_pbr_surface_surfaceshader", params, true), 16, &imgFull);
+
+    double maxDiff = 0.0;
+    const int cx = kSize / 2, cy = kSize / 2;
+    for (int y = cy - 16; y <= cy + 16; ++y)
+        for (int x = cx - 16; x <= cx + 16; ++x)
+        {
+            const size_t p = size_t(y * kSize + x) * 4;
+            for (int c = 0; c < 3; ++c)
+                maxDiff = std::max(maxDiff, double(std::fabs(imgSpec[p + c] - imgFull[p + c])));
+        }
+    check(maxDiff < 1e-4,
+          "specialization invariance (plain vs all UCR_FEATURE_* on): maxDiff=" + std::to_string(maxDiff));
+}
+
+}  // namespace
+
+int main()
+{
+    runDirectBsdfTests();
+    runRenderedFurnaceTests();
+    runSpecializationInvarianceTest();
+    return failures == 0 ? 0 : 1;
+}

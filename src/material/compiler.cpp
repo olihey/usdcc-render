@@ -238,7 +238,8 @@ private:
     void surfaceOpenPbr(const InputFn& in, const std::function<bool(const std::string&)>& connected);
     void surfaceUsdPreview(const InputFn& in, const std::function<bool(const std::string&)>& connected);
     void geometryDirections(const InputFn& in, const std::function<bool(const std::string&)>& connected,
-                            const char* normal, const char* tangent, const char* coatNormal);
+                            const char* normal, const char* tangent, const char* coatNormal,
+                            const char* coatTangent = nullptr);
 
     void warn(const std::string& message)
     {
@@ -287,7 +288,11 @@ int Compilation::materialise(const Val& v)
         return v.vreg;
     std::string key = "c" + std::to_string(std::max(v.width, 1));
     for (int k = 0; k < std::max(v.width, 1); ++k)
-        key += "," + std::to_string(v.c[k]);
+    {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v.c[k], sizeof(bits));
+        key += "," + std::to_string(bits);
+    }
     auto known = _cse.find(key);
     if (known != _cse.end())
         return known->second;
@@ -609,6 +614,19 @@ Val Compilation::networkOutput(const std::string& nodeName, const std::string& o
             Val v = networkOutput(input.upstreamNode, input.upstreamOutput);
             return v.valid ? (v.isString ? v : resize(v, width ? width : v.width)) : inputDefault(def, name);
         }
+        if (decl && isMatrixType(decl->getType()))
+        {
+            if (input.value.kind == ParamValue::Kind::String)
+                return Val::matrixConstant(input.value.string, decl->getType());
+            if (input.value.kind == ParamValue::Kind::Floats)
+            {
+                Val r;
+                r.valid = true;
+                r.matrix = input.value.floats;
+                r.matrix.resize(decl->getType() == "matrix33" ? 9 : 16, 0.0f);
+                return r;
+            }
+        }
         if (input.value.kind == ParamValue::Kind::String)
             return Val::string(input.value.string, input.value.colorSpace);
         if (input.value.kind == ParamValue::Kind::Floats)
@@ -913,18 +931,29 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         return out(emit(UCR_OP_NOT, 1, {in("in")}));
     if (cat == "convert")
     {
-        // Booleans and integers are floats already; scalars splat; colour3 to colour4 gets an
-        // alpha of one; otherwise elements are kept or dropped in order.
+        // Booleans and integers are floats already; converting to boolean normalises non-zero to 1;
+        // scalars splat; vector2/vector3/color3 to vector4/color4 gets an alpha/w of one.
         Val v = in("in");
+        if (type == "boolean")
+            return out(emit(UCR_OP_NOT, 1, {emit(UCR_OP_NOT, 1, {v})}));
         if (v.width == 1)
             return out(broadcast(v, w));
-        return out(resize(v, w, v.width == 3 && w == 4));
+        return out(resize(v, w, (v.width == 2 || v.width == 3) && w == 4));
     }
     if (cat == "extract")
     {
         Val v = in("in");
         const Val index = in("index");
         const uint32_t i = uint32_t(std::max(0.0f, index.c[0]));
+        if (!v.matrix.empty())
+        {
+            const uint32_t n = v.matrix.size() == 9 ? 3u : 4u;
+            const uint32_t col = std::min(i, n - 1u);
+            float elem[4] = {0, 0, 0, 0};
+            for (uint32_t k = 0; k < n; ++k)
+                elem[k] = v.matrix[col * n + k];
+            return out(Val::constant(int(n), elem));
+        }
         if (v.isConst)
             return out(Val::scalar(v.c[i & 3u]));
         return out(emit(UCR_OP_EXTRACT, 1, {v}, i));
@@ -1002,12 +1031,15 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
     }
     if (cat == "normalmap")
     {
-        // mx_normalmap_vector2: (value * 2 - 1) scaled in x and y, into the T, B, N frame.
+        // mx_normalmap_vector2: zero input falls back to (0, 0, 1); otherwise (value * 2 - 1)
+        // scaled in x and y, into the T, B, N frame.
         Val v = in("in");
         Val scale = in("scale");
         Val sx = scale.width >= 2 ? emit(UCR_OP_EXTRACT, 1, {scale}, 0) : scale;
         Val sy = scale.width >= 2 ? emit(UCR_OP_EXTRACT, 1, {scale}, 1) : scale;
         Val d = emit(UCR_OP_SUB, 3, {emit(UCR_OP_MUL, 3, {v, constant(3, {2.0f})}), constant(3, {1.0f})});
+        Val len2 = emit(UCR_OP_DOT, 3, {v, v});
+        d = emit(UCR_OP_SELECT_EQ, 3, {len2, Val::scalar(0.0f), constant(3, {0.0f, 0.0f, 1.0f}), d});
         Val x = emit(UCR_OP_MUL, 1, {emit(UCR_OP_EXTRACT, 1, {d}, 0), sx});
         Val y = emit(UCR_OP_MUL, 1, {emit(UCR_OP_EXTRACT, 1, {d}, 1), sy});
         Val z = emit(UCR_OP_EXTRACT, 1, {d}, 2);
@@ -1018,13 +1050,13 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
     }
     if (cat == "rotate2d")
     {
-        // Rotates in by amount degrees about the origin, as mx_rotate_vector2.
+        // Rotates in by amount degrees about the origin, as mx_rotate_vector2 (row-vector convention).
         Val v = in("in");
         Val rad = emit(UCR_OP_MUL, 1, {in("amount"), Val::scalar(UCR_MAT_PI / 180.0f)});
         Val s = emit(UCR_OP_SIN, 1, {rad}), c = emit(UCR_OP_COS, 1, {rad});
         Val x = emit(UCR_OP_EXTRACT, 1, {v}, 0), y = emit(UCR_OP_EXTRACT, 1, {v}, 1);
-        Val nx = emit(UCR_OP_SUB, 1, {emit(UCR_OP_MUL, 1, {c, x}), emit(UCR_OP_MUL, 1, {s, y})});
-        Val ny = emit(UCR_OP_ADD, 1, {emit(UCR_OP_MUL, 1, {s, x}), emit(UCR_OP_MUL, 1, {c, y})});
+        Val nx = emit(UCR_OP_ADD, 1, {emit(UCR_OP_MUL, 1, {c, x}), emit(UCR_OP_MUL, 1, {s, y})});
+        Val ny = emit(UCR_OP_SUB, 1, {emit(UCR_OP_MUL, 1, {c, y}), emit(UCR_OP_MUL, 1, {s, x})});
         return out(emit(UCR_OP_COMBINE, 2, {nx, ny}));
     }
     // Compositing operations, as their GLSL source code reads.
@@ -1056,17 +1088,32 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
     }
     if (cat == "burn" || cat == "dodge")
     {
-        // burn: 1 - (1 - bg) / fg; dodge: bg / (1 - fg); each guarded against division by zero
-        // as mx_burn / mx_dodge do (fg near zero / near one gives 0 / 1).
-        Val fg = same("fg"), bg = same("bg");
-        Val one = constant(w, {1.0f});
-        Val v;
-        if (cat == "burn")
-            v = emit(UCR_OP_SUB, w, {one, emit(UCR_OP_DIV, w, {emit(UCR_OP_SUB, w, {one, bg}), fg})});
-        else
-            v = emit(UCR_OP_DIV, w, {bg, emit(UCR_OP_SUB, w, {one, fg})});
-        v = emit(UCR_OP_CLAMP, w, {v, constant(w, {0.0f}), constant(w, {1e30f})});
-        return out(emit(UCR_OP_MIX, w, {bg, v, same("mix")}));
+        // mx_burn / mx_dodge: per-channel guard against division by zero returning 0 directly,
+        // otherwise mix(bg, 1 - (1 - bg) / fg, mix) or mix(bg, bg / (1 - fg), mix).
+        Val fg = same("fg"), bg = same("bg"), m = same("mix");
+        const Val eps = Val::scalar(1e-8f);
+        const Val zero = Val::scalar(0.0f);
+        const Val one = Val::scalar(1.0f);
+        auto channel = [&](int k) {
+            Val f = w == 1 ? fg : emit(UCR_OP_EXTRACT, 1, {fg}, uint32_t(k));
+            Val b = w == 1 ? bg : emit(UCR_OP_EXTRACT, 1, {bg}, uint32_t(k));
+            Val mv = w == 1 ? m : emit(UCR_OP_EXTRACT, 1, {m}, uint32_t(k));
+            Val denom = cat == "burn" ? f : emit(UCR_OP_SUB, 1, {one, f});
+            Val absDenom = emit(UCR_OP_ABS, 1, {denom});
+            Val safeDenom = emit(UCR_OP_SELECT_GT, 1, {absDenom, eps, denom, one});
+            Val v = cat == "burn"
+                        ? emit(UCR_OP_SUB, 1, {one, emit(UCR_OP_DIV, 1, {emit(UCR_OP_SUB, 1, {one, b}), safeDenom})})
+                        : emit(UCR_OP_DIV, 1, {b, safeDenom});
+            Val blended = emit(UCR_OP_MIX, 1, {b, v, mv});
+            return emit(UCR_OP_SELECT_GT, 1, {absDenom, eps, blended, zero});
+        };
+        if (w == 1)
+            return out(channel(0));
+        if (w == 2)
+            return out(emit(UCR_OP_COMBINE, 2, {channel(0), channel(1)}));
+        if (w == 3)
+            return out(emit(UCR_OP_COMBINE, 3, {channel(0), channel(1), channel(2)}));
+        return out(emit(UCR_OP_COMBINE, 4, {channel(0), channel(1), channel(2), channel(3)}));
     }
     if (cat == "premult" || cat == "unpremult")
     {
@@ -1081,14 +1128,14 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
     if (cat == "ramplr" || cat == "ramptb" || cat == "splitlr" || cat == "splittb")
     {
         Val uv = in("texcoord");
-        Val t = emit(UCR_OP_EXTRACT, 1, {uv}, cat == "ramplr" || cat == "splitlr" ? 0u : 1u);
+        const bool lr = cat == "ramplr" || cat == "splitlr";
+        Val t = emit(UCR_OP_EXTRACT, 1, {uv}, lr ? 0u : 1u);
         if (cat == "ramplr" || cat == "ramptb")
             t = emit(UCR_OP_CLAMP, 1, {t, Val::scalar(0.0f), Val::scalar(1.0f)});
         else
             t = emit(UCR_OP_SMOOTHSTEP, 1, {t, in("center"), in("center")});
-        const bool ramp = cat == "ramplr" || cat == "ramptb";
-        Val a = same(ramp ? (cat == "ramplr" ? "valuel" : "valuet") : (cat == "splitlr" ? "valuel" : "valuet"));
-        Val b = same(ramp ? (cat == "ramplr" ? "valuer" : "valueb") : (cat == "splitlr" ? "valuer" : "valueb"));
+        Val a = same(lr ? "valuel" : "valueb");
+        Val b = same(lr ? "valuer" : "valuet");
         return out(emit(UCR_OP_MIX, w, {a, b, broadcast(t, w)}));
     }
     if (cat == "noise2d" || cat == "noise3d" || cat == "fractal2d" || cat == "fractal3d" ||
@@ -1208,7 +1255,8 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
 
 void Compilation::geometryDirections(const InputFn& in,
                                      const std::function<bool(const std::string&)>& connected,
-                                     const char* normal, const char* tangent, const char* coatNormal)
+                                     const char* normal, const char* tangent, const char* coatNormal,
+                                     const char* coatTangent)
 {
     if (normal && connected(normal))
         store(UCR_SLOT_GEOMETRY_NORMAL, in(normal), 3);
@@ -1216,6 +1264,8 @@ void Compilation::geometryDirections(const InputFn& in,
         store(UCR_SLOT_GEOMETRY_TANGENT, in(tangent), 3);
     if (coatNormal && connected(coatNormal))
         store(UCR_SLOT_GEOMETRY_COAT_NORMAL, in(coatNormal), 3);
+    if (coatTangent && connected(coatTangent))
+        store(UCR_SLOT_GEOMETRY_COAT_TANGENT, in(coatTangent), 3);
 }
 
 void Compilation::surfaceOpenPbr(const InputFn& in,
@@ -1223,7 +1273,8 @@ void Compilation::surfaceOpenPbr(const InputFn& in,
 {
     for (const SlotInfo& s : kSlots)
         store(s.slot, in(s.name), s.width);
-    geometryDirections(in, connected, "geometry_normal", "geometry_tangent", "geometry_coat_normal");
+    geometryDirections(in, connected, "geometry_normal", "geometry_tangent", "geometry_coat_normal",
+                       "geometry_coat_tangent");
 }
 
 // UsdPreviewSurface 2.6 onto OpenPBR.

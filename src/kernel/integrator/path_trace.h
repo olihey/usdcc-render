@@ -470,9 +470,28 @@ struct UcrShadingEnv
     {
         ucr_put_float3(space == UCR_SPACE_OBJECT ? surface.objectNormal : surface.shadingNormal, out);
     }
-    // Object-space tangents are not kept; world space stands in.
-    void tangent(uint32_t, ucr_private float* out) ucr_method { ucr_put_float3(surface.tangent, out); }
-    void bitangent(uint32_t, ucr_private float* out) ucr_method { ucr_put_float3(surface.bitangent, out); }
+    void tangent(uint32_t space, ucr_private float* out) ucr_method
+    {
+        ucr_put_float3(surface.tangent, out);
+        if (space == UCR_SPACE_OBJECT)
+        {
+            transform(UCR_TRANSFORM_VECTOR, UCR_SPACE_WORLD, UCR_SPACE_OBJECT, out);
+            const ucr_float3 v = ucr_make_float3(out[0], out[1], out[2]);
+            const float l = dot(v, v);
+            ucr_put_float3(l > 1e-20f ? v * (1.0f / sqrt(l)) : v, out);
+        }
+    }
+    void bitangent(uint32_t space, ucr_private float* out) ucr_method
+    {
+        ucr_put_float3(surface.bitangent, out);
+        if (space == UCR_SPACE_OBJECT)
+        {
+            transform(UCR_TRANSFORM_VECTOR, UCR_SPACE_WORLD, UCR_SPACE_OBJECT, out);
+            const ucr_float3 v = ucr_make_float3(out[0], out[1], out[2]);
+            const float l = dot(v, v);
+            ucr_put_float3(l > 1e-20f ? v * (1.0f / sqrt(l)) : v, out);
+        }
+    }
     float time() ucr_method { return timeCode; }
     void transform(uint32_t kind, uint32_t from, uint32_t to, ucr_private float* v) ucr_method
     {

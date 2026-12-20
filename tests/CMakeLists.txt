@@ -100,6 +100,18 @@ target_link_libraries(cpu_test PRIVATE usdImagingGL usd usdGeom)
 add_dependencies(cpu_test hdUcr)
 set_target_properties(cpu_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# OpenPBR BSDF invariants, rendered white furnace, and specialization-constant invariance.
+add_executable(bsdf_test bsdf_test.cpp)
+target_link_libraries(bsdf_test PRIVATE ucr_kernel usdImagingGL usd usdGeom usdLux usdShade)
+add_dependencies(bsdf_test hdUcr)
+set_target_properties(bsdf_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# Runtime shading environment: textures, address modes, UDIMs, color spaces, transforms, primvars.
+add_executable(shading_env_test shading_env_test.cpp)
+target_link_libraries(shading_env_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade hio)
+add_dependencies(shading_env_test hdUcr)
+set_target_properties(shading_env_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # The files of the command line renderer.
 add_executable(exr_test exr_test.cpp)
 target_link_libraries(exr_test PRIVATE OpenEXR::OpenEXR)
@@ -107,6 +119,42 @@ add_dependencies(exr_test ucr)
 set_target_properties(exr_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 if(UCR_ENABLE_METAL)
+    if(UCR_METAL AND UCR_METALLIB_TOOL AND TARGET MaterialXGenMsl AND TARGET MaterialXRenderMsl)
+        set(_mat_eval_air "${CMAKE_CURRENT_BINARY_DIR}/material_eval_kernel.air")
+        set(_mat_eval_lib "${CMAKE_CURRENT_BINARY_DIR}/material_eval_kernel.metallib")
+        add_custom_command(
+            OUTPUT "${_mat_eval_air}"
+            COMMAND "${UCR_METAL}" -std=metal4.0 -Wall -Werror -ffast-math
+                    -I "${PROJECT_SOURCE_DIR}/src"
+                    -MD -MF "${_mat_eval_air}.d"
+                    -c "${CMAKE_CURRENT_SOURCE_DIR}/material_eval_kernel.metal"
+                    -o "${_mat_eval_air}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/material_eval_kernel.metal"
+            DEPFILE "${_mat_eval_air}.d"
+            COMMENT "Compiling material_oracle_test Metal kernel"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${_mat_eval_lib}"
+            COMMAND "${UCR_METALLIB_TOOL}" "${_mat_eval_air}" -o "${_mat_eval_lib}"
+            DEPENDS "${_mat_eval_air}"
+            COMMENT "Linking material_eval_kernel.metallib"
+            VERBATIM
+        )
+        add_custom_target(material_eval_kernel_metallib DEPENDS "${_mat_eval_lib}")
+
+        add_executable(material_oracle_test material_oracle_test.mm)
+        target_link_libraries(material_oracle_test PRIVATE
+            ucr_material MaterialXGenMsl MaterialXRenderMsl MaterialXRender MaterialXGenShader
+            "-framework Metal" "-framework Foundation")
+        add_dependencies(material_oracle_test material_eval_kernel_metallib)
+        set_target_properties(material_oracle_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+        add_test(NAME material_oracle_test
+                 COMMAND material_oracle_test "${UCR_PXR_ROOT}/libraries" "${_mat_eval_lib}")
+        set_tests_properties(material_oracle_test PROPERTIES
+            ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib")
+    endif()
+
     add_test(NAME exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${CMAKE_CURRENT_SOURCE_DIR}/scenes/m5_products.usda")
     add_test(NAME aov_test COMMAND aov_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
     add_test(NAME mesh_sharing_test COMMAND mesh_sharing_test)
@@ -118,7 +166,9 @@ if(UCR_ENABLE_METAL)
         add_test(NAME cpu_dof_test COMMAND dof_test)
         add_test(NAME cpu_light_test COMMAND light_test)
         add_test(NAME cpu_aov_test COMMAND aov_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
-        set(_cpu_tests cpu_curves_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test)
+        add_test(NAME cpu_bsdf_test COMMAND bsdf_test)
+        add_test(NAME cpu_shading_env_test COMMAND shading_env_test)
+        set(_cpu_tests cpu_curves_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_bsdf_test cpu_shading_env_test)
         if(TARGET volume_test)
             add_test(NAME cpu_volume_test COMMAND volume_test)
             list(APPEND _cpu_tests cpu_volume_test)
@@ -133,6 +183,8 @@ if(UCR_ENABLE_METAL)
     add_test(NAME curves_test COMMAND curves_test)
     add_test(NAME motion_test COMMAND motion_test)
     add_test(NAME dof_test COMMAND dof_test)
+    add_test(NAME bsdf_test COMMAND bsdf_test)
+    add_test(NAME shading_env_test COMMAND shading_env_test)
     if(TARGET volume_test)
         add_test(NAME volume_test COMMAND volume_test)
         set_tests_properties(volume_test PROPERTIES
@@ -146,7 +198,7 @@ if(UCR_ENABLE_METAL)
              --prim /World/RedPlastic --set interactiveCache=1)
     add_test(NAME interactive_instancer_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
-    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test dof_test latency_test interactive_test interactive_lights_test interactive_instancer_test interactive_cache_test PROPERTIES
+    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test dof_test bsdf_test shading_env_test latency_test interactive_test interactive_lights_test interactive_instancer_test interactive_cache_test PROPERTIES
         ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
     add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
     add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)
