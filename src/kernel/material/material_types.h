@@ -57,9 +57,22 @@
 #define UCR_SLOT_STORAGE 68  // rounded up to 16 bytes
 
 // UcrMaterialGpu::flags
-#define UCR_MATERIAL_HAS_OPACITY 0x1u  // geometry_opacity may be below 1 somewhere
-#define UCR_MATERIAL_EMISSIVE 0x2u     // emission may be above 0 somewhere
+#define UCR_MATERIAL_HAS_OPACITY 0x1u       // geometry_opacity may be below 1 somewhere
+#define UCR_MATERIAL_EMISSIVE 0x2u          // emission may be above 0 somewhere
 #define UCR_MATERIAL_VARYING_EMISSION 0x4u  // the program writes emission
+#define UCR_MATERIAL_HAIR 0x8u              // Chiang hair BSDF (slots[0..19] hold UCR_HAIR_SLOT_*)
+
+// Chiang hair BSDF slots (aliasing OpenPBR slots[0..19] when UCR_MATERIAL_HAIR is set).
+// Emission, opacity, normal, and curve_direction (tangent) reuse the standard UCR_SLOT_* offsets.
+#define UCR_HAIR_SLOT_TINT_R 0
+#define UCR_HAIR_SLOT_TINT_TT 3
+#define UCR_HAIR_SLOT_TINT_TRT 6
+#define UCR_HAIR_SLOT_IOR 9
+#define UCR_HAIR_SLOT_ROUGHNESS_R 10    // (longitudinal variance v, azimuthal roughness s)
+#define UCR_HAIR_SLOT_ROUGHNESS_TT 12
+#define UCR_HAIR_SLOT_ROUGHNESS_TRT 14
+#define UCR_HAIR_SLOT_CUTICLE_ANGLE 16  // [0, 1] remapped to [-pi/2, pi/2], default 0.5
+#define UCR_HAIR_SLOT_ABSORPTION 17     // sigma_a RGB
 
 // OpenPBR's optional parts a material uses, in UcrMaterialGpu::flags from bit
 // UCR_MATERIAL_FEATURE_SHIFT on. The kernels are specialised for the features a scene's
@@ -248,6 +261,14 @@ ucr_device_fn uint32_t ucr_instr_opcode(UcrInstr i)
 ucr_device_fn uint32_t ucr_instr_width(UcrInstr i)
 {
     return (i.op >> 16) & 0xfu;
+}
+
+// Signed 8-bit fixed-point mip LOD bias (unit = 1/16 mip level) stored in bits 20..27 of UCR_OP_IMAGE.
+ucr_device_fn float ucr_instr_lod_bias(UcrInstr i)
+{
+    const uint32_t raw = (i.op >> 20) & 0xffu;
+    const int32_t s = raw >= 128u ? int32_t(raw) - 256 : int32_t(raw);
+    return float(s) * (1.0f / 16.0f);
 }
 
 ucr_device_fn uint32_t ucr_instr_arg(UcrInstr i, uint32_t n)

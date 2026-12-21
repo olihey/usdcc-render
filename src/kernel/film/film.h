@@ -102,6 +102,8 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
             ucr_lens_point(u, v, lx, ly);
         }
         ucr_camera_ray(params, float(x) + jx, float(y) + jy, scene.time, lx, ly, origin, direction);
+        const UcrRayDiff rayDiff =
+            ucr_camera_ray_diff(params, float(x) + jx, float(y) + jy, scene.time, lx, ly, origin, direction);
 
         UcrPrimaryAovs aovs;
         aovs.alpha = 0.0f;
@@ -109,8 +111,8 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         aovs.primId = -1;
         aovs.instanceId = -1;
         aovs.elementId = -1;
-        ucr_float3 l =
-            ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs, aov, pixelEstimate);
+        ucr_float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs, aov,
+                                      pixelEstimate, rayDiff);
         if (first)
         {
             film.depth[pixel] = aovs.depth;

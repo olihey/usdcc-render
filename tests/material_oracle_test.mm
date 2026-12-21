@@ -59,7 +59,7 @@ struct TestCpuEnv
     const std::vector<Float4>* primvars = nullptr;
     float timeCode = 0.0f;
 
-    bool texture(uint32_t, float, float, uint32_t, uint32_t, float*) { return false; }
+    bool texture(uint32_t, float, float, uint32_t, uint32_t, float*, float = 0.0f) { return false; }
     bool primvar(uint32_t id, float* out)
     {
         if (!primvars || id >= primvars->size())

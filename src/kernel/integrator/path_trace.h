@@ -10,6 +10,7 @@
 //                        float out[4])
 #pragma once
 
+#include "kernel/closure/chiang_hair.h"
 #include "kernel/closure/openpbr.h"
 #include "kernel/compat/compat.h"
 #include "kernel/film/aov.h"
@@ -109,6 +110,23 @@ ucr_device_fn ucr_float3 ucr_specular_albedo(ucr_float3 f0, float roughness, flo
     return f0 * (rz - 1.04f * a) + ucr_make_float3(white, white, white);
 }
 
+struct UcrRayDiff
+{
+    ucr_float3 dOdx;
+    ucr_float3 dDdx;
+    ucr_float3 dOdy;
+    ucr_float3 dDdy;
+    bool valid;
+};
+
+ucr_device_fn UcrRayDiff ucr_make_empty_ray_diff()
+{
+    UcrRayDiff d;
+    d.dOdx = d.dDdx = d.dOdy = d.dDdy = ucr_make_float3(0.0f, 0.0f, 0.0f);
+    d.valid = false;
+    return d;
+}
+
 struct UcrSurface
 {
     ucr_float3 position;
@@ -118,6 +136,9 @@ struct UcrSurface
     ucr_float3 objectNormal;     // interpolated, as authored
     ucr_float3 tangent;          // world space, along increasing s of "st"
     ucr_float3 bitangent;        // along increasing t
+    ucr_float2 dStDx;            // texture-coordinate differentials for mipmapping
+    ucr_float2 dStDy;
+    float curveRadius;           // world-space fiber radius on round curves, 0 on meshes/spheres
     bool frontFacing;            // the ray hit the side the geometric normal points to
     uint32_t material;
     uint32_t mesh;
@@ -288,6 +309,7 @@ ucr_device_fn UcrSurface ucr_curve_surface_at(UcrSceneView scene, UcrInstanceGpu
         r[2] = r[0] + (r[3] - r[0]) * (2.0f / 3.0f);
     }
     ucr_float3 along;  // in object space
+    float curveRad = 0.0f;
     if ((mesh.flags & UCR_MESH_SPHERES) != 0u)
     {
         s.objectNormal = s.objectPosition - (p[0] + p[3]) * 0.5f;
@@ -304,6 +326,7 @@ ucr_device_fn UcrSurface ucr_curve_surface_at(UcrSceneView scene, UcrInstanceGpu
         along = (e - d) * 3.0f;
         const ucr_float3 bend = (c - b * 2.0f + a) * 6.0f;
         const float radius = rd * q + re * t, widening = (re - rd) * 3.0f;
+        curveRad = radius;
         ucr_float3 out = s.objectPosition - (d * q + e * t);
         const float distance = length(out);
         const bool cap = (t <= 1e-4f || t >= 1.0f - 1e-4f) && distance < 0.99f * radius;
@@ -320,6 +343,7 @@ ucr_device_fn UcrSurface ucr_curve_surface_at(UcrSceneView scene, UcrInstanceGpu
         }
     }
     s.objectNormal = dot(s.objectNormal, s.objectNormal) > 0.0f ? normalize(s.objectNormal) : ucr_make_float3(0.0f, 0.0f, 1.0f);
+    s.curveRadius = curveRad > 0.0f ? curveRad * length(ucr_instance_vector(inst, s.objectNormal)) : 0.0f;
     s.geometricNormal = ucr_instance_normal(inst, s.objectNormal);
     s.frontFacing = dot(s.geometricNormal, direction) < 0.0f;
     if (!s.frontFacing)
@@ -329,6 +353,8 @@ ucr_device_fn UcrSurface ucr_curve_surface_at(UcrSceneView scene, UcrInstanceGpu
     const ucr_float3 tp = t - s.shadingNormal * dot(s.shadingNormal, t);
     s.tangent = dot(tp, tp) > 1e-30f ? normalize(tp) : ucr_make_frame(s.shadingNormal).t;
     s.bitangent = cross(s.shadingNormal, s.tangent);
+    s.dStDx = ucr_make_float2(0.0f, 0.0f);
+    s.dStDy = ucr_make_float2(0.0f, 0.0f);
     return s;
 }
 
@@ -423,8 +449,69 @@ ucr_device_fn UcrSurface ucr_surface_at(UcrSceneView scene, UcrHit hit, ucr_floa
         s.tangent = f.t;
         s.bitangent = f.b;
     }
+    s.dStDx = ucr_make_float2(0.0f, 0.0f);
+    s.dStDy = ucr_make_float2(0.0f, 0.0f);
+    s.curveRadius = 0.0f;
     s.material = inst.material;
     return s;
+}
+
+// Projects primary ray differentials (Igehy 1999) or bounce ray cones onto the hit triangle's
+// "st" primvar to obtain screen-space UV footprints (dStDx, dStDy) for texture mipmapping.
+ucr_device_fn void ucr_surface_uv_diffs(UcrSceneView scene, UcrInstanceGpu inst, UcrMeshGpu mesh,
+                                        float hitT, ucr_float3 direction, UcrRayDiff rayDiff,
+                                        float coneRadius, ucr_private UcrSurface& s)
+{
+    if ((mesh.flags & UCR_MESH_CURVES) != 0u || (!rayDiff.valid && !(coneRadius > 0.0f)))
+        return;
+    const int st = ucr_find_primvar(mesh, UCR_PRIMVAR_ST);
+    if (st < 0 || mesh.primvars[st].width < 2u)
+        return;
+    const ucr_float3 p0 = ucr_load_moving(scene, mesh, mesh.positions, mesh.keyPositions, s.i0);
+    const ucr_float3 p1 = ucr_load_moving(scene, mesh, mesh.positions, mesh.keyPositions, s.i1);
+    const ucr_float3 p2 = ucr_load_moving(scene, mesh, mesh.positions, mesh.keyPositions, s.i2);
+    const ucr_float3 e1 = ucr_instance_vector(inst, p1 - p0);
+    const ucr_float3 e2 = ucr_instance_vector(inst, p2 - p0);
+    const ucr_float3 ng = cross(e1, e2);
+    const float ng2 = dot(ng, ng);
+    if (!(ng2 > 1e-24f))
+        return;
+    const float invNg2 = 1.0f / ng2;
+    const ucr_float3 dBary1 = cross(e2, ng) * invNg2;
+    const ucr_float3 dBary2 = cross(ng, e1) * invNg2;
+
+    const UcrPrimvarGpu pv = mesh.primvars[st];
+    float a[4], b[4], c[4];
+    ucr_primvar_corner(pv, s.primitive, 0, s.i0, a);
+    ucr_primvar_corner(pv, s.primitive, 1, s.i1, b);
+    ucr_primvar_corner(pv, s.primitive, 2, s.i2, c);
+    const ucr_float2 dst1 = ucr_make_float2(b[0] - a[0], b[1] - a[1]);
+    const ucr_float2 dst2 = ucr_make_float2(c[0] - a[0], c[1] - a[1]);
+
+    ucr_float3 dPdx, dPdy;
+    const ucr_float3 n = s.geometricNormal;
+    if (rayDiff.valid)
+    {
+        float dn = dot(direction, n);
+        if (fabs(dn) < 1e-4f)
+            dn = dn < 0.0f ? -1e-4f : 1e-4f;
+        const ucr_float3 rx = rayDiff.dOdx + rayDiff.dDdx * hitT;
+        const ucr_float3 ry = rayDiff.dOdy + rayDiff.dDdy * hitT;
+        dPdx = rx - direction * (dot(rx, n) / dn);
+        dPdy = ry - direction * (dot(ry, n) / dn);
+    }
+    else
+    {
+        const ucr_float3 proj = direction - n * dot(direction, n);
+        const float projLen2 = dot(proj, proj);
+        const ucr_float3 majorDir = projLen2 > 1e-12f ? proj * (1.0f / sqrt(projLen2)) : ucr_make_frame(n).t;
+        const ucr_float3 minorDir = cross(n, majorDir);
+        const float cosTheta = max(fabs(dot(direction, n)), 0.05f);
+        dPdx = majorDir * (coneRadius / cosTheta);
+        dPdy = minorDir * coneRadius;
+    }
+    s.dStDx = dst1 * dot(dPdx, dBary1) + dst2 * dot(dPdx, dBary2);
+    s.dStDy = dst1 * dot(dPdy, dBary1) + dst2 * dot(dPdy, dBary2);
 }
 
 // Moves a ray origin off the surface, scaled to the position's magnitude.
@@ -432,6 +519,26 @@ ucr_device_fn ucr_float3 ucr_offset_origin(ucr_float3 p, ucr_float3 n)
 {
     const float scale = max(max(fabs(p.x), fabs(p.y)), max(fabs(p.z), 1.0f));
     return p + n * (1e-4f * scale);
+}
+
+// Exit origin for a Chiang hair fiber ray: steps cleanly across the cylinder chord on back-side
+// (TT/TRT) scattering so the ray does not self-intersect the back wall of the same hair strand.
+ucr_device_fn ucr_float3 ucr_hair_exit_origin(UcrSurface surface, ucr_float3 dir)
+{
+    const float dn = dot(dir, surface.geometricNormal);
+    if (dn >= 0.0f)
+        return ucr_offset_origin(surface.position, surface.geometricNormal);
+    if (surface.curveRadius > 0.0f)
+    {
+        const float dx = dot(dir, surface.tangent);
+        const float dPerp2 = max(1.0f - dx * dx, 1e-3f);
+        const float chord = min(-2.0f * surface.curveRadius * dn / dPerp2, 8.0f * surface.curveRadius);
+        const float scale = max(max(fabs(surface.position.x), fabs(surface.position.y)),
+                                max(fabs(surface.position.z), 1.0f));
+        const float eps = max(1e-4f * scale, 0.02f * surface.curveRadius);
+        return surface.position + dir * (chord + eps);
+    }
+    return ucr_offset_origin(surface.position, -surface.geometricNormal);
 }
 
 ucr_device_fn void ucr_put_float3(ucr_float3 v, ucr_private float* out)
@@ -453,9 +560,9 @@ struct UcrShadingEnv
     float timeCode;
 
     bool texture(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV,
-                 ucr_private float* out) ucr_method
+                 ucr_private float* out, float lodBias = 0.0f) ucr_method
     {
-        return textures->sample(id, u, v, addrU, addrV, out);
+        return textures->sample(id, u, v, addrU, addrV, surface.dStDx, surface.dStDy, lodBias, out);
     }
     bool primvar(uint32_t id, ucr_private float* out) ucr_method
     {
@@ -797,6 +904,25 @@ ucr_device_fn ucr_float3 ucr_surface_guides(ucr_private const OpenPBR_ResolvedIn
         const float reflected = ucr_luminance(aovs.diffuseAlbedo + aovs.specularAlbedo);
         aovs.noiseFree = reflected < 0.05f * brightest ? 1.0f : 0.0f;
         aovs.diffuseAlbedo += glow / (1.0f + brightest);
+    }
+    return diffuseAlbedo;
+}
+
+ucr_device_fn ucr_float3 ucr_hair_guides(ucr_private const UcrChiangHairPrepared& hair, ucr_float3 n,
+                                         ucr_private UcrPrimaryAovs& aovs)
+{
+    aovs.noiseFree = 0.0f;
+    aovs.normal = n;
+    aovs.specularAlbedo = hair.Ap[0] * hair.tint[0];
+    aovs.diffuseAlbedo = hair.Ap[1] * hair.tint[1] + hair.Ap[2] * hair.tint[2] + hair.Ap[3] * hair.tint[3];
+    aovs.roughness = clamp(sqrt(hair.v[0]), 0.0f, 1.0f);
+    const ucr_float3 diffuseAlbedo = aovs.diffuseAlbedo;
+    const float brightest = max(max(hair.emission.x, hair.emission.y), hair.emission.z);
+    if (brightest > 0.0f)
+    {
+        const float reflected = ucr_luminance(aovs.diffuseAlbedo + aovs.specularAlbedo);
+        aovs.noiseFree = reflected < 0.05f * brightest ? 1.0f : 0.0f;
+        aovs.diffuseAlbedo += hair.emission / (1.0f + brightest);
     }
     return diffuseAlbedo;
 }
@@ -1177,7 +1303,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                                         bool writeAovs,
                                         ucr_private UcrPrimaryAovs& aovs,
                                         ucr_private UcrAovPixel& aov,
-                                        float pixelEstimate = 0.0f)
+                                        float pixelEstimate = 0.0f,
+                                        UcrRayDiff rayDiff = ucr_make_empty_ray_diff())
 {
     if (ucr_feature_aovs)
         aov.beginPath();
@@ -1226,6 +1353,15 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                          (params.debugView == UCR_DEBUG_VIEW_NONE || params.debugView == UCR_DEBUG_VIEW_SAMPLE_COUNT);
     UcrVolumeRng volumeRng;
     volumeRng.state = 0u;
+
+    // Ray cone for secondary-bounce mipmapping, initialized from the primary camera ray differentials.
+    float coneWidth = 0.0f;
+    float coneSpread = 0.0f;
+    if (rayDiff.valid)
+    {
+        coneWidth = 0.5f * (length(rayDiff.dOdx) + length(rayDiff.dOdy));
+        coneSpread = 0.5f * (length(rayDiff.dDdx) + length(rayDiff.dDdy));
+    }
 
     for (uint32_t bounce = 0; bounce <= params.maxBounces;)
     {
@@ -1348,6 +1484,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             scatterMask = medium.linkMask;
             segmentStart = 0.0f;
             minRoughness = max(minRoughness, params.glossyFilter);
+            coneWidth = coneWidth + coneSpread * event.t;
+            coneSpread = min(coneSpread + 0.5f, 1.0f);
+            rayDiff.valid = false;
             primary = false;
             ++bounce;
             continue;
@@ -1374,6 +1513,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 segmentStart = 0.0f;
                 scatterPdf = 0.0f;
                 minRoughness = max(minRoughness, params.glossyFilter);
+                coneWidth = coneWidth + coneSpread * tEvent;
+                coneSpread = min(coneSpread + 0.5f, 1.0f);
+                rayDiff.valid = false;
                 ++bounce;
                 primary = false;
                 continue;
@@ -1419,6 +1561,25 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
 
         const UcrSurface surface = ucr_surface_at(scene, hit, origin, direction);
         const UcrMaterialGpu material = scene.materials[surface.material];
+        const bool isHair = (material.flags & UCR_MATERIAL_HAIR) != 0u;
+        const float hitConeRadius = coneWidth + coneSpread * hit.t;
+
+        // A Chiang hair BSDF already accounts for internal fiber bounces; a ray that emerges
+        // inside a curved hair cylinder and grazes its back wall passes through transparently.
+        if (isHair && !surface.frontFacing && surface.curveRadius > 0.0f)
+        {
+            if (++passThrough > UCR_MAX_PASS_THROUGH)
+                break;
+            origin = ucr_offset_origin(surface.position, direction);
+            segmentStart += hit.t;
+            coneWidth = hitConeRadius;
+            if (rayDiff.valid)
+            {
+                rayDiff.dOdx += rayDiff.dDdx * hit.t;
+                rayDiff.dOdy += rayDiff.dDdy * hit.t;
+            }
+            continue;
+        }
 
         // The material's inputs: folded constants, then the program for what varies.
         float slots[UCR_SLOT_STORAGE];
@@ -1432,6 +1593,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             if (ucr_feature_motion && env.instance.motionKeys > 1u)
                 ucr_move_instance(scene, env.instance);
             env.surface = surface;
+            ucr_surface_uv_diffs(scene, env.instance, env.mesh, hit.t, direction, rayDiff, hitConeRadius, env.surface);
             env.textures = &textures;
             env.timeCode = params.frame;
             ucr_material_run(scene.materialCode + material.codeOffset, material.codeCount,
@@ -1448,6 +1610,12 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                     break;
                 origin = ucr_offset_origin(surface.position, -surface.geometricNormal);
                 segmentStart += hit.t;
+                coneWidth = hitConeRadius;
+                if (rayDiff.valid)
+                {
+                    rayDiff.dOdx += rayDiff.dDdx * hit.t;
+                    rayDiff.dOdy += rayDiff.dDdy * hit.t;
+                }
                 continue;
             }
         }
@@ -1475,19 +1643,12 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                        ucr_make_float3(0.5f, 0.5f, 0.5f);
             if (params.debugView == UCR_DEBUG_VIEW_GEOMETRIC_NORMAL)
                 return surface.geometricNormal * 0.5f + ucr_make_float3(0.5f, 0.5f, 0.5f);
+            if (isHair)
+                return ucr_slot3(slots, UCR_HAIR_SLOT_TINT_R) * exp(-max(ucr_slot3(slots, UCR_HAIR_SLOT_ABSORPTION), ucr_make_float3(0.0f, 0.0f, 0.0f)));
             return ucr_slot3(slots, UCR_SLOT_BASE_COLOR);
         }
 
-        OpenPBR_ResolvedInputs inputs = ucr_resolve_openpbr(slots);
-        // A volumetric surface is an interface between outside and inside, so it keeps its
-        // outward normal and OpenPBR tells the sides apart. Other surfaces face the viewer.
-        const bool volumetric = ucr_feature_translucency && !inputs.geometry_thin_walled &&
-                                (inputs.transmission_weight > 0.0f || inputs.subsurface_weight > 0.0f);
-        const bool transmissive = ucr_feature_translucency && (volumetric || inputs.transmission_weight > 0.0f ||
-                                  (inputs.geometry_thin_walled && inputs.subsurface_weight > 0.0f));
-        const float side = volumetric && !surface.frontFacing ? -1.0f : 1.0f;
         const ucr_float3 wo = -direction;
-
         ucr_float3 n = ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_NORMAL, surface.shadingNormal);
         if (dot(n, surface.geometricNormal) < 0.0f)
             n = -n;
@@ -1496,263 +1657,356 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         if (dot(n, wo) <= 1e-4f)
             n = surface.geometricNormal;
         const ucr_float3 t = ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_TANGENT, surface.tangent);
-        const float handed =
-            dot(cross(surface.shadingNormal, surface.tangent), surface.bitangent) < 0.0f ? -1.0f : 1.0f;
-        inputs.geometry_basis = openpbr_make_basis(n * side, t, handed);
-        ucr_float3 cn = ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_COAT_NORMAL, n);
-        if (dot(cn, surface.geometricNormal) < 0.0f)
-            cn = -cn;
-        if (dot(cn, wo) <= 1e-4f)
-            cn = surface.geometricNormal;
-        const ucr_float3 ct = ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_COAT_TANGENT, t);
-        inputs.geometry_coat_basis = openpbr_make_basis(cn * side, ct, handed);
 
-        if (minRoughness > 0.0f)
-        {
-            inputs.specular_roughness = max(inputs.specular_roughness, minRoughness);
-            inputs.coat_roughness = max(inputs.coat_roughness, minRoughness);
-        }
-
-        if ((ucr_feature_interactive || ucr_feature_aovs) && primary)
-        {
-            aovs.position = surface.position;
-            aovs.objectPosition = surface.objectPosition;
-            aovs.instance = surface.instance;
-            const ucr_float3 diffuseAlbedo = ucr_surface_guides(inputs, n, wo, aovs);
-            if (ucr_feature_aovs)
-            {
-                ucr_write_surface_aovs(scene, surface, aovs, diffuseAlbedo, writeAovs, aov);
-                ucr_follow_guides(guides, aovs, true, aov);
-            }
-        }
-        else if (ucr_feature_aovs && guides.on)
-        {
-            UcrPrimaryAovs seen = aovs;
-            ucr_surface_guides(inputs, n, wo, seen);
-            ucr_follow_guides(guides, seen, false, aov);
-        }
-
-        const OpenPBR_PreparedBsdf prepared = openpbr_prepare(
-            inputs, throughput, OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
-
-        // Guiding where the surface scatters widely (diffuse or rough, not transmissive), from
-        // the vertices that still train the grid; it samples once its cell has learnt enough
-        // directional concentration in the local upper hemisphere.
-        const float diffuseShare = inputs.base_weight * (1.0f - inputs.base_metalness);
-        const bool rough = diffuseShare > 0.2f || inputs.specular_roughness >= 0.25f;
-        uint32_t guideCell = UCR_GUIDE_NO_CELL;
-        float guideProb = 0.0f;
-        float guideZ = 0.0f, guideInvZ = 0.0f;
-        if (ucr_feature_guiding && rough && !transmissive && guideVertices < UCR_GUIDE_VERTICES)
-        {
-            guideCell = guideTraining ? ucr_guide_claim(scene.guide, surface.position, camera)
-                                      : ucr_guide_find(scene.guide, surface.position, camera);
-            guideVertices += guideCell != UCR_GUIDE_NO_CELL ? 1u : 0u;
-            const float cellProb = ucr_guide_prob(scene.guide, guideCell);
-            if (cellProb > 0.0f)
-            {
-                guideZ = ucr_guide_product_z(scene.guide, guideCell, n);
-                if (guideZ > 1.5f * UCR_GUIDE_UNIFORM * (0.25f * UCR_INV_PI))
-                {
-                    guideProb = cellProb;
-                    guideInvZ = 1.0f / guideZ;
-                }
-            }
-        }
-
-        // Emission, weighted against next event estimation when it samples this triangle.
-        float emissionWeight = 1.0f;
-        if (ucr_feature_emitters && !primary && scatterPdf > 0.0f && ucr_luminance(prepared.emission) > 0.0f)
-        {
-            const uint32_t offset = scene.instances[surface.instance].emitterOffset;
-            if (offset != UCR_NO_EMITTER)
-            {
-                const float pick = ucr_emitter_pick_pdf(picker, offset + surface.primitive, scatterPoint,
-                                                        scatterNormal, scatterTwoSided);
-                const float lightPdf =
-                    ucr_triangle_pdf(scene, surface.instance, surface.primitive, direction, segmentStart + hit.t);
-                emissionWeight = ucr_power_heuristic(scatterPdf, pick * lightPdf);
-            }
-        }
-        const ucr_float3 emitted = ucr_clamp_indirect(throughput * prepared.emission * emissionWeight, clampHere);
-        radiance += emitted;
-        if (ucr_feature_aovs)
-            aov.add(emitted, UCR_LPE_END_EMISSION);
-        if (bounce == params.maxBounces)
-            break;
-
-        // The second surface, where the first one scattered widely and this one does: the cache knows
-        // what is still to come, about.
-        if (ucr_feature_cache && bounce == 1u && !transmissive && !inVolume && rough && minRoughness >= 0.25f)
-        {
-            const ucr_float3 dark = ucr_make_float3(0.02f, 0.02f, 0.02f);
-            const float dielectric = (inputs.specular_ior - 1.0f) / (inputs.specular_ior + 1.0f);
-            const ucr_float3 f0 = inputs.specular_color * (inputs.specular_weight * dielectric * dielectric) *
-                                      (1.0f - inputs.base_metalness) +
-                                  inputs.base_color * (inputs.base_weight * inputs.base_metalness);
-            const ucr_float3 albedo =
-                max(inputs.base_color * diffuseShare + ucr_specular_albedo(f0, inputs.specular_roughness, max(dot(n, wo), 0.0f)), dark);
-            if (scene.cache.trains)
-            {
-                cached = true;
-                cacheBefore = radiance;
-                cacheScale = throughput * albedo;
-                ucr_global UcrCacheSample* keep = scene.cache.samples + scene.cache.sample;
-                for (int k = 0; k < 3; ++k)
-                {
-                    keep->position[k] = surface.position[k];
-                    keep->normal[k] = n[k];
-                    keep->view[k] = wo[k];
-                }
-                keep->roughness = inputs.specular_roughness;
-            }
-            else if (scene.cache.use != 0u)
-            {
-                radiance += ucr_clamp_indirect(throughput * albedo *
-                                                   ucr_cache_read(scene.cache.parameters, surface.position, n, wo,
-                                                                  inputs.specular_roughness, scene.cache.eye),
-                                               params.clampIndirect);
-                break;
-            }
-        }
-
-        // Next event estimation for one light. Only its contribution is kept: the shadow ray is
-        // traced once the BSDF is no longer needed, so its large state is not live across a
-        // ray query.
         ucr_float3 lightContribution = ucr_make_float3(0.0f, 0.0f, 0.0f);
         ucr_float3 toLight = ucr_make_float3(0.0f, 0.0f, 1.0f);
         float lightDistance = UCR_LIGHT_INFINITE;
         const uint32_t receiverMask = scene.instances[surface.instance].linkMask;
         uint32_t shadowMask = UCR_LINK_ALL;
-        ucr_float3 lightDiffuse = ucr_make_float3(0.0f, 0.0f, 0.0f);  // the contribution's diffuse part
+        ucr_float3 lightDiffuse = ucr_make_float3(0.0f, 0.0f, 0.0f);
         uint32_t lightEnd = UCR_LPE_END_EMISSION;
-        if (params.infiniteLightCount + params.emitterCount > 0u)
-        {
-            rng.dimension = bounceBase + 0u;
-            float pickPdf, reciprocal;  // of the light for the weight against BSDF rays, and of the sample
-            UcrLightSample ls;
-            if (ucr_feature_reuse && primary && !transmissive)
-            {
-                UcrReusePoint at;
-                at.position = surface.position;
-                at.eye = origin;
-                at.normal = n;
-                at.view = wo;
-                at.diffuse = ucr_luminance(inputs.base_color) * inputs.base_weight * (1.0f - inputs.base_metalness);
-                at.specular = ucr_luminance(aovs.specularAlbedo);
-                at.roughness = aovs.roughness;
-                at.linkMask = receiverMask;
-                const UcrReuseChoice chosen = ucr_choose_light(params, scene, textures, picker, at, surface.objectPosition,
-                                                               surface.instance, rng);
-                ls.pdf = 0.0f;
-                ls.delta = false;
-                ls.distance = UCR_LIGHT_INFINITE;
-                ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
-                ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
-                pickPdf = 0.0f;
-                if (chosen.weight > 0.0f)
-                {
-                    ls = ucr_reused_light(scene, textures, chosen.light, chosen.u0, chosen.u1, surface.position,
-                                          receiverMask, shadowMask, lightEnd);
-                    pickPdf = (chosen.light & UCR_REUSE_INFINITE) != 0u
-                                  ? ucr_infinite_pick_pdf(picker, chosen.light & ~UCR_REUSE_INFINITE, surface.position, n, false)
-                                  : ucr_emitter_pick_pdf(picker, chosen.light, surface.position, n, false);
-                }
-                reciprocal = chosen.weight / ls.pdf;
-            }
-            else
-            {
-                ls = ucr_sample_a_light(params, scene, textures, picker, surface.position, n, transmissive, receiverMask,
-                                        rng, pickPdf, shadowMask, lightEnd);
-                reciprocal = 1.0f / (pickPdf * ls.pdf);
-            }
-            toLight = ls.direction;
-            lightDistance = ls.distance;
-            if (ls.pdf > 0.0f && (transmissive || dot(toLight, surface.geometricNormal) > 0.0f))
-            {
-                const OpenPBR_DiffuseSpecular lobes = openpbr_eval(prepared, toLight);
-                const ucr_float3 f = openpbr_get_sum_of_diffuse_specular(lobes);
-                if (ucr_luminance(f) > 0.0f && ucr_luminance(ls.radiance) > 0.0f)
-                {
-                    // A shadow-linked light only comes through here (ucr_lights_along_ray).
-                    // The pdf of reaching the light by the BSDF-or-guide sample below.
-                    float w = 1.0f;
-                    if (!ls.delta && shadowMask == UCR_LINK_ALL)
-                    {
-                        float scatterPdfToLight = openpbr_pdf(prepared, toLight);
-                        if (guideProb > 0.0f)
-                            scatterPdfToLight =
-                                guideProb * ucr_guide_product_pdf(scene.guide, guideCell, n, guideInvZ, toLight) +
-                                (1.0f - guideProb) * scatterPdfToLight;
-                        w = ucr_power_heuristic(pickPdf * ls.pdf, scatterPdfToLight);
-                    }
-                    lightContribution = throughput * f * ls.radiance * (w * reciprocal);
-                    if (ucr_feature_aovs)
-                        lightDiffuse = throughput * lobes.diffuse * ls.radiance * (w * reciprocal);
-                }
-            }
-        }
 
-        // Continue the path.
-        float r0, r1, r2;
-        ucr_rng_at3(rng, bounceBase + 1u, r0, r1, r2);
-        ucr_float3 wi;
+        ucr_float3 wi = ucr_make_float3(0.0f, 0.0f, 1.0f);
         ucr_float3 sampleWeight = ucr_make_float3(0.0f, 0.0f, 0.0f);
         float pdf = 0.0f;
         OpenPBR_BsdfLobeType lobe = OpenPBR_BsdfLobeTypeNone;
-        OpenPBR_DiffuseSpecular scattered = openpbr_make_zero_diffuse_specular();  // which lobes carry it
-        // One-sample MIS of the guide and the BSDF: the direction comes from either, its pdf
-        // is their mix. Delta lobes only the BSDF samples, so their weight is that of choosing it.
-        // The choice reuses the first random number, stretched back to [0, 1) in either
-        // branch: drawing one more only at guided vertices would shift every later dimension
-        // of the path and lose the sampler's stratification.
-        // (Alternating guide and BSDF over a pixel's samples instead is biased past the first
-        // bounce: even and odd samples reach different vertices there.)
-        const bool guided = guideProb > 0.0f && r0 < guideProb;
-        if (guideProb > 0.0f)
-            r0 = guided ? r0 / guideProb : (r0 - guideProb) / (1.0f - guideProb);
-        r0 = min(r0, 0.99999994f);
-        if (guided)
+        OpenPBR_DiffuseSpecular scattered = openpbr_make_zero_diffuse_specular();
+        bool volumetric = false;
+        bool transmissive = isHair;
+        bool enteredVolume = false;
+        OpenPBR_HomogeneousVolume nextVolume = volume;
+        uint32_t guideCell = UCR_GUIDE_NO_CELL;
+        float bounceRoughness = 1.0f;
+
+        if (isHair)
         {
-            float guidePdf = 0.0f;
-            wi = ucr_guide_product_sample(scene.guide, guideCell, n, guideZ, r0, r1, guidePdf);
-            pdf = guideProb * guidePdf + (1.0f - guideProb) * openpbr_pdf(prepared, wi);
-            if (pdf > 0.0f)
+            const UcrChiangHairPrepared hair = ucr_chiang_hair_prepare(slots, n, t, wo, minRoughness);
+            if ((ucr_feature_interactive || ucr_feature_aovs) && primary)
             {
-                scattered = openpbr_eval(prepared, wi);
-                sampleWeight = openpbr_get_sum_of_diffuse_specular(scattered) / pdf;
+                aovs.position = surface.position;
+                aovs.objectPosition = surface.objectPosition;
+                aovs.instance = surface.instance;
+                const ucr_float3 diffuseAlbedo = ucr_hair_guides(hair, n, aovs);
+                if (ucr_feature_aovs)
+                {
+                    ucr_write_surface_aovs(scene, surface, aovs, diffuseAlbedo, writeAovs, aov);
+                    ucr_follow_guides(guides, aovs, true, aov);
+                }
             }
-            lobe = OpenPBR_BsdfLobeTypeReflection |
-                   (diffuseShare > 0.2f ? OpenPBR_BsdfLobeTypeDiffuse : OpenPBR_BsdfLobeTypeGlossy);
+            else if (ucr_feature_aovs && guides.on)
+            {
+                UcrPrimaryAovs seen = aovs;
+                ucr_hair_guides(hair, n, seen);
+                ucr_follow_guides(guides, seen, false, aov);
+            }
+
+            float emissionWeight = 1.0f;
+            if (ucr_feature_emitters && !primary && scatterPdf > 0.0f && ucr_luminance(hair.emission) > 0.0f)
+            {
+                const uint32_t offset = scene.instances[surface.instance].emitterOffset;
+                if (offset != UCR_NO_EMITTER)
+                {
+                    const float pick = ucr_emitter_pick_pdf(picker, offset + surface.primitive, scatterPoint,
+                                                            scatterNormal, scatterTwoSided);
+                    const float lightPdf =
+                        ucr_triangle_pdf(scene, surface.instance, surface.primitive, direction, segmentStart + hit.t);
+                    emissionWeight = ucr_power_heuristic(scatterPdf, pick * lightPdf);
+                }
+            }
+            const ucr_float3 emitted = ucr_clamp_indirect(throughput * hair.emission * emissionWeight, clampHere);
+            radiance += emitted;
+            if (ucr_feature_aovs)
+                aov.add(emitted, UCR_LPE_END_EMISSION);
+            if (bounce == params.maxBounces)
+                break;
+
+            if (params.infiniteLightCount + params.emitterCount > 0u)
+            {
+                rng.dimension = bounceBase + 0u;
+                float pickPdf = 0.0f;
+                const UcrLightSample ls = ucr_sample_a_light(params, scene, textures, picker, surface.position, n, true,
+                                                             receiverMask, rng, pickPdf, shadowMask, lightEnd);
+                toLight = ls.direction;
+                lightDistance = ls.distance;
+                if (ls.pdf > 0.0f)
+                {
+                    const ucr_float3 f = ucr_chiang_hair_eval(hair, toLight);
+                    if (ucr_luminance(f) > 0.0f && ucr_luminance(ls.radiance) > 0.0f)
+                    {
+                        float w = 1.0f;
+                        if (!ls.delta && shadowMask == UCR_LINK_ALL)
+                            w = ucr_power_heuristic(pickPdf * ls.pdf, ucr_chiang_hair_pdf(hair, toLight));
+                        lightContribution = throughput * f * ls.radiance * (w / (pickPdf * ls.pdf));
+                    }
+                }
+            }
+
+            float r0, r1, r2;
+            ucr_rng_at3(rng, bounceBase + 1u, r0, r1, r2);
+            ucr_chiang_hair_sample(hair, ucr_make_float3(r0, r1, r2), wi, sampleWeight, pdf);
+            lobe = OpenPBR_BsdfLobeTypeGlossy;
+            scattered.specular = sampleWeight;
+            bounceRoughness = clamp(sqrt(hair.v[0]), 0.0f, 1.0f);
         }
         else
         {
-            openpbr_sample(prepared, ucr_make_float3(r0, r1, r2), wi, scattered, pdf, lobe);
-            sampleWeight = openpbr_get_sum_of_diffuse_specular(scattered);
-            if (guideProb > 0.0f && pdf > 0.0f)
+            OpenPBR_ResolvedInputs inputs = ucr_resolve_openpbr(slots);
+            // A volumetric surface is an interface between outside and inside, so it keeps its
+            // outward normal and OpenPBR tells the sides apart. Other surfaces face the viewer.
+            volumetric = ucr_feature_translucency && !inputs.geometry_thin_walled &&
+                         (inputs.transmission_weight > 0.0f || inputs.subsurface_weight > 0.0f);
+            transmissive = ucr_feature_translucency && (volumetric || inputs.transmission_weight > 0.0f ||
+                           (inputs.geometry_thin_walled && inputs.subsurface_weight > 0.0f));
+            const float side = volumetric && !surface.frontFacing ? -1.0f : 1.0f;
+
+            const float handed =
+                dot(cross(surface.shadingNormal, surface.tangent), surface.bitangent) < 0.0f ? -1.0f : 1.0f;
+            inputs.geometry_basis = openpbr_make_basis(n * side, t, handed);
+            ucr_float3 cn = ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_COAT_NORMAL, n);
+            if (dot(cn, surface.geometricNormal) < 0.0f)
+                cn = -cn;
+            if (dot(cn, wo) <= 1e-4f)
+                cn = surface.geometricNormal;
+            const ucr_float3 ct = ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_COAT_TANGENT, t);
+            inputs.geometry_coat_basis = openpbr_make_basis(cn * side, ct, handed);
+
+            if (minRoughness > 0.0f)
             {
-                if ((lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u)
-                    sampleWeight *= 1.0f / (1.0f - guideProb);
-                else
+                inputs.specular_roughness = max(inputs.specular_roughness, minRoughness);
+                inputs.coat_roughness = max(inputs.coat_roughness, minRoughness);
+            }
+
+            if ((ucr_feature_interactive || ucr_feature_aovs) && primary)
+            {
+                aovs.position = surface.position;
+                aovs.objectPosition = surface.objectPosition;
+                aovs.instance = surface.instance;
+                const ucr_float3 diffuseAlbedo = ucr_surface_guides(inputs, n, wo, aovs);
+                if (ucr_feature_aovs)
                 {
-                    const float mixed =
-                        guideProb * ucr_guide_product_pdf(scene.guide, guideCell, n, guideInvZ, wi) +
-                        (1.0f - guideProb) * pdf;
-                    sampleWeight *= pdf / mixed;
-                    pdf = mixed;
+                    ucr_write_surface_aovs(scene, surface, aovs, diffuseAlbedo, writeAovs, aov);
+                    ucr_follow_guides(guides, aovs, true, aov);
                 }
             }
+            else if (ucr_feature_aovs && guides.on)
+            {
+                UcrPrimaryAovs seen = aovs;
+                ucr_surface_guides(inputs, n, wo, seen);
+                ucr_follow_guides(guides, seen, false, aov);
+            }
+
+            const OpenPBR_PreparedBsdf prepared = openpbr_prepare(
+                inputs, throughput, OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
+
+            // Guiding where the surface scatters widely (diffuse or rough, not transmissive), from
+            // the vertices that still train the grid; it samples once its cell has learnt enough
+            // directional concentration in the local upper hemisphere.
+            const float diffuseShare = inputs.base_weight * (1.0f - inputs.base_metalness);
+            const bool rough = diffuseShare > 0.2f || inputs.specular_roughness >= 0.25f;
+            float guideProb = 0.0f;
+            float guideZ = 0.0f, guideInvZ = 0.0f;
+            if (ucr_feature_guiding && rough && !transmissive && guideVertices < UCR_GUIDE_VERTICES)
+            {
+                guideCell = guideTraining ? ucr_guide_claim(scene.guide, surface.position, camera)
+                                          : ucr_guide_find(scene.guide, surface.position, camera);
+                guideVertices += guideCell != UCR_GUIDE_NO_CELL ? 1u : 0u;
+                const float cellProb = ucr_guide_prob(scene.guide, guideCell);
+                if (cellProb > 0.0f)
+                {
+                    guideZ = ucr_guide_product_z(scene.guide, guideCell, n);
+                    if (guideZ > 1.5f * UCR_GUIDE_UNIFORM * (0.25f * UCR_INV_PI))
+                    {
+                        guideProb = cellProb;
+                        guideInvZ = 1.0f / guideZ;
+                    }
+                }
+            }
+
+            // Emission, weighted against next event estimation when it samples this triangle.
+            float emissionWeight = 1.0f;
+            if (ucr_feature_emitters && !primary && scatterPdf > 0.0f && ucr_luminance(prepared.emission) > 0.0f)
+            {
+                const uint32_t offset = scene.instances[surface.instance].emitterOffset;
+                if (offset != UCR_NO_EMITTER)
+                {
+                    const float pick = ucr_emitter_pick_pdf(picker, offset + surface.primitive, scatterPoint,
+                                                            scatterNormal, scatterTwoSided);
+                    const float lightPdf =
+                        ucr_triangle_pdf(scene, surface.instance, surface.primitive, direction, segmentStart + hit.t);
+                    emissionWeight = ucr_power_heuristic(scatterPdf, pick * lightPdf);
+                }
+            }
+            const ucr_float3 emitted = ucr_clamp_indirect(throughput * prepared.emission * emissionWeight, clampHere);
+            radiance += emitted;
+            if (ucr_feature_aovs)
+                aov.add(emitted, UCR_LPE_END_EMISSION);
+            if (bounce == params.maxBounces)
+                break;
+
+            // The second surface, where the first one scattered widely and this one does: the cache knows
+            // what is still to come, about.
+            if (ucr_feature_cache && bounce == 1u && !transmissive && !inVolume && rough && minRoughness >= 0.25f)
+            {
+                const ucr_float3 dark = ucr_make_float3(0.02f, 0.02f, 0.02f);
+                const float dielectric = (inputs.specular_ior - 1.0f) / (inputs.specular_ior + 1.0f);
+                const ucr_float3 f0 = inputs.specular_color * (inputs.specular_weight * dielectric * dielectric) *
+                                          (1.0f - inputs.base_metalness) +
+                                      inputs.base_color * (inputs.base_weight * inputs.base_metalness);
+                const ucr_float3 albedo =
+                    max(inputs.base_color * diffuseShare + ucr_specular_albedo(f0, inputs.specular_roughness, max(dot(n, wo), 0.0f)), dark);
+                if (scene.cache.trains)
+                {
+                    cached = true;
+                    cacheBefore = radiance;
+                    cacheScale = throughput * albedo;
+                    ucr_global UcrCacheSample* keep = scene.cache.samples + scene.cache.sample;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        keep->position[k] = surface.position[k];
+                        keep->normal[k] = n[k];
+                        keep->view[k] = wo[k];
+                    }
+                    keep->roughness = inputs.specular_roughness;
+                }
+                else if (scene.cache.use != 0u)
+                {
+                    radiance += ucr_clamp_indirect(throughput * albedo *
+                                                       ucr_cache_read(scene.cache.parameters, surface.position, n, wo,
+                                                                      inputs.specular_roughness, scene.cache.eye),
+                                                   params.clampIndirect);
+                    break;
+                }
+            }
+
+            // Next event estimation for one light. Only its contribution is kept: the shadow ray is
+            // traced once the BSDF is no longer needed, so its large state is not live across a
+            // ray query.
+            if (params.infiniteLightCount + params.emitterCount > 0u)
+            {
+                rng.dimension = bounceBase + 0u;
+                float pickPdf, reciprocal;  // of the light for the weight against BSDF rays, and of the sample
+                UcrLightSample ls;
+                if (ucr_feature_reuse && primary && !transmissive)
+                {
+                    UcrReusePoint at;
+                    at.position = surface.position;
+                    at.eye = origin;
+                    at.normal = n;
+                    at.view = wo;
+                    at.diffuse = ucr_luminance(inputs.base_color) * inputs.base_weight * (1.0f - inputs.base_metalness);
+                    at.specular = ucr_luminance(aovs.specularAlbedo);
+                    at.roughness = aovs.roughness;
+                    at.linkMask = receiverMask;
+                    const UcrReuseChoice chosen = ucr_choose_light(params, scene, textures, picker, at, surface.objectPosition,
+                                                                   surface.instance, rng);
+                    ls.pdf = 0.0f;
+                    ls.delta = false;
+                    ls.distance = UCR_LIGHT_INFINITE;
+                    ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
+                    ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
+                    pickPdf = 0.0f;
+                    if (chosen.weight > 0.0f)
+                    {
+                        ls = ucr_reused_light(scene, textures, chosen.light, chosen.u0, chosen.u1, surface.position,
+                                              receiverMask, shadowMask, lightEnd);
+                        pickPdf = (chosen.light & UCR_REUSE_INFINITE) != 0u
+                                      ? ucr_infinite_pick_pdf(picker, chosen.light & ~UCR_REUSE_INFINITE, surface.position, n, false)
+                                      : ucr_emitter_pick_pdf(picker, chosen.light, surface.position, n, false);
+                    }
+                    reciprocal = chosen.weight / ls.pdf;
+                }
+                else
+                {
+                    ls = ucr_sample_a_light(params, scene, textures, picker, surface.position, n, transmissive, receiverMask,
+                                            rng, pickPdf, shadowMask, lightEnd);
+                    reciprocal = 1.0f / (pickPdf * ls.pdf);
+                }
+                toLight = ls.direction;
+                lightDistance = ls.distance;
+                if (ls.pdf > 0.0f && (transmissive || dot(toLight, surface.geometricNormal) > 0.0f))
+                {
+                    const OpenPBR_DiffuseSpecular lobes = openpbr_eval(prepared, toLight);
+                    const ucr_float3 f = openpbr_get_sum_of_diffuse_specular(lobes);
+                    if (ucr_luminance(f) > 0.0f && ucr_luminance(ls.radiance) > 0.0f)
+                    {
+                        // A shadow-linked light only comes through here (ucr_lights_along_ray).
+                        // The pdf of reaching the light by the BSDF-or-guide sample below.
+                        float w = 1.0f;
+                        if (!ls.delta && shadowMask == UCR_LINK_ALL)
+                        {
+                            float scatterPdfToLight = openpbr_pdf(prepared, toLight);
+                            if (guideProb > 0.0f)
+                                scatterPdfToLight =
+                                    guideProb * ucr_guide_product_pdf(scene.guide, guideCell, n, guideInvZ, toLight) +
+                                    (1.0f - guideProb) * scatterPdfToLight;
+                            w = ucr_power_heuristic(pickPdf * ls.pdf, scatterPdfToLight);
+                        }
+                        lightContribution = throughput * f * ls.radiance * (w * reciprocal);
+                        if (ucr_feature_aovs)
+                            lightDiffuse = throughput * lobes.diffuse * ls.radiance * (w * reciprocal);
+                    }
+                }
+            }
+
+            // Continue the path.
+            float r0, r1, r2;
+            ucr_rng_at3(rng, bounceBase + 1u, r0, r1, r2);
+            // One-sample MIS of the guide and the BSDF: the direction comes from either, its pdf
+            // is their mix. Delta lobes only the BSDF samples, so their weight is that of choosing it.
+            // The choice reuses the first random number, stretched back to [0, 1) in either
+            // branch: drawing one more only at guided vertices would shift every later dimension
+            // of the path and lose the sampler's stratification.
+            // (Alternating guide and BSDF over a pixel's samples instead is biased past the first
+            // bounce: even and odd samples reach different vertices there.)
+            const bool guided = guideProb > 0.0f && r0 < guideProb;
+            if (guideProb > 0.0f)
+                r0 = guided ? r0 / guideProb : (r0 - guideProb) / (1.0f - guideProb);
+            r0 = min(r0, 0.99999994f);
+            if (guided)
+            {
+                float guidePdf = 0.0f;
+                wi = ucr_guide_product_sample(scene.guide, guideCell, n, guideZ, r0, r1, guidePdf);
+                pdf = guideProb * guidePdf + (1.0f - guideProb) * openpbr_pdf(prepared, wi);
+                if (pdf > 0.0f)
+                {
+                    scattered = openpbr_eval(prepared, wi);
+                    sampleWeight = openpbr_get_sum_of_diffuse_specular(scattered) / pdf;
+                }
+                lobe = OpenPBR_BsdfLobeTypeReflection |
+                       (diffuseShare > 0.2f ? OpenPBR_BsdfLobeTypeDiffuse : OpenPBR_BsdfLobeTypeGlossy);
+            }
+            else
+            {
+                openpbr_sample(prepared, ucr_make_float3(r0, r1, r2), wi, scattered, pdf, lobe);
+                sampleWeight = openpbr_get_sum_of_diffuse_specular(scattered);
+                if (guideProb > 0.0f && pdf > 0.0f)
+                {
+                    if ((lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u)
+                        sampleWeight *= 1.0f / (1.0f - guideProb);
+                    else
+                    {
+                        const float mixed =
+                            guideProb * ucr_guide_product_pdf(scene.guide, guideCell, n, guideInvZ, wi) +
+                            (1.0f - guideProb) * pdf;
+                        sampleWeight *= pdf / mixed;
+                        pdf = mixed;
+                    }
+                }
+            }
+            enteredVolume = volumetric && pdf > 0.0f;
+            if (enteredVolume)
+                nextVolume = prepared.volume;
+            bounceRoughness = (lobe & (OpenPBR_BsdfLobeTypeDiffuse | OpenPBR_BsdfLobeTypeVolume)) != 0u ? 1.0f
+                              : (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u ? 0.0f
+                                                                             : inputs.specular_roughness;
         }
-        const bool enteredVolume = volumetric && pdf > 0.0f;
-        OpenPBR_HomogeneousVolume nextVolume = volume;
-        if (enteredVolume)
-            nextVolume = prepared.volume;
 
         if (ucr_luminance(lightContribution) > 0.0f)
         {
             const bool above = dot(toLight, surface.geometricNormal) > 0.0f;
-            const ucr_float3 shadowOrigin = ucr_offset_origin(
-                surface.position, above ? surface.geometricNormal : -surface.geometricNormal);
+            const ucr_float3 shadowOrigin =
+                isHair ? ucr_hair_exit_origin(surface, toLight)
+                       : ucr_offset_origin(surface.position, above ? surface.geometricNormal : -surface.geometricNormal);
             const float tMax = lightDistance >= UCR_LIGHT_INFINITE ? UCR_RAY_FAR : lightDistance * 0.999f;
             const float clear =
                 ucr_shadow_transmittance(params, scene, tracer, textures, shadowOrigin, toLight, tMax, shadowMask);
@@ -1777,12 +2031,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         // A delta lobe's direction cannot be sampled by next event estimation.
         scatterPdf = (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u ? 0.0f : pdf;
         if (params.glossyFilter > 0.0f)
-        {
-            const float lobeRoughness = (lobe & (OpenPBR_BsdfLobeTypeDiffuse | OpenPBR_BsdfLobeTypeVolume)) != 0u ? 1.0f
-                                        : (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u ? 0.0f
-                                                                                       : inputs.specular_roughness;
-            minRoughness = max(minRoughness, params.glossyFilter * lobeRoughness);
-        }
+            minRoughness = max(minRoughness, params.glossyFilter * bounceRoughness);
 
         const bool through = dot(wi, surface.geometricNormal) < 0.0f;
         if (through && !transmissive)
@@ -1838,14 +2087,18 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             }
         }
 
-        origin = ucr_offset_origin(surface.position,
-                                   through ? -surface.geometricNormal : surface.geometricNormal);
+        origin = isHair ? ucr_hair_exit_origin(surface, wi)
+                        : ucr_offset_origin(surface.position,
+                                            through ? -surface.geometricNormal : surface.geometricNormal);
         scatterPoint = surface.position;
         scatterNormal = n;
         scatterTwoSided = transmissive;
         scatterMask = receiverMask;
         segmentStart = 0.0f;
         direction = wi;
+        coneWidth = hitConeRadius;
+        coneSpread = min(coneSpread + 0.5f * bounceRoughness, 1.0f);
+        rayDiff.valid = false;
         primary = false;
         ++bounce;
     }
@@ -1929,4 +2182,26 @@ ucr_device_fn void ucr_camera_ray(ucr_constant UcrFrameParams& params,
     }
     origin = nearPoint;
     direction = normalize(farPoint - nearPoint);
+}
+
+// One-pixel camera ray differentials (dO/dx, dD/dx, dO/dy, dD/dy) for primary texture mipmapping.
+ucr_device_fn UcrRayDiff ucr_camera_ray_diff(ucr_constant UcrFrameParams& params,
+                                             float px,
+                                             float py,
+                                             float time,
+                                             float lx,
+                                             float ly,
+                                             ucr_float3 origin,
+                                             ucr_float3 direction)
+{
+    ucr_float3 ox, dx, oy, dy;
+    ucr_camera_ray(params, px + 1.0f, py, time, lx, ly, ox, dx);
+    ucr_camera_ray(params, px, py + 1.0f, time, lx, ly, oy, dy);
+    UcrRayDiff diff;
+    diff.dOdx = ox - origin;
+    diff.dDdx = dx - direction;
+    diff.dOdy = oy - origin;
+    diff.dDdy = dy - direction;
+    diff.valid = true;
+    return diff;
 }

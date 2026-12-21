@@ -22,7 +22,7 @@ struct UcrTestGpuEnv
     uint32_t primvarCount;
     float timeCode;
 
-    bool texture(uint32_t, float, float, uint32_t, uint32_t, thread float*) thread
+    bool texture(uint32_t, float, float, uint32_t, uint32_t, thread float*, float = 0.0f) thread
     {
         return false;
     }

@@ -13,7 +13,10 @@ struct TextureSampleJob
     uint32_t pad0;
     float u;
     float v;
-    float pad1[2];
+    float dUvDx[2];
+    float dUvDy[2];
+    float lodBias;
+    float pad1;
 };
 
 struct TextureSampleResult
@@ -35,7 +38,10 @@ kernel void ucr_texture_parity_kernel(device const UcrTextureMetal* textureTable
     const TextureSampleJob job = jobs[gid];
     UcrMetalTextures tex{textureTable, textureCount};
     float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const bool hit = tex.sample(job.texId, job.u, job.v, job.addrU, job.addrV, rgba);
+    const bool hit = tex.sample(job.texId, job.u, job.v, job.addrU, job.addrV,
+                                float2(job.dUvDx[0], job.dUvDx[1]),
+                                float2(job.dUvDy[0], job.dUvDy[1]),
+                                job.lodBias, rgba);
     TextureSampleResult res;
     res.hit = hit ? 1u : 0u;
     res.pad[0] = res.pad[1] = res.pad[2] = 0u;

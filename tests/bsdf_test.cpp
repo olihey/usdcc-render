@@ -8,9 +8,11 @@
 //      standard_surface (translated), and UsdPreviewSurface under a uniform white dome.
 //   3. Feature-constant specialization invariance: rendering a simple material with specialized
 //      UCR_FEATURE_* constants vs. all OpenPBR features active must produce identical pixels.
+#include "kernel/closure/chiang_hair.h"
 #include "kernel/closure/openpbr.h"
 #include "viewport.h"
 
+#include <pxr/usd/usdGeom/basisCurves.h>
 #include <pxr/usd/usdLux/domeLight.h>
 #include <pxr/usd/usdShade/material.h>
 #include <pxr/usd/usdShade/materialBindingAPI.h>
@@ -458,12 +460,218 @@ void runSpecializationInvarianceTest()
           "specialization invariance (plain vs all UCR_FEATURE_* on): maxDiff=" + std::to_string(maxDiff));
 }
 
+void runDirectChiangHairTests()
+{
+    struct HairCase
+    {
+        const char* name;
+        float ior;
+        float vR, sR, vTT, sTT, vTRT, sTRT;
+        float cuticleAngle;
+        vec3 absorption;
+        bool expectUnitFurnace;
+    };
+    const HairCase cases[] = {
+        {"white_smooth", 1.55f, 0.05f, 0.15f, 0.015f, 0.15f, 0.2f, 0.15f, 0.5f, vec3(0.0f), true},
+        {"white_rough", 1.55f, 0.35f, 0.55f, 0.10f, 0.55f, 0.8f, 0.55f, 0.5f, vec3(0.0f), true},
+        {"white_cuticle_tilt", 1.55f, 0.12f, 0.25f, 0.04f, 0.25f, 0.35f, 0.25f, 0.525f, vec3(0.0f), true},
+        {"white_high_ior", 1.8f, 0.15f, 0.30f, 0.05f, 0.30f, 0.45f, 0.30f, 0.48f, vec3(0.0f), true},
+        {"blonde_melanin", 1.55f, 0.10f, 0.22f, 0.025f, 0.22f, 0.40f, 0.22f, 0.515f, vec3(0.15f, 0.30f, 0.65f), false},
+        {"dark_brown", 1.55f, 0.08f, 0.18f, 0.02f, 0.18f, 0.32f, 0.18f, 0.51f, vec3(0.9f, 1.5f, 2.8f), false},
+    };
+
+    const vec3 curveDir = vec3(0.0f, 1.0f, 0.0f);
+    const vec3 normals[] = {
+        vec3(0.0f, 0.0f, 1.0f),
+        normalize(vec3(0.6f, 0.0f, 0.8f)),
+        normalize(vec3(-0.85f, 0.0f, 0.52678f)),
+    };
+    const vec3 views[] = {
+        normalize(vec3(0.0f, 0.25f, 0.968f)),
+        normalize(vec3(0.2f, -0.6f, 0.7746f)),
+    };
+
+    const int kSamples = 16384;
+    const int kQuadSamples = 131072;
+
+    for (const HairCase& hc : cases)
+    {
+        float slots[UCR_SLOT_STORAGE] = {};
+        slots[UCR_HAIR_SLOT_TINT_R + 0] = slots[UCR_HAIR_SLOT_TINT_R + 1] = slots[UCR_HAIR_SLOT_TINT_R + 2] = 1.0f;
+        slots[UCR_HAIR_SLOT_TINT_TT + 0] = slots[UCR_HAIR_SLOT_TINT_TT + 1] = slots[UCR_HAIR_SLOT_TINT_TT + 2] = 1.0f;
+        slots[UCR_HAIR_SLOT_TINT_TRT + 0] = slots[UCR_HAIR_SLOT_TINT_TRT + 1] = slots[UCR_HAIR_SLOT_TINT_TRT + 2] = 1.0f;
+        slots[UCR_HAIR_SLOT_IOR] = hc.ior;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_R + 0] = hc.vR;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_R + 1] = hc.sR;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_TT + 0] = hc.vTT;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_TT + 1] = hc.sTT;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_TRT + 0] = hc.vTRT;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_TRT + 1] = hc.sTRT;
+        slots[UCR_HAIR_SLOT_CUTICLE_ANGLE] = hc.cuticleAngle;
+        slots[UCR_HAIR_SLOT_ABSORPTION + 0] = hc.absorption.x;
+        slots[UCR_HAIR_SLOT_ABSORPTION + 1] = hc.absorption.y;
+        slots[UCR_HAIR_SLOT_ABSORPTION + 2] = hc.absorption.z;
+
+        double worstWeightErr = 0.0;
+        double worstPdfIntErr = 0.0;
+        double worstEvalVsSampleErr = 0.0;
+        double worstFurnaceErr = 0.0;
+        double maxReflectance = 0.0;
+
+        for (const vec3& N : normals)
+            for (const vec3& wo : views)
+            {
+                const UcrChiangHairPrepared hair = ucr_chiang_hair_prepare(slots, N, curveDir, wo);
+                Rng rng;
+                double sumW[3] = {0, 0, 0};
+                for (int i = 0; i < kSamples; ++i)
+                {
+                    vec3 wi, w;
+                    float pdf = 0.0f;
+                    ucr_chiang_hair_sample(hair, vec3(rng.next(), rng.next(), rng.next()), wi, w, pdf);
+                    if (pdf > 0.0f)
+                    {
+                        sumW[0] += w.x;
+                        sumW[1] += w.y;
+                        sumW[2] += w.z;
+                        const vec3 f = ucr_chiang_hair_eval(hair, wi);
+                        const float p = ucr_chiang_hair_pdf(hair, wi);
+                        const vec3 ratio = f / p;
+                        for (int c = 0; c < 3; ++c)
+                            worstWeightErr = std::max(
+                                worstWeightErr,
+                                std::fabs(double(w[c]) - double(ratio[c])) / std::max(1.0, std::fabs(double(w[c]))));
+                        worstWeightErr =
+                            std::max(worstWeightErr, std::fabs(double(pdf) - double(p)) / std::max(1.0, double(p)));
+                    }
+                }
+                const double rhoSample = (sumW[0] + sumW[1] + sumW[2]) / (3.0 * double(kSamples));
+                maxReflectance = std::max(maxReflectance, rhoSample);
+                if (hc.expectUnitFurnace)
+                    worstFurnaceErr = std::max(worstFurnaceErr, std::fabs(rhoSample - 1.0));
+
+                // Uniform spherical quadrature over S^2 (4*pi*mean) for pdf == 1 and eval == rhoSample.
+                double sumPdf = 0.0, sumEval = 0.0;
+                const double area = 4.0 * 3.14159265358979323846;
+                for (int i = 0; i < kQuadSamples; ++i)
+                {
+                    const vec3 wi = uniformSphere(rng.next(), rng.next());
+                    sumPdf += double(ucr_chiang_hair_pdf(hair, wi));
+                    const vec3 ev = ucr_chiang_hair_eval(hair, wi);
+                    sumEval += (double(ev.x) + double(ev.y) + double(ev.z)) / 3.0;
+                }
+                const double pdfInt = area * sumPdf / double(kQuadSamples);
+                const double rhoEval = area * sumEval / double(kQuadSamples);
+                worstPdfIntErr = std::max(worstPdfIntErr, std::fabs(pdfInt - 1.0));
+                worstEvalVsSampleErr = std::max(worstEvalVsSampleErr, std::fabs(rhoEval - rhoSample));
+            }
+
+        check(worstWeightErr < 1e-4,
+              std::string("chiang_hair ") + hc.name + " sample == eval/pdf (err=" + std::to_string(worstWeightErr) + ")");
+        check(worstPdfIntErr < 0.03,
+              std::string("chiang_hair ") + hc.name + " pdf integrates to 1 (err=" + std::to_string(worstPdfIntErr) + ")");
+        check(worstEvalVsSampleErr < 0.03,
+              std::string("chiang_hair ") + hc.name + " eval matches sample (err=" + std::to_string(worstEvalVsSampleErr) + ")");
+        check(maxReflectance <= 1.01,
+              std::string("chiang_hair ") + hc.name + " energy conserving (max rho=" + std::to_string(maxReflectance) + ")");
+        if (hc.expectUnitFurnace)
+            check(worstFurnaceErr < 0.015,
+                  std::string("chiang_hair ") + hc.name + " direct white furnace == 1 (err=" + std::to_string(worstFurnaceErr) + ")");
+    }
+
+    // Cuticle tilt direction test: positive alpha shifts R lobe toward -thetaI and TRT toward +thetaI.
+    {
+        float slots[UCR_SLOT_STORAGE] = {};
+        slots[UCR_HAIR_SLOT_TINT_R + 0] = 1.0f;  // R in red
+        slots[UCR_HAIR_SLOT_TINT_TRT + 2] = 1.0f;  // TRT in blue
+        slots[UCR_HAIR_SLOT_IOR] = 1.55f;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_R + 0] = 0.01f;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_R + 1] = 0.1f;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_TT + 0] = 0.01f;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_TT + 1] = 0.1f;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_TRT + 0] = 0.01f;
+        slots[UCR_HAIR_SLOT_ROUGHNESS_TRT + 1] = 0.1f;
+        slots[UCR_HAIR_SLOT_CUTICLE_ANGLE] = 0.53f;  // alpha = +0.03*pi (~5.4 deg)
+        const UcrChiangHairPrepared hair =
+            ucr_chiang_hair_prepare(slots, vec3(0, 0, 1), vec3(0, 1, 0), vec3(0, 0, 1));
+        const float a = 0.03f * 3.14159265f;
+        const vec3 wiNeg = vec3(0.0f, -std::sin(2.0f * a), std::cos(2.0f * a));
+        const vec3 wiPos = vec3(0.0f, std::sin(4.0f * a), std::cos(4.0f * a));
+        const vec3 evNeg = ucr_chiang_hair_eval(hair, wiNeg);
+        const vec3 evPos = ucr_chiang_hair_eval(hair, wiPos);
+        check(evNeg.x > 2.0f * evPos.x && evPos.z > 2.0f * evNeg.z,
+              "chiang_hair cuticle tilt shifts R and TRT in opposite directions");
+    }
+}
+
+void runRenderedChiangHairFurnaceTest()
+{
+    UsdStageRefPtr stage = UsdStage::CreateInMemory();
+    UsdLuxDomeLight dome = UsdLuxDomeLight::Define(stage, SdfPath("/Dome"));
+    dome.CreateIntensityAttr().Set(1.0f);
+    dome.CreateColorAttr().Set(GfVec3f(1.0f, 1.0f, 1.0f));
+
+    // A single thick round hair strand filling the central region, shaded with lossless white Chiang hair.
+    UsdGeomBasisCurves curves = UsdGeomBasisCurves::Define(stage, SdfPath("/Hair"));
+    curves.CreateTypeAttr().Set(UsdGeomTokens->cubic);
+    curves.CreateBasisAttr().Set(UsdGeomTokens->bezier);
+    curves.CreateCurveVertexCountsAttr().Set(VtIntArray{4});
+    curves.CreatePointsAttr().Set(VtVec3fArray{{0, -2, 0}, {0.15f, -0.7f, 0}, {-0.15f, 0.7f, 0}, {0, 2, 0}});
+    curves.CreateWidthsAttr().Set(VtFloatArray{1.4f, 1.4f, 1.4f, 1.4f});
+
+    UsdShadeMaterial mat = UsdShadeMaterial::Define(stage, SdfPath("/HairMat"));
+    UsdShadeShader bsdf = UsdShadeShader::Define(stage, SdfPath("/HairMat/Chiang"));
+    bsdf.CreateIdAttr().Set(TfToken("ND_chiang_hair_bsdf"));
+    bsdf.CreateInput(TfToken("tint_R"), SdfValueTypeNames->Color3f).Set(GfVec3f(1.0f));
+    bsdf.CreateInput(TfToken("tint_TT"), SdfValueTypeNames->Color3f).Set(GfVec3f(1.0f));
+    bsdf.CreateInput(TfToken("tint_TRT"), SdfValueTypeNames->Color3f).Set(GfVec3f(1.0f));
+    bsdf.CreateInput(TfToken("ior"), SdfValueTypeNames->Float).Set(1.55f);
+    bsdf.CreateInput(TfToken("roughness_R"), SdfValueTypeNames->Float2).Set(GfVec2f(0.15f, 0.25f));
+    bsdf.CreateInput(TfToken("roughness_TT"), SdfValueTypeNames->Float2).Set(GfVec2f(0.08f, 0.25f));
+    bsdf.CreateInput(TfToken("roughness_TRT"), SdfValueTypeNames->Float2).Set(GfVec2f(0.30f, 0.25f));
+    bsdf.CreateInput(TfToken("cuticle_angle"), SdfValueTypeNames->Float).Set(0.515f);
+    bsdf.CreateInput(TfToken("absorption_coefficient"), SdfValueTypeNames->Vector3f).Set(GfVec3f(0.0f));
+
+    UsdShadeShader surf = UsdShadeShader::Define(stage, SdfPath("/HairMat/Surface"));
+    surf.CreateIdAttr().Set(TfToken("ND_surface"));
+    surf.CreateInput(TfToken("bsdf"), SdfValueTypeNames->Token)
+        .ConnectToSource(bsdf.CreateOutput(TfToken("out"), SdfValueTypeNames->Token));
+    mat.CreateSurfaceOutput().ConnectToSource(surf.CreateOutput(TfToken("out"), SdfValueTypeNames->Token));
+    UsdShadeMaterialBindingAPI::Apply(curves.GetPrim()).Bind(mat);
+
+    Viewport vp(stage, GfVec3d(0, 0, 4), 48, {});
+    vp.set("ucr:clampIndirect", VtValue(0.0f));
+    vp.set("ucr:glossyFilter", VtValue(0.0f));
+    vp.set("ucr:maxBounces", VtValue(12));
+    auto frame = vp.at(2);
+    const Image& color = frame.at("color");
+    double sum = 0.0;
+    size_t count = 0;
+    const int cx = kSize / 2, cy = kSize / 2;
+    for (int y = cy - 12; y <= cy + 12; ++y)
+        for (int x = cx - 8; x <= cx + 8; ++x)
+        {
+            const size_t p = size_t(y * kSize + x) * 4;
+            if (color[p + 3] > 0.99f)
+            {
+                for (int c = 0; c < 3; ++c)
+                    sum += double(color[p + c]);
+                count += 3;
+            }
+        }
+    const double mean = count ? sum / double(count) : 0.0;
+    check(count > 300 && std::fabs(mean - 1.0) <= 0.03,
+          "furnace chiang_hair_curve: mean=" + std::to_string(mean) + " (expected 1.0 +/- 0.03)");
+}
+
 }  // namespace
 
 int main()
 {
     runDirectBsdfTests();
+    runDirectChiangHairTests();
     runRenderedFurnaceTests();
+    runRenderedChiangHairFurnaceTest();
     runSpecializationInvarianceTest();
     return failures == 0 ? 0 : 1;
 }
