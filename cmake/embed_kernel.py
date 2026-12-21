@@ -45,7 +45,7 @@ def classic_guard(lines):
 
 def expand(path, include_dirs, seen, deps, out, depth=0):
     """depth: #if nesting around this include, not counting files' own include guards."""
-    lines = path.read_text().splitlines(keepends=True)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     once = any(PRAGMA_ONCE.match(l) for l in lines)
     guarded = classic_guard(lines)
     if (once or guarded) and path in seen:
@@ -99,8 +99,8 @@ def main():
         f"static const char {symbol}[] =\n{body};\n"
     )
     output.parent.mkdir(parents=True, exist_ok=True)
-    if not output.exists() or output.read_text() != text:
-        output.write_text(text)
+    if not output.exists() or output.read_text(encoding="utf-8") != text:
+        output.write_text(text, encoding="utf-8")
 
     # A depfile, so the build reruns this when any inlined header changes.
     depfile = output.with_suffix(output.suffix + ".d")

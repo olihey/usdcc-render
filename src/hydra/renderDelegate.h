@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <mutex>
+#include <string>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -173,6 +174,7 @@ private:
 
     mutable std::mutex _progressMutex;
     Progress _progress;
+    std::string _backendName;  // of the device in use, under _progressMutex
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

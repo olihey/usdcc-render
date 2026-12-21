@@ -37,6 +37,28 @@ For OpenUSD 26.11 use a second build folder, for example
 `-B build-26.11 -DUCR_PXR_ROOT=$HOME/deps/usd-26.11`.
 The plugin is laid out in `build/plugin/usd` as USD expects, so it runs without installing.
 
+### Windows
+
+The CPU backend builds with Visual Studio 2022 (MSVC, x64) and Ninja, against the OpenUSD install
+usdcc uses (26.11.1; 26.08 works too). From an "x64 Native Tools Command Prompt":
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUCR_PXR_ROOT=C:/path/to/usd
+```
+
+```powershell
+cmake --build build
+```
+
+```powershell
+ctest --test-dir build --output-on-failure
+```
+
+Build `Release` or `RelWithDebInfo`: OpenUSD's libraries are release builds, and a `Debug` build
+would use another C runtime. The tests find OpenUSD's DLLs by themselves; to run `build\bin\ucr.exe`
+or `usdrecord`, put the install's `lib` and `bin` folders on `PATH`. There is no GPU backend on
+Windows yet: the OptiX one is in the works.
+
 Volumes need an OpenUSD install that was built with OpenVDB. Configuring prints which one it found,
 or that volumes are left out.
 
@@ -135,7 +157,8 @@ Progress is in the render stats (`HdRenderDelegate::GetRenderStats`, `UsdImaging
 `progressText` ("95/256": samples taken of `maxSamples`, for an application to show as it is),
 `samples` and `maxSamples`, `percentDone` (0-100; 100 once
 converged, also when every pixel stopped early), `activePixels` of `pixels` (those adaptive
-sampling has not stopped), `totalClockTime` in seconds and `converged`.
+sampling has not stopped), `totalClockTime` in seconds, `converged`, and `backend`: the backend
+that renders (`metal` or `cpu`), which is the CPU's when the one asked for could not start.
 
 The environment variables `UCR_BACKEND` and `UCR_DEBUG_VIEW` set the defaults of `ucr:backend`
 and `ucr:debugView`. Hydra's `domeLightCameraVisibility` decides whether camera rays that miss

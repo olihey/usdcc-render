@@ -2,6 +2,8 @@
 // checks the radiance the camera sees straight down at the point under the light against the
 // irradiance computed by hand: Lo = E / pi. Next event estimation and BSDF rays that hit the
 // light both contribute (weighted by MIS), so wrong pdfs or weights show up as a wrong mean.
+#include "engine.h"
+
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/vec4d.h>
 #include <pxr/base/tf/token.h>
@@ -82,7 +84,7 @@ double render(const std::string& light, const std::string& name)
             std::ofstream(name + ".usda") << sceneText(light);
     UsdStageRefPtr stage = UsdStage::Open(layer);
 
-    UsdImagingGLEngine engine;
+    UsdImagingGLEngine engine{ucrEngineParameters()};
     if (!engine.SetRendererPlugin(TfToken("HdUcrRendererPlugin")))
     {
         std::printf("FAIL %s: renderer does not load\n", name.c_str());

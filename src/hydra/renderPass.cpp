@@ -323,7 +323,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         for (GfMatrix4d const& moved : _renderDelegate->GetCameraMotion(camera->GetId(), shutter))
         {
             const GfMatrix4d there = clipToWorld * moved;
-            cameraMotion.insert(cameraMotion.end(), there.data(), there.data() + 16);
+            for (int i = 0; i < 16; ++i)
+                cameraMotion.push_back(float(there.data()[i]));
         }
 
     // A thin lens. At a distance d in front of it, a ray from its edge at radius r to the point in focus

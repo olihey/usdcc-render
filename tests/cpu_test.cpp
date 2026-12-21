@@ -35,7 +35,7 @@
 #include <functional>
 #include <map>
 #include <string>
-#include <unistd.h>
+#include "platform.h"
 #include <vector>
 
 namespace {
@@ -45,7 +45,7 @@ std::vector<std::string> gTempFiles;
 std::string tempPath(const std::string& name)
 {
     const std::string p =
-        (std::filesystem::temp_directory_path() / ("ucr_cpu_parity_" + std::to_string(getpid()) + "_" + name)).string();
+        (std::filesystem::temp_directory_path() / ("ucr_cpu_parity_" + std::to_string(ucrProcessId()) + "_" + name)).string();
     gTempFiles.push_back(p);
     return p;
 }
@@ -75,15 +75,15 @@ Stats compareColor(const Image& a, const Image& b, int channels = 3)
     size_t off = 0;
     for (size_t p = 0; p < pixels; ++p)
     {
-        bool far = false;
+        bool apart = false;
         for (int c = 0; c < channels; ++c)
         {
             const double x = a[p * 4 + size_t(c)], y = b[p * 4 + size_t(c)];
             sumA += x;
             sumB += y;
-            far = far || !(std::abs(x - y) <= 0.05 * std::max({std::abs(x), std::abs(y), 0.02}));
+            apart = apart || !(std::abs(x - y) <= 0.05 * std::max({std::abs(x), std::abs(y), 0.02}));
         }
-        off += far ? 1 : 0;
+        off += apart ? 1 : 0;
     }
     const double denom = double(pixels) * double(channels);
     s.meanA = sumA / denom;
@@ -164,16 +164,16 @@ void checkDepthParity(const std::string& label, const Image& metal, const Image&
 {
     const size_t pixels = metal.size() / 4;
     double absSum = 0.0;
-    size_t far = 0;
+    size_t distant = 0;
     for (size_t p = 0; p < pixels; ++p)
     {
         const double d = std::abs(double(metal[p * 4]) - double(cpu[p * 4]));
         absSum += d;
         if (d > 1e-2)
-            ++far;
+            ++distant;
     }
     const double meanAbs = absSum / double(pixels);
-    const double farRatio = double(far) / double(pixels);
+    const double farRatio = double(distant) / double(pixels);
     char text[160];
     std::snprintf(text, sizeof(text), "%s: meanAbs=%.5f, %.3f%% > 0.01", label.c_str(), meanAbs, farRatio * 100.0);
     check(meanAbs < 2e-3 && farRatio < 0.01, text);

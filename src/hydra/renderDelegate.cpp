@@ -143,11 +143,16 @@ void HdUcrRenderDelegate::SetProgress(const Progress& progress)
 VtDictionary HdUcrRenderDelegate::GetRenderStats() const
 {
     Progress progress;
+    std::string backend;
     {
         std::lock_guard<std::mutex> lock(_progressMutex);
         progress = _progress;
+        backend = _backendName;
     }
     VtDictionary stats;
+    // The backend that renders, which is not always the one asked for: "auto" picks one, and a
+    // backend that cannot start leaves its work to the CPU.
+    stats["backend"] = VtValue(backend);
     double percent = progress.maxSamples > 0 ? 100.0 * progress.samples / progress.maxSamples : 0.0;
     if (progress.converged)
         percent = 100.0;
@@ -407,6 +412,10 @@ ucr::Device* HdUcrRenderDelegate::AcquireDevice()
     options.kernelDirectory = KernelDirectory();
     _device = ucr::createDevice(options, &log);
     _deviceBackend = wanted;
+    {
+        std::lock_guard<std::mutex> progressLock(_progressMutex);
+        _backendName = ucr::backendName(_device->backend());
+    }
     if (!log.empty())
         TF_WARN("usdcc Render: %s", log.c_str());
     TF_STATUS("usdcc Render: %s", _device->description().c_str());

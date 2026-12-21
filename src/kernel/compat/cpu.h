@@ -3,6 +3,11 @@
 
 #include "kernel/compat/vec.h"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#include <string.h>
+#endif
+
 #define UCR_TARGET_CPU 1
 
 #define ucr_device_fn inline
@@ -43,6 +48,34 @@ ucr_device_fn float ucr_half(uint16_t h)
 }
 
 // Relaxed atomics on buffer memory.
+#if defined(_MSC_VER) && !defined(__clang__)
+ucr_device_fn void ucr_atomic_add(float* p, float v)
+{
+    long* bits = reinterpret_cast<long*>(p);
+    long old = *bits;
+    for (;;)
+    {
+        float sum;
+        memcpy(&sum, &old, sizeof(sum));
+        sum += v;
+        long desired;
+        memcpy(&desired, &sum, sizeof(desired));
+        const long found = _InterlockedCompareExchange(bits, desired, old);
+        if (found == old)
+            return;
+        old = found;
+    }
+}
+ucr_device_fn uint32_t ucr_atomic_load(uint32_t* p)
+{
+    return *static_cast<volatile uint32_t*>(p);
+}
+// Stores desired where the value is expected; returns the value found.
+ucr_device_fn uint32_t ucr_atomic_cas(uint32_t* p, uint32_t expected, uint32_t desired)
+{
+    return uint32_t(_InterlockedCompareExchange(reinterpret_cast<long*>(p), long(desired), long(expected)));
+}
+#else
 ucr_device_fn void ucr_atomic_add(float* p, float v)
 {
     float old;
@@ -61,6 +94,7 @@ ucr_device_fn uint32_t ucr_atomic_cas(uint32_t* p, uint32_t expected, uint32_t d
     __atomic_compare_exchange_n(p, &expected, desired, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
     return expected;
 }
+#endif
 
 ucr_device_fn ucr_float3 ucr_make_float3(float x, float y, float z)
 {

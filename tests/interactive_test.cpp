@@ -16,6 +16,8 @@
 // With --lens the camera prim itself moves, as only that has a lens and a shutter.
 // --denoised checks the viewport that is denoised while it converges, --no-denoiser that it is the plain one
 // where there is nothing to denoise with.
+#include "engine.h"
+
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/rotation.h>
@@ -174,7 +176,7 @@ public:
 
 private:
     UsdStageRefPtr _stage;
-    UsdImagingGLEngine _engine;
+    UsdImagingGLEngine _engine{ucrEngineParameters()};
 };
 
 }  // namespace

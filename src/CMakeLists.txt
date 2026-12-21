@@ -25,7 +25,8 @@ find_library(UCR_EMBREE_LIBRARY embree4 PATHS "${UCR_PXR_ROOT}/lib" NO_DEFAULT_P
 if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
     message(STATUS "usdcc-render: Embree from ${UCR_EMBREE_LIBRARY}")
     set_source_files_properties(device/cpu/cpu_device.cpp device/cpu/embree_scene.cpp PROPERTIES
-        COMPILE_DEFINITIONS UCR_HAS_EMBREE=1 COMPILE_OPTIONS "-isystem${UCR_EMBREE_INCLUDE}")
+        COMPILE_DEFINITIONS UCR_HAS_EMBREE=1)
+    target_include_directories(ucr_device SYSTEM PRIVATE "${UCR_EMBREE_INCLUDE}")
     target_link_libraries(ucr_device PUBLIC "${UCR_EMBREE_LIBRARY}")
 else()
     message(STATUS "usdcc-render: no Embree beside OpenUSD: the CPU backend shows domes only")
@@ -109,7 +110,7 @@ endif()
 
 # The material compiler: shading networks on MaterialX nodedefs to OpenPBR inputs and bytecode
 # (docs/ARCHITECTURE.md §8). No Hydra headers here.
-add_library(ucr_material STATIC material/compiler.cpp)
+add_library(ucr_material STATIC material/compiler.cpp material/deep_stack.cpp)
 target_include_directories(ucr_material PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ucr_material PUBLIC ucr_kernel MaterialXCore MaterialXFormat)
 set_target_properties(ucr_material PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -148,10 +149,13 @@ add_library(hdUcr SHARED
     hydra/lightLinkingSceneIndexPlugin.cpp
 )
 target_link_libraries(hdUcr PRIVATE ucr_device ucr_output ucr_material hd hdsi hdMtlx hio hf tf gf vt sdf
-    plug pxOsd work cameraUtil usdLux ar OpenSubdiv::osdCPU)
+    plug pxOsd work cameraUtil usdLux ar ${UCR_OSD_TARGET})
+# A DLL is a runtime artifact on Windows; its import library is of no use beside the plugin.
 set_target_properties(hdUcr PROPERTIES
     PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${UCR_PLUGIN_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${UCR_PLUGIN_DIR}"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     INSTALL_RPATH "${UCR_PXR_ROOT}/lib"
     BUILD_RPATH "${UCR_PXR_ROOT}/lib"
 )
@@ -160,8 +164,21 @@ find_path(UCR_OPENVDB_INCLUDE openvdb/openvdb.h PATHS "${UCR_PXR_ROOT}/include" 
 find_library(UCR_OPENVDB_LIBRARY openvdb PATHS "${UCR_PXR_ROOT}/lib" NO_DEFAULT_PATH)
 if(UCR_OPENVDB_INCLUDE AND UCR_OPENVDB_LIBRARY)
     message(STATUS "usdcc-render: OpenVDB from ${UCR_OPENVDB_LIBRARY}")
-    set_source_files_properties(hydra/volume.cpp PROPERTIES COMPILE_DEFINITIONS UCR_HAS_OPENVDB=1
-        COMPILE_OPTIONS "-isystem${UCR_OPENVDB_INCLUDE};-isystem${UCR_OPENVDB_INCLUDE}/Imath")
+    set(_vdb_defines UCR_HAS_OPENVDB=1)
+    if(WIN32)
+        list(APPEND _vdb_defines OPENVDB_DLL)
+    endif()
+    set_source_files_properties(hydra/volume.cpp PROPERTIES COMPILE_DEFINITIONS "${_vdb_defines}")
+    # Its headers include Imath's by their bare names, and before OpenVDB 12 Boost's, which an
+    # install made on Windows keeps in a folder named after its version.
+    set(_vdb_includes "${UCR_OPENVDB_INCLUDE}" "${UCR_OPENVDB_INCLUDE}/Imath")
+    file(GLOB _vdb_boost "${UCR_OPENVDB_INCLUDE}/boost-*")
+    if(_vdb_boost AND NOT EXISTS "${UCR_OPENVDB_INCLUDE}/boost")
+        list(GET _vdb_boost 0 _vdb_boost)
+        list(APPEND _vdb_includes "${_vdb_boost}")
+    endif()
+    set(UCR_OPENVDB_INCLUDES "${_vdb_includes}" CACHE INTERNAL "Include folders for OpenVDB" FORCE)
+    target_include_directories(hdUcr SYSTEM PRIVATE ${UCR_OPENVDB_INCLUDES})
     target_link_libraries(hdUcr PRIVATE "${UCR_OPENVDB_LIBRARY}" TBB::tbb)
 else()
     message(STATUS "usdcc-render: no OpenVDB beside OpenUSD: volumes are left out")

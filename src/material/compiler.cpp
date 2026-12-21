@@ -1,5 +1,7 @@
 #include "material/compiler.h"
 
+#include "material/deep_stack.h"
+
 #include "kernel/material/material_eval.h"
 
 #include <MaterialXCore/Definition.h>
@@ -11,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <sstream>
 #include <unordered_map>
@@ -129,6 +132,10 @@ struct Val
     bool hasUvScale = false;
     bool valid = false;  // false: unknown (no input, unsupported node)
 
+    static Val constant(int width, std::initializer_list<float> v)
+    {
+        return constant(width, v.begin());
+    }
     static Val constant(int width, const float* v)
     {
         Val r;
@@ -2256,25 +2263,25 @@ bool Compilation::surfaceClosure(const NetworkNode& surface, const InputFn& in)
     struct Closure
     {
         Val baseWeight = Val::scalar(0.0f);
-        Val baseColor = Val::constant(3, (const float[3]){0.8f, 0.8f, 0.8f});
+        Val baseColor = Val::constant(3, {0.8f, 0.8f, 0.8f});
         Val baseDiffuseRoughness = Val::scalar(0.0f);
         Val baseMetalness = Val::scalar(0.0f);
         Val specWeight = Val::scalar(0.0f);
-        Val specColor = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val specColor = Val::constant(3, {1.0f, 1.0f, 1.0f});
         Val specRoughness = Val::scalar(0.0f);
         Val specAnisotropy = Val::scalar(0.0f);
         Val specIor = Val::scalar(1.5f);
         Val transWeight = Val::scalar(0.0f);
-        Val transColor = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val transColor = Val::constant(3, {1.0f, 1.0f, 1.0f});
         Val sssWeight = Val::scalar(0.0f);
-        Val sssColor = Val::constant(3, (const float[3]){0.8f, 0.8f, 0.8f});
-        Val sssRadiusScale = Val::constant(3, (const float[3]){1.0f, 0.5f, 0.25f});
+        Val sssColor = Val::constant(3, {0.8f, 0.8f, 0.8f});
+        Val sssRadiusScale = Val::constant(3, {1.0f, 0.5f, 0.25f});
         Val sssAniso = Val::scalar(0.0f);
         Val fuzzWeight = Val::scalar(0.0f);
-        Val fuzzColor = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val fuzzColor = Val::constant(3, {1.0f, 1.0f, 1.0f});
         Val fuzzRoughness = Val::scalar(0.5f);
         Val coatWeight = Val::scalar(0.0f);
-        Val coatColor = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val coatColor = Val::constant(3, {1.0f, 1.0f, 1.0f});
         Val coatRoughness = Val::scalar(0.0f);
         Val coatAnisotropy = Val::scalar(0.0f);
         Val coatIor = Val::scalar(1.5f);
@@ -2287,15 +2294,15 @@ bool Compilation::surfaceClosure(const NetworkNode& surface, const InputFn& in)
         bool hasNormal = false, hasTangent = false, hasCoatNormal = false;
         bool thinWalled = false;
         bool isHair = false;
-        Val hairTintR = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
-        Val hairTintTT = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
-        Val hairTintTRT = Val::constant(3, (const float[3]){1.0f, 1.0f, 1.0f});
+        Val hairTintR = Val::constant(3, {1.0f, 1.0f, 1.0f});
+        Val hairTintTT = Val::constant(3, {1.0f, 1.0f, 1.0f});
+        Val hairTintTRT = Val::constant(3, {1.0f, 1.0f, 1.0f});
         Val hairIor = Val::scalar(1.55f);
-        Val hairRoughR = Val::constant(2, (const float[2]){0.1f, 0.1f});
-        Val hairRoughTT = Val::constant(2, (const float[2]){0.05f, 0.05f});
-        Val hairRoughTRT = Val::constant(2, (const float[2]){0.2f, 0.2f});
+        Val hairRoughR = Val::constant(2, {0.1f, 0.1f});
+        Val hairRoughTT = Val::constant(2, {0.05f, 0.05f});
+        Val hairRoughTRT = Val::constant(2, {0.2f, 0.2f});
         Val hairCuticle = Val::scalar(0.5f);
-        Val hairAbsorption = Val::constant(3, (const float[3]){0.0f, 0.0f, 0.0f});
+        Val hairAbsorption = Val::constant(3, {0.0f, 0.0f, 0.0f});
     };
 
     auto unpackRoughness = [&](const Val& roughVec, Val* outR, Val* outAniso) {
@@ -3195,7 +3202,7 @@ bool MaterialCompiler::compile(const NetworkDesc& network, MaterialResources& re
 {
     *result = CompiledMaterial();
     Compilation compilation(_library, network, resources, result);
-    return compilation.run();
+    return runOnDeepStack([&] { return compilation.run(); });
 }
 
 bool MaterialCompiler::compileDisplacement(const NetworkDesc& network, MaterialResources& resources,
@@ -3205,7 +3212,7 @@ bool MaterialCompiler::compileDisplacement(const NetworkDesc& network, MaterialR
     if (network.displacementNode.empty())
         return false;
     Compilation compilation(_library, network, resources, result);
-    return compilation.runDisplacement();
+    return runOnDeepStack([&] { return compilation.runDisplacement(); });
 }
 
 bool MaterialCompiler::compileVolume(const NetworkDesc& network, MaterialResources& resources,
@@ -3213,7 +3220,7 @@ bool MaterialCompiler::compileVolume(const NetworkDesc& network, MaterialResourc
 {
     *result = CompiledMaterial();
     Compilation compilation(_library, network, resources, result);
-    return compilation.runVolume();
+    return runOnDeepStack([&] { return compilation.runVolume(); });
 }
 
 std::string MaterialCompiler::nodeDefForShaderId(const std::string& id)

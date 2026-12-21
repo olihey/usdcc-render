@@ -5,6 +5,8 @@
 // (docs/ARCHITECTURE.md §11).
 //
 //   latency_test <stage> --camera /World/Camera --size 1280x720 --check
+#include "engine.h"
+
 #include <pxr/base/gf/camera.h>
 #include <pxr/base/gf/frustum.h>
 #include <pxr/base/gf/matrix4d.h>
@@ -136,7 +138,7 @@ int main(int argc, char** argv)
     }
 
     const auto start = Clock::now();
-    UsdImagingGLEngine engine;
+    UsdImagingGLEngine engine{ucrEngineParameters()};
     if (!engine.SetRendererPlugin(TfToken("HdUcrRendererPlugin")))
     {
         std::fprintf(stderr, "FAIL the renderer does not load\n");

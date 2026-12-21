@@ -1,6 +1,10 @@
 #include "output/denoiser.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -40,10 +44,33 @@ struct Api
     void (*executeFilter)(Object filter);
 };
 
+// A library by its path or name, and a function of it.
+void* openLibrary(const std::string& path)
+{
+#ifdef _WIN32
+    // With a path, the library's own folder is searched for what it needs: OIDN's core and devices.
+    const std::filesystem::path file = std::filesystem::u8path(path);
+    if (!file.has_parent_path())
+        return LoadLibraryW(file.c_str());
+    return LoadLibraryExW(std::filesystem::absolute(file).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+#else
+    return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+void* librarySymbol(void* library, const char* name)
+{
+#ifdef _WIN32
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(library), name));
+#else
+    return dlsym(library, name);
+#endif
+}
+
 template <class F>
 bool load(void* library, const char* name, F* function)
 {
-    *function = reinterpret_cast<F>(dlsym(library, name));
+    *function = reinterpret_cast<F>(librarySymbol(library, name));
     return *function != nullptr;
 }
 
@@ -319,7 +346,9 @@ private:
 
 std::unique_ptr<Denoiser> Denoiser::create(const std::string& directory, std::string* why)
 {
-#ifdef __APPLE__
+#if defined(_WIN32)
+    const std::string file = "OpenImageDenoise.dll";
+#elif defined(__APPLE__)
     const std::string file = "libOpenImageDenoise.dylib";
 #else
     const std::string file = "libOpenImageDenoise.so.2";
@@ -331,6 +360,7 @@ std::unique_ptr<Denoiser> Denoiser::create(const std::string& directory, std::st
     {
         candidates.push_back(directory + "/" + file);
         candidates.push_back((std::filesystem::path(directory).parent_path() / "lib" / file).string());
+        candidates.push_back((std::filesystem::path(directory).parent_path() / "bin" / file).string());
     }
 #ifdef UCR_OIDN_LIBRARY_PATH
     candidates.push_back(UCR_OIDN_LIBRARY_PATH);
@@ -345,7 +375,7 @@ std::unique_ptr<Denoiser> Denoiser::create(const std::string& directory, std::st
 
     void* library = nullptr;
     for (const std::string& candidate : candidates)
-        if (!candidate.empty() && (library = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL)))
+        if (!candidate.empty() && (library = openLibrary(candidate)))
             break;
     Api api{};
     if (!library || !load(library, &api))

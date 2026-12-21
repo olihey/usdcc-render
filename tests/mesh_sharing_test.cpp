@@ -4,6 +4,8 @@
 //  - the image is the one a stage gives whose copies cannot share;
 //  - editing one copy changes that copy alone, and undoing it shares the mesh again;
 //  - a material made emissive after the meshes were handed to the GPU lights the scene.
+#include "engine.h"
+
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4d.h>
@@ -151,7 +153,7 @@ public:
 
 private:
     UsdStageRefPtr _stage;
-    UsdImagingGLEngine _engine;
+    UsdImagingGLEngine _engine{ucrEngineParameters()};
 };
 
 // The largest difference of two images; a large number when there is none or one is black.

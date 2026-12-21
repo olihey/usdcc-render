@@ -1,6 +1,8 @@
 // Renders a scene through UsdImagingGL with usdcc Render and checks the render stats an
 // application reads for progress (HdUcrRenderDelegate::GetRenderStats), with adaptive sampling
 // off and on.
+#include "engine.h"
+
 #include <pxr/base/gf/vec4d.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/dictionary.h>
@@ -38,7 +40,7 @@ T stat(const VtDictionary& stats, const char* key, T fallback)
 // Renders until converged; checks the stats on the way and returns the last ones.
 VtDictionary renderToEnd(UsdStageRefPtr const& stage, int maxSamples, float threshold, const std::string& name)
 {
-    UsdImagingGLEngine engine;
+    UsdImagingGLEngine engine{ucrEngineParameters()};
     check(engine.SetRendererPlugin(TfToken("HdUcrRendererPlugin")), name + ": renderer loads");
     // After the plugin: choosing it rebuilds the tasks, presentation on. There is no window.
     engine.SetEnablePresentation(false);
@@ -71,6 +73,8 @@ VtDictionary renderToEnd(UsdStageRefPtr const& stage, int maxSamples, float thre
     check(stat<int>(stats, "maxSamples", -1) == maxSamples, name + ": maxSamples reported");
     check(stat<double>(stats, "percentDone", -1.0) == 100.0, name + ": percentDone ends at 100");
     check(stat<bool>(stats, "converged", false), name + ": converged reported");
+    const std::string backend = stat<std::string>(stats, "backend", std::string());
+    check(backend == "cpu" || backend == "metal", name + ": the backend that rendered is reported (" + backend + ")");
     const std::string text = stat<std::string>(stats, "progressText", "");
     check(text == std::to_string(stat<int>(stats, "samples", -1)) + "/" + std::to_string(maxSamples),
           name + ": progressText is samples/maxSamples (\"" + text + "\")");

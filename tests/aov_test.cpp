@@ -4,6 +4,7 @@
 //  - the guides fit the geometry, and Cryptomatte's ids and coverage the objects.
 #include "core/aov.h"
 
+#include "engine.h"
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/range2f.h>
 #include <pxr/base/gf/rect2i.h>
@@ -67,7 +68,7 @@ struct Frame
 Frame render(const UsdStageRefPtr& stage, const std::vector<std::string>& aovs, int samples,
              const std::map<std::string, VtValue>& settings = {}, const GfRect2i& region = GfRect2i())
 {
-    UsdImagingGLEngine engine;
+    UsdImagingGLEngine engine{ucrEngineParameters()};
     if (!engine.SetRendererPlugin(TfToken("HdUcrRendererPlugin")))
         check(false, "renderer loads");
     engine.SetEnablePresentation(false);

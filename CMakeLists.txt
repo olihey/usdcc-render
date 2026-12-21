@@ -12,8 +12,21 @@ if(APPLE)
     set(CMAKE_OBJCXX_STANDARD 17)
 endif()
 
+if(MSVC)
+    # Sources are UTF-8; sceneObserver.cpp and the material compiler need /bigobj. windows.h's
+    # min, max, near and far would rename our own names.
+    add_compile_options(/utf-8 /bigobj /permissive- /Zc:__cplusplus)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
+endif()
+
 # The OpenUSD install to build against: the folder that holds pxrConfig.cmake.
-set(UCR_PXR_ROOT "$ENV{HOME}/deps/usd-onetbb" CACHE PATH "OpenUSD install to build against")
+if(DEFINED ENV{HOME})
+    set(_ucr_home "$ENV{HOME}")
+else()
+    file(TO_CMAKE_PATH "$ENV{USERPROFILE}" _ucr_home)
+endif()
+set(UCR_PXR_ROOT "${_ucr_home}/deps/usd-onetbb" CACHE PATH "OpenUSD install to build against")
+file(TO_CMAKE_PATH "${UCR_PXR_ROOT}" UCR_PXR_ROOT)
 # USD's own dependencies (oneTBB, MaterialX, OpenColorIO, ...) are installed beside it.
 list(PREPEND CMAKE_PREFIX_PATH "${UCR_PXR_ROOT}")
 # OpenUSD's imaging targets (garch, used by the UsdImagingGL test) link OpenGL::GL.
@@ -21,8 +34,13 @@ find_package(OpenGL)
 find_package(pxr CONFIG REQUIRED PATHS "${UCR_PXR_ROOT}" NO_DEFAULT_PATH)
 message(STATUS "usdcc-render: OpenUSD ${PXR_VERSION} from ${UCR_PXR_ROOT}")
 
-# Subdivision surfaces.
+# Subdivision surfaces. Windows installs have the static library only.
 find_package(OpenSubdiv CONFIG REQUIRED)
+if(TARGET OpenSubdiv::osdCPU)
+    set(UCR_OSD_TARGET OpenSubdiv::osdCPU)
+else()
+    set(UCR_OSD_TARGET OpenSubdiv::osdCPU_static)
+endif()
 
 option(UCR_BUILD_CLI "Build the ucr command line renderer" ON)
 include(CTest)
