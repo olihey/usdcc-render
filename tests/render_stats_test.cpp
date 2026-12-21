@@ -74,7 +74,8 @@ VtDictionary renderToEnd(UsdStageRefPtr const& stage, int maxSamples, float thre
     check(stat<double>(stats, "percentDone", -1.0) == 100.0, name + ": percentDone ends at 100");
     check(stat<bool>(stats, "converged", false), name + ": converged reported");
     const std::string backend = stat<std::string>(stats, "backend", std::string());
-    check(backend == "cpu" || backend == "metal", name + ": the backend that rendered is reported (" + backend + ")");
+    check(backend == "cpu" || backend == "metal" || backend == "optix",
+          name + ": the backend that rendered is reported (" + backend + ")");
     const std::string text = stat<std::string>(stats, "progressText", "");
     check(text == std::to_string(stat<int>(stats, "samples", -1)) + "/" + std::to_string(maxSamples),
           name + ": progressText is samples/maxSamples (\"" + text + "\")");

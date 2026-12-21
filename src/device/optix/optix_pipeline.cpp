@@ -1,0 +1,173 @@
+#include "device/optix/launch.h"
+#include "device/optix/optix_pipeline.h"
+
+#include "device/optix/optix_accel.h"
+
+#include <optix_stack_size.h>
+
+#include <cstring>
+
+namespace ucr::optix {
+namespace {
+
+constexpr const char* kRayGeneration[kProgramCount] = {
+    "__raygen__ucr_film_pixel",      "__raygen__ucr_guide_clear",    "__raygen__ucr_guide_build",
+    "__raygen__ucr_reweight",        "__raygen__ucr_adaptive_error", "__raygen__ucr_adaptive_stop",
+};
+
+// What a call wrote to its log, after what went wrong.
+bool withLog(bool ok, const char* log, size_t size, std::string* why)
+{
+    if (!ok && size > 1 && log[0] != '\0')
+        *why += std::string(": ") + std::string(log, strnlen(log, size));
+    return ok;
+}
+
+}  // namespace
+
+Pipeline::~Pipeline()
+{
+    if (_pipeline)
+        optixPipelineDestroy(_pipeline);
+    for (OptixProgramGroup group : _groups)
+        if (group)
+            optixProgramGroupDestroy(group);
+    for (OptixModule module : {_module, _curves, _spheres})
+        if (module)
+            optixModuleDestroy(module);
+}
+
+bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, std::string* why)
+{
+    OptixModuleCompileOptions moduleOptions{};
+    moduleOptions.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+    moduleOptions.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
+    moduleOptions.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_DEFAULT;
+
+    OptixPipelineCompileOptions pipelineOptions{};
+    pipelineOptions.usesMotionBlur = moving ? 1 : 0;
+    // Instances over meshes; a moving instance is a motion transform between the two.
+    pipelineOptions.traversableGraphFlags =
+        moving ? OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY : OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
+    pipelineOptions.numPayloadValues = 1;  // a ray's link mask, for the any-hit program
+    pipelineOptions.numAttributeValues = 2;
+    pipelineOptions.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
+    pipelineOptions.pipelineLaunchParamsVariableName = "ucr_launch";
+    pipelineOptions.pipelineLaunchParamsSizeInBytes = sizeof(UcrOptixLaunch);
+    pipelineOptions.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE |
+                                             OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BEZIER |
+                                             OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE;
+
+    char log[4096];
+    size_t logSize = sizeof(log);
+    if (!withLog(optixOk(optixModuleCreate(context, &moduleOptions, &pipelineOptions, kernels.data(), kernels.size(),
+                                           log, &logSize, &_module),
+                         "optixModuleCreate", why),
+                 log, logSize, why))
+        return false;
+
+    OptixBuiltinISOptions curves{};
+    curves.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BEZIER;
+    curves.usesMotionBlur = moving ? 1 : 0;
+    curves.buildFlags = kGeometryBuildFlags;
+    curves.curveEndcapFlags = OPTIX_CURVE_ENDCAP_ON;
+    OptixBuiltinISOptions spheres{};
+    spheres.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_SPHERE;
+    spheres.usesMotionBlur = moving ? 1 : 0;
+    spheres.buildFlags = kGeometryBuildFlags;
+    if (!optixOk(optixBuiltinISModuleGet(context, &moduleOptions, &pipelineOptions, &curves, &_curves),
+                 "optixBuiltinISModuleGet", why) ||
+        !optixOk(optixBuiltinISModuleGet(context, &moduleOptions, &pipelineOptions, &spheres, &_spheres),
+                 "optixBuiltinISModuleGet", why))
+        return false;
+
+    // Ray generation programs, the miss program, then the hit groups in HitGroup's order.
+    std::vector<OptixProgramGroupDesc> descs;
+    for (const char* name : kRayGeneration)
+    {
+        OptixProgramGroupDesc desc{};
+        desc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+        desc.raygen.module = _module;
+        desc.raygen.entryFunctionName = name;
+        descs.push_back(desc);
+    }
+    {
+        OptixProgramGroupDesc desc{};
+        desc.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+        desc.miss.module = _module;
+        desc.miss.entryFunctionName = "__miss__ucr_none";
+        descs.push_back(desc);
+    }
+    for (OptixModule intersection : {OptixModule(nullptr), _curves, _spheres})
+    {
+        OptixProgramGroupDesc desc{};
+        desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+        desc.hitgroup.moduleAH = _module;
+        desc.hitgroup.entryFunctionNameAH = "__anyhit__ucr_link";
+        desc.hitgroup.moduleIS = intersection;
+        descs.push_back(desc);
+    }
+    static_assert(kHitTriangles == 0 && kHitCurves == 1 && kHitSpheres == 2, "hit groups as made above");
+    OptixProgramGroupOptions groupOptions{};
+    _groups.assign(descs.size(), nullptr);
+    logSize = sizeof(log);
+    if (!withLog(optixOk(optixProgramGroupCreate(context, descs.data(), unsigned(descs.size()), &groupOptions, log,
+                                                 &logSize, _groups.data()),
+                         "optixProgramGroupCreate", why),
+                 log, logSize, why))
+        return false;
+
+    OptixPipelineLinkOptions link{};
+    link.maxTraceDepth = 1;
+    logSize = sizeof(log);
+    if (!withLog(optixOk(optixPipelineCreate(context, &pipelineOptions, &link, _groups.data(), unsigned(_groups.size()),
+                                             log, &logSize, &_pipeline),
+                         "optixPipelineCreate", why),
+                 log, logSize, why))
+        return false;
+
+    OptixStackSizes sizes{};
+    for (OptixProgramGroup group : _groups)
+        if (!optixOk(optixUtilAccumulateStackSizes(group, &sizes, _pipeline), "optixUtilAccumulateStackSizes", why))
+            return false;
+    unsigned int fromTraversal = 0, fromState = 0, continuation = 0;
+    if (!optixOk(optixUtilComputeStackSizes(&sizes, 1, 0, 0, &fromTraversal, &fromState, &continuation),
+                 "optixUtilComputeStackSizes", why) ||
+        !optixOk(optixPipelineSetStackSize(_pipeline, fromTraversal, fromState, continuation, moving ? 3u : 2u),
+                 "optixPipelineSetStackSize", why))
+        return false;
+
+    // Records with a header and nothing else: the programs read everything from the launch.
+    constexpr size_t kRecord = OPTIX_SBT_RECORD_HEADER_SIZE;
+    static_assert(kRecord % OPTIX_SBT_RECORD_ALIGNMENT == 0, "records follow each other");
+    std::vector<unsigned char> records(_groups.size() * kRecord);
+    for (size_t i = 0; i < _groups.size(); ++i)
+        if (!optixOk(optixSbtRecordPackHeader(_groups[i], records.data() + i * kRecord), "optixSbtRecordPackHeader",
+                     why))
+            return false;
+    if (!_records.upload(records, why))
+        return false;
+    const CUdeviceptr base = _records.ptr();
+    for (uint32_t p = 0; p < kProgramCount; ++p)
+    {
+        OptixShaderBindingTable& sbt = _sbt[p];
+        sbt.raygenRecord = base + p * kRecord;
+        sbt.missRecordBase = base + kProgramCount * kRecord;
+        sbt.missRecordStrideInBytes = unsigned(kRecord);
+        sbt.missRecordCount = 1;
+        sbt.hitgroupRecordBase = base + (kProgramCount + 1) * kRecord;
+        sbt.hitgroupRecordStrideInBytes = unsigned(kRecord);
+        sbt.hitgroupRecordCount = kHitGroupCount;
+    }
+    return true;
+}
+
+bool Pipeline::launch(Program program, CUdeviceptr params, size_t bytes, unsigned width, unsigned height,
+                      std::string* why) const
+{
+    if (width == 0 || height == 0)
+        return true;
+    return optixOk(optixLaunch(_pipeline, 0, params, bytes, &_sbt[program], width, height, 1), "optixLaunch", why);
+}
+
+}  // namespace ucr::optix

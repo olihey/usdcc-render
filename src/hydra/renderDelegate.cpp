@@ -104,7 +104,7 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
     // UCR_VIEWPORT_DENOISE=0 leaves viewports as rendered, for tests that compare pixels.
     const std::string backend = TfGetenv("UCR_BACKEND", "auto");
     return {
-        {"Backend (auto, metal, cpu)", HdUcrSettingsTokens->backend, VtValue(backend)},
+        {"Backend (auto, metal, optix, cpu)", HdUcrSettingsTokens->backend, VtValue(backend)},
         {"Samples per pixel", HdUcrSettingsTokens->maxSamples, VtValue(256)},
         {"Noise threshold (0 = off)", HdUcrSettingsTokens->noiseThreshold, VtValue(0.01f)},
         {"Min samples per pixel", HdUcrSettingsTokens->minSamples, VtValue(16)},

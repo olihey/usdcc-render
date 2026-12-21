@@ -16,12 +16,13 @@ enum class Backend
 {
     Auto,
     Metal,
+    Optix,
     Cpu,
 };
 
 const char* backendName(Backend backend);
 
-// Parses "auto", "metal" or "cpu"; anything else is Auto.
+// Parses "auto", "metal", "optix" or "cpu"; anything else is Auto.
 Backend parseBackend(const std::string& name);
 
 struct FrameRequest
@@ -95,7 +96,7 @@ struct FrameRequest
 
 // A view of the finished film, valid until the next render() or until the device is destroyed.
 // Rows are bottom-up. On Metal the pointers are the GPU's own buffers (unified memory), so
-// reading them copies nothing.
+// reading them copies nothing; OptiX copies the film to the host when it has changed.
 struct FilmView
 {
     int width = 0;
@@ -151,12 +152,13 @@ public:
 struct DeviceOptions
 {
     Backend backend = Backend::Auto;
-    // Where compiled kernels are (ucr_kernels.metallib): the plugin's resources folder.
+    // Where compiled kernels are (ucr_kernels.metallib, ucr_kernels.ptx): the plugin's resources
+    // folder.
     std::string kernelDirectory;
 };
 
-// Creates the preferred backend. Auto means Metal where it is available, else the CPU. If the
-// preferred backend cannot start, the CPU backend is returned and log says why.
+// Creates the preferred backend. Auto means Metal where it is available, else OptiX, else the CPU.
+// If the preferred backend cannot start, the CPU backend is returned and log says why.
 std::unique_ptr<Device> createDevice(const DeviceOptions& options, std::string* log = nullptr);
 
 }  // namespace ucr

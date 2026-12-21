@@ -5,8 +5,10 @@
 # (src/kernel/compat/cuda.h). cmake/nvrtc_compile.py loads the toolkit's NVRTC library.
 #
 # Sets UCR_ENABLE_OPTIX, and with it on:
-#   ucr_cuda_compile(<source> <output> [OPTIX_IR] [INCLUDES <dir>...])
-# compiles a CUDA source to PTX, or to OptiX-IR, when the source or a header it includes changes.
+#   ucr_cuda_compile(<source> <output> [INCLUDES <dir>...])
+# compiles a CUDA source to PTX when the source or a header it includes changes. PTX, not OptiX-IR:
+# OptiX 9.1 makes modules of NVRTC's OptiX-IR, but no pipeline of them links ("COMPILE ERROR: failed
+# to create pipeline", even for a module of empty programs), while the same kernels as PTX do.
 
 find_package(CUDAToolkit QUIET)
 set(UCR_OPTIX_ROOT "$ENV{OPTIX_ROOT}" CACHE PATH "The OptiX SDK or headers: the folder that holds include/optix.h")
@@ -52,17 +54,18 @@ option(UCR_CUDA_FAST_MATH "Compile CUDA kernels with --use_fast_math" OFF)
 set(UCR_CUDA_ARCH "sm_75" CACHE STRING "The oldest GPU architecture the CUDA kernels run on")
 
 function(ucr_cuda_compile source output)
-    cmake_parse_arguments(_a "OPTIX_IR" "" "INCLUDES" ${ARGN})
-    set(_options -std=c++17 "-arch=${UCR_CUDA_ARCH}" --device-as-default-execution-space)
+    cmake_parse_arguments(_a "" "" "INCLUDES" ${ARGN})
+    # NDEBUG, as the CPU backend's release builds have it: no asserts in OpenPBR.
+    # PTX for the virtual architecture: the driver compiles it for the GPU it runs on. For a real
+    # one NVRTC would assemble it too, and OptiX's functions are not there to link.
+    string(REPLACE "sm_" "compute_" _arch "${UCR_CUDA_ARCH}")
+    set(_options -std=c++17 "-arch=${_arch}" --device-as-default-execution-space -DNDEBUG)
     if(UCR_CUDA_FAST_MATH)
         list(APPEND _options --use_fast_math)
     elseif(UCR_CUDA_FMAD)
         list(APPEND _options --fmad=true)
     else()
         list(APPEND _options --fmad=false)
-    endif()
-    if(_a_OPTIX_IR)
-        list(APPEND _options --optix-ir)
     endif()
     # The stand-ins for the standard headers first, then the sources, then OptiX and CUDA.
     foreach(_dir "${PROJECT_SOURCE_DIR}/src/kernel/compat/cuda_std" "${PROJECT_SOURCE_DIR}/src" ${_a_INCLUDES}

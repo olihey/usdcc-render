@@ -1,4 +1,5 @@
-// Comprehensive CPU vs Metal backend parity suite:
+// Comprehensive CPU vs GPU backend parity suite, the GPU backend Metal or, with
+// UCR_PARITY_BACKEND=optix, OptiX (where "Metal" is written below, read either):
 //  1. Reference USD scenes (same seed: pixel agreement + image mean).
 //  2. All AOVs (color, depth, normal, albedo, primId, instanceId, elementId, diffuse, specular,
 //     custom LPE, Cryptomatte) compared directly between Metal and CPU.
@@ -30,6 +31,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -39,6 +41,16 @@
 #include <vector>
 
 namespace {
+
+// The backend compared with the CPU.
+const std::string& gpuBackend()
+{
+    static const std::string name = [] {
+        const char* value = std::getenv("UCR_PARITY_BACKEND");
+        return std::string(value && *value ? value : "metal");
+    }();
+    return name;
+}
 
 std::vector<std::string> gTempFiles;
 
@@ -219,7 +231,7 @@ renderPair(const StageBuilder& makeStage, const GfVec3d& eye, int samples, const
     {
         UsdStageRefPtr stage = makeStage();
         Viewport view(stage, eye, samples, extraAovs);
-        view.set("ucr:backend", VtValue(std::string(i == 0 ? "metal" : "cpu")));
+        view.set("ucr:backend", VtValue(i == 0 ? gpuBackend() : std::string("cpu")));
         if (setup)
             setup(view);
         out[i] = view.at(0, time);
@@ -256,14 +268,14 @@ void testSceneParity(const std::string& scenes)
             const UsdStageRefPtr stage = UsdStage::Open(scenes + "/" + c.file);
             stage->SetEditTarget(stage->GetSessionLayer());
             Viewport view(stage, c.eye, 32, {});
-            view.set("ucr:backend", VtValue(std::string(i == 0 ? "metal" : "cpu")));
+            view.set("ucr:backend", VtValue(i == 0 ? gpuBackend() : std::string("cpu")));
             view.set("ucr:pathGuiding", VtValue(c.guiding));
             const auto start = std::chrono::steady_clock::now();
             images[i] = view.at(0);
             seconds[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         }
         const std::string name = c.name;
-        std::printf("%s: Metal %.2f s, CPU %.2f s\n", c.name, seconds[0], seconds[1]);
+        std::printf("%s: %s %.2f s, CPU %.2f s\n", c.name, gpuBackend().c_str(), seconds[0], seconds[1]);
         double light = 0.0;
         for (const float v : images[0]["color"])
             light += v;
@@ -538,8 +550,8 @@ void testFireflyAndAdaptiveParity(const std::string& scenes)
         meanC /= double(pixels);
         const double relSpp = std::abs(meanM - meanC) / std::max({meanM, meanC, 1.0});
         char text[160];
-        std::snprintf(text, sizeof(text), "adaptive/sampleCount: Metal=%.1f CPU=%.1f (rel=%.2f%%)",
-                      meanM, meanC, relSpp * 100.0);
+        std::snprintf(text, sizeof(text), "adaptive/sampleCount: %s=%.1f CPU=%.1f (rel=%.2f%%)",
+                      gpuBackend().c_str(), meanM, meanC, relSpp * 100.0);
         check(meanM < 63.5 && meanC < 63.5 && relSpp < 0.05, text);
     }
 }

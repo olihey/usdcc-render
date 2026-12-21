@@ -116,7 +116,7 @@ usdcc-render/
       device.h     the backend interface (§5)
       metal/       Metal 4 backend (.mm), acceleration structures, pipelines, MetalFX
       cpu/         Embree 4 + TBB, runs the same kernel headers as C++
-      optix/       the kernels as OptiX programs; the device is in the works
+      optix/       CUDA driver API + OptiX 9.1, runs the same kernel headers as CUDA
     hydra/         render delegate, Rprims/Sprims/Bprims, scene index observer, render buffers
     output/        EXR writer, cryptomatte manifest, OCIO display pass for standalone use
   tools/           ucr (command line render of a .usd), bench harness, material checker
@@ -344,14 +344,7 @@ class Device {
   QoS threads.
 - **CPU**: the same kernel headers compiled as C++, Embree 4 for traversal, TBB over tiles.
   It is the correctness reference for tests and runs on CI machines without a GPU. §5.1.
-- **OptiX** (in the works): the same kernels as CUDA, OptiX for traversal, OptiX shader execution
-  reordering. The kernels compile to OptiX-IR already (`device/optix/kernels.cu`: one ray
-  generation program that runs the megakernel, rays as `optixTraverse` on a hit object) and
-  `cuda_parity_test` checks them against the CPU function by function; the device that launches
-  them is next. NVRTC compiles them rather than `nvcc`, for its
-  `--device-as-default-execution-space`: the kernels and the vendored OpenPBR and OpenQMC have no
-  `__device__` on their functions, and so stay unchanged. Texture filtering is in software from
-  code the CPU shares (`kernel/scene/texture_sample.h`).
+- **OptiX**: the same kernels as CUDA, OptiX for traversal; final frames so far. §5.2.
 
 The single-source rule: kernel code uses only what the three targets share (no virtual
 functions, no exceptions, no dynamic allocation, explicit address-space macros). The Adobe
@@ -374,6 +367,48 @@ are the same to four digits. It takes 200 ms per sample there (1280×934, 18 thr
 
 Known limits: no interactive frames; a ray that runs exactly in the plane between two segments of a
 curve can pass between them.
+
+### 5.2 The OptiX backend
+
+`device/optix/` is the CPU backend's twin on NVIDIA GPUs (Turing and later, OptiX 9.1, a driver of the
+R590 series or newer). It uses the CUDA driver API only, and the plugin loads `nvcuda.dll` when the
+backend starts (it is delay-loaded), so one build runs on machines with and without NVIDIA GPUs.
+
+- **Kernels.** `kernels.cu` holds ray generation programs: one runs `ucr_film_pixel` for a pixel, as the
+  CPU's tiles do; the others are the plain passes of a frame (guide clear and refit, firefly re-weighting,
+  adaptive error and stop). The launch parameters (`launch.h`) carry the same frame parameters, scene
+  view, film and AOV frame as the other backends. NVRTC compiles them rather than `nvcc`, for its
+  `--device-as-default-execution-space`: the kernels and the vendored OpenPBR and OpenQMC have no
+  `__device__` on their functions, and so stay unchanged. They are PTX, not OptiX-IR: OptiX 9.1 makes
+  modules of NVRTC's OptiX-IR but links no pipeline of them. OptiX compiles the PTX on first use
+  (20 s) and keeps it in its disk cache. No fused multiply-adds, no fast math (`UCR_CUDA_FMAD`,
+  `UCR_CUDA_FAST_MATH` turn them on).
+- **Rays.** `OptixTracer` is `optixTraverse` on a hit object, read with the hit object getters; there
+  are no closest-hit or miss programs, since the kernels reconstruct the surface themselves. Two of
+  OptiX's getters (triangle barycentrics, curve parameter) are not `volatile` in its headers, which let
+  the compiler reuse one traversal's barycentrics for the next; the kernels have volatile ones.
+- **Geometry** (`optix_accel.cpp`). A compacted GAS per mesh, cached by `MeshDesc` like the CPU's
+  Embree scenes, and one flat IAS whose instance ids are the kernels' instance table indices.
+  Triangles as they are; Bezier curves as `ROUND_CUBIC_BEZIER` with caps; straight curves as the Bezier
+  curves the kernels' surface code makes of them (control points at a third and two thirds, as Embree's
+  are); points as OptiX spheres at the middle of their segment, as Embree's. Moving meshes get motion
+  GAS with their keys, moving instances an `OptixMatrixMotionTransform`; a second pipeline with motion
+  is made the first time a scene moves.
+- **Light linking.** OptiX instance masks have 8 bits. When the scene's link categories fit, shadow rays
+  select instances by mask; otherwise masked shadow rays run one any-hit program that reads the
+  instance's link mask, and every other ray turns any-hit off.
+- **Film.** Device buffers; `film()` copies colour, depth, ids, sample counts and AOVs to host mirrors
+  when Hydra asks, because its buffers keep host pointers.
+
+`optix_cpu_test` (`cpu_test` with OptiX in Metal's place) renders every test scene and feature on OptiX
+and the CPU with the same random numbers: depth, ids, normals, AOVs, Cryptomatte and colour agree to
+within rounding (at most 0.01% of the pixels over 5% apart), except under path guiding, whose atomic
+training sums arrive in another order, so paths go other ways (the mean is 0.02% apart).
+`m1_features` at 1280×720 takes 21.9 ms per sample on an RTX 4090, against 182 ms on the CPU with
+32 threads; nothing is tuned yet (no shader execution reordering, no specialisation, software texture
+filtering).
+
+Known limits: no interactive frames yet; the first start compiles for 20 s.
 
 ---
 
@@ -1047,7 +1082,8 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 | | **State 2026-12-19:** done as §4.4 to §4.8 describe, checked by `curves_test`, `displacement_test`, `motion_test`, `dof_test` and `volume_test` on 26.08 and 26.11. Kitchen Set is as fast as before it (13.5 ms per sample). Not compared with hdCycles side by side. Open: blur of lights and volumes, sampling glowing volumes as lights, displacement on the GPU | |
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | CPU and Metal images agree in tests; the other two measured |
 | | **State 2026-12-19:** done: §5.1, §7.2 and §11.3, §11.4, checked by `cpu_test`, the geometry, light, AOV and volume tests on the CPU backend, and `interactive_test` with reuse and with the cache. Reuse is on, the cache off | |
-| M8 | OptiX backend | — |
+| M8 | OptiX backend | OptiX and CPU images agree in tests |
+| | **State 2026-12-21:** Windows build and CPU backend (MSVC), the kernels as CUDA checked against the CPU function by function (`cuda_parity_test`), and the OptiX device for final frames, §5.2, checked by `optix_cpu_test`. Open: interactive frames, golden images between the CPUs of macOS and Windows, Windows CI, speed | |
 
 ---
 

@@ -58,15 +58,20 @@ Build `Release` or `RelWithDebInfo`: OpenUSD's libraries are release builds, and
 would use another C runtime. The tests find OpenUSD's DLLs by themselves; to run `build\bin\ucr.exe`
 or `usdrecord`, put the install's `lib` and `bin` folders on `PATH`.
 
-There is no GPU backend on Windows yet; the OptiX one is in the works, and its first part is in:
-the kernels compile as CUDA. With the CUDA toolkit installed and `-DUCR_OPTIX_ROOT=C:/path/to/optix`
-(the folder that holds `include/optix.h`; OptiX 9.1), the build compiles them to
-`ucr_kernels.optixir` beside `plugInfo.json`, and `cuda_parity_test` runs the sampler, the BSDFs,
-light sampling, texture filtering and the material programs on the GPU and on the CPU from the same
-inputs and compares the results. That test has the label `gpu`; `ctest -LE gpu` leaves it out, and
-it skips by itself on a machine without an NVIDIA GPU. NVRTC compiles the kernels, not `nvcc`
-(`cmake/UcrCuda.cmake` says why), without fused multiply-adds and without fast math, so that they
-compute what the CPU computes.
+With the CUDA toolkit (12.x, for its NVRTC) and the OptiX 9.1 headers,
+`-DUCR_OPTIX_ROOT=C:/path/to/optix` (the folder that holds `include/optix.h`; the `OPTIX_ROOT`
+environment variable works too) builds the OptiX backend. It needs an NVIDIA GPU with RT cores
+(Turing or later) and a driver of the R590 series or newer, and nothing else at run time: the
+plugin loads the CUDA driver only when it starts the backend, so it also loads on machines
+without one and renders on the CPU there. `auto` picks OptiX when it starts; when it does not, the
+log says why and the `backend` render stat says `cpu`.
+
+The kernels are compiled at build time by NVRTC, not `nvcc` (`cmake/UcrCuda.cmake` says why),
+into `ucr_kernels.ptx` beside `plugInfo.json`, without fused multiply-adds and without fast math,
+so that they compute what the CPU computes. OptiX compiles that PTX for the GPU the first time it
+runs (about 20 s) and keeps the result in its disk cache, so later starts take a fraction of a
+second. `UCR_OPTIX_LOG=1` to `4` sets how much OptiX logs (warnings with `UCR_VERBOSE`, else
+errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
 
 Volumes need an OpenUSD install that was built with OpenVDB. Configuring prints which one it found,
 or that volumes are left out.
@@ -140,7 +145,7 @@ bytecode of every compiled material.
 
 | Key | Default | |
 |---|---|---|
-| `ucr:backend` | `auto` | `auto` (Metal where available), `metal` or `cpu` (Embree; final quality only, no frames while navigating) |
+| `ucr:backend` | `auto` | `auto` (Metal, else OptiX, where available), `metal`, `optix` or `cpu` (Embree). OptiX and the CPU render final quality only, no frames while navigating |
 | `ucr:maxSamples` | 256 | Samples per pixel; the image is converged after these |
 | `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off), with 8×8 tile compaction on Metal and 16×16-tile denoiser-aware early stopping in denoised viewports. Lower is cleaner and slower; 0.01 is a final-frame level |
 | `ucr:minSamples` | 16 | Samples every pixel takes before adaptive sampling may stop it |
@@ -167,7 +172,7 @@ Progress is in the render stats (`HdRenderDelegate::GetRenderStats`, `UsdImaging
 `samples` and `maxSamples`, `percentDone` (0-100; 100 once
 converged, also when every pixel stopped early), `activePixels` of `pixels` (those adaptive
 sampling has not stopped), `totalClockTime` in seconds, `converged`, and `backend`: the backend
-that renders (`metal` or `cpu`), which is the CPU's when the one asked for could not start.
+that renders (`metal`, `optix` or `cpu`), which is the CPU's when the one asked for could not start.
 
 The environment variables `UCR_BACKEND` and `UCR_DEBUG_VIEW` set the defaults of `ucr:backend`
 and `ucr:debugView`. Hydra's `domeLightCameraVisibility` decides whether camera rays that miss
@@ -305,6 +310,18 @@ and compares them pixel by pixel; `cpu_curves_test`, `cpu_motion_test`, `cpu_dof
 `cpu_aov_test` and `cpu_volume_test` are the tests above on the CPU backend. They need the Embree that
 OpenUSD installs when it is built with it; without one the CPU backend shows domes only.
 
+## Checking OptiX
+
+In `ctest`, with the label `gpu` (`ctest -LE gpu` leaves them out): `cuda_parity_test` runs the
+sampler, the BSDFs, light sampling, texture filtering and the material programs on the GPU and on
+the CPU from the same inputs and compares the results, and skips by itself without an NVIDIA GPU;
+`optix_cpu_test` is `cpu_test` with OptiX in Metal's place (`UCR_PARITY_BACKEND=optix`): every test
+scene, every AOV, curves and points, motion blur, depth of field, textures, re-weighting, adaptive
+sampling, volumes and hair on OptiX and on the CPU with the same random numbers. Apart from path
+guiding, whose training sums in whatever order the GPU's threads arrive, the images agree to
+within rounding. Where OptiX starts, the tests that run on `auto` run on it as well, and the
+`cpu_*` ones on the CPU.
+
 ## Checking memory
 
 `mesh_sharing_test` (in `ctest`) checks that prims with the same geometry share one mesh without
@@ -336,7 +353,7 @@ src/core/      the scene as the renderer sees it, free of Hydra and GPU types
 src/material/  the material compiler: networks to OpenPBR inputs and bytecode
 src/third_party/openpbr/  Adobe's OpenPBR BSDF (Apache 2.0), unmodified
 src/third_party/oqmc/     OpenQMC's Sobol sampler (Apache 2.0), changed to compile as MSL
-src/device/    backends behind one interface: metal/, cpu/
+src/device/    backends behind one interface: metal/, optix/, cpu/
 src/hydra/     the render delegate
 src/output/    final frames: denoising, Cryptomatte, OpenEXR files
 cmake/         build helpers

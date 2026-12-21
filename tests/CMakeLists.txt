@@ -237,7 +237,7 @@ if(UCR_ENABLE_METAL)
 
 endif()
 
-# Tests of whichever backend "auto" gives: Metal where there is one, the CPU elsewhere.
+# Tests of whichever backend "auto" gives: Metal or OptiX where there is one, the CPU elsewhere.
 set(_scenes "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
 add_test(NAME exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${_scenes}/m5_products.usda")
 add_test(NAME aov_test COMMAND aov_test "${_scenes}")
@@ -258,9 +258,13 @@ if(TARGET volume_test)
 endif()
 ucr_test_env(${_auto_tests} ENV UCR_VIEWPORT_DENOISE=0)
 
-# The same tests on the CPU backend, where "auto" is another one, and the two against each other.
-if(UCR_ENABLE_METAL AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
-    add_test(NAME cpu_test COMMAND cpu_test "${_scenes}")
+# The same tests on the CPU backend, where "auto" can be another one, and Metal against the CPU
+# (OptiX against the CPU is optix_cpu_test, below).
+if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
+    if(UCR_ENABLE_METAL)
+        add_test(NAME cpu_test COMMAND cpu_test "${_scenes}")
+        ucr_test_env(cpu_test ENV UCR_VIEWPORT_DENOISE=0)
+    endif()
     add_test(NAME cpu_curves_test COMMAND curves_test)
     add_test(NAME cpu_motion_test COMMAND motion_test)
     add_test(NAME cpu_dof_test COMMAND dof_test)
@@ -274,7 +278,6 @@ if(UCR_ENABLE_METAL AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
         add_test(NAME cpu_volume_test COMMAND volume_test)
         list(APPEND _cpu_tests cpu_volume_test)
     endif()
-    ucr_test_env(cpu_test ENV UCR_VIEWPORT_DENOISE=0)
     ucr_test_env(${_cpu_tests} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=cpu)
 endif()
 
@@ -315,4 +318,11 @@ if(UCR_ENABLE_OPTIX)
     ucr_test_env(cuda_parity_test NO_PLUGIN)
     set_tests_properties(cuda_parity_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
     set_target_properties(cuda_parity_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+    # The CPU parity suite (cpu_test) with OptiX in Metal's place.
+    if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
+        add_test(NAME optix_cpu_test COMMAND cpu_test "${_scenes}")
+        ucr_test_env(optix_cpu_test ENV UCR_VIEWPORT_DENOISE=0 UCR_PARITY_BACKEND=optix)
+        set_tests_properties(optix_cpu_test PROPERTIES LABELS gpu)
+    endif()
 endif()

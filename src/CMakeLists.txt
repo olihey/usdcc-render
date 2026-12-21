@@ -109,12 +109,26 @@ if(UCR_ENABLE_METAL)
 endif()
 
 if(UCR_ENABLE_OPTIX)
-    # The kernels as OptiX-IR beside plugInfo.json, where the Metal backend has its metallib. The
-    # device that loads them is not written yet; building them keeps the kernels compiling as CUDA.
-    set(UCR_OPTIX_KERNELS "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.optixir")
+    # The kernels as PTX beside plugInfo.json, where the Metal backend has its metallib; the device
+    # loads them from there.
+    set(UCR_OPTIX_KERNELS "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.ptx")
     set(UCR_OPTIX_KERNELS "${UCR_OPTIX_KERNELS}" PARENT_SCOPE)
-    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu" "${UCR_OPTIX_KERNELS}" OPTIX_IR)
+    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu" "${UCR_OPTIX_KERNELS}")
     add_custom_target(ucr_optix_kernels ALL DEPENDS "${UCR_OPTIX_KERNELS}")
+    add_dependencies(ucr_device ucr_optix_kernels)
+
+    target_sources(ucr_device PRIVATE device/optix/optix_device.cpp device/optix/optix_accel.cpp
+        device/optix/optix_pipeline.cpp device/optix/optix_common.cpp)
+    target_compile_definitions(ucr_device PUBLIC UCR_HAS_OPTIX=1)
+    target_include_directories(ucr_device SYSTEM PRIVATE "${UCR_OPTIX_INCLUDE}" ${CUDAToolkit_INCLUDE_DIRS})
+    # The CUDA driver is NVIDIA's display driver's, not something this plugin ships: it is loaded
+    # when the OptiX device first calls it, which it does only once LoadLibrary has found it, so the
+    # plugin still loads on machines without one. OptiX itself is loaded by optixInit.
+    target_link_libraries(ucr_device PUBLIC CUDA::cuda_driver)
+    if(WIN32)
+        target_link_libraries(ucr_device PUBLIC delayimp cfgmgr32)
+        target_link_options(ucr_device INTERFACE "/DELAYLOAD:nvcuda.dll")
+    endif()
 endif()
 
 # The material compiler: shading networks on MaterialX nodedefs to OpenPBR inputs and bytecode
