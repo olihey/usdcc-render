@@ -46,8 +46,15 @@ def main():
         depfile = options[at + 1]
         del options[at : at + 2]
 
+    folder = os.path.dirname(os.path.abspath(library))
     if hasattr(os, "add_dll_directory"):
-        os.add_dll_directory(os.path.dirname(os.path.abspath(library)))
+        os.add_dll_directory(folder)
+        # NVRTC loads its builtins library by name, which Windows looks for on PATH, not beside
+        # NVRTC: where the toolkit is not on PATH (a CI runner's CUDA archives), it is not found
+        # ("failed to open nvrtc-builtins64_128.dll"). Loaded first from NVRTC's folder, it is.
+        for name in sorted(os.listdir(folder)):
+            if name.startswith("nvrtc-builtins64_") and name.endswith(".dll"):
+                ctypes.CDLL(os.path.join(folder, name))
     nvrtc = ctypes.CDLL(library)
     nvrtc.nvrtcGetErrorString.restype = ctypes.c_char_p
 
