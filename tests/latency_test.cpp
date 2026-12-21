@@ -5,6 +5,8 @@
 // (docs/ARCHITECTURE.md §11).
 //
 //   latency_test <stage> --camera /World/Camera --size 1280x720 --check
+#include "engine.h"
+
 #include <pxr/base/gf/camera.h>
 #include <pxr/base/gf/frustum.h>
 #include <pxr/base/gf/matrix4d.h>
@@ -78,6 +80,7 @@ int main(int argc, char** argv)
     bool check = false;
     double playFirst = 0.0, playLast = -1.0;
     double scale = 0.0;  // ucr:interactiveScale, 0 its default
+    double firstBudget = 500.0;  // ms for the first image
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -93,6 +96,8 @@ int main(int argc, char** argv)
             std::sscanf(argv[++i], "%lf:%lf", &playFirst, &playLast);
         else if (arg == "--scale" && i + 1 < argc)
             scale = std::atof(argv[++i]);
+        else if (arg == "--first-image" && i + 1 < argc)
+            firstBudget = std::atof(argv[++i]);
         else if (arg == "--check")
             check = true;
         else
@@ -101,7 +106,7 @@ int main(int argc, char** argv)
     UsdStageRefPtr stage = stagePath.empty() ? nullptr : UsdStage::Open(stagePath);
     if (!stage)
     {
-        std::fprintf(stderr, "usage: latency_test <stage> [--camera path] [--prim path] [--size WxH] [--scale s] [--frames n] [--play first:last] [--check]\n");
+        std::fprintf(stderr, "usage: latency_test <stage> [--camera path] [--prim path] [--size WxH] [--scale s] [--frames n] [--play first:last] [--first-image ms] [--check]\n");
         return 2;
     }
     // Edits go to the session layer; nothing is saved.
@@ -136,7 +141,7 @@ int main(int argc, char** argv)
     }
 
     const auto start = Clock::now();
-    UsdImagingGLEngine engine;
+    UsdImagingGLEngine engine{ucrEngineParameters()};
     if (!engine.SetRendererPlugin(TfToken("HdUcrRendererPlugin")))
     {
         std::fprintf(stderr, "FAIL the renderer does not load\n");
@@ -186,7 +191,7 @@ int main(int argc, char** argv)
     Times first;
     frame(&first);
     first.frame[0] = ms(start);  // with the renderer's start
-    report("first image", first, 500.0, 0.0);
+    report("first image", first, firstBudget, 0.0);
     // Until everything made in the background is there; the edits are then measured as they
     // are from the second on.
     for (const auto t = Clock::now(); ms(t) < 60000.0 && stat(engine.GetRenderStats(), "backgroundWork") != 0.0;)

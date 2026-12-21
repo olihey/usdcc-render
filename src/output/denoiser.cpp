@@ -1,6 +1,10 @@
 #include "output/denoiser.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -17,6 +21,9 @@ using Object = void*;
 constexpr int kFormatFloat3 = 3;
 constexpr int kQualityBalanced = 5;
 constexpr int kQualityHigh = 6;
+constexpr int kDeviceTypeCpu = 1;
+constexpr int kDeviceTypeMetal = 5;
+constexpr int kStorageHost = 1;
 
 struct Api
 {
@@ -26,6 +33,7 @@ struct Api
     int (*getDeviceInt)(Object device, const char* name);
     int (*getDeviceError)(Object device, const char** message);
     Object (*newBuffer)(Object device, size_t size);
+    Object (*newBufferWithStorage)(Object device, size_t size, int storage);
     void (*releaseBuffer)(Object buffer);
     void* (*getBufferData)(Object buffer);
     void (*writeBuffer)(Object buffer, size_t offset, size_t size, const void* from);
@@ -40,10 +48,33 @@ struct Api
     void (*executeFilter)(Object filter);
 };
 
+// A library by its path or name, and a function of it.
+void* openLibrary(const std::string& path)
+{
+#ifdef _WIN32
+    // With a path, the library's own folder is searched for what it needs: OIDN's core and devices.
+    const std::filesystem::path file = std::filesystem::u8path(path);
+    if (!file.has_parent_path())
+        return LoadLibraryW(file.c_str());
+    return LoadLibraryExW(std::filesystem::absolute(file).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+#else
+    return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+void* librarySymbol(void* library, const char* name)
+{
+#ifdef _WIN32
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(library), name));
+#else
+    return dlsym(library, name);
+#endif
+}
+
 template <class F>
 bool load(void* library, const char* name, F* function)
 {
-    *function = reinterpret_cast<F>(dlsym(library, name));
+    *function = reinterpret_cast<F>(librarySymbol(library, name));
     return *function != nullptr;
 }
 
@@ -53,7 +84,9 @@ bool load(void* library, Api* api)
            load(library, "oidnReleaseDevice", &api->releaseDevice) &&
            load(library, "oidnGetDeviceInt", &api->getDeviceInt) &&
            load(library, "oidnGetDeviceError", &api->getDeviceError) &&
-           load(library, "oidnNewBuffer", &api->newBuffer) && load(library, "oidnReleaseBuffer", &api->releaseBuffer) &&
+           load(library, "oidnNewBuffer", &api->newBuffer) &&
+           load(library, "oidnNewBufferWithStorage", &api->newBufferWithStorage) &&
+           load(library, "oidnReleaseBuffer", &api->releaseBuffer) &&
            load(library, "oidnGetBufferData", &api->getBufferData) &&
            load(library, "oidnWriteBuffer", &api->writeBuffer) && load(library, "oidnReadBuffer", &api->readBuffer) &&
            load(library, "oidnNewFilter", &api->newFilter) && load(library, "oidnReleaseFilter", &api->releaseFilter) &&
@@ -90,9 +123,9 @@ public:
             releaseBuffers();
             _width = width;
             _height = height;
-            _color = _api.newBuffer(_device, bytes);
-            _albedo = _api.newBuffer(_device, bytes);
-            _normal = _api.newBuffer(_device, bytes);
+            _color = newHostBuffer(bytes);
+            _albedo = newHostBuffer(bytes);
+            _normal = newHostBuffer(bytes);
             if (!_color || !_albedo || !_normal ||
                 !makeFinalFilter(&_albedoFilter, "albedo", _albedo, false, why) ||
                 !makeFinalFilter(&_normalFilter, "normal", _normal, false, why) ||
@@ -155,9 +188,10 @@ public:
         {
             releaseImages();
             const size_t bytes = size_t(width) * size_t(height) * kPixel;
+            // The renderer writes the images and the viewport reads them while the denoiser runs.
             for (Object& buffer : _imageBuffers)
             {
-                buffer = _api.newBuffer(_device, bytes);
+                buffer = newHostBuffer(bytes);
                 if (failed(why) || !buffer || !_api.getBufferData(buffer))
                 {
                     if (why && why->empty())
@@ -234,6 +268,17 @@ public:
 private:
     static constexpr int kFilters = 4;  // of each Care: albedo, normal, colour to either output
     static constexpr int kOutput = 3;   // the first of two outputs: one is shown while the other is written
+
+    // A buffer the CPU may write and read at any time. OIDN's CUDA, HIP and SYCL devices give
+    // managed memory, which on Windows the CPU must not touch while the GPU works (another thread may
+    // be rendering on it), so theirs are pinned memory of the host; the CPU's and Metal's buffers are
+    // the host's already.
+    Object newHostBuffer(size_t bytes) const
+    {
+        const int type = _api.getDeviceInt(_device, "type");
+        return type == kDeviceTypeCpu || type == kDeviceTypeMetal ? _api.newBuffer(_device, bytes)
+                                                                   : _api.newBufferWithStorage(_device, bytes, kStorageHost);
+    }
 
     float* data(int buffer) const { return static_cast<float*>(_api.getBufferData(_imageBuffers[buffer])); }
 
@@ -319,7 +364,9 @@ private:
 
 std::unique_ptr<Denoiser> Denoiser::create(const std::string& directory, std::string* why)
 {
-#ifdef __APPLE__
+#if defined(_WIN32)
+    const std::string file = "OpenImageDenoise.dll";
+#elif defined(__APPLE__)
     const std::string file = "libOpenImageDenoise.dylib";
 #else
     const std::string file = "libOpenImageDenoise.so.2";
@@ -331,6 +378,7 @@ std::unique_ptr<Denoiser> Denoiser::create(const std::string& directory, std::st
     {
         candidates.push_back(directory + "/" + file);
         candidates.push_back((std::filesystem::path(directory).parent_path() / "lib" / file).string());
+        candidates.push_back((std::filesystem::path(directory).parent_path() / "bin" / file).string());
     }
 #ifdef UCR_OIDN_LIBRARY_PATH
     candidates.push_back(UCR_OIDN_LIBRARY_PATH);
@@ -344,9 +392,15 @@ std::unique_ptr<Denoiser> Denoiser::create(const std::string& directory, std::st
 #endif
 
     void* library = nullptr;
+#ifdef _WIN32
+    // One the process has loaded already (usdcc's Cycles pack ships its own in bin/): Windows binds
+    // the libraries another one needs to those of the same name in the process, so ours would run
+    // on that one's core, of another version.
+    library = GetModuleHandleW(L"OpenImageDenoise.dll");
+#endif
     for (const std::string& candidate : candidates)
-        if (!candidate.empty() && (library = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL)))
-            break;
+        if (!library && !candidate.empty())
+            library = openLibrary(candidate);
     Api api{};
     if (!library || !load(library, &api))
     {

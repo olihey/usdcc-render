@@ -9,7 +9,7 @@
 constant bool ucr_feature_cache_fc [[function_constant(15)]];
 constant bool ucr_feature_cache = is_function_constant_defined(ucr_feature_cache_fc) ? ucr_feature_cache_fc : false;
 #else
-#define ucr_feature_cache false
+#define ucr_feature_cache (scene.cache.parameters != nullptr)
 #endif
 
 struct UcrCacheView
@@ -101,4 +101,116 @@ ucr_device_fn ucr_float3 ucr_cache_read(ucr_global const float* parameters, ucr_
     ucr_cache_layer(w + UCR_CACHE_LAYER, b, UCR_CACHE_WIDTH, true, a);
     ucr_cache_layer(w + 2u * UCR_CACHE_LAYER, a, 3u, false, o);
     return ucr_make_float3(exp(clamp(o[0], -12.0f, 8.0f)), exp(clamp(o[1], -12.0f, 8.0f)), exp(clamp(o[2], -12.0f, 8.0f)));
+}
+
+// A thread on its own, where threads have no group that adds up together (the CPU; OptiX, whose
+// programs may not use warp functions). Metal's SIMD groups are in device/metal/kernels.metal.
+struct UcrCacheAlone
+{
+    float sum(float v) const { return v; }
+    bool first() const { return true; }
+};
+
+// The cache learns: a thread takes one sample through the network and back, and adds its gradients
+// to cache.gradients. Group adds up those of its threads first (sum, called by every thread of the
+// group alike, and first, the one that writes them).
+template <typename Group>
+ucr_device_fn void ucr_cache_gradient(ucr_constant UcrCacheFrame& cache, uint32_t id, Group group)
+{
+    const uint32_t W = UCR_CACHE_WIDTH, R = W + 1u;
+    ucr_global const UcrCacheSample& sample = cache.samples[min(id, cache.sampleCount - 1u)];
+    const bool valid = id < cache.sampleCount && sample.valid > 0.0f;
+    if (group.sum(valid ? 1.0f : 0.0f) == 0.0f)
+        return;
+    const ucr_float3 p = ucr_make_float3(sample.position[0], sample.position[1], sample.position[2]);
+    const ucr_float3 n = ucr_make_float3(sample.normal[0], sample.normal[1], sample.normal[2]);
+    const ucr_float3 v = ucr_make_float3(sample.view[0], sample.view[1], sample.view[2]);
+    const ucr_float3 eye = ucr_make_float3(cache.eye[0], cache.eye[1], cache.eye[2]);
+    float a[UCR_CACHE_WIDTH], b[UCR_CACHE_WIDTH], c[UCR_CACHE_WIDTH], o[3];
+    for (uint32_t i = 0; i < W; ++i)
+        a[i] = 0.0f;
+    if (valid)
+        ucr_cache_inputs(cache.parameters, p, n, v, sample.roughness, eye, a);
+    ucr_global const float* w = cache.parameters + UCR_CACHE_GRID;
+    ucr_global float* g = cache.gradients;
+    ucr_global float* gw = g + UCR_CACHE_GRID;
+    ucr_cache_layer(w, a, W, true, b);
+    ucr_cache_layer(w + UCR_CACHE_LAYER, b, W, true, c);
+    ucr_cache_layer(w + 2u * UCR_CACHE_LAYER, c, 3u, false, o);
+
+    // Squared error relative to the answer itself, which is right on average.
+    float d3[3], d2[UCR_CACHE_WIDTH], d1[UCR_CACHE_WIDTH];
+    for (uint32_t k = 0; k < 3u; ++k)
+    {
+        const float y = exp(clamp(o[k], -12.0f, 8.0f));
+        const float e = (y - sample.light[k]) * y / ((y + 0.01f) * (y + 0.01f));
+        d3[k] = valid ? clamp(e, -16.0f, 1.0f) : 0.0f;
+    }
+    for (uint32_t i = 0; i < W; ++i)
+    {
+        float sum = 0.0f;
+        for (uint32_t k = 0; k < 3u; ++k)
+            sum += w[2u * UCR_CACHE_LAYER + k * R + i] * d3[k];
+        d2[i] = sum * (c[i] < 0.0f ? 0.01f : 1.0f);
+    }
+    for (uint32_t i = 0; i < W; ++i)
+    {
+        float sum = 0.0f;
+        for (uint32_t k = 0; k < W; ++k)
+            sum += w[UCR_CACHE_LAYER + k * R + i] * d2[k];
+        d1[i] = sum * (b[i] < 0.0f ? 0.01f : 1.0f);
+    }
+    // The grid first: after the sums below, behind a return, Metal's compiler left these additions out.
+    if (valid)
+        for (uint32_t level = 0; level < UCR_CACHE_LEVELS; ++level)
+        {
+            uint32_t cells[8];
+            float weights[8];
+            ucr_cache_cells(p, eye, level, cells, weights);
+            for (uint32_t f = 0; f < UCR_CACHE_FEATURES; ++f)
+            {
+                float sum = 0.0f;
+                for (uint32_t k = 0; k < W; ++k)
+                    sum += w[k * R + level * UCR_CACHE_FEATURES + f] * d1[k];
+                for (uint32_t k = 0; k < 8u; ++k)
+                    ucr_atomic_add(g + cells[k] * UCR_CACHE_FEATURES + f, sum * weights[k]);
+            }
+        }
+    const bool first = group.first();
+    for (uint32_t k = 0; k < 3u; ++k)
+        for (uint32_t i = 0; i < R; ++i)
+        {
+            const float sum = group.sum(d3[k] * (i < W ? c[min(i, W - 1u)] : 1.0f));
+            if (first && sum != 0.0f)
+                ucr_atomic_add(gw + 2u * UCR_CACHE_LAYER + k * R + i, sum);
+        }
+    for (uint32_t k = 0; k < W; ++k)
+        for (uint32_t i = 0; i < R; ++i)
+        {
+            const float outer = group.sum(d2[k] * (i < W ? b[min(i, W - 1u)] : 1.0f));
+            const float inner = group.sum(d1[k] * (i < W ? a[min(i, W - 1u)] : 1.0f));
+            if (first && outer != 0.0f)
+                ucr_atomic_add(gw + UCR_CACHE_LAYER + k * R + i, outer);
+            if (first && inner != 0.0f)
+                ucr_atomic_add(gw + k * R + i, inner);
+        }
+}
+
+// One step of Adam for parameter id; cells no sample was near stay as they are.
+ucr_device_fn void ucr_cache_update(ucr_constant UcrCacheFrame& cache, uint32_t id)
+{
+    if (id >= UCR_CACHE_PARAMETERS)
+        return;
+    const float g = cache.gradients[id];
+    if (g == 0.0f)
+        return;
+    cache.gradients[id] = 0.0f;
+    if (!ucr_is_finite(ucr_make_float3(g, 0.0f, 0.0f)))
+        return;
+    const float m = mix(cache.moments[id * 2u], g, 0.1f), s = mix(cache.moments[id * 2u + 1u], g * g, 0.01f);
+    cache.moments[id * 2u] = m;
+    cache.moments[id * 2u + 1u] = s;
+    const float t = float(cache.step + 1u);
+    const float rate = id < UCR_CACHE_GRID ? cache.gridRate : cache.networkRate;
+    cache.parameters[id] -= rate * (m / (1.0f - pow(0.9f, t))) / (sqrt(s / (1.0f - pow(0.99f, t))) + 1e-8f);
 }

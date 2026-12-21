@@ -4,24 +4,12 @@
 
 #include "kernel/film/adaptive.h"
 #include "kernel/film/aov.h"
+#include "kernel/film/film_types.h"
 #include "kernel/integrator/path_trace.h"
 
 // Logarithmic energy cascades for asymptotically unbiased firefly re-weighting (Zirr et al. 2018):
 // UCR_FIREFLY_CASCADES high-energy tiers above luminance 1 (base 4).
 // Tier 0 (luminance <= 1) is implicit in accum - sum(cascades) and never attenuated.
-struct UcrFilm
-{
-    ucr_global ucr_float4* accum;      // sums, coverage in w
-    ucr_global ucr_float4* accumHalf;  // of every second sample, doubled
-    ucr_global ucr_float4* color;
-    ucr_global float* depth;
-    ucr_global int32_t* primId;
-    ucr_global int32_t* instanceId;
-    ucr_global int32_t* elementId;
-    ucr_global uint32_t* pixelCount;
-    ucr_global ucr_float4* cascades;   // UCR_FIREFLY_CASCADES per pixel (rgb sum, splat weight in w), or null
-};
-
 ucr_device_fn void ucr_firefly_splat(ucr_global ucr_float4* c, ucr_float3 l)
 {
     const float lum = ucr_luminance(l);

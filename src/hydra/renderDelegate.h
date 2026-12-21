@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <mutex>
+#include <string>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -40,6 +41,7 @@ class HdCamera;
     ((interactiveScale, "ucr:interactiveScale")) \
     ((interactiveReuse, "ucr:interactiveReuse")) \
     ((interactiveCache, "ucr:interactiveCache")) \
+    ((interactiveCapture, "ucr:interactiveCapture")) \
     ((viewportDenoise, "ucr:viewportDenoise")) \
     ((denoise, "ucr:denoise"))            \
     ((debugView, "ucr:debugView"))        \
@@ -131,6 +133,12 @@ public:
         std::shared_ptr<const VtDictionary> aovMetadata;  // null without any
         double denoiseMs = 0.0;
         uint32_t denoisedSamples = 0;  // of the denoised image that is shown; 0 without one
+        // ucr:interactiveCapture: the last interactive frame as it was traced
+        // (ucr::InteractiveCaptureView), UCR_INTERACTIVE_CAPTURE_FLOATS a pixel, ids as floats.
+        std::shared_ptr<const VtFloatArray> capture;
+        int captureWidth = 0;
+        int captureHeight = 0;
+        uint32_t captureFrame = 0;
     };
     void SetProgress(const Progress& progress);
 
@@ -173,6 +181,7 @@ private:
 
     mutable std::mutex _progressMutex;
     Progress _progress;
+    std::string _backendName;  // of the device in use, under _progressMutex
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

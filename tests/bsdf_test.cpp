@@ -43,6 +43,13 @@ struct Rng
         return (xorshifted >> rot) | (xorshifted << ((-rot) & 31u));
     }
     float next() { return float(nextU32() >> 8) * (1.0f / 16777216.0f); }
+    // Draws in a fixed order: the order in which arguments are evaluated is the compiler's choice,
+    // and the tests should see the same numbers everywhere.
+    vec3 next3()
+    {
+        const float a = next(), b = next(), c = next();
+        return vec3(a, b, c);
+    }
 };
 
 vec3 uniformSphere(float u0, float u1)
@@ -198,7 +205,7 @@ void runDirectBsdfTests()
                 OpenPBR_DiffuseSpecular w;
                 float pdf = 0.0f;
                 OpenPBR_BsdfLobeType lobe = OpenPBR_BsdfLobeTypeNone;
-                openpbr_sample(prepared, vec3(rng.next(), rng.next(), rng.next()), wi, w, pdf, lobe);
+                openpbr_sample(prepared, rng.next3(), wi, w, pdf, lobe);
                 const vec3 totalW = openpbr_get_sum_of_diffuse_specular(w);
                 if (pdf > 0.0f)
                 {
@@ -498,13 +505,14 @@ void runWavelengthTests()
     constexpr int kSamples = 16384;
     for (int i = 0; i < kSamples; ++i)
     {
-        const vec3 lambdas = ucr_sample_rgb_wavelengths(rng.next(), rng.next(), rng.next());
+        const vec3 lambdaDraws = rng.next3();
+        const vec3 lambdas = ucr_sample_rgb_wavelengths(lambdaDraws.x, lambdaDraws.y, lambdaDraws.z);
         const OpenPBR_PreparedBsdf prepared = openpbr_prepare(in, vec3(1.0f), lambdas, OpenPBR_VacuumIor, wo);
         vec3 wi;
         OpenPBR_DiffuseSpecular w;
         float pdf = 0.0f;
         OpenPBR_BsdfLobeType lobe = OpenPBR_BsdfLobeTypeNone;
-        openpbr_sample(prepared, vec3(rng.next(), rng.next(), rng.next()), wi, w, pdf, lobe);
+        openpbr_sample(prepared, rng.next3(), wi, w, pdf, lobe);
         if (pdf > 0.0f)
         {
             const vec3 totalW = openpbr_get_sum_of_diffuse_specular(w);
@@ -628,7 +636,7 @@ void runDirectChiangHairTests()
                 {
                     vec3 wi, w;
                     float pdf = 0.0f;
-                    ucr_chiang_hair_sample(hair, vec3(rng.next(), rng.next(), rng.next()), wi, w, pdf);
+                    ucr_chiang_hair_sample(hair, rng.next3(), wi, w, pdf);
                     if (pdf > 0.0f)
                     {
                         sumW[0] += w.x;
@@ -655,7 +663,8 @@ void runDirectChiangHairTests()
                 const double area = 4.0 * 3.14159265358979323846;
                 for (int i = 0; i < kQuadSamples; ++i)
                 {
-                    const vec3 wi = uniformSphere(rng.next(), rng.next());
+                    const float u0 = rng.next(), u1 = rng.next();
+                    const vec3 wi = uniformSphere(u0, u1);
                     sumPdf += double(ucr_chiang_hair_pdf(hair, wi));
                     const vec3 ev = ucr_chiang_hair_eval(hair, wi);
                     sumEval += (double(ev.x) + double(ev.y) + double(ev.z)) / 3.0;

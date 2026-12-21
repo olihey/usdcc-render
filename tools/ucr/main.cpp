@@ -34,7 +34,11 @@
 #include <pxr/usdImaging/usdImagingGL/engine.h>
 #include <pxr/usdImaging/usdImagingGL/renderParams.h>
 
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -318,7 +322,8 @@ std::string filePath(const std::string& pattern, double frame, bool several)
     {
         if (!several)
             return path;
-        const size_t name = path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1;
+        const size_t slash = path.find_last_of("/\\");
+        const size_t name = slash == std::string::npos ? 0 : slash + 1;
         const size_t dot = path.rfind('.');
         from = dot == std::string::npos || dot <= name ? path.size() : dot;
         path.insert(from, ".####");
@@ -586,7 +591,11 @@ private:
 
     void progress(bool timed, double frame)
     {
+#ifdef _WIN32
+        static const bool terminal = _isatty(_fileno(stderr)) != 0;
+#else
         static const bool terminal = isatty(fileno(stderr)) != 0;
+#endif
         if (_options.quiet || !terminal)
             return;
         const VtDictionary stats = _engine->GetRenderStats();

@@ -87,6 +87,14 @@ inline vec4 operator+(vec4 a, vec4 b) { return {a.x + b.x, a.y + b.y, a.z + b.z,
 inline vec4 operator*(vec4 a, float s) { return {a.x * s, a.y * s, a.z * s, a.w * s}; }
 inline vec4 operator/(vec4 a, float s) { return {a.x / s, a.y / s, a.z / s, a.w / s}; }
 
+#if defined(__CUDACC__)
+// CUDA declares min and max of scalars itself, and as fmin and fmax, which answer differently from
+// ours when an argument is NaN. The kernels get ours, under names CUDA has not taken, so they
+// compute what the CPU computes. (A CUDA or OptiX header has to come before this one.)
+#define min ucr_min
+#define max ucr_max
+#endif
+
 // Of scalars, by value and without the standard library's templates, which want equal types.
 inline constexpr float max(float a, float b) { return a > b ? a : b; }
 inline constexpr float min(float a, float b) { return a < b ? a : b; }

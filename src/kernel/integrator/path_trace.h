@@ -18,6 +18,7 @@
 #include "kernel/integrator/cache.h"
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/reuse.h"
+#include "kernel/integrator/scene_view.h"
 #include "kernel/light/dome.h"
 #include "kernel/light/light.h"
 #include "kernel/light/light_tree.h"
@@ -40,29 +41,8 @@ struct UcrHit
     bool hit;
 };
 
-struct UcrSceneView
-{
-    ucr_global const UcrMeshGpu* meshes;
-    ucr_global const UcrInstanceGpu* instances;
-    ucr_global const UcrMaterialGpu* materials;
-    ucr_global const UcrLightGpu* lights;
-    ucr_global const float* lightData;  // dome importance maps and IES profiles
-    ucr_global const UcrLightTreeNodeGpu* lightTree;
-    ucr_global const UcrEmitterGpu* emitters;
-    ucr_global const UcrInstr* materialCode;
-    ucr_global const float* materialConstants;
-    UcrGuideView guide;  // path guiding, with the UCR_FEATURE_GUIDING variant
-    UcrCacheView cache;  // with the UCR_FEATURE_CACHE variant
-    UcrReuseView reuse;  // light samples of the frame before, with the UCR_FEATURE_REUSE variant
-    // With the UCR_FEATURE_MOTION variant: the places of moving instances (SceneDesc::motion), and
-    // when in the shutter the path is, 0 to 1.
-    ucr_global const float* motion;
-    float time;
-    ucr_global const UcrVolumeGpu* volumes;  // UcrFrameParams::volumeCount of them
-    ucr_global const uint32_t* blueNoise;    // 256x256 SobolBn keys + ranks (nullptr for interactive)
-};
-
-// The variant for interactive frames (material_types.h); the CPU backend has none.
+// The variant for interactive frames (material_types.h). The backends without pipeline variants
+// look at the frame, and at whether the scene has reservoirs or a cache (reuse.h, cache.h).
 #if defined(__METAL_VERSION__)
 constant bool ucr_feature_interactive_fc [[function_constant(9)]];
 constant bool ucr_feature_interactive =
@@ -74,7 +54,7 @@ constant bool ucr_feature_curves = is_function_constant_defined(ucr_feature_curv
 constant bool ucr_feature_motion_fc [[function_constant(12)]];
 constant bool ucr_feature_motion = is_function_constant_defined(ucr_feature_motion_fc) ? ucr_feature_motion_fc : false;
 #else
-#define ucr_feature_interactive false
+#define ucr_feature_interactive ((params.flags & UCR_FRAME_INTERACTIVE) != 0u)
 #define ucr_feature_curves true
 #define ucr_feature_motion true
 #endif

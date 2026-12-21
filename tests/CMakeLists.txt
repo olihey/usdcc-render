@@ -1,11 +1,35 @@
+# What a test needs to find OpenUSD's libraries and the plugin that was just built.
+#   ucr_test_env(<test>... [ENV <name=value>...] [NO_PLUGIN])
+function(ucr_test_env)
+    cmake_parse_arguments(_a "NO_PLUGIN" "" "ENV" ${ARGN})
+    set(_env ${_a_ENV})
+    if(NOT _a_NO_PLUGIN)
+        list(APPEND _env "PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
+    endif()
+    if(WIN32)
+        # DLLs are found through PATH: usd_*.dll in lib, its dependencies in bin.
+        set_tests_properties(${_a_UNPARSED_ARGUMENTS} PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${UCR_PXR_ROOT}/bin;PATH=path_list_prepend:${UCR_PXR_ROOT}/lib")
+    else()
+        list(APPEND _env "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib" "LD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib")
+    endif()
+    if(_env)
+        set_tests_properties(${_a_UNPARSED_ARGUMENTS} PROPERTIES ENVIRONMENT "${_env}")
+    endif()
+endfunction()
+if(WIN32)
+    set(_vdb_defines UCR_HAS_OPENVDB=1 OPENVDB_DLL)
+else()
+    set(_vdb_defines UCR_HAS_OPENVDB=1)
+endif()
+
 # Material compiler tests: MaterialX stdlib coverage and folded values against hand-computed
 # ones. They read the MaterialX libraries of the OpenUSD install.
 add_executable(material_tests material_tests.cpp)
 target_link_libraries(material_tests PRIVATE ucr_material)
 add_test(NAME material_tests
          COMMAND material_tests "${UCR_PXR_ROOT}/libraries")
-set_tests_properties(material_tests PROPERTIES
-    ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib")
+ucr_test_env(material_tests NO_PLUGIN)
 set_target_properties(material_tests PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # Render stats (progress) and adaptive sampling, through UsdImagingGL with the built plugin.
@@ -14,8 +38,7 @@ target_link_libraries(render_stats_test PRIVATE usdImagingGL usd)
 add_dependencies(render_stats_test hdUcr)
 add_test(NAME render_stats_test
          COMMAND render_stats_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes/m2_patterns.usda")
-set_tests_properties(render_stats_test PROPERTIES
-    ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
+ucr_test_env(render_stats_test ENV UCR_VIEWPORT_DENOISE=0)
 set_target_properties(render_stats_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # UsdLux lights against irradiance computed by hand, direct lighting only.
@@ -23,8 +46,7 @@ add_executable(light_test light_test.cpp)
 target_link_libraries(light_test PRIVATE usdImagingGL usd)
 add_dependencies(light_test hdUcr)
 add_test(NAME light_test COMMAND light_test)
-set_tests_properties(light_test PROPERTIES
-    ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
+ucr_test_env(light_test ENV UCR_VIEWPORT_DENOISE=0)
 set_target_properties(light_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # Interactive latencies against the budgets of docs/ARCHITECTURE.md §11.
@@ -77,7 +99,8 @@ set_target_properties(dof_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 # Volumes against what can be worked out by hand; it writes the OpenVDB files it reads.
 if(UCR_OPENVDB_INCLUDE AND UCR_OPENVDB_LIBRARY)
     add_executable(volume_test volume_test.cpp)
-    target_include_directories(volume_test SYSTEM PRIVATE "${UCR_OPENVDB_INCLUDE}" "${UCR_OPENVDB_INCLUDE}/Imath")
+    target_compile_definitions(volume_test PRIVATE ${_vdb_defines})
+    target_include_directories(volume_test SYSTEM PRIVATE ${UCR_OPENVDB_INCLUDES})
     target_link_libraries(volume_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade usdVol "${UCR_OPENVDB_LIBRARY}" TBB::tbb)
     add_dependencies(volume_test hdUcr)
     set_target_properties(volume_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
@@ -87,6 +110,7 @@ endif()
 add_executable(lpe_test lpe_test.cpp)
 target_link_libraries(lpe_test PRIVATE ucr_output)
 add_test(NAME lpe_test COMMAND lpe_test)
+ucr_test_env(lpe_test NO_PLUGIN)
 
 # AOVs of whole images: passes that add up, guides, Cryptomatte.
 add_executable(aov_test aov_test.cpp)
@@ -94,17 +118,18 @@ target_link_libraries(aov_test PRIVATE ucr_device usdImagingGL usd kind)
 add_dependencies(aov_test hdUcr)
 set_target_properties(aov_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
-# The CPU backend against the Metal one: full scenes, AOVs, curves, motion blur, DoF, textures/ACEScg,
-# adaptive sampling, firefly re-weighting, and (when OpenVDB is present) volumes.
-add_executable(cpu_test cpu_test.cpp)
-target_link_libraries(cpu_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade hio)
+# A backend against the reference (the CPU), or the reference against golden images: full scenes,
+# AOVs, curves, motion blur, DoF, textures/ACEScg, adaptive sampling, firefly re-weighting, volumes
+# (when OpenVDB is present), hair, mipmaps and the hazards of hardware traversal.
+add_executable(parity_test parity_test.cpp)
+target_link_libraries(parity_test PRIVATE OpenEXR::OpenEXR usdImagingGL usd usdGeom usdLux usdShade hio)
 if(UCR_OPENVDB_INCLUDE AND UCR_OPENVDB_LIBRARY)
-    target_compile_definitions(cpu_test PRIVATE UCR_HAS_OPENVDB=1)
-    target_include_directories(cpu_test SYSTEM PRIVATE "${UCR_OPENVDB_INCLUDE}" "${UCR_OPENVDB_INCLUDE}/Imath")
-    target_link_libraries(cpu_test PRIVATE usdVol "${UCR_OPENVDB_LIBRARY}" TBB::tbb)
+    target_compile_definitions(parity_test PRIVATE ${_vdb_defines})
+    target_include_directories(parity_test SYSTEM PRIVATE ${UCR_OPENVDB_INCLUDES})
+    target_link_libraries(parity_test PRIVATE usdVol "${UCR_OPENVDB_LIBRARY}" TBB::tbb)
 endif()
-add_dependencies(cpu_test hdUcr)
-set_target_properties(cpu_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+add_dependencies(parity_test hdUcr)
+set_target_properties(parity_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # OpenPBR BSDF invariants, rendered white furnace, and specialization-constant invariance.
 add_executable(bsdf_test bsdf_test.cpp)
@@ -196,8 +221,7 @@ if(UCR_ENABLE_METAL)
         set_target_properties(material_oracle_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
         add_test(NAME material_oracle_test
                  COMMAND material_oracle_test "${UCR_PXR_ROOT}/libraries" "${_mat_eval_lib}")
-        set_tests_properties(material_oracle_test PROPERTIES
-            ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib")
+        ucr_test_env(material_oracle_test NO_PLUGIN)
 
         if(EXISTS "${UCR_PXR_ROOT}/resources/Materials/TestSuite")
             add_executable(material_testsuite_test material_testsuite_test.mm)
@@ -208,49 +232,79 @@ if(UCR_ENABLE_METAL)
             set_target_properties(material_testsuite_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
             add_test(NAME material_testsuite_test
                      COMMAND material_testsuite_test "${UCR_PXR_ROOT}/libraries" "${UCR_PXR_ROOT}/resources" "${_mat_eval_lib}")
-            set_tests_properties(material_testsuite_test PROPERTIES
-                ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib")
+            ucr_test_env(material_testsuite_test NO_PLUGIN)
         endif()
     endif()
 
-    add_test(NAME exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${CMAKE_CURRENT_SOURCE_DIR}/scenes/m5_products.usda")
-    add_test(NAME aov_test COMMAND aov_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
-    add_test(NAME mesh_sharing_test COMMAND mesh_sharing_test)
-    # The CPU backend against Metal, and against what is worked out by hand.
-    if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
-        add_test(NAME cpu_test COMMAND cpu_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
-        add_test(NAME cpu_curves_test COMMAND curves_test)
-        add_test(NAME cpu_motion_test COMMAND motion_test)
-        add_test(NAME cpu_dof_test COMMAND dof_test)
-        add_test(NAME cpu_light_test COMMAND light_test)
-        add_test(NAME cpu_aov_test COMMAND aov_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
-        add_test(NAME cpu_bsdf_test COMMAND bsdf_test)
-        add_test(NAME cpu_shading_env_test COMMAND shading_env_test)
-        add_test(NAME cpu_lookdev_test COMMAND lookdev_test)
-        set(_cpu_tests cpu_curves_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test)
-        if(TARGET volume_test)
-            add_test(NAME cpu_volume_test COMMAND volume_test)
-            list(APPEND _cpu_tests cpu_volume_test)
-        endif()
-        set_tests_properties(cpu_test PROPERTIES
-            ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
-        set_tests_properties(${_cpu_tests} PROPERTIES ENVIRONMENT
-            "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0;UCR_BACKEND=cpu")
+endif()
+
+# Tests of whichever backend "auto" gives: Metal or OptiX where there is one, the CPU elsewhere.
+set(_scenes "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
+add_test(NAME exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${_scenes}/m5_products.usda")
+add_test(NAME aov_test COMMAND aov_test "${_scenes}")
+add_test(NAME mesh_sharing_test COMMAND mesh_sharing_test)
+add_test(NAME subdivision_test COMMAND subdivision_test)
+add_test(NAME displacement_test COMMAND displacement_test)
+add_test(NAME curves_test COMMAND curves_test)
+add_test(NAME motion_test COMMAND motion_test)
+add_test(NAME dof_test COMMAND dof_test)
+add_test(NAME bsdf_test COMMAND bsdf_test)
+add_test(NAME shading_env_test COMMAND shading_env_test)
+add_test(NAME lookdev_test COMMAND lookdev_test)
+set(_auto_tests exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test
+    motion_test dof_test bsdf_test shading_env_test lookdev_test)
+if(TARGET volume_test)
+    add_test(NAME volume_test COMMAND volume_test)
+    list(APPEND _auto_tests volume_test)
+endif()
+ucr_test_env(${_auto_tests} ENV UCR_VIEWPORT_DENOISE=0)
+
+# The reference: the CPU against images it rendered before, on Windows (tests/golden), which links
+# the CPU of one platform with the CPU of another. UCR_WRITE_GOLDENS=1 ctest -R golden_test
+# renders them again.
+if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
+    add_test(NAME golden_test
+             COMMAND parity_test --test golden --goldens "${CMAKE_CURRENT_SOURCE_DIR}/golden" "${_scenes}")
+    ucr_test_env(golden_test ENV UCR_VIEWPORT_DENOISE=0)
+endif()
+
+# Open Image Denoise for the denoised viewport, where the build knows of one: named by
+# UCR_OIDN_LIBRARY or beside OpenUSD (on macOS it is found where it is installed, at run time).
+set(_oidn OFF)
+if(UCR_OIDN_LIBRARY OR EXISTS "${UCR_PXR_ROOT}/bin/OpenImageDenoise.dll" OR EXISTS "${UCR_PXR_ROOT}/lib/OpenImageDenoise.dll")
+    set(_oidn ON)
+endif()
+
+# The same tests on the CPU backend, where "auto" can be another one, and Metal against the CPU
+# (OptiX against the CPU is below).
+if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
+    if(UCR_ENABLE_METAL)
+        add_test(NAME metal_parity_test COMMAND parity_test --test metal "${_scenes}")
+        add_test(NAME metal_converged_test COMMAND parity_test --test metal --converged "${_scenes}")
+        ucr_test_env(metal_parity_test metal_converged_test ENV UCR_VIEWPORT_DENOISE=0)
     endif()
-    add_test(NAME subdivision_test COMMAND subdivision_test)
-    add_test(NAME displacement_test COMMAND displacement_test)
-    add_test(NAME curves_test COMMAND curves_test)
-    add_test(NAME motion_test COMMAND motion_test)
-    add_test(NAME dof_test COMMAND dof_test)
-    add_test(NAME bsdf_test COMMAND bsdf_test)
-    add_test(NAME shading_env_test COMMAND shading_env_test)
-    add_test(NAME lookdev_test COMMAND lookdev_test)
+    add_test(NAME cpu_curves_test COMMAND curves_test)
+    add_test(NAME cpu_motion_test COMMAND motion_test)
+    add_test(NAME cpu_dof_test COMMAND dof_test)
+    add_test(NAME cpu_light_test COMMAND light_test)
+    add_test(NAME cpu_aov_test COMMAND aov_test "${_scenes}")
+    add_test(NAME cpu_bsdf_test COMMAND bsdf_test)
+    add_test(NAME cpu_shading_env_test COMMAND shading_env_test)
+    add_test(NAME cpu_lookdev_test COMMAND lookdev_test)
+    set(_cpu_tests cpu_curves_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test)
     if(TARGET volume_test)
-        add_test(NAME volume_test COMMAND volume_test)
-        set_tests_properties(volume_test PROPERTIES
-            ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
+        add_test(NAME cpu_volume_test COMMAND volume_test)
+        list(APPEND _cpu_tests cpu_volume_test)
     endif()
-    set(_scenes "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
+    ucr_test_env(${_cpu_tests} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=cpu)
+    if(_oidn AND NOT UCR_ENABLE_METAL)
+        add_test(NAME cpu_viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
+        ucr_test_env(cpu_viewport_denoise_test ENV UCR_BACKEND=cpu)
+    endif()
+endif()
+
+# Frames while navigating, on Metal (and on OptiX below).
+if(UCR_ENABLE_METAL)
     add_test(NAME latency_test COMMAND latency_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic --check)
     add_test(NAME interactive_test COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic)
     add_test(NAME interactive_lights_test COMMAND interactive_test "${_scenes}/m3_lights.usda")
@@ -258,15 +312,88 @@ if(UCR_ENABLE_METAL)
              --prim /World/RedPlastic --set interactiveCache=1)
     add_test(NAME interactive_instancer_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
-    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test dof_test bsdf_test shading_env_test lookdev_test latency_test interactive_test interactive_lights_test interactive_instancer_test interactive_cache_test PROPERTIES
-        ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
+    ucr_test_env(latency_test interactive_test interactive_lights_test interactive_instancer_test
+        interactive_cache_test ENV UCR_VIEWPORT_DENOISE=0)
     add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
     add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)
-    set(_denoise_env "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib" "PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR}")
-    set_tests_properties(viewport_denoise_test PROPERTIES ENVIRONMENT "${_denoise_env}")
+    ucr_test_env(viewport_denoise_test)
     # A library that is there but is no denoiser.
-    set_tests_properties(viewport_without_denoiser_test PROPERTIES
-        ENVIRONMENT "${_denoise_env};UCR_OIDN_LIBRARY=${UCR_PXR_ROOT}/lib/libusd_tf.dylib")
+    ucr_test_env(viewport_without_denoiser_test
+        ENV "UCR_OIDN_LIBRARY=${UCR_PXR_ROOT}/lib/libusd_tf.dylib")
     # It measures time: nothing may run beside it.
     set_tests_properties(latency_test PROPERTIES RUN_SERIAL TRUE)
+endif()
+
+# The kernels as CUDA against the CPU, function by function (docs/ARCHITECTURE.md §5). It needs an
+# NVIDIA GPU, so it has the label gpu (ctest -LE gpu leaves it out) and skips without a device.
+if(UCR_ENABLE_OPTIX)
+    set(_parity_ptx "${CMAKE_CURRENT_BINARY_DIR}/cuda_parity_kernels.ptx")
+    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/cuda_parity_kernels.cu" "${_parity_ptx}"
+                     INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_custom_target(cuda_parity_kernels DEPENDS "${_parity_ptx}")
+    add_executable(cuda_parity_test cuda_parity_test.cpp)
+    target_include_directories(cuda_parity_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(cuda_parity_test PRIVATE ucr_material CUDA::cuda_driver)
+    add_dependencies(cuda_parity_test cuda_parity_kernels)
+    add_test(NAME cuda_parity_test
+             COMMAND cuda_parity_test "${UCR_PXR_ROOT}/libraries" "${_parity_ptx}")
+    ucr_test_env(cuda_parity_test NO_PLUGIN)
+    set_tests_properties(cuda_parity_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+    set_target_properties(cuda_parity_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+    # OptiX against the CPU, and the tests of each feature on OptiX by name, as on the CPU above.
+    if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
+        add_test(NAME optix_parity_test COMMAND parity_test --test optix "${_scenes}")
+        add_test(NAME optix_converged_test COMMAND parity_test --test optix --converged "${_scenes}")
+        ucr_test_env(optix_parity_test optix_converged_test ENV UCR_VIEWPORT_DENOISE=0)
+        set_tests_properties(optix_parity_test optix_converged_test PROPERTIES LABELS gpu)
+    endif()
+    add_test(NAME optix_curves_test COMMAND curves_test)
+    add_test(NAME optix_motion_test COMMAND motion_test)
+    add_test(NAME optix_dof_test COMMAND dof_test)
+    add_test(NAME optix_light_test COMMAND light_test)
+    add_test(NAME optix_aov_test COMMAND aov_test "${_scenes}")
+    add_test(NAME optix_bsdf_test COMMAND bsdf_test)
+    add_test(NAME optix_shading_env_test COMMAND shading_env_test)
+    add_test(NAME optix_lookdev_test COMMAND lookdev_test)
+    add_test(NAME optix_exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${_scenes}/m5_products.usda")
+    add_test(NAME optix_mesh_sharing_test COMMAND mesh_sharing_test)
+    add_test(NAME optix_subdivision_test COMMAND subdivision_test)
+    add_test(NAME optix_displacement_test COMMAND displacement_test)
+    set(_optix_tests optix_curves_test optix_motion_test optix_dof_test optix_light_test optix_aov_test
+        optix_bsdf_test optix_shading_env_test optix_lookdev_test optix_exr_test optix_mesh_sharing_test
+        optix_subdivision_test optix_displacement_test)
+    if(TARGET volume_test)
+        add_test(NAME optix_volume_test COMMAND volume_test)
+        list(APPEND _optix_tests optix_volume_test)
+    endif()
+    ucr_test_env(${_optix_tests} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
+    set_tests_properties(${_optix_tests} PROPERTIES LABELS gpu)
+
+    # Frames while navigating, with OptiX's temporal denoiser in MetalFX's place, under the same
+    # budgets as on Metal but the first image's: CUDA and OptiX take 0.2-0.3 s to start, and that
+    # image came in 460-520 ms on an RTX 4090.
+    add_test(NAME optix_latency_test
+             COMMAND latency_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic --first-image 750 --check)
+    add_test(NAME optix_interactive_test COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic)
+    add_test(NAME optix_interactive_lights_test COMMAND interactive_test "${_scenes}/m3_lights.usda")
+    add_test(NAME optix_interactive_cache_test COMMAND interactive_test "${_scenes}/m1_features.usda"
+             --prim /World/RedPlastic --set interactiveCache=1)
+    add_test(NAME optix_interactive_instancer_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
+    # A size whose half is no whole number of the denoiser's blocks (__raygen__ucr_pad).
+    add_test(NAME optix_interactive_odd_size_test
+             COMMAND interactive_test "${_scenes}/m3_lights.usda" --size 600x360)
+    set(_optix_interactive optix_latency_test optix_interactive_test optix_interactive_lights_test
+        optix_interactive_cache_test optix_interactive_instancer_test optix_interactive_odd_size_test)
+    ucr_test_env(${_optix_interactive} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
+    # OIDN on its default device, which is its CUDA one beside an NVIDIA GPU.
+    if(_oidn)
+        add_test(NAME optix_viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
+        ucr_test_env(optix_viewport_denoise_test ENV UCR_BACKEND=optix)
+        list(APPEND _optix_interactive optix_viewport_denoise_test)
+    endif()
+    set_tests_properties(${_optix_interactive} PROPERTIES LABELS gpu)
+    # It measures time: nothing may run beside it.
+    set_tests_properties(optix_latency_test PROPERTIES RUN_SERIAL TRUE)
 endif()

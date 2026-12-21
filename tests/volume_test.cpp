@@ -21,7 +21,7 @@
 #include <pxr/usd/usdVol/openVDBAsset.h>
 #include <pxr/usd/usdVol/volume.h>
 
-#include <unistd.h>
+#include "platform.h"
 
 namespace {
 
@@ -35,7 +35,7 @@ struct Box
 
 std::string field(const std::string& name, const std::vector<Box>& boxes, const char* glow = nullptr)
 {
-    const std::string path = name + "." + std::to_string(getpid()) + ".vdb";
+    const std::string path = name + "." + std::to_string(ucrProcessId()) + ".vdb";
     auto grid = openvdb::FloatGrid::create(0.0f);
     grid->setName("density");
     auto transform = openvdb::math::Transform::createLinearTransform(0.125);
@@ -493,7 +493,7 @@ void edits(const std::string& file)
 int main()
 {
     openvdb::initialize();
-    setenv("UCR_VERBOSE", "1", 1);  // before the renderer first asks
+    ucrSetEnv("UCR_VERBOSE", "1");  // before the renderer first asks
     const std::string file = cube("cube");
     absorption(file);
     surfacesAndLights(file);
@@ -502,7 +502,7 @@ int main()
     edits(file);
     partialEdits(file);
     for (const char* name : {"cube", "denser", "gaps"})
-        std::remove((std::string(name) + "." + std::to_string(getpid()) + ".vdb").c_str());
+        std::remove((std::string(name) + "." + std::to_string(ucrProcessId()) + ".vdb").c_str());
     std::printf("%d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }

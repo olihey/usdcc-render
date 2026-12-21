@@ -16,6 +16,8 @@
 // With --lens the camera prim itself moves, as only that has a lens and a shutter.
 // --denoised checks the viewport that is denoised while it converges, --no-denoiser that it is the plain one
 // where there is nothing to denoise with.
+#include "engine.h"
+
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/rotation.h>
@@ -121,11 +123,13 @@ public:
         params.frame = timeCode;
         _engine.Render(_stage->GetPseudoRoot(), params);
     }
-    // Renders until everything made in the background (the upscaler, pipelines) is there.
+    // Renders until everything made in the background (the upscaler, pipelines) is there. OptiX
+    // compiles its pipelines for half a minute each when its cache does not have them, as after a
+    // change to the kernels.
     void waitUntilReady()
     {
         for (const auto start = std::chrono::steady_clock::now();
-             std::chrono::steady_clock::now() - start < std::chrono::seconds(60);)
+             std::chrono::steady_clock::now() - start < std::chrono::seconds(180);)
         {
             frame();
             const VtDictionary stats = _engine.GetRenderStats();
@@ -174,7 +178,7 @@ public:
 
 private:
     UsdStageRefPtr _stage;
-    UsdImagingGLEngine _engine;
+    UsdImagingGLEngine _engine{ucrEngineParameters()};
 };
 
 }  // namespace

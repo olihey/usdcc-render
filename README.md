@@ -37,6 +37,47 @@ For OpenUSD 26.11 use a second build folder, for example
 `-B build-26.11 -DUCR_PXR_ROOT=$HOME/deps/usd-26.11`.
 The plugin is laid out in `build/plugin/usd` as USD expects, so it runs without installing.
 
+### Windows
+
+The CPU backend builds with Visual Studio 2022 (MSVC, x64) and Ninja, against the OpenUSD install
+usdcc uses (26.11.1). From an "x64 Native Tools Command Prompt":
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUCR_PXR_ROOT=C:/path/to/usd
+```
+
+```powershell
+cmake --build build
+```
+
+```powershell
+ctest --test-dir build --output-on-failure
+```
+
+Build `Release` or `RelWithDebInfo`: OpenUSD's libraries are release builds, and a `Debug` build
+would use another C runtime. The tests find OpenUSD's DLLs by themselves; to run `build\bin\ucr.exe`
+or `usdrecord`, put the install's `lib` and `bin` folders on `PATH`.
+
+With the CUDA toolkit (12.x, for its NVRTC) and the OptiX 9.1 headers,
+`-DUCR_OPTIX_ROOT=C:/path/to/optix` (the folder that holds `include/optix.h`; the `OPTIX_ROOT`
+environment variable works too) builds the OptiX backend. It needs an NVIDIA GPU with RT cores
+(Turing or later) and a driver of the R590 series or newer, and nothing else at run time: the
+plugin loads the CUDA driver only when it starts the backend, so it also loads on machines
+without one and renders on the CPU there. `auto` picks OptiX when it starts; when it does not, the
+log says why and the `backend` render stat says `cpu`.
+
+The kernels are compiled at build time by NVRTC, not `nvcc` (`cmake/UcrCuda.cmake` says why),
+into `ucr_kernels.ptx` (the film's programs) and `ucr_interactive.ptx` (those of frames while
+navigating) beside `plugInfo.json`, without fused multiply-adds and without fast math, so that they
+compute what the CPU computes. OptiX compiles each for the GPU the first time it runs (about 35 s;
+the second in the background, the viewport showing the film until it is there) and keeps the
+result in its disk cache, so later starts take a fraction of a second. `UCR_OPTIX_LOG=1` to `4` sets how much OptiX logs (warnings with `UCR_VERBOSE`, else
+errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
+
+`cmake --install build --prefix <folder>` lays the plugin out for an OpenUSD install's
+`plugin/usd`: `hdUcr.dll`, and `hdUcr/resources` with `plugInfo.json` and the two `.ptx` files.
+Open Image Denoise is not part of it (below); usdcc's pack adds it.
+
 Volumes need an OpenUSD install that was built with OpenVDB. Configuring prints which one it found,
 or that volumes are left out.
 
@@ -95,6 +136,10 @@ A light joins a light group with the attribute `inputs:ucr:lightGroup` (or Rende
 it is first needed. `UCR_OIDN_LIBRARY` names its library, as an environment variable or when
 configuring with CMake; a copy beside the plugin's kernels is found by itself, and on macOS
 common Homebrew (`/opt/homebrew/lib`, `/usr/local/lib`) and Blender installs are checked as fallbacks.
+On Windows, OpenUSD does not ship it: OIDN's own release (`oidn-2.5.1.x64.windows.zip`) works,
+named with `-DUCR_OIDN_LIBRARY=<its bin>/OpenImageDenoise.dll`, and denoises on an NVIDIA GPU with
+its CUDA device (the images stay in pinned memory of the host, which the CPU may write while the GPU
+works).
 Without it images stay as rendered, with a warning if `ucr:denoise` asked for it.
 An application that renders an image in tiles gets each tile denoised alone,
 which may show at their edges: render whole frames with it.
@@ -109,7 +154,7 @@ bytecode of every compiled material.
 
 | Key | Default | |
 |---|---|---|
-| `ucr:backend` | `auto` | `auto` (Metal where available), `metal` or `cpu` (Embree; final quality only, no frames while navigating) |
+| `ucr:backend` | `auto` | `auto` (Metal, else OptiX, where available), `metal`, `optix` or `cpu` (Embree). The CPU renders final quality only, no frames while navigating |
 | `ucr:maxSamples` | 256 | Samples per pixel; the image is converged after these |
 | `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off), with 8×8 tile compaction on Metal and 16×16-tile denoiser-aware early stopping in denoised viewports. Lower is cleaner and slower; 0.01 is a final-frame level |
 | `ucr:minSamples` | 16 | Samples every pixel takes before adaptive sampling may stop it |
@@ -123,7 +168,7 @@ bytecode of every compiled material.
 | `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |
 | `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
-| `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX; the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Metal only |
+| `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX (Metal) or OptiX's temporal denoiser (OptiX); the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Not on the CPU |
 | `ucr:interactiveScale` | 0.5 | Resolution of those frames, 0.5 to 1. 0.67 is sharper and costs about 45% more per frame |
 | `ucr:interactiveReuse` | on | Those frames choose their light samples among the last frame's too (ReSTIR): 26-67% less error where lights are sampled, for about 1 ms |
 | `ucr:interactiveCache` | off | Experiment: those frames' paths end at a small neural network that learns the light as you move. Better in some scenes, worse in others (design doc, §11.4) |
@@ -135,7 +180,8 @@ Progress is in the render stats (`HdRenderDelegate::GetRenderStats`, `UsdImaging
 `progressText` ("95/256": samples taken of `maxSamples`, for an application to show as it is),
 `samples` and `maxSamples`, `percentDone` (0-100; 100 once
 converged, also when every pixel stopped early), `activePixels` of `pixels` (those adaptive
-sampling has not stopped), `totalClockTime` in seconds and `converged`.
+sampling has not stopped), `totalClockTime` in seconds, `converged`, and `backend`: the backend
+that renders (`metal`, `optix` or `cpu`), which is the CPU's when the one asked for could not start.
 
 The environment variables `UCR_BACKEND` and `UCR_DEBUG_VIEW` set the defaults of `ucr:backend`
 and `ucr:debugView`. Hydra's `domeLightCameraVisibility` decides whether camera rays that miss
@@ -268,10 +314,31 @@ and what is not is in the design doc, §4.4 to §4.8.
 
 ## Checking M7
 
-In `ctest`: `cpu_test` renders the test scenes on the CPU and on Metal with the same random numbers
-and compares them pixel by pixel; `cpu_curves_test`, `cpu_motion_test`, `cpu_dof_test`, `cpu_light_test`,
+In `ctest`: `metal_parity_test` renders the test scenes on the CPU and on Metal with the same random
+numbers and compares them pixel by pixel ([docs/PARITY.md](docs/PARITY.md)); `cpu_curves_test`, `cpu_motion_test`, `cpu_dof_test`, `cpu_light_test`,
 `cpu_aov_test` and `cpu_volume_test` are the tests above on the CPU backend. They need the Embree that
 OpenUSD installs when it is built with it; without one the CPU backend shows domes only.
+
+## Checking OptiX
+
+In `ctest`, with the label `gpu` (`ctest -LE gpu` leaves them out): `cuda_parity_test` runs the
+sampler, the BSDFs, light sampling, texture filtering and the material programs on the GPU and on
+the CPU from the same inputs and compares the results, and skips by itself without an NVIDIA GPU;
+`optix_parity_test` renders every test scene, every AOV, curves and points, motion blur, depth of
+field, textures, re-weighting, adaptive sampling, volumes, hair and the hazards of hardware traversal
+on OptiX and on the CPU with the same random numbers; `optix_converged_test` compares them converged,
+with different seeds; `optix_curves_test` … `optix_volume_test` are the feature tests on OptiX. Apart
+from path guiding, whose training sums in whatever order the GPU's threads arrive, the images agree
+to within rounding. Where OptiX starts, the tests that run on `auto` run on it as well, and the
+`cpu_*` ones on the CPU.
+
+## Checking parity
+
+[docs/PARITY.md](docs/PARITY.md) has the method, the thresholds and the figures. `golden_test` (every
+build with Embree) compares the CPU with images it rendered on Windows (`tests/golden`), which ties the
+CPU of each platform to the others; `python3 tools/update_goldens.py build` renders them again.
+`python3 tools/parity_report.py build` writes a page of every case on every backend the build has,
+with the differences.
 
 ## Checking memory
 
@@ -284,7 +351,13 @@ leaves the others alone. The render stats carry `meshes` (distinct ones) and `ge
 Publishing a GitHub Release in this repository runs `.github/workflows/release.yml`:
 
 1. Builds and tests every supported OS variant against `olihey/usdcc`'s currently pinned OpenUSD
-   install, and verifies the installed `hdUcr` plugin against `olihey/usdcc`'s `check.usda` scene.
+   install, and verifies the installed `hdUcr` plugin against `olihey/usdcc`'s `check.usda` scene
+   (`tools/ci/check_plugin.py`): `macos-arm64` on `macos-26`, which also compiles the Metal
+   kernels, and `win64` on `windows-2022` (Visual Studio 2022), which builds the OptiX kernels with
+   CUDA 12.8.1's NVRTC from NVIDIA's redistributable archives and the OptiX 9.1 headers from
+   `NVIDIA/optix-dev`. Hosted runners have neither GPU, so both run the CPU tests (`ctest -LE gpu`
+   on Windows); the Metal and OptiX tests run on a developer's machine
+   ([docs/PARITY.md](docs/PARITY.md)). The same workflow runs on every pull request, without step 2.
 2. Only after **all** OS builds succeed (and for non-prerelease releases), opens a pull request in
    `olihey/usdcc` updating `commit` and `version` in `deps/usd-plugins/usdcc-render.json` and
    enables squash auto-merge.
@@ -299,19 +372,21 @@ GitHub App token) with **Contents (Read & Write)** and **Pull requests (Read & W
 ## Layout
 
 ```
-src/kernel/    single-source device code (MSL and C++ today, CUDA later)
+src/kernel/    single-source device code (MSL, C++ and CUDA)
 src/core/      the scene as the renderer sees it, free of Hydra and GPU types
 src/material/  the material compiler: networks to OpenPBR inputs and bytecode
 src/third_party/openpbr/  Adobe's OpenPBR BSDF (Apache 2.0), unmodified
 src/third_party/oqmc/     OpenQMC's Sobol sampler (Apache 2.0), changed to compile as MSL
-src/device/    backends behind one interface: metal/, cpu/
+src/device/    backends behind one interface: metal/, optix/, cpu/
 src/hydra/     the render delegate
 src/output/    final frames: denoising, Cryptomatte, OpenEXR files
 cmake/         build helpers
-tools/ci/      CI and release helpers (updating the pin in olihey/usdcc)
+tools/ci/      CI and release helpers (updating the pin in olihey/usdcc, the installed plugin's check)
 tools/ucr/     the command that renders stages to files
+tools/parity_report.py, update_goldens.py   parity between the backends (docs/PARITY.md)
 tests/         tests and benchmarks
 tests/scenes/  test stages
+tests/golden/  the CPU's images of the parity cases, rendered on Windows
 tests/compare/ the comparison with Cycles, convergence.py (error against a converged reference over samples and time)
-docs/          architecture and research
+docs/          architecture, research, parity between the backends
 ```

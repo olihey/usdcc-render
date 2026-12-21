@@ -81,7 +81,11 @@ int main(int argc, char** argv)
     // It writes where it is started: the test's own folder.
     for (const char* name : {"main.0001.exr", "main.0002.exr", "crop.0001.exr", "crop.0002.exr"})
         std::remove(name);
-    check(std::system(("\"" + ucr + "\" -q -f 1:2 \"" + stage + "\"").c_str()) == 0, "ucr renders two frames");
+    std::string command = "\"" + ucr + "\" -q -f 1:2 \"" + stage + "\"";
+#ifdef _WIN32
+    command = "\"" + command + "\"";  // cmd takes the outermost quotes away
+#endif
+    check(std::system(command.c_str()) == 0, "ucr renders two frames");
     try
     {
         const File whole = read("main.0001.exr"), crop = read("crop.0001.exr");

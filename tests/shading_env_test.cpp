@@ -9,6 +9,7 @@
 //   3. Primvars across all 4 USD interpolations (constant, uniform, vertex, faceVarying) via
 //      ND_geompropvalue and UsdPrimvarReader, plus missing-primvar fallback.
 //   4. UsdPreviewSurface opacityThreshold cut-outs.
+#include "engine.h"
 #include "viewport.h"
 
 #include <pxr/base/gf/colorSpace.h>
@@ -27,7 +28,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
-#include <unistd.h>
+#include "platform.h"
 #include <vector>
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -38,7 +39,7 @@ std::vector<std::string> tempFiles;
 
 std::string tempPath(const std::string& name)
 {
-    const std::string p = "/tmp/ucr_env_" + std::to_string(getpid()) + "_" + name;
+    const std::string p = ucrTempPath("ucr_env_" + std::to_string(ucrProcessId()) + "_" + name);
     tempFiles.push_back(p);
     return p;
 }
@@ -109,7 +110,7 @@ Image renderStage(UsdStageRefPtr stage, const GfVec3d& eye, const GfVec3d& targe
     camera.CreateVerticalApertureAttr().Set(20.0f);
     camera.MakeMatrixXform().Set(GfMatrix4d(1.0).SetLookAt(eye, target, up).GetInverse());
 
-    UsdImagingGLEngine engine;
+    UsdImagingGLEngine engine{ucrEngineParameters()};
     check(engine.SetRendererPlugin(TfToken("HdUcrRendererPlugin")), "renderer loads");
     engine.SetEnablePresentation(false);
     engine.SetRendererSetting(TfToken("ucr:maxSamples"), VtValue(samples));
@@ -335,7 +336,7 @@ void testTextures()
     }
     // 1f. Missing file fallback.
     {
-        const Image img = evalAtUv("clamp", "clamp", "/tmp/does_not_exist_ucr_12345.png");
+        const Image img = evalAtUv("clamp", "clamp", ucrTempPath("does_not_exist_ucr_12345.png"));
         const GfVec3f p = centerPixel(img);
         check(near3(p, cDef), "tex missing file fallback got " + fmt3(p) + " exp " + fmt3(cDef));
     }

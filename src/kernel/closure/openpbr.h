@@ -38,6 +38,11 @@ constant bool ucr_feature_metallic =
 // Instead of GLM's types, which OpenPBR's C++ side would take, ours (compat/vec.h).
 #define GLM_VERSION 0
 #define OPENPBR_USE_CUSTOM_VEC_TYPES 1
+#if defined(UCR_TARGET_CUDA)
+// Its C++ side, not the CUDA one it would pick by itself: that one is built on CUDA's float3 and
+// macros named mix, all and any, which our types and functions cannot live beside.
+#define OPENPBR_LANGUAGE_TARGET_CPP 1
+#endif
 #define ucr_feature_coat_fuzz true
 #define ucr_feature_dispersion true
 #define ucr_feature_translucency true

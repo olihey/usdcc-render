@@ -1,6 +1,6 @@
 #include "core/blue_noise.h"
 
-#include <array>
+#include <vector>
 
 namespace ucr {
 namespace {
@@ -13,9 +13,10 @@ constexpr uint32_t kSobolRanks[kSobolBlueNoiseSize] = {
 #include "third_party/oqmc/oqmc/data/sobol/ranks.txt"
 };
 
-std::array<uint32_t, kSobolBlueNoiseWords> buildInterleaved()
+// On the heap: half a megabyte is half of a thread's stack on Windows.
+std::vector<uint32_t> buildInterleaved()
 {
-    std::array<uint32_t, kSobolBlueNoiseWords> table{};
+    std::vector<uint32_t> table(kSobolBlueNoiseWords);
     for (size_t i = 0; i < kSobolBlueNoiseSize; ++i)
     {
         table[i * 2u + 0u] = kSobolKeys[i];

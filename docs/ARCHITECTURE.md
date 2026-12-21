@@ -13,7 +13,7 @@ confirmed.
 
 | Topic | Decision | Why |
 |---|---|---|
-| Kernel language | **One source** in a C++ subset, compiled as MSL, as C++ for the CPU, and later as CUDA, through thin compatibility headers | Cycles and Adobe's OpenPBR BSDF both do this. No extra toolchain, and the CPU build is a debuggable reference |
+| Kernel language | **One source** in a C++ subset, compiled as MSL, as C++ for the CPU, and as CUDA, through thin compatibility headers | Cycles and Adobe's OpenPBR BSDF both do this. No extra toolchain, and the CPU build is a debuggable reference |
 | Hydra | A Hydra 1 `HdRenderDelegate` that keeps its Rprims thin and **observes the terminal scene index** (`SetTerminalSceneIndex` + `Update`), plus an `HdRendererPlugin` and our own scene index plugins | Works in usdview, Houdini, Maya and usdcc today. Ready for `HdRenderer` when that gets a real API |
 | Metal API | **Metal 4** (`MTL4CommandQueue`, argument tables, residency sets, `MTL4Compiler`). The fast path needs Apple9+ (M3 and later) | Hardware RT, intersection function buffers, MetalFX denoiser. M1/M2 are served by a slower path or not at all (open question §14) |
 | Execution | **Wavefront with sorting by material** as the default. The same stage functions also build a megakernel for previews; both are measured on the M5 in milestone 1 | Metal has no shader execution reordering for our shading code; many USD materials make coherence matter |
@@ -116,7 +116,7 @@ usdcc-render/
       device.h     the backend interface (§5)
       metal/       Metal 4 backend (.mm), acceleration structures, pipelines, MetalFX
       cpu/         Embree 4 + TBB, runs the same kernel headers as C++
-      optix/       later
+      optix/       CUDA driver API + OptiX 9.1, runs the same kernel headers as CUDA
     hydra/         render delegate, Rprims/Sprims/Bprims, scene index observer, render buffers
     output/        EXR writer, cryptomatte manifest, OCIO display pass for standalone use
   tools/           ucr (command line render of a .usd), bench harness, material checker
@@ -344,8 +344,7 @@ class Device {
   QoS threads.
 - **CPU**: the same kernel headers compiled as C++, Embree 4 for traversal, TBB over tiles.
   It is the correctness reference for tests and runs on CI machines without a GPU. §5.1.
-- **OptiX** (later): the same kernels as CUDA, OptiX for traversal, OptiX shader execution
-  reordering, DLSS Ray Reconstruction for the viewport.
+- **OptiX**: the same kernels as CUDA, OptiX for traversal; final and interactive frames. §5.2.
 
 The single-source rule: kernel code uses only what the three targets share (no virtual
 functions, no exceptions, no dynamic allocation, explicit address-space macros). The Adobe
@@ -362,12 +361,84 @@ Rays go through the Embree of the OpenUSD install (`device/cpu/embree_scene.cpp`
 kept while it is in use. Round Bezier curves are open at their ends in Embree, so discs close them.
 
 With the same random numbers the test scenes differ from Metal in at most 0.13% of the pixels
-(`cpu_test`). In Kitchen Set rounding sends more paths another way (18% of the pixels are over 5% apart at
+(`metal_parity_test`; how parity is checked is in [PARITY.md](PARITY.md)). In Kitchen Set rounding sends more paths another way (18% of the pixels are over 5% apart at
 32 samples), but the difference falls as noise does, fourfold for 16 times the samples, and the averages
 are the same to four digits. It takes 200 ms per sample there (1280×934, 18 threads) to Metal's 15-18.
 
-Known limits: no interactive frames; a ray that runs exactly in the plane between two segments of a
-curve can pass between them.
+Known limits: no frames while navigating (it traces interactive frames only for the parity test, as
+they were traced); a ray that runs exactly in the plane between two segments of a curve can pass
+between them.
+
+### 5.2 The OptiX backend
+
+`device/optix/` is the CPU backend's twin on NVIDIA GPUs (Turing and later, OptiX 9.1, a driver of the
+R590 series or newer). It uses the CUDA driver API only, and the plugin loads `nvcuda.dll` when the
+backend starts (it is delay-loaded), so one build runs on machines with and without NVIDIA GPUs.
+
+- **Kernels.** `kernels.cu` holds ray generation programs: one runs `ucr_film_pixel` for a pixel, as the
+  CPU's tiles do; the others are the plain passes of a frame (guide clear and refit, firefly re-weighting,
+  adaptive error and stop). The launch parameters (`launch.h`) carry the same frame parameters, scene
+  view, film and AOV frame as the other backends. NVRTC compiles them rather than `nvcc`, for its
+  `--device-as-default-execution-space`: the kernels and the vendored OpenPBR and OpenQMC have no
+  `__device__` on their functions, and so stay unchanged. They are PTX, not OptiX-IR: OptiX 9.1 makes
+  modules of NVRTC's OptiX-IR but links no pipeline of them. Two PTX files, each with one copy of the
+  path tracer: the film's programs and those of interactive frames (`UCR_OPTIX_INTERACTIVE_PROGRAMS`).
+  OptiX compiles each on first use (32-36 s) and keeps it in its disk cache; together
+  they took 66 s, which a first image would have waited for. The interactive one compiles on a thread
+  of its own when frames are first wanted, and until it is there changes go to the film. No fused multiply-adds, no fast math (`UCR_CUDA_FMAD`,
+  `UCR_CUDA_FAST_MATH` turn them on).
+- **Rays.** `OptixTracer` is `optixTraverse` on a hit object, read with the hit object getters; there
+  are no closest-hit or miss programs, since the kernels reconstruct the surface themselves. Two of
+  OptiX's getters (triangle barycentrics, curve parameter) are not `volatile` in its headers, which let
+  the compiler reuse one traversal's barycentrics for the next; the kernels have volatile ones.
+- **Geometry** (`optix_accel.cpp`). A compacted GAS per mesh, cached by `MeshDesc` like the CPU's
+  Embree scenes, and one flat IAS whose instance ids are the kernels' instance table indices.
+  Triangles as they are; Bezier curves as `ROUND_CUBIC_BEZIER` with caps; straight curves as the Bezier
+  curves the kernels' surface code makes of them (control points at a third and two thirds, as Embree's
+  are); points as OptiX spheres at the middle of their segment, as Embree's. Moving meshes get motion
+  GAS with their keys, moving instances an `OptixMatrixMotionTransform`; a second pipeline with motion
+  is made the first time a scene moves.
+- **Light linking.** OptiX instance masks have 8 bits. When the scene's link categories fit, shadow rays
+  select instances by mask; otherwise masked shadow rays run one any-hit program that reads the
+  instance's link mask, and every other ray turns any-hit off.
+- **Film.** Device buffers; `film()` copies colour, depth, ids, sample counts and AOVs to host mirrors
+  when Hydra asks, because its buffers keep host pointers.
+
+- **Points and curves from inside.** Embree's spheres and tubes are solid: a ray that starts inside
+  one hits its wall on the way out. OptiX's built-in ones report no hit from inside, so the points and
+  curves whose material is not hair are in a second instance acceleration structure as well, and a
+  ray that starts inside the sphere around them searches it backwards, from no further than the
+  longest way through one of them: the first wall it leaves through is one that a ray coming the
+  other way enters. Hair needs none of it (its BSDF has the inside of the fibre).
+- **Interactive frames** (`optix_interactive.cpp`, §11.1). The frame is Metal's: one sample a pixel
+  from `kernel/integrator/interactive.h`, with light sample reuse and the radiance cache when asked
+  for. OptiX's temporal denoiser takes MetalFX's place: `TEMPORAL_UPSCALE2X` at
+  `ucr:interactiveScale` 0.5, `TEMPORAL_AOV` above it, and the present program scales the rest
+  bilinearly. It is given colour, albedo (diffuse plus specular), normals in camera space, flow from
+  the frame before to this one and its trustworthiness (one minus the reactive mask), its layers
+  top-down. It is told no jitter, so its frames take a random point in each pixel, Metal's a Halton
+  sequence. It leaves the noise of a last block of 32 pixels that is not whole, so the layers are
+  whole blocks, the frame mirrored beyond its edge (repeating the last row made the band worse).
+  Making it takes 13 ms, on the render thread. The film fades in over the last frame as on Metal.
+
+`optix_parity_test` renders every test scene and feature on OptiX and the CPU with the same random
+numbers: depth, ids, normals, AOVs, Cryptomatte and colour agree to within rounding (at most 0.01% of
+the pixels over 5% apart; 0.2–0.3% for the ends of straight curves and for deforming points and
+curves), except under path guiding, whose atomic training sums arrive in another order, so paths go
+other ways (the mean is 0.0–0.3% apart). Converged, with different seeds, OptiX is as far from the
+CPU as the CPU is from itself (`optix_converged_test`). [PARITY.md](PARITY.md) has the method and
+figures.
+`m1_features` at 1280×720 takes 21.9 ms per sample on an RTX 4090, against 182 ms on the CPU with
+32 threads; nothing is tuned yet (no shader execution reordering, no specialisation, software texture
+filtering).
+
+Interactive frames at 1280×720 (`latency_test`, RTX 4090 shared with another program): 16–19 ms while
+the camera moves, 16–18 ms while a prim moves or a colour changes; they have 16–21 dB less error than
+one plain sample (`interactive_test`). The first image of a scene takes 460–520 ms, of which starting
+CUDA and OptiX takes 0.2–0.3 s; `optix_latency_test` holds it to 750 ms, the rest to Metal's
+budgets. Nothing of this is tuned yet.
+
+Known limits: the first start compiles for about 35 s.
 
 ---
 
@@ -757,7 +828,7 @@ Not built: motion vectors as an AOV, deep output, and Cryptomatte's manifest as 
 |---|---|---|
 | Resolution | 50-67% while navigating, full when still | Full |
 | Samples | 1 spp per frame, accumulating when still; adaptive (`ucr:noiseThreshold`) | Adaptive, to a noise threshold (`ucr:noiseThreshold`, `ucr:minSamples`) |
-| Denoiser | MetalFX denoised upscaler while moving, OIDN when still | OIDN 2.5+ (Metal), per lobe optionally |
+| Denoiser | MetalFX denoised upscaler (Metal) or OptiX's temporal denoiser (OptiX) while moving, OIDN when still | OIDN 2.5+, per lobe optionally |
 | Lights | Light tree + ReSTIR DI | Light tree, MIS |
 | Kernels | Generic → scene-specialised, hot-swapped | Fully specialised before the first sample |
 | Acceleration structures | Fast build and refit | Compacted, fast intersection |
@@ -879,6 +950,10 @@ until the next one. It takes over from the last interactive frame, so nothing fa
 - **Not final frames.** Hydra does not say what a render is for. Applications that show frames hand the
   delegate a graphics device (`SetDrivers`); usdrecord, `ucr` and usdcc's Final Render do not.
 - An image of an earlier view is dropped when it comes out late.
+- **On an NVIDIA GPU** OIDN's default device is its CUDA one, whose buffers are managed memory: on
+  Windows the CPU must not touch that while the GPU works, and the pass writes it while OIDN denoises
+  the image before (with the CPU backend the process died of an in-page error). So for OIDN's CUDA, HIP and SYCL devices the buffers are
+  pinned memory of the host, which both may use at any time.
 
 The error of what is shown, after an orbit stops (as §11.3, × 10⁻⁴, 1280×934, 256 samples at most):
 
@@ -1041,7 +1116,8 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 | | **State 2026-12-19:** done as §4.4 to §4.8 describe, checked by `curves_test`, `displacement_test`, `motion_test`, `dof_test` and `volume_test` on 26.08 and 26.11. Kitchen Set is as fast as before it (13.5 ms per sample). Not compared with hdCycles side by side. Open: blur of lights and volumes, sampling glowing volumes as lights, displacement on the GPU | |
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | CPU and Metal images agree in tests; the other two measured |
 | | **State 2026-12-19:** done: §5.1, §7.2 and §11.3, §11.4, checked by `cpu_test`, the geometry, light, AOV and volume tests on the CPU backend, and `interactive_test` with reuse and with the cache. Reuse is on, the cache off | |
-| M8 | OptiX backend | — |
+| M8 | OptiX backend | OptiX and CPU images agree in tests |
+| | **State 2026-12-21:** Windows build and CPU backend (MSVC), the kernels as CUDA checked against the CPU function by function (`cuda_parity_test`), and the OptiX device for final and interactive frames, §5.2, checked by `optix_parity_test` and `optix_converged_test`; golden images tie the CPU of each platform to Windows' (`golden_test`, [PARITY.md](PARITY.md)); interactive frames as traced and their guides are compared on all three backends. CI builds the Windows plugin with the OptiX kernels on a hosted runner and runs the CPU tests and usdcc's check scene through it (`release.yml`); the tests labelled `gpu` run on a developer's RTX machine. Open: speed, and the `win64` usdcc-render pack in usdcc (`deps/usd-plugins/usdcc-render.json` and its hook) | |
 
 ---
 

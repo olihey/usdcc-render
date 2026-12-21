@@ -104,7 +104,7 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
     // UCR_VIEWPORT_DENOISE=0 leaves viewports as rendered, for tests that compare pixels.
     const std::string backend = TfGetenv("UCR_BACKEND", "auto");
     return {
-        {"Backend (auto, metal, cpu)", HdUcrSettingsTokens->backend, VtValue(backend)},
+        {"Backend (auto, metal, optix, cpu)", HdUcrSettingsTokens->backend, VtValue(backend)},
         {"Samples per pixel", HdUcrSettingsTokens->maxSamples, VtValue(256)},
         {"Noise threshold (0 = off)", HdUcrSettingsTokens->noiseThreshold, VtValue(0.01f)},
         {"Min samples per pixel", HdUcrSettingsTokens->minSamples, VtValue(16)},
@@ -143,11 +143,16 @@ void HdUcrRenderDelegate::SetProgress(const Progress& progress)
 VtDictionary HdUcrRenderDelegate::GetRenderStats() const
 {
     Progress progress;
+    std::string backend;
     {
         std::lock_guard<std::mutex> lock(_progressMutex);
         progress = _progress;
+        backend = _backendName;
     }
     VtDictionary stats;
+    // The backend that renders, which is not always the one asked for: "auto" picks one, and a
+    // backend that cannot start leaves its work to the CPU.
+    stats["backend"] = VtValue(backend);
     double percent = progress.maxSamples > 0 ? 100.0 * progress.samples / progress.maxSamples : 0.0;
     if (progress.converged)
         percent = 100.0;
@@ -167,6 +172,13 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     stats["denoisedSamples"] = VtValue(int(progress.denoisedSamples));
     if (progress.aovMetadata)
         stats["aovMetadata"] = VtValue(*progress.aovMetadata);
+    if (progress.capture)
+    {
+        stats["interactiveCapture"] = VtValue(*progress.capture);
+        stats["interactiveCaptureWidth"] = VtValue(progress.captureWidth);
+        stats["interactiveCaptureHeight"] = VtValue(progress.captureHeight);
+        stats["interactiveCaptureFrame"] = VtValue(int(progress.captureFrame));
+    }
     // For an application to show as it is: samples taken of the most there will be.
     stats["progressText"] = VtValue(std::to_string(progress.samples) + "/" + std::to_string(progress.maxSamples));
     return stats;
@@ -407,6 +419,10 @@ ucr::Device* HdUcrRenderDelegate::AcquireDevice()
     options.kernelDirectory = KernelDirectory();
     _device = ucr::createDevice(options, &log);
     _deviceBackend = wanted;
+    {
+        std::lock_guard<std::mutex> progressLock(_progressMutex);
+        _backendName = ucr::backendName(_device->backend());
+    }
     if (!log.empty())
         TF_WARN("usdcc Render: %s", log.c_str());
     TF_STATUS("usdcc Render: %s", _device->description().c_str());

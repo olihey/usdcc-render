@@ -1,0 +1,73 @@
+// Compatibility layer for kernels compiled as CUDA for OptiX.
+//
+// The compiler is NVRTC with --device-as-default-execution-space: every function is device
+// code without __device__ on it, which is what lets the vendored sources (OpenPBR, OpenQMC)
+// compile unchanged. nvcc has no such switch. NVRTC has no system headers either; the few
+// the kernels name are in kernel/compat/cuda_std.
+#pragma once
+
+#include "kernel/compat/vec.h"
+
+#define UCR_TARGET_CUDA 1
+
+#define ucr_device_fn inline
+#define ucr_global
+#define ucr_constant const
+#define ucr_private
+// Member functions called on objects in thread memory.
+#define ucr_method
+
+// A pointer stored in a buffer: 8 bytes on every target.
+#define UCR_PTR(T) const T*
+#define UCR_MUTABLE_PTR(T) T*
+
+typedef vec4 ucr_float4;
+typedef vec3 ucr_float3;
+typedef vec2 ucr_float2;
+
+ucr_device_fn ucr_float2 ucr_make_float2(float x, float y)
+{
+    return ucr_float2{x, y};
+}
+
+ucr_device_fn ucr_float4 ucr_make_float4(float x, float y, float z, float w)
+{
+    return ucr_float4{x, y, z, w};
+}
+
+// A 16-bit float as it is in a buffer.
+ucr_device_fn float ucr_half(uint16_t h)
+{
+    const uint32_t exponent = (h >> 10) & 0x1fu, mantissa = h & 0x3ffu;
+    const float sign = (h & 0x8000u) != 0u ? -1.0f : 1.0f;
+    if (exponent == 0u)
+        return sign * ldexpf(float(mantissa), -24);
+    if (exponent == 31u)
+        return mantissa != 0u ? NAN : sign * INFINITY;
+    return sign * ldexpf(float(mantissa + 1024u), int(exponent) - 25);
+}
+
+// Relaxed atomics on buffer memory.
+ucr_device_fn void ucr_atomic_add(float* p, float v)
+{
+    atomicAdd(p, v);
+}
+ucr_device_fn uint32_t ucr_atomic_load(uint32_t* p)
+{
+    return *static_cast<volatile uint32_t*>(p);
+}
+// Stores desired where the value is expected; returns the value found.
+ucr_device_fn uint32_t ucr_atomic_cas(uint32_t* p, uint32_t expected, uint32_t desired)
+{
+    return atomicCAS(p, expected, desired);
+}
+
+ucr_device_fn ucr_float3 ucr_make_float3(float x, float y, float z)
+{
+    return ucr_float3(x, y, z);
+}
+
+ucr_device_fn bool ucr_is_finite(ucr_float3 v)
+{
+    return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
+}

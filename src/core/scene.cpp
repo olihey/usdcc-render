@@ -8,9 +8,41 @@
 #include <mutex>
 #include <unordered_map>
 
+#ifdef _WIN32
+#include <malloc.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace ucr {
+
+namespace {
+
+// Whole pages, so that a GPU API may take the block as it is. The size is rounded up to pages.
+void* allocatePages(size_t* size)
+{
+#ifdef _WIN32
+    const size_t page = 4096;
+    *size = (*size + page - 1) / page * page;
+    return _aligned_malloc(*size, page);
+#else
+    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    *size = (*size + page - 1) / page * page;
+    void* block = nullptr;
+    return posix_memalign(&block, page, *size) == 0 ? block : nullptr;
+#endif
+}
+
+void freePages(void* block)
+{
+#ifdef _WIN32
+    _aligned_free(block);
+#else
+    std::free(block);
+#endif
+}
+
+}  // namespace
 
 UcrMaterialGpu defaultMaterial()
 {
@@ -24,7 +56,7 @@ UcrMaterialGpu defaultMaterial()
 
 MeshDesc::~MeshDesc()
 {
-    std::free(block);
+    freePages(block);
 }
 
 std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays)
@@ -70,34 +102,28 @@ std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays)
         }
     };
     placeAll();
-    const size_t page = size_t(sysconf(_SC_PAGESIZE));
     // At least 16 bytes past the arrays: an empty one at the end still has an address inside.
-    mesh->blockSize = (offset + 16 + page - 1) / page * page;
-    if (posix_memalign(&mesh->block, page, mesh->blockSize) != 0)
-    {
-        mesh->block = nullptr;
+    mesh->blockSize = offset + 16;
+    mesh->block = allocatePages(&mesh->blockSize);
+    if (!mesh->block)
         return nullptr;
-    }
     placeAll();
     return mesh;
 }
 
 VolumeDesc::~VolumeDesc()
 {
-    std::free(block);
+    freePages(block);
 }
 
 bool VolumeDesc::allocate()
 {
     const size_t cells = size_t(bricks[0]) * bricks[1] * bricks[2];
     const size_t values = brickCount * channels() * UCR_VOLUME_BRICK_VALUES;
-    const size_t page = size_t(sysconf(_SC_PAGESIZE));
-    blockSize = (cells * (sizeof(uint32_t) + sizeof(float)) + values * sizeof(uint16_t) + 16 + page - 1) / page * page;
-    if (posix_memalign(&block, page, blockSize) != 0)
-    {
-        block = nullptr;
+    blockSize = cells * (sizeof(uint32_t) + sizeof(float)) + values * sizeof(uint16_t) + 16;
+    block = allocatePages(&blockSize);
+    if (!block)
         return false;
-    }
     index = static_cast<uint32_t*>(block);
     majorants = reinterpret_cast<float*>(index + cells);
     data = reinterpret_cast<uint16_t*>(majorants + cells);

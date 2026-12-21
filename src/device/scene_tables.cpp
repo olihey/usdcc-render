@@ -1,7 +1,11 @@
 #include "device/scene_tables.h"
 
+#include "kernel/integrator/cache_types.h"
+
 #include <algorithm>
 #include <cmath>
+#include <random>
+#include <unordered_map>
 
 namespace ucr {
 
@@ -53,6 +57,180 @@ UcrInstanceGpu instanceRecord(const InstanceDesc& inst, size_t materialCount)
     gpu.motionKeys = inst.motionKeys;
     gpu.motionOffset = inst.motionOffset;
     return gpu;
+}
+
+namespace {
+
+// A box in world space.
+struct Box
+{
+    double lo[3] = {1e300, 1e300, 1e300};
+    double hi[3] = {-1e300, -1e300, -1e300};
+    bool empty() const { return lo[0] > hi[0]; }
+    void add(const double p[3])
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            lo[c] = std::min(lo[c], p[c]);
+            hi[c] = std::max(hi[c], p[c]);
+        }
+    }
+    void add(const Box& b)
+    {
+        if (!b.empty())
+        {
+            add(b.lo);
+            add(b.hi);
+        }
+    }
+};
+
+// Where an instance of points or curves can be while the shutter is open.
+Box worldBounds(const MeshDesc& desc, const UcrInstanceGpu& inst, const std::vector<float>& motion)
+{
+    Box object;
+    float radius = 0.0f;
+    for (size_t i = 0; i + 3 < desc.controls.size(); i += 4)
+    {
+        const double p[3] = {desc.controls[i], desc.controls[i + 1], desc.controls[i + 2]};
+        object.add(p);
+        radius = std::max(radius, desc.controls[i + 3]);
+    }
+    Box world;
+    if (object.empty())
+        return world;
+    for (int c = 0; c < 3; ++c)
+    {
+        object.lo[c] -= radius;
+        object.hi[c] += radius;
+    }
+    // A key's 3x4 matrix, row by row as UcrInstanceGpu has it.
+    const auto place = [&](const float* rows) {
+        for (int corner = 0; corner < 8; ++corner)
+        {
+            const double p[3] = {(corner & 1) ? object.hi[0] : object.lo[0], (corner & 2) ? object.hi[1] : object.lo[1],
+                                 (corner & 4) ? object.hi[2] : object.lo[2]};
+            double q[3];
+            for (int r = 0; r < 3; ++r)
+                q[r] = rows[r * 4] * p[0] + rows[r * 4 + 1] * p[1] + rows[r * 4 + 2] * p[2] + rows[r * 4 + 3];
+            world.add(q);
+        }
+    };
+    if (inst.motionKeys > 1)
+        for (uint32_t k = 0; k < inst.motionKeys; ++k)
+        {
+            // SceneDesc::motion has each key column by column.
+            const float* from = motion.data() + (inst.motionOffset + k) * 12;
+            float rows[12];
+            for (int r = 0; r < 3; ++r)
+                for (int col = 0; col < 4; ++col)
+                    rows[r * 4 + col] = from[col * 3 + r];
+            place(rows);
+        }
+    else
+        place(inst.objectToWorld);
+    return world;
+}
+
+// The longest way through one of the mesh's spheres or strands (curves, their segments joined),
+// in object space, at any of its keys: a ray that starts inside one leaves it before this far.
+float longestWayThrough(const MeshDesc& desc)
+{
+    const uint32_t keys = std::max(desc.keys, 1u);
+    const size_t controls = desc.controls.size() / 4 / keys;
+    const uint32_t last = desc.segmentControls - 1;
+    double longest = 0.0;
+    Box strand;
+    float radius = 0.0f;
+    const auto finish = [&] {
+        if (strand.empty())
+            return;
+        double d = 0.0;
+        for (int c = 0; c < 3; ++c)
+            d += (strand.hi[c] - strand.lo[c] + 2.0 * radius) * (strand.hi[c] - strand.lo[c] + 2.0 * radius);
+        longest = std::max(longest, std::sqrt(d));
+        strand = Box();
+        radius = 0.0f;
+    };
+    for (size_t i = 0; i < desc.segments.size(); ++i)
+    {
+        // A strand goes on where a segment starts at the control point the one before ends at.
+        if (desc.spheres || i == 0 || desc.segments[i] != desc.segments[i - 1] + last)
+            finish();
+        for (uint32_t k = 0; k < keys; ++k)
+            for (uint32_t j = 0; j <= last; ++j)
+            {
+                const float* p = desc.controls.data() + (k * controls + desc.segments[i] + j) * 4;
+                const double q[3] = {p[0], p[1], p[2]};
+                strand.add(q);
+                radius = std::max(radius, p[3]);
+            }
+    }
+    finish();
+    return float(longest);
+}
+
+// How much an instance makes things longer at most: the Frobenius norm of its matrices' 3x3.
+float stretch(const UcrInstanceGpu& inst, const std::vector<float>& motion)
+{
+    double most = 0.0;
+    const auto of = [&](const float* m, int r0, int r1, int r2) {
+        double s = 0.0;
+        for (int i : {r0, r1, r2})
+            for (int j = 0; j < 3; ++j)
+                s += double(m[i + j]) * m[i + j];
+        most = std::max(most, std::sqrt(s));
+    };
+    if (inst.motionKeys > 1)
+        for (uint32_t k = 0; k < inst.motionKeys; ++k)
+            of(motion.data() + (inst.motionOffset + k) * 12, 0, 3, 6);  // column by column: the 3x3 first
+    else
+        of(inst.objectToWorld, 0, 4, 8);
+    return float(most);
+}
+
+}  // namespace
+
+bool isSolid(const MeshDesc& mesh, const std::vector<UcrMaterialGpu>& materials, uint32_t material)
+{
+    if (!mesh.isCurves())
+        return false;
+    return material >= materials.size() || (materials[material].flags & UCR_MATERIAL_HAIR) == 0u;
+}
+
+SolidExtent solidExtent(const SceneDesc& scene, const std::vector<UcrMaterialGpu>& materials)
+{
+    SolidExtent out;
+    Box box;
+    float reach = 0.0f;
+    std::unordered_map<const MeshDesc*, float> through;
+    for (const InstanceDesc& desc : scene.instances)
+    {
+        if (desc.mesh >= scene.meshes.size() || !scene.meshes[desc.mesh])
+            continue;
+        const MeshDesc& mesh = *scene.meshes[desc.mesh];
+        const UcrInstanceGpu inst = instanceRecord(desc, materials.size());
+        if (!isSolid(mesh, materials, inst.material))
+            continue;
+        box.add(worldBounds(mesh, inst, scene.motion));
+        auto known = through.find(&mesh);
+        if (known == through.end())
+            known = through.emplace(&mesh, longestWayThrough(mesh)).first;
+        reach = std::max(reach, known->second * stretch(inst, scene.motion));
+    }
+    if (box.empty())
+        return out;
+    double size = 0.0, far = 1.0;
+    for (int c = 0; c < 3; ++c)
+    {
+        out.bounds[c] = float(0.5 * (box.lo[c] + box.hi[c]));
+        size += (box.hi[c] - box.lo[c]) * (box.hi[c] - box.lo[c]);
+        far = std::max(far, std::max(std::fabs(box.lo[c]), std::fabs(box.hi[c])));
+    }
+    // A little beyond, where nothing inside is.
+    out.bounds[3] = float(0.5 * std::sqrt(size) * 1.001 + 1e-4 * far);
+    out.reach = std::max(reach * 1.001f + float(1e-4 * far), 1e-6f);
+    return out;
 }
 
 bool volumeRecord(const VolumeDesc& volume, const VolumeInstanceDesc& inst, UcrVolumeGpu* out)
@@ -169,6 +347,9 @@ UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, 
         params.lensNear[i] = request.lensNear[i];
         params.lensFar[i] = request.lensFar[i];
     }
+    for (int i = 0; i < 4; ++i)
+        params.solidBounds[i] = counts.solids.bounds[i];
+    params.solidReach = counts.solids.reach;
     params.pixelOffsetX = request.pixelOffset[0];
     params.pixelOffsetY = request.pixelOffset[1];
     params.sampledLightCount = scene ? scene->sampledLightCount : 0u;
@@ -198,6 +379,58 @@ UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, 
     params.cameraKeys = uint32_t(std::min<size_t>(request.cameraMotion.size() / 16, UCR_MAX_CAMERA_KEYS));
     std::copy_n(request.cameraMotion.begin(), params.cameraKeys * 16, params.cameraMotion);
     return params;
+}
+
+void interactiveSize(int width, int height, float scale, int* inputWidth, int* inputHeight)
+{
+    *inputWidth = std::clamp(int(std::ceil(float(width) * scale)), 1, std::max(width, 1));
+    *inputHeight = std::clamp(int(std::ceil(float(height) * scale)), 1, std::max(height, 1));
+}
+
+void interactiveJitter(uint32_t frame, float* out)
+{
+    const auto radicalInverse = [](uint32_t i, uint32_t base) {
+        float f = 1.0f, r = 0.0f;
+        for (; i > 0u; i /= base)
+        {
+            f /= float(base);
+            r += f * float(i % base);
+        }
+        return r;
+    };
+    const uint32_t i = frame % 32u + 1u;
+    out[0] = radicalInverse(i, 2) - 0.5f;
+    out[1] = radicalInverse(i, 3) - 0.5f;
+}
+
+void interactiveParams(UcrFrameParams& params, int inputWidth, int inputHeight)
+{
+    params.width = uint32_t(inputWidth);
+    params.height = uint32_t(inputHeight);
+    params.ndcScale[0] *= float(params.outputWidth) / float(params.width);
+    params.ndcScale[1] *= float(params.outputHeight) / float(params.height);
+    params.samplesPerPixel = 1;
+    params.cameraKeys = 0;
+    params.debugView = UCR_DEBUG_VIEW_NONE;
+    params.flags |= UCR_FRAME_INTERACTIVE;
+}
+
+std::vector<float> initialCacheParameters()
+{
+    std::vector<float> parameters(UCR_CACHE_PARAMETERS);
+    std::mt19937 random(1);
+    std::uniform_real_distribution<float> small(-1e-2f, 1e-2f), even(-1.0f, 1.0f);
+    for (size_t i = 0; i < parameters.size(); ++i)
+    {
+        const size_t w = i - std::min<size_t>(i, UCR_CACHE_GRID);
+        const bool bias = w % (UCR_CACHE_WIDTH + 1) == UCR_CACHE_WIDTH;
+        parameters[i] = i < UCR_CACHE_GRID ? small(random)
+                        : bias             ? 0.0f
+                                           : even(random) * std::sqrt(6.0f / float(UCR_CACHE_WIDTH));
+        if (w >= 2 * UCR_CACHE_LAYER)
+            parameters[i] = bias ? -1.0f : parameters[i] * 0.1f;
+    }
+    return parameters;
 }
 
 UcrAovFrame aovFrame(const FrameRequest& request)

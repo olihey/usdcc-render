@@ -12,7 +12,7 @@
 #include <pxr/usd/usdShade/materialBindingAPI.h>
 #include <pxr/usd/usdShade/shader.h>
 
-#include <unistd.h>
+#include "platform.h"
 
 namespace {
 
@@ -98,7 +98,7 @@ std::function<void(UsdShadeInput)> fromTexture(const UsdStageRefPtr& stage, cons
 // A picture whose texels are value(u, v) at their centres, v up.
 std::string picture(const std::string& name, int size, const std::function<float(float, float)>& value)
 {
-    const std::string path = name + "." + std::to_string(getpid()) + ".exr";
+    const std::string path = name + "." + std::to_string(ucrProcessId()) + ".exr";
     std::vector<float> texels;
     for (int y = 0; y < size; ++y)
         for (int x = 0; x < size; ++x)
@@ -213,12 +213,12 @@ int main()
         view.set("ucr:edgePixels", VtValue(8.0f));
         const Frame before = view.at(0);
         UsdGeomXformable camera(stage->GetPrimAtPath(SdfPath("/Camera")));
-        GfMatrix4d near;
+        GfMatrix4d close;
         bool resets = false;
-        camera.GetLocalTransformation(&near, &resets);
+        camera.GetLocalTransformation(&close, &resets);
         camera.MakeMatrixXform().Set(GfMatrix4d(1.0).SetLookAt(GfVec3d(30, 25, 50), GfVec3d(0), GfVec3d(0, 1, 0)).GetInverse());
         view.at(0);
-        camera.MakeMatrixXform().Set(near);
+        camera.MakeMatrixXform().Set(close);
         check(view.at(0) == before, "back from far away it is as fine as before");
     }
     // Displacement.
