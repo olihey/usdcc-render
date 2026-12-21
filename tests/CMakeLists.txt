@@ -298,3 +298,21 @@ if(UCR_ENABLE_METAL)
     # It measures time: nothing may run beside it.
     set_tests_properties(latency_test PROPERTIES RUN_SERIAL TRUE)
 endif()
+
+# The kernels as CUDA against the CPU, function by function (docs/ARCHITECTURE.md §5). It needs an
+# NVIDIA GPU, so it has the label gpu (ctest -LE gpu leaves it out) and skips without a device.
+if(UCR_ENABLE_OPTIX)
+    set(_parity_ptx "${CMAKE_CURRENT_BINARY_DIR}/cuda_parity_kernels.ptx")
+    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/cuda_parity_kernels.cu" "${_parity_ptx}"
+                     INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_custom_target(cuda_parity_kernels DEPENDS "${_parity_ptx}")
+    add_executable(cuda_parity_test cuda_parity_test.cpp)
+    target_include_directories(cuda_parity_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(cuda_parity_test PRIVATE ucr_material CUDA::cuda_driver)
+    add_dependencies(cuda_parity_test cuda_parity_kernels)
+    add_test(NAME cuda_parity_test
+             COMMAND cuda_parity_test "${UCR_PXR_ROOT}/libraries" "${_parity_ptx}")
+    ucr_test_env(cuda_parity_test NO_PLUGIN)
+    set_tests_properties(cuda_parity_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+    set_target_properties(cuda_parity_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+endif()

@@ -1,0 +1,37 @@
+// Stand-in for <cmath> when the kernels are compiled by NVRTC. NVRTC declares CUDA's math
+// library at global scope, float overloads included; this adds the names in std and the two
+// macros the kernels use.
+#pragma once
+
+#define NAN __int_as_float(0x7fc00000)
+#define INFINITY __int_as_float(0x7f800000)
+
+namespace std
+{
+using ::abs;
+using ::acos;
+using ::asin;
+using ::atan;
+using ::atan2;
+using ::ceil;
+using ::copysign;
+using ::cos;
+using ::exp;
+using ::fabs;
+using ::floor;
+using ::fmax;
+using ::fmin;
+using ::fmod;
+using ::isfinite;
+using ::isinf;
+using ::isnan;
+using ::ldexp;
+using ::log;
+using ::log2;
+using ::pow;
+using ::round;
+using ::sin;
+using ::sqrt;
+using ::tan;
+using ::trunc;
+} // namespace std

@@ -13,7 +13,7 @@ confirmed.
 
 | Topic | Decision | Why |
 |---|---|---|
-| Kernel language | **One source** in a C++ subset, compiled as MSL, as C++ for the CPU, and later as CUDA, through thin compatibility headers | Cycles and Adobe's OpenPBR BSDF both do this. No extra toolchain, and the CPU build is a debuggable reference |
+| Kernel language | **One source** in a C++ subset, compiled as MSL, as C++ for the CPU, and as CUDA, through thin compatibility headers | Cycles and Adobe's OpenPBR BSDF both do this. No extra toolchain, and the CPU build is a debuggable reference |
 | Hydra | A Hydra 1 `HdRenderDelegate` that keeps its Rprims thin and **observes the terminal scene index** (`SetTerminalSceneIndex` + `Update`), plus an `HdRendererPlugin` and our own scene index plugins | Works in usdview, Houdini, Maya and usdcc today. Ready for `HdRenderer` when that gets a real API |
 | Metal API | **Metal 4** (`MTL4CommandQueue`, argument tables, residency sets, `MTL4Compiler`). The fast path needs Apple9+ (M3 and later) | Hardware RT, intersection function buffers, MetalFX denoiser. M1/M2 are served by a slower path or not at all (open question §14) |
 | Execution | **Wavefront with sorting by material** as the default. The same stage functions also build a megakernel for previews; both are measured on the M5 in milestone 1 | Metal has no shader execution reordering for our shading code; many USD materials make coherence matter |
@@ -116,7 +116,7 @@ usdcc-render/
       device.h     the backend interface (§5)
       metal/       Metal 4 backend (.mm), acceleration structures, pipelines, MetalFX
       cpu/         Embree 4 + TBB, runs the same kernel headers as C++
-      optix/       later
+      optix/       the kernels as OptiX programs; the device is in the works
     hydra/         render delegate, Rprims/Sprims/Bprims, scene index observer, render buffers
     output/        EXR writer, cryptomatte manifest, OCIO display pass for standalone use
   tools/           ucr (command line render of a .usd), bench harness, material checker
@@ -344,8 +344,14 @@ class Device {
   QoS threads.
 - **CPU**: the same kernel headers compiled as C++, Embree 4 for traversal, TBB over tiles.
   It is the correctness reference for tests and runs on CI machines without a GPU. §5.1.
-- **OptiX** (later): the same kernels as CUDA, OptiX for traversal, OptiX shader execution
-  reordering, DLSS Ray Reconstruction for the viewport.
+- **OptiX** (in the works): the same kernels as CUDA, OptiX for traversal, OptiX shader execution
+  reordering. The kernels compile to OptiX-IR already (`device/optix/kernels.cu`: one ray
+  generation program that runs the megakernel, rays as `optixTraverse` on a hit object) and
+  `cuda_parity_test` checks them against the CPU function by function; the device that launches
+  them is next. NVRTC compiles them rather than `nvcc`, for its
+  `--device-as-default-execution-space`: the kernels and the vendored OpenPBR and OpenQMC have no
+  `__device__` on their functions, and so stay unchanged. Texture filtering is in software from
+  code the CPU shares (`kernel/scene/texture_sample.h`).
 
 The single-source rule: kernel code uses only what the three targets share (no virtual
 functions, no exceptions, no dynamic allocation, explicit address-space macros). The Adobe

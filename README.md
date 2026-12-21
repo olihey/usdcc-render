@@ -56,8 +56,17 @@ ctest --test-dir build --output-on-failure
 
 Build `Release` or `RelWithDebInfo`: OpenUSD's libraries are release builds, and a `Debug` build
 would use another C runtime. The tests find OpenUSD's DLLs by themselves; to run `build\bin\ucr.exe`
-or `usdrecord`, put the install's `lib` and `bin` folders on `PATH`. There is no GPU backend on
-Windows yet: the OptiX one is in the works.
+or `usdrecord`, put the install's `lib` and `bin` folders on `PATH`.
+
+There is no GPU backend on Windows yet; the OptiX one is in the works, and its first part is in:
+the kernels compile as CUDA. With the CUDA toolkit installed and `-DUCR_OPTIX_ROOT=C:/path/to/optix`
+(the folder that holds `include/optix.h`; OptiX 9.1), the build compiles them to
+`ucr_kernels.optixir` beside `plugInfo.json`, and `cuda_parity_test` runs the sampler, the BSDFs,
+light sampling, texture filtering and the material programs on the GPU and on the CPU from the same
+inputs and compares the results. That test has the label `gpu`; `ctest -LE gpu` leaves it out, and
+it skips by itself on a machine without an NVIDIA GPU. NVRTC compiles the kernels, not `nvcc`
+(`cmake/UcrCuda.cmake` says why), without fused multiply-adds and without fast math, so that they
+compute what the CPU computes.
 
 Volumes need an OpenUSD install that was built with OpenVDB. Configuring prints which one it found,
 or that volumes are left out.
@@ -322,7 +331,7 @@ GitHub App token) with **Contents (Read & Write)** and **Pull requests (Read & W
 ## Layout
 
 ```
-src/kernel/    single-source device code (MSL and C++ today, CUDA later)
+src/kernel/    single-source device code (MSL, C++ and CUDA)
 src/core/      the scene as the renderer sees it, free of Hydra and GPU types
 src/material/  the material compiler: networks to OpenPBR inputs and bytecode
 src/third_party/openpbr/  Adobe's OpenPBR BSDF (Apache 2.0), unmodified

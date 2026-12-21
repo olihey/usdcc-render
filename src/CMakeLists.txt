@@ -108,6 +108,15 @@ if(UCR_ENABLE_METAL)
     endif()
 endif()
 
+if(UCR_ENABLE_OPTIX)
+    # The kernels as OptiX-IR beside plugInfo.json, where the Metal backend has its metallib. The
+    # device that loads them is not written yet; building them keeps the kernels compiling as CUDA.
+    set(UCR_OPTIX_KERNELS "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.optixir")
+    set(UCR_OPTIX_KERNELS "${UCR_OPTIX_KERNELS}" PARENT_SCOPE)
+    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu" "${UCR_OPTIX_KERNELS}" OPTIX_IR)
+    add_custom_target(ucr_optix_kernels ALL DEPENDS "${UCR_OPTIX_KERNELS}")
+endif()
+
 # The material compiler: shading networks on MaterialX nodedefs to OpenPBR inputs and bytecode
 # (docs/ARCHITECTURE.md §8). No Hydra headers here.
 add_library(ucr_material STATIC material/compiler.cpp material/deep_stack.cpp)
@@ -197,6 +206,9 @@ file(WRITE "${UCR_PLUGIN_DIR}/plugInfo.json" "{ \"Includes\": [ \"*/resources/\"
 install(TARGETS hdUcr LIBRARY DESTINATION plugin/usd RUNTIME DESTINATION plugin/usd)
 install(FILES "${UCR_PLUGIN_DIR}/hdUcr/resources/plugInfo.json"
         DESTINATION plugin/usd/hdUcr/resources)
+if(UCR_OPTIX_KERNELS)
+    install(FILES "${UCR_OPTIX_KERNELS}" DESTINATION plugin/usd/hdUcr/resources)
+endif()
 if(UCR_METALLIB)
     install(FILES "${UCR_METALLIB}" DESTINATION plugin/usd/hdUcr/resources)
     if(UCR_PIPELINE_ARCHIVE)

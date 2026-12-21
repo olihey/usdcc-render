@@ -86,6 +86,9 @@ if(UCR_ENABLE_METAL)
     message(STATUS "usdcc-render: Metal kernels compiled ${UCR_METAL_KERNELS}")
 endif()
 
+# The OptiX backend: its kernels are the same sources as CUDA.
+include(cmake/UcrCuda.cmake)
+
 # Plugins are laid out as USD expects, in the build tree and in the install tree alike:
 #   <plugin dir>/hdUcr.dylib
 #   <plugin dir>/hdUcr/resources/plugInfo.json
