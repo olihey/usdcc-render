@@ -61,6 +61,7 @@
 #define UCR_MATERIAL_EMISSIVE 0x2u          // emission may be above 0 somewhere
 #define UCR_MATERIAL_VARYING_EMISSION 0x4u  // the program writes emission
 #define UCR_MATERIAL_HAIR 0x8u              // Chiang hair BSDF (slots[0..19] hold UCR_HAIR_SLOT_*)
+#define UCR_MATERIAL_HAS_THIN_FILM 0x10u    // thin_film_weight may be above 0 somewhere
 
 // Chiang hair BSDF slots (aliasing OpenPBR slots[0..19] when UCR_MATERIAL_HAIR is set).
 // Emission, opacity, normal, and curve_direction (tangent) reuse the standard UCR_SLOT_* offsets.
@@ -90,7 +91,7 @@
 #define UCR_FEATURE_EMITTERS 0x40u      // emissive triangles that are sampled as lights
 #define UCR_FEATURE_CUTOUTS 0x80u
 // All of the above: the variant that renders any scene.
-#define UCR_FEATURE_GENERIC 0x28ffu
+#define UCR_FEATURE_GENERIC 0x128ffu
 // A frame feature rather than a scene one: the render setting ucr:pathGuiding.
 #define UCR_FEATURE_GUIDING 0x100u
 // And the frames shown while something moves: one sample a pixel at a lower resolution, with
@@ -109,7 +110,9 @@
 #define UCR_FEATURE_REUSE 0x4000u
 // Interactive frames whose paths end at the radiance cache (kernel/integrator/cache.h).
 #define UCR_FEATURE_CACHE 0x8000u
-#define UCR_FEATURE_COUNT 16u
+// Per-path stochastic RGB wavelengths for dispersion or thin-film iridescence (kernel/closure/wavelength.h).
+#define UCR_FEATURE_WAVELENGTHS 0x10000u
+#define UCR_FEATURE_COUNT 17u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 
 // What a volume's program writes instead of a surface's slots (MaterialCompiler::compileVolume).

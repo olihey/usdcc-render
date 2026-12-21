@@ -902,7 +902,13 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     _sceneFeatures = 0;
     _sceneHasCutouts = sceneHasCutouts(materials);
     for (const UcrMaterialGpu& m : materials)
+    {
         _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_MATERIAL_ALL;
+        if ((m.flags & UCR_MATERIAL_HAS_THIN_FILM) != 0u)
+            _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
+    }
+    if ((_sceneFeatures & UCR_FEATURE_DISPERSION) != 0u)
+        _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
     if (_sceneHasCutouts)
         _sceneFeatures |= UCR_FEATURE_CUTOUTS;
     if (moving)
