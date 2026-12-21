@@ -44,7 +44,9 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 | `optix_curves_test` … `optix_volume_test` | the feature tests on OptiX, beside the `cpu_*` ones | `gpu` |
 | `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs | `gpu` |
 
-`ctest -LE gpu` leaves out what needs an NVIDIA GPU (hosted CI). Every test that asks for a backend
+`ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s `win64` row
+runs on GitHub's runner, which builds the OptiX kernels but cannot run them. The `gpu` tests, and
+the Metal ones, run on a developer's machine before a change merges. Every test that asks for a backend
 by name checks that this backend rendered (the render stats' `backend`): one that cannot start falls
 back, and the test fails rather than compare the CPU with itself.
 

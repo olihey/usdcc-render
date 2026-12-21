@@ -40,7 +40,7 @@ The plugin is laid out in `build/plugin/usd` as USD expects, so it runs without 
 ### Windows
 
 The CPU backend builds with Visual Studio 2022 (MSVC, x64) and Ninja, against the OpenUSD install
-usdcc uses (26.11.1; 26.08 works too). From an "x64 Native Tools Command Prompt":
+usdcc uses (26.11.1). From an "x64 Native Tools Command Prompt":
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUCR_PXR_ROOT=C:/path/to/usd
@@ -73,6 +73,10 @@ compute what the CPU computes. OptiX compiles each for the GPU the first time it
 the second in the background, the viewport showing the film until it is there) and keeps the
 result in its disk cache, so later starts take a fraction of a second. `UCR_OPTIX_LOG=1` to `4` sets how much OptiX logs (warnings with `UCR_VERBOSE`, else
 errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
+
+`cmake --install build --prefix <folder>` lays the plugin out for an OpenUSD install's
+`plugin/usd`: `hdUcr.dll`, and `hdUcr/resources` with `plugInfo.json` and the two `.ptx` files.
+Open Image Denoise is not part of it (below); usdcc's pack adds it.
 
 Volumes need an OpenUSD install that was built with OpenVDB. Configuring prints which one it found,
 or that volumes are left out.
@@ -347,7 +351,13 @@ leaves the others alone. The render stats carry `meshes` (distinct ones) and `ge
 Publishing a GitHub Release in this repository runs `.github/workflows/release.yml`:
 
 1. Builds and tests every supported OS variant against `olihey/usdcc`'s currently pinned OpenUSD
-   install, and verifies the installed `hdUcr` plugin against `olihey/usdcc`'s `check.usda` scene.
+   install, and verifies the installed `hdUcr` plugin against `olihey/usdcc`'s `check.usda` scene
+   (`tools/ci/check_plugin.py`): `macos-arm64` on `macos-26`, which also compiles the Metal
+   kernels, and `win64` on `windows-2022` (Visual Studio 2022), which builds the OptiX kernels with
+   CUDA 12.8.1's NVRTC from NVIDIA's redistributable archives and the OptiX 9.1 headers from
+   `NVIDIA/optix-dev`. Hosted runners have neither GPU, so both run the CPU tests (`ctest -LE gpu`
+   on Windows); the Metal and OptiX tests run on a developer's machine
+   ([docs/PARITY.md](docs/PARITY.md)). The same workflow runs on every pull request, without step 2.
 2. Only after **all** OS builds succeed (and for non-prerelease releases), opens a pull request in
    `olihey/usdcc` updating `commit` and `version` in `deps/usd-plugins/usdcc-render.json` and
    enables squash auto-merge.
@@ -371,7 +381,7 @@ src/device/    backends behind one interface: metal/, optix/, cpu/
 src/hydra/     the render delegate
 src/output/    final frames: denoising, Cryptomatte, OpenEXR files
 cmake/         build helpers
-tools/ci/      CI and release helpers (updating the pin in olihey/usdcc)
+tools/ci/      CI and release helpers (updating the pin in olihey/usdcc, the installed plugin's check)
 tools/ucr/     the command that renders stages to files
 tools/parity_report.py, update_goldens.py   parity between the backends (docs/PARITY.md)
 tests/         tests and benchmarks
