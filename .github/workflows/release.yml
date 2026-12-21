@@ -110,8 +110,13 @@ jobs:
         include:
           - platform: macos-arm64
             runner: macos-26
-          # Add future OS variants here (e.g. linux-x64 on ubuntu-24.04, win64 on
-          # windows-2022) once usdcc-render and usdcc support them.
+          # Visual Studio 2022, as olihey/usdcc builds the win64 OpenUSD with. It builds the
+          # OptiX kernels too, but has no NVIDIA GPU: the tests labelled gpu run on a developer's
+          # machine (docs/PARITY.md).
+          - platform: win64
+            runner: windows-2022
+          # Add future OS variants here (e.g. linux-x64 on ubuntu-24.04) once usdcc-render and
+          # usdcc support them.
     name: build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -140,9 +145,10 @@ jobs:
             tools
             test_data/usdcc-render
 
+      # The image's own Python (python3 is not one on Windows).
       - name: Name the pinned OpenUSD asset
         id: asset
-        run: python3 _usdcc/tools/ci/usd_asset.py --github-output
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} _usdcc/tools/ci/usd_asset.py --github-output
 
       - name: Install macOS build tools
         if: runner.os == 'macOS'
@@ -173,7 +179,91 @@ jobs:
           echo "PYTHON_ROOT=$python_root" >> "$GITHUB_ENV"
           "$python" -c "import platform, sys; print(sys.version, platform.machine(), sys.prefix)"
 
+      # The Python OpenUSD was built with: its bindings load only in that one.
+      - name: Set up Python (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ steps.asset.outputs.python }}
+          architecture: x64
+
+      # MSVC's environment for every later step, from the image's Visual Studio 2022; it has
+      # CMake's Ninja on its PATH.
+      - name: Set up MSVC (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version '[17.0,18.0)' -latest -property installationPath
+          if (-not $vs) { throw 'No Visual Studio 2022 on the image' }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { "$($matches[1])=$($matches[2])" | Add-Content $env:GITHUB_ENV }
+          }
+          "PYTHON_ROOT=$env:pythonLocation" | Add-Content $env:GITHUB_ENV
+
+      # The OptiX kernels need NVRTC, CUDA's headers and cuda.lib (the driver API's import
+      # library; the driver itself is not on the runner and is not called). NVIDIA's
+      # redistributable archives of the CUDA version developers build with, checked against
+      # NVIDIA's manifest, without the static libraries; cached.
+      - name: Cache CUDA (Windows)
+        if: runner.os == 'Windows'
+        id: cuda-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cuda
+          key: cuda-12.8.1-nvcc-cudart-nvrtc-cccl-windows-x86_64-1
+
+      - name: Fetch CUDA (Windows)
+        if: runner.os == 'Windows' && steps.cuda-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $manifest = Invoke-RestMethod "$base/redistrib_12.8.1.json"
+          $cuda = "$env:RUNNER_TEMP\cuda"
+          foreach ($name in 'cuda_nvcc', 'cuda_cudart', 'cuda_nvrtc', 'cuda_cccl') {
+            $entry = $manifest.$name.'windows-x86_64'
+            $zip = "$env:RUNNER_TEMP\$name.zip"
+            Invoke-WebRequest "$base/$($entry.relative_path)" -OutFile $zip
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $entry.sha256) { throw "$name does not match NVIDIA's manifest" }
+            7z x $zip "-o$env:RUNNER_TEMP\$name" | Select-Object -Last 1
+            if ($LASTEXITCODE) { throw "unzipping $name failed" }
+            $root = (Get-ChildItem "$env:RUNNER_TEMP\$name" -Directory | Select-Object -First 1).FullName
+            New-Item -ItemType Directory -Force $cuda | Out-Null
+            Copy-Item "$root\*" $cuda -Recurse -Force
+            Remove-Item -Recurse -Force $zip, "$env:RUNNER_TEMP\$name"
+          }
+          Get-ChildItem "$cuda\lib\x64" -Filter '*static*' | Remove-Item -Force
+          & "$cuda\bin\nvcc.exe" --version | Select-Object -Last 2
+
+      - name: Point the build at CUDA (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CUDAToolkit_ROOT=$env:RUNNER_TEMP\cuda" | Add-Content $env:GITHUB_ENV'
+
+      # OptiX's headers, NVIDIA's SDK licence: used to build, not kept in this repository.
+      - name: Checkout the OptiX 9.1 headers (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/checkout@v7
+        with:
+          repository: NVIDIA/optix-dev
+          ref: f1f6dd803f3159992d248178f6e09421c6eb8b6d  # v9.1.0
+          path: _optix
+
+      - name: Fetch OpenUSD from olihey/usdcc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          gh release download '${{ steps.asset.outputs.tag }}' --repo olihey/usdcc --pattern '${{ steps.asset.outputs.zip }}' --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE) {
+            Write-Host "::error::No ${{ steps.asset.outputs.zip }} in olihey/usdcc release ${{ steps.asset.outputs.tag }}."
+            exit 1
+          }
+          7z x "$env:RUNNER_TEMP\${{ steps.asset.outputs.zip }}" "-o$env:RUNNER_TEMP\deps\usd" | Select-Object -Last 2
+          if ($LASTEXITCODE) { throw 'unzipping failed' }
+          Remove-Item "$env:RUNNER_TEMP\${{ steps.asset.outputs.zip }}"
+          "USD_INSTALL=$env:RUNNER_TEMP\deps\usd" | Add-Content $env:GITHUB_ENV
+
       - name: Fetch OpenUSD from olihey/usdcc
+        if: runner.os != 'Windows'
         run: |
           if ! gh release download '${{ steps.asset.outputs.tag }}' --repo olihey/usdcc \
             --pattern '${{ steps.asset.outputs.zip }}' --dir "$RUNNER_TEMP"; then
@@ -186,6 +276,7 @@ jobs:
           echo "USD_INSTALL=$RUNNER_TEMP/deps/usd" >> "$GITHUB_ENV"
 
       - name: Configure and build
+        if: runner.os != 'Windows'
         run: |
           cmake -S . -B build \
             -G Ninja \
@@ -202,8 +293,41 @@ jobs:
           cmake --build build --parallel
           cmake --install build --prefix "$RUNNER_TEMP/install"
 
-      # Hosted macOS runners do not expose a Metal 4 GPU, so run the full CPU test suite.
+      # Ninja, single-config, as the project builds on Windows (README.md).
+      - name: Configure and build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ninja --version
+          if ($LASTEXITCODE) { throw 'No Ninja on the PATH' }
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_PREFIX_PATH=$env:USD_INSTALL" `
+            "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP\install" `
+            "-DPython3_ROOT_DIR=$env:PYTHON_ROOT" `
+            "-DUCR_PXR_ROOT=$env:USD_INSTALL" `
+            "-DUCR_OPTIX_ROOT=$env:GITHUB_WORKSPACE\_optix" `
+            -DUCR_ENABLE_OPTIX=ON `
+            -DUCR_BUILD_CLI=ON `
+            -DBUILD_TESTING=ON
+          if ($LASTEXITCODE) { throw 'configure failed' }
+          cmake --build build --parallel
+          if ($LASTEXITCODE) { throw 'build failed' }
+          cmake --install build --prefix "$env:RUNNER_TEMP\install"
+          if ($LASTEXITCODE) { throw 'install failed' }
+
+      # Hosted runners have no Metal 4 GPU nor an NVIDIA one, so run the full CPU test suite. On
+      # Windows that is every test not labelled gpu (OIDN's viewport test is not registered: the
+      # runner has no OIDN).
+      - name: Run CPU tests (Windows)
+        if: runner.os == 'Windows'
+        env:
+          UCR_BACKEND: cpu
+          UCR_VIEWPORT_DENOISE: '0'
+        run: ctest --test-dir build --output-on-failure --timeout 600 -LE gpu
+
       - name: Run CPU tests
+        if: runner.os != 'Windows'
         env:
           UCR_BACKEND: cpu
           UCR_VIEWPORT_DENOISE: '0'
@@ -212,7 +336,25 @@ jobs:
             -R '^(material_tests|lpe_test|render_stats_test|golden_test|exr_test|mesh_sharing_test|subdivision_test|displacement_test|cpu_(curves|motion|dof|light|aov|bsdf|shading_env|lookdev|volume)_test)$'
 
       # Smoke-check the installed plugin over OpenUSD using usdcc's own check.usda scene.
+      - name: Verify installed plugin against usdcc check scene (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          UCR_BACKEND: cpu
+          UCR_VIEWPORT_DENOISE: '0'
+        run: |
+          $plugin = "$env:RUNNER_TEMP\install\plugin\usd"
+          foreach ($file in 'hdUcr.dll', 'hdUcr\resources\plugInfo.json', 'hdUcr\resources\ucr_kernels.ptx', 'hdUcr\resources\ucr_interactive.ptx') {
+            if (-not (Test-Path "$plugin\$file")) { throw "The install has no $file" }
+          }
+          Copy-Item "$plugin\*" "$env:USD_INSTALL\plugin\usd" -Recurse -Force
+          $env:PYTHONPATH = "$env:USD_INSTALL\lib\site-packages"
+          $env:PATH = "$env:USD_INSTALL\lib;$env:USD_INSTALL\bin;$env:PATH"
+          python tools/ci/check_plugin.py "$env:GITHUB_WORKSPACE\_usdcc\test_data\usdcc-render\check.usda"
+          if ($LASTEXITCODE) { throw 'the check failed' }
+
       - name: Verify installed plugin against usdcc check scene
+        if: runner.os != 'Windows'
         env:
           UCR_BACKEND: cpu
           UCR_VIEWPORT_DENOISE: '0'
@@ -233,59 +375,7 @@ jobs:
           fi
           PYTHONPATH="$pxr_python" \
           DYLD_LIBRARY_PATH="$USD_INSTALL/lib" \
-          "$PYTHON_ROOT/bin/python3" - "$USD_INSTALL" "$PWD/_usdcc/test_data/usdcc-render/check.usda" <<'PY'
-          import os, struct, sys, tempfile, time, zlib
-          from pxr import Plug, Tf, Usd, UsdAppUtils, UsdGeom
-
-          install, scene = sys.argv[1], sys.argv[2]
-          plugin = Plug.Registry().GetPluginWithName("hdUcr")
-          assert plugin is not None, "OpenUSD did not find hdUcr"
-          assert plugin.Load(), "hdUcr failed to load"
-          listed = {t.typeName for t in Plug.Registry.GetAllDerivedTypes(Tf.Type.FindByName("HdRendererPlugin"))}
-          assert "HdUcrRendererPlugin" in listed, f"HdUcrRendererPlugin missing from {listed}"
-
-          picture = os.path.join(tempfile.mkdtemp(), "check.png")
-          stage = Usd.Stage.Open(scene)
-          camera = next(UsdGeom.Camera(p) for p in stage.Traverse() if p.IsA(UsdGeom.Camera))
-          recorder = UsdAppUtils.FrameRecorder("HdUcrRendererPlugin", False)
-          recorder.SetImageWidth(320)
-          t0 = time.time()
-          recorder.Record(stage, camera, Usd.TimeCode.Default(), picture)
-          dt = time.time() - t0
-
-          data = open(picture, "rb").read()
-          offset, chunks, header = 8, b"", None
-          while offset < len(data):
-              length, kind = struct.unpack(">I4s", data[offset:offset + 8])
-              body = data[offset + 8:offset + 8 + length]
-              header = body if kind == b"IHDR" else header
-              chunks += body if kind == b"IDAT" else b""
-              offset += 12 + length
-          width, height, _depth, colour = struct.unpack(">IIBB", header[:10])
-          channels = {0: 1, 2: 3, 4: 2, 6: 4}[colour]
-          raw, stride, rows, prev = zlib.decompress(chunks), width * channels, [], bytearray(width * channels)
-          for row in range(height):
-              filt = raw[row * (stride + 1)]
-              line = bytearray(raw[row * (stride + 1) + 1:(row + 1) * (stride + 1)])
-              for i in range(stride):
-                  left = line[i - channels] if i >= channels else 0
-                  up = prev[i]
-                  corner = prev[i - channels] if i >= channels else 0
-                  p = left + up - corner
-                  pa, pb, pc = abs(p - left), abs(p - up), abs(p - corner)
-                  paeth = left if (pa <= pb and pa <= pc) else (up if pb <= pc else corner)
-                  line[i] = (line[i] + (0, left, up, (left + up) // 2, paeth)[filt]) & 255
-              rows.append(line)
-              prev = line
-          colour_ch = min(channels, 3)
-          mean = sum(line[i] for line in rows for i in range(stride) if i % channels < colour_ch) / (width * height * colour_ch * 255.0)
-          red = sum(line[i] for line in rows for i in range(0, stride, channels))
-          green = sum(line[i] for line in rows for i in range(1, stride, channels))
-          ratio = red / max(green, 1)
-          print(f"check.usda rendered {width}x{height} in {dt:.1f}s: mean={mean:.3f}, red/green={ratio:.2f}")
-          assert mean >= 0.05, f"Rendered image too dark: mean={mean:.3f}"
-          assert ratio >= 1.1, f"Rendered material not red enough: ratio={ratio:.2f}"
-          PY
+          "$PYTHON_ROOT/bin/python3" tools/ci/check_plugin.py "$PWD/_usdcc/test_data/usdcc-render/check.usda"
 
   # Runs ONLY after every OS variant in `build` has succeeded. Creates a branch and PR
   # in olihey/usdcc updating deps/usd-plugins/usdcc-render.json so the next usdcc release
