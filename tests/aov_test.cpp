@@ -321,12 +321,15 @@ int main(int argc, char** argv)
     // Denoised, where there is a library for it: closer to the converged image, alpha kept.
     {
         const std::vector<std::string> names = {"color", "lpe:C.*L"};
-        const Frame noisy = render(materials, names, 16), clean = render(materials, names, 4096),
-                    denoised = render(materials, names, 16, {{"ucr:denoise", VtValue(std::string("all"))}});
+        // The converged reference is rendered only when there is a denoiser to judge: 4096 samples on a
+        // CPU of few threads (CI's) take longer than the test may.
+        const Frame denoised = render(materials, names, 16, {{"ucr:denoise", VtValue(std::string("all"))}});
         const VtValue* ms = TfMapLookupPtr(denoised.stats, "denoiseMs");
         if (!ms || !ms->IsHolding<double>() || ms->UncheckedGet<double>() <= 0.0)
             std::printf("skip denoising: there is no Open Image Denoise here\n");
         else
+        {
+            const Frame noisy = render(materials, names, 16), clean = render(materials, names, 4096);
             for (const std::string& name : names)
             {
                 double before = 0.0, after = 0.0, alpha = 0.0;
@@ -344,6 +347,7 @@ int main(int argc, char** argv)
                       TfStringPrintf("%s denoised has %.1f%% of the squared error (%.0f ms)", name.c_str(),
                                      100.0 * after / before, ms->UncheckedGet<double>()));
             }
+        }
     }
 
     std::printf(failures ? "%d checks failed\n" : "all passed\n", failures);
