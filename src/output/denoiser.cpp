@@ -392,9 +392,15 @@ std::unique_ptr<Denoiser> Denoiser::create(const std::string& directory, std::st
 #endif
 
     void* library = nullptr;
+#ifdef _WIN32
+    // One the process has loaded already (usdcc's Cycles pack ships its own in bin/): Windows binds
+    // the libraries another one needs to those of the same name in the process, so ours would run
+    // on that one's core, of another version.
+    library = GetModuleHandleW(L"OpenImageDenoise.dll");
+#endif
     for (const std::string& candidate : candidates)
-        if (!candidate.empty() && (library = openLibrary(candidate)))
-            break;
+        if (!library && !candidate.empty())
+            library = openLibrary(candidate);
     Api api{};
     if (!library || !load(library, &api))
     {
