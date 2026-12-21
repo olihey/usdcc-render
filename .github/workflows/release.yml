@@ -148,6 +148,20 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install --quiet ninja uv
 
+      # Hosted runners have no Metal 4 GPU to run the kernels on, but they can compile them, with
+      # the flags of the offline build (src/CMakeLists.txt): an MSL error in the shared kernel
+      # headers fails here rather than at start-up on a Mac. Xcode 26 ships the Metal toolchain as
+      # a separate component.
+      - name: Compile the Metal kernels
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun --no-cache -sdk macosx -f metal >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+          xcrun -sdk macosx metal -std=metal4.0 -Wall -Werror -ffast-math -I src \
+            -c src/device/metal/kernels.metal -o "$RUNNER_TEMP/ucr_kernels.air"
+
       # uv's Python matches olihey/usdcc's macOS workflows (non-framework build).
       - name: Set up Python (macOS)
         if: runner.os == 'macOS'
