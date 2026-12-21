@@ -18,11 +18,7 @@ struct UcrOptixLaunch
     UcrAovFrame aovs;
     UcrBufferTextures textures;
     uint64_t traversable;  // OptixTraversableHandle of the instances; 0 when there are none
-    // Of the points and curves that are solid, and a sphere around them (optix_accel.h); 0 when
-    // there are none.
-    uint64_t solids;
-    float solidBounds[4];
-    float solidReach;  // the longest way through one of them: a ray inside one leaves it before
+    uint64_t solids;  // of the points and curves that are solid (optix_accel.h); 0 when there are none
     uint8_t* below;        // adaptive sampling: whether each pixel's own error is below the threshold
     uint32_t* active;      // and the pixels still taking samples, counted by the second pass
     uint32_t gathering;    // the frame has AOVs

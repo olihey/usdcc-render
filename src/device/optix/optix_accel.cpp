@@ -29,134 +29,6 @@ bool buildAccel(OptixDeviceContext context, const OptixAccelBuildOptions& option
                    "optixAccelBuild", why);
 }
 
-// A box in world space.
-struct Box
-{
-    double lo[3] = {1e300, 1e300, 1e300};
-    double hi[3] = {-1e300, -1e300, -1e300};
-    bool empty() const { return lo[0] > hi[0]; }
-    void add(const double p[3])
-    {
-        for (int c = 0; c < 3; ++c)
-        {
-            lo[c] = std::min(lo[c], p[c]);
-            hi[c] = std::max(hi[c], p[c]);
-        }
-    }
-    void add(const Box& b)
-    {
-        if (!b.empty())
-        {
-            add(b.lo);
-            add(b.hi);
-        }
-    }
-};
-
-// Where an instance of points or curves can be while the shutter is open.
-Box worldBounds(const MeshDesc& desc, const UcrInstanceGpu& inst, const std::vector<float>& motion)
-{
-    Box object;
-    float radius = 0.0f;
-    for (size_t i = 0; i + 3 < desc.controls.size(); i += 4)
-    {
-        const double p[3] = {desc.controls[i], desc.controls[i + 1], desc.controls[i + 2]};
-        object.add(p);
-        radius = std::max(radius, desc.controls[i + 3]);
-    }
-    Box world;
-    if (object.empty())
-        return world;
-    for (int c = 0; c < 3; ++c)
-    {
-        object.lo[c] -= radius;
-        object.hi[c] += radius;
-    }
-    // A key's 3x4 matrix, row by row as UcrInstanceGpu has it.
-    const auto place = [&](const float* rows) {
-        for (int corner = 0; corner < 8; ++corner)
-        {
-            const double p[3] = {(corner & 1) ? object.hi[0] : object.lo[0], (corner & 2) ? object.hi[1] : object.lo[1],
-                                 (corner & 4) ? object.hi[2] : object.lo[2]};
-            double q[3];
-            for (int r = 0; r < 3; ++r)
-                q[r] = rows[r * 4] * p[0] + rows[r * 4 + 1] * p[1] + rows[r * 4 + 2] * p[2] + rows[r * 4 + 3];
-            world.add(q);
-        }
-    };
-    if (inst.motionKeys > 1)
-        for (uint32_t k = 0; k < inst.motionKeys; ++k)
-        {
-            // SceneDesc::motion has each key column by column.
-            const float* from = motion.data() + (inst.motionOffset + k) * 12;
-            float rows[12];
-            for (int r = 0; r < 3; ++r)
-                for (int col = 0; col < 4; ++col)
-                    rows[r * 4 + col] = from[col * 3 + r];
-            place(rows);
-        }
-    else
-        place(inst.objectToWorld);
-    return world;
-}
-
-// The longest way through one of the mesh's spheres or strands (curves, their segments joined),
-// in object space, at any of its keys: a ray that starts inside one leaves it before this far.
-float longestWayThrough(const MeshDesc& desc)
-{
-    const uint32_t keys = std::max(desc.keys, 1u);
-    const size_t controls = desc.controls.size() / 4 / keys;
-    const uint32_t last = desc.segmentControls - 1;
-    double longest = 0.0;
-    Box strand;
-    float radius = 0.0f;
-    const auto finish = [&] {
-        if (strand.empty())
-            return;
-        double d = 0.0;
-        for (int c = 0; c < 3; ++c)
-            d += (strand.hi[c] - strand.lo[c] + 2.0 * radius) * (strand.hi[c] - strand.lo[c] + 2.0 * radius);
-        longest = std::max(longest, std::sqrt(d));
-        strand = Box();
-        radius = 0.0f;
-    };
-    for (size_t i = 0; i < desc.segments.size(); ++i)
-    {
-        // A strand goes on where a segment starts at the control point the one before ends at.
-        if (desc.spheres || i == 0 || desc.segments[i] != desc.segments[i - 1] + last)
-            finish();
-        for (uint32_t k = 0; k < keys; ++k)
-            for (uint32_t j = 0; j <= last; ++j)
-            {
-                const float* p = desc.controls.data() + (k * controls + desc.segments[i] + j) * 4;
-                const double q[3] = {p[0], p[1], p[2]};
-                strand.add(q);
-                radius = std::max(radius, p[3]);
-            }
-    }
-    finish();
-    return float(longest);
-}
-
-// How much an instance makes things longer at most: the Frobenius norm of its matrices' 3x3.
-float stretch(const UcrInstanceGpu& inst, const std::vector<float>& motion)
-{
-    double most = 0.0;
-    const auto of = [&](const float* m, int r0, int r1, int r2) {
-        double s = 0.0;
-        for (int i : {r0, r1, r2})
-            for (int j = 0; j < 3; ++j)
-                s += double(m[i + j]) * m[i + j];
-        most = std::max(most, std::sqrt(s));
-    };
-    if (inst.motionKeys > 1)
-        for (uint32_t k = 0; k < inst.motionKeys; ++k)
-            of(motion.data() + (inst.motionOffset + k) * 12, 0, 3, 6);  // column by column: the 3x3 first
-    else
-        of(inst.objectToWorld, 0, 4, 8);
-    return float(most);
-}
-
 OptixAccelBuildOptions meshOptions(uint32_t keys)
 {
     OptixAccelBuildOptions options{};
@@ -474,9 +346,6 @@ bool Geometry::buildInstances(OptixDeviceContext context, const SceneDesc& scene
 
     std::vector<OptixInstance> placed, solid;
     placed.reserve(instances.size());
-    Box solidBox;
-    std::unordered_map<const MeshDesc*, float> reach;
-    solidReach = 0.0f;
     for (size_t i = 0; i < instances.size(); ++i)
     {
         const UcrInstanceGpu& inst = instances[i];
@@ -503,21 +372,11 @@ bool Geometry::buildInstances(OptixDeviceContext context, const SceneDesc& scene
             out.traversableHandle = mesh.handle;
         }
         placed.push_back(out);
-        const bool hair = inst.material < scene.materials.size() &&
-                          (scene.materials[inst.material].flags & UCR_MATERIAL_HAIR) != 0u;
-        if (mesh.hitGroup != kHitTriangles && !hair)
-        {
+        if (isSolid(*mesh.desc, scene.materials, inst.material))
             solid.push_back(out);
-            solidBox.add(worldBounds(*mesh.desc, inst, scene.motion));
-            auto known = reach.find(mesh.desc.get());
-            if (known == reach.end())
-                known = reach.emplace(mesh.desc.get(), longestWayThrough(*mesh.desc)).first;
-            solidReach = std::max(solidReach, known->second * stretch(inst, scene.motion));
-        }
     }
 
     _handle = _solidHandle = 0;
-    std::fill(std::begin(solidBounds), std::end(solidBounds), 0.0f);
     if (solid.empty())
     {
         _solidInstances.release();
@@ -525,16 +384,6 @@ bool Geometry::buildInstances(OptixDeviceContext context, const SceneDesc& scene
     }
     else
     {
-        double size = 0.0, far = 1.0;
-        for (int c = 0; c < 3; ++c)
-        {
-            solidBounds[c] = float(0.5 * (solidBox.lo[c] + solidBox.hi[c]));
-            size += (solidBox.hi[c] - solidBox.lo[c]) * (solidBox.hi[c] - solidBox.lo[c]);
-            far = std::max(far, std::max(std::fabs(solidBox.lo[c]), std::fabs(solidBox.hi[c])));
-        }
-        // Rays start their search a little beyond it, where nothing inside is.
-        solidBounds[3] = float(0.5 * std::sqrt(size) * 1.001 + 1e-4 * far);
-        solidReach = solidReach * 1.001f + float(1e-4 * far);
         if (!_solidInstances.upload(solid, why))
             return false;
         OptixBuildInput input{};

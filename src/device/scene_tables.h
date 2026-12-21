@@ -26,6 +26,17 @@ bool sceneHasCutouts(const std::vector<UcrMaterialGpu>& materials);
 // images has the image of each entry that is loaded, null for the others; a backend sets handles.
 std::vector<UcrTextureGpu> textureTable(const SceneDesc& scene, std::vector<const TextureImage*>* images);
 
+// Points and curves whose material is not hair are solid, as Embree's are: tracers that do not
+// see their walls from inside search for them (kernel/integrator/solids.h).
+bool isSolid(const MeshDesc& mesh, const std::vector<UcrMaterialGpu>& materials, uint32_t material);
+// A sphere around them and the longest way through one of them; reach 0 when there are none.
+struct SolidExtent
+{
+    float bounds[4] = {};  // centre and radius
+    float reach = 0.0f;
+};
+SolidExtent solidExtent(const SceneDesc& scene, const std::vector<UcrMaterialGpu>& materials);
+
 // What a device counted when it built the scene.
 struct SceneCounts
 {
@@ -33,6 +44,7 @@ struct SceneCounts
     uint32_t volumes = 0;
     uint32_t textures = 0;
     bool cutouts = false;
+    SolidExtent solids;
 };
 UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, const SceneCounts& counts);
 

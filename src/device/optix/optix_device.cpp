@@ -313,6 +313,7 @@ bool OptixDevice::buildScene(std::string* why)
     _counts.instances = uint32_t(instances.size());
     _counts.textures = _textureCount;
     _counts.cutouts = sceneHasCutouts(materials);
+    _counts.solids = solidExtent(scene, materials);
     _moves = moves;
     _built = _scene;
     _builtVersion = scene.version;
@@ -557,8 +558,6 @@ bool OptixDevice::render(const FrameRequest& request)
     launch.textures.srgb = _srgb.as<const float>();
     launch.traversable = _geometry.handle();
     launch.solids = _geometry.solids();
-    std::memcpy(launch.solidBounds, _geometry.solidBounds, sizeof(launch.solidBounds));
-    launch.solidReach = _geometry.solidReach;
     launch.below = _below.as<uint8_t>();
     launch.active = _counters.as<uint32_t>();
     launch.linkAnyHit = _geometry.linkAnyHit;

@@ -7,6 +7,7 @@
 
 #include "device/optix/launch.h"
 #include "kernel/film/film.h"
+#include "kernel/integrator/solids.h"
 
 extern "C" {
 __constant__ UcrOptixLaunch ucr_launch;
@@ -41,19 +42,19 @@ struct OptixTracer
         traverse(scene, origin, direction, tMax, mask, 0u);
         UcrHit hit = read();
         // OptiX's points and curves report no hit to a ray that starts inside one, Embree's do: the
-        // wall it leaves through, which a ray coming the other way enters.
-        float far;
-        if (solids && searchFrom(origin, direction, hit.hit ? hit.t : tMax, &far))
+        // wall it leaves through, which a ray coming the other way enters (solids.h). The search
+        // is of the solids alone, so it cannot find the surface it starts on again.
+        const float far = solids ? searchFrom(origin, direction, hit.hit ? hit.t : tMax) : 0.0f;
+        if (far > 0.0f)
         {
             traverse(solids, origin + direction * far, -direction, far, mask, 0u);
             if (optixHitObjectIsHit())
             {
-                const float t = ucr_max(far - optixHitObjectGetRayTmax(), 0.0f);
-                // Not the wall the first search found, seen from the other side.
-                if (!hit.hit || t < hit.t * 0.99999f)
+                const float back = optixHitObjectGetRayTmax();
+                if (ucr_solid_wall_nearer(hit.hit, hit.t, far, back))
                 {
                     hit = read();
-                    hit.t = t;
+                    hit.t = ucr_max(far - back, 0.0f);
                 }
             }
         }
@@ -65,31 +66,19 @@ struct OptixTracer
         traverse(scene, origin, direction, tMax, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
         if (optixHitObjectIsHit())
             return true;
-        float far;
-        if (!solids || !searchFrom(origin, direction, tMax, &far))
+        const float far = solids ? searchFrom(origin, direction, tMax) : 0.0f;
+        if (!(far > 0.0f))
             return false;
         traverse(solids, origin + direction * far, -direction, far, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
         return optixHitObjectIsHit();
     }
 
 private:
-    // Where a backward search for walls before end starts: no further than a ray that starts inside
-    // one of the solids goes before it leaves it, nor than where it leaves the sphere around them.
-    // False when the ray starts outside that sphere.
-    static bool searchFrom(ucr_float3 origin, ucr_float3 direction, float end, float* far)
+    static float searchFrom(ucr_float3 origin, ucr_float3 direction, float end)
     {
-        const float* bounds = ucr_launch.solidBounds;
-        const ucr_float3 oc = origin - ucr_float3(bounds[0], bounds[1], bounds[2]);
-        const float a = dot(direction, direction);
-        const float b = dot(oc, direction);
-        const float c = dot(oc, oc) - bounds[3] * bounds[3];
-        // A ray from outside the sphere starts inside none of them.
-        const float disc = b * b - a * c;
-        if (c > 0.0f || disc <= 0.0f || a <= 0.0f)
-            return false;
-        const float leave = (-b + sqrtf(disc)) / a;
-        *far = ucr_min(ucr_min(end, ucr_launch.solidReach), leave);
-        return *far > 0.0f;
+        const UcrFrameParams& f = ucr_launch.frame;
+        return ucr_solid_search_from(ucr_make_float3(f.solidBounds[0], f.solidBounds[1], f.solidBounds[2]),
+                                     f.solidBounds[3], f.solidReach, origin, direction, end);
     }
 
     static UcrHit read()

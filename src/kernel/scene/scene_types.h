@@ -307,4 +307,9 @@ struct UcrFrameParams
 
     // Current scene frame number (USD timeCode / MaterialX frame and time nodes).
     float frame;
+
+    // A sphere around the points and curves that are solid, and the longest way through one of
+    // them; solidReach 0 when there are none (kernel/integrator/solids.h).
+    float solidBounds[4];
+    float solidReach;
 };

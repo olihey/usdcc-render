@@ -89,6 +89,12 @@ that are not all 0), halfs where the checks allow for their rounding and floats 
 sample counts, ZIP-compressed, with `ucr:backend` and `ucr:platform` in the header. About 6 MB in
 all; noise does not pack smaller (PIZ was tried).
 
+Across platforms the scene itself can be a rounding apart (OpenUSD tessellates `Sphere` prims with
+the platform's libm), so a few paths go other ways: macOS's CPU had 5.4% of the pixels of
+`m5_products` (16 samples) more than 5% apart from Windows', with the mean 0.03% and the tiles 0.2%
+apart, while Metal and macOS's CPU were 0.01% apart, as OptiX and Windows' CPU are. So `golden_test`
+holds the scenes' colour to the mean (< 1%) and the tiles (< 2%), not to the share of pixels apart.
+
 They change only when the CPU's images are meant to change. Then, on Windows, with the build the
 others are held to:
 
@@ -131,16 +137,20 @@ CPU by the statistical checks; its pixels are not expected to match bit for bit.
   the guided paths differ (85% of the pixels more than 5% apart at 32 samples, the mean 0.0–0.3%,
   tile RMS 0.9%); converged, the ratio is 0.93–1.07.
 - **Points and curves seen from inside**: Embree hits the wall of a sphere or tube that a ray starts
-  inside; OptiX's built-in spheres and curves report no hit from inside. So the OptiX backend puts
-  the points and curves whose material is not hair in a second instance acceleration structure, and
-  rays from inside the sphere around them search it backwards from no further than the longest way
-  through one of them (`OptixTracer` in `device/optix/kernels.cu`): the first wall a ray leaves
-  through is one a ray coming the other way enters. Hair needs none of it: its BSDF has the inside of
-  the fibre, and rays pass through the back walls of fibres. The cost, in a scene of 40,000 diffuse
-  points and 3,000 diffuse curves, was 1.2–1.6 times the time per sample, measured on a GPU that
-  was busy with something else; it is to be measured again.
-  Whether Metal's curves and points report hits from inside is not known yet: `inside_point` and
-  `glass_points_curves` in `metal_parity_test` will tell.
+  inside. OptiX's built-in spheres and curves report no hit from inside; Metal's report one to a ray
+  that starts well inside (a camera in a glass sphere) but not to one that starts just inside, as a
+  refracted ray does: glass points looked like thin shells on both (`glass_points_curves` 6.8% apart
+  in the mean on Metal, 12% on OptiX). So both search for that wall backwards
+  (`kernel/integrator/solids.h`): a ray that starts inside the sphere around the points and curves
+  whose material is not hair looks back from no further than the longest way through one of them,
+  and the first wall it leaves through is one a ray coming the other way enters. OptiX searches a
+  second instance acceleration structure of those alone; Metal, whose instance masks have no bit to
+  spare from light linking, searches the whole scene, skipping the surface it starts on (the forward
+  search has found every triangle and every wall entered before its hit, so nothing else can come up).
+  Both ways give the CPU's images on OptiX. Hair needs none of it: its BSDF has the inside of the
+  fibre, and rays pass through the back walls of fibres. The cost, in a scene of 40,000 diffuse
+  points and 3,000 diffuse curves, was 1.2–1.6 times the time per sample on OptiX, measured on a GPU
+  that was busy with something else; it is to be measured again.
 - **A closed tube seen from inside**: rays that leave the inner wall of a straight tube of Embree's,
   or of any tube of OptiX's, slip out about once in a thousand; in Embree's Bezier tubes almost never.
   Only a camera inside a tube with no light inside shows it.
@@ -161,4 +171,5 @@ OptiX against the CPU, RTX 4090 and 32 threads, at the state of this page:
 | converged, all scenes | ratio 1.00, guiding 0.93–1.07 | |
 
 The CPU of Windows against its own goldens is exact but for the halfs' rounding (relMean ≤ 0.02%).
-The CPU of macOS against them is to be filled in by the first run of `golden_test` there.
+The CPU of macOS (Apple clang 21, arm64) against them: every case within its checks but the colour
+of `m5_products`, which is the same image a few paths apart (above).

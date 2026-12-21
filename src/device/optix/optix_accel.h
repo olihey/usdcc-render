@@ -7,8 +7,7 @@
 //  - straight curves as round cubic Beziers too, their control points a third of the way apart,
 //    so they end in flat caps like Embree's cones (OptiX's own straight curves are capsules).
 // Embree's points and curves are solid: a ray that starts inside one hits its wall on the way out.
-// OptiX's report no hit from inside, so the instances of points and curves that are not hair (whose
-// BSDF has the inside of the fibre already, and whose back walls rays pass through) are in a second
+// OptiX's report no hit from inside, so the solid ones (kernel/integrator/solids.h) are in a second
 // acceleration structure as well, which rays search backwards for the wall they leave through
 // (OptixTracer in kernels.cu).
 #pragma once
@@ -71,10 +70,8 @@ public:
     void clear();
 
     OptixTraversableHandle handle() const { return _handle; }
-    // The solid points and curves, and a sphere around them; 0 when there are none.
+    // The solid points and curves (scene_tables.h, isSolid); 0 when there are none.
     OptixTraversableHandle solids() const { return _solidHandle; }
-    float solidBounds[4] = {};  // centre and radius
-    float solidReach = 0.0f;    // the longest way through one of them
     // In the order of SceneDesc::meshes.
     const std::vector<std::shared_ptr<MeshGeometry>>& meshes() const { return _meshes; }
     size_t bytes() const;

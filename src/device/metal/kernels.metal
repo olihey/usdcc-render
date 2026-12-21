@@ -6,6 +6,7 @@
 #include "device/metal/metal_textures.h"
 #include "kernel/compat/compat.h"
 #include "kernel/film/film.h"
+#include "kernel/integrator/solids.h"
 
 using namespace metal::raytracing;
 
@@ -38,13 +39,41 @@ struct UcrMetalTracer
     UcrMovingAccel movingAccel;
     float time;
     bool empty;
+    // The points and curves that are solid (kernel/integrator/solids.h): a sphere around them and
+    // the longest way through one; solidReach 0 when there are none.
+    float3 solidCentre;
+    float solidRadius;
+    float solidReach;
 
     UcrHit intersect(float3 origin, float3 direction, float tMax, uint32_t mask = UCR_LINK_ALL) thread
     {
         UcrHit hit;
         hit.hit = false;
-        if (!empty)
-            trace(ray(origin, direction, 0.0f, tMax), mask, false, hit);
+        if (empty)
+            return hit;
+        trace(ray(origin, direction, 0.0f, tMax), mask, false, hit);
+        // Metal's points and curves report no hit to a ray that starts just inside one, Embree's
+        // do: the wall it leaves through, which a ray coming the other way enters (solids.h). The
+        // search is of the whole scene, but the forward one has found every triangle and every
+        // wall entered before its hit; it skips the surface it starts on.
+        const float far = ucr_solid_search_from(solidCentre, solidRadius, solidReach, origin, direction,
+                                                hit.hit ? hit.t : tMax);
+        if (far > 0.0f)
+        {
+            const float3 start = origin + direction * far;
+            const float skip = ucr_solid_search_skip(start);
+            if (far > skip)
+            {
+                UcrHit back;
+                back.hit = false;
+                trace(ray(start, -direction, skip, far), mask, false, back);
+                if (back.hit && ucr_solid_wall_nearer(hit.hit, hit.t, far, back.t))
+                {
+                    hit = back;
+                    hit.t = max(far - back.t, 0.0f);
+                }
+            }
+        }
         return hit;
     }
 
@@ -52,8 +81,19 @@ struct UcrMetalTracer
     {
         UcrHit hit;
         hit.hit = false;
-        if (!empty)
-            trace(ray(origin, direction, 0.0f, tMax), mask, true, hit);
+        if (empty)
+            return false;
+        trace(ray(origin, direction, 0.0f, tMax), mask, true, hit);
+        if (hit.hit)
+            return true;
+        const float far = ucr_solid_search_from(solidCentre, solidRadius, solidReach, origin, direction, tMax);
+        if (!(far > 0.0f))
+            return false;
+        const float3 start = origin + direction * far;
+        const float skip = ucr_solid_search_skip(start);
+        if (far <= skip)
+            return false;
+        trace(ray(start, -direction, skip, far), mask, true, hit);
         return hit.hit;
     }
 
@@ -207,6 +247,9 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     scene.blueNoise = ucr_feature_film ? blueNoise : nullptr;
     scene.time = tracer.time = params.frameTime;
     tracer.empty = params.instanceCount == 0;
+    tracer.solidCentre = float3(params.solidBounds[0], params.solidBounds[1], params.solidBounds[2]);
+    tracer.solidRadius = params.solidBounds[3];
+    tracer.solidReach = params.solidReach;
 
     if (ucr_feature_cache)
     {

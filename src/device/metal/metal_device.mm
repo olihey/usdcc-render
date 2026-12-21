@@ -275,7 +275,7 @@ private:
     UcrFrameParams frameParams(const FrameRequest& request) const
     {
         return ucr::frameParams(request, _scene.get(),
-                                {_instanceCount, _volumeCount, _textureCount, _sceneHasCutouts});
+                                {_instanceCount, _volumeCount, _textureCount, _sceneHasCutouts, _solids});
     }
     void bindScene();
     bool renderInteractive(const FrameRequest& request);
@@ -305,6 +305,7 @@ private:
     bool _gathers = false;  // the last image had AOVs beside its colour: so will the next
     bool _guided = false;   // the last image used path guiding: pre-request its specialised variant
     bool _sceneHasCutouts = false;
+    SolidExtent _solids;  // points and curves whose walls rays search for from inside (solids.h)
 
     // The scene: what setScene gave, and what was built from it.
     std::shared_ptr<const SceneDesc> _scene;
@@ -901,6 +902,7 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
 
     _sceneFeatures = 0;
     _sceneHasCutouts = sceneHasCutouts(materials);
+    _solids = solidExtent(scene, materials);
     for (const UcrMaterialGpu& m : materials)
     {
         _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_MATERIAL_ALL;
