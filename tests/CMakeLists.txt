@@ -74,6 +74,12 @@ target_link_libraries(dof_test PRIVATE usdImagingGL usd usdGeom)
 add_dependencies(dof_test hdUcr)
 set_target_properties(dof_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# The wavefront driver against the megakernel (Metal only: the CPU backend has the megakernel alone).
+add_executable(wavefront_test wavefront_test.cpp)
+target_link_libraries(wavefront_test PRIVATE usdImagingGL usd usdGeom)
+add_dependencies(wavefront_test hdUcr)
+set_target_properties(wavefront_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # Volumes against what can be worked out by hand; it writes the OpenVDB files it reads.
 if(UCR_OPENVDB_INCLUDE AND UCR_OPENVDB_LIBRARY)
     add_executable(volume_test volume_test.cpp)
@@ -242,6 +248,7 @@ if(UCR_ENABLE_METAL)
     add_test(NAME curves_test COMMAND curves_test)
     add_test(NAME motion_test COMMAND motion_test)
     add_test(NAME dof_test COMMAND dof_test)
+    add_test(NAME wavefront_test COMMAND wavefront_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes")
     add_test(NAME bsdf_test COMMAND bsdf_test)
     add_test(NAME shading_env_test COMMAND shading_env_test)
     add_test(NAME lookdev_test COMMAND lookdev_test)
@@ -258,7 +265,7 @@ if(UCR_ENABLE_METAL)
              --prim /World/RedPlastic --set interactiveCache=1)
     add_test(NAME interactive_instancer_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
-    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test dof_test bsdf_test shading_env_test lookdev_test latency_test interactive_test interactive_lights_test interactive_instancer_test interactive_cache_test PROPERTIES
+    set_tests_properties(exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test motion_test dof_test wavefront_test bsdf_test shading_env_test lookdev_test latency_test interactive_test interactive_lights_test interactive_instancer_test interactive_cache_test PROPERTIES
         ENVIRONMENT "DYLD_LIBRARY_PATH=${UCR_PXR_ROOT}/lib;PXR_PLUGINPATH_NAME=${UCR_PLUGIN_DIR};UCR_VIEWPORT_DENOISE=0")
     add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
     add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)

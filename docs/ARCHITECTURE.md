@@ -16,7 +16,7 @@ confirmed.
 | Kernel language | **One source** in a C++ subset, compiled as MSL, as C++ for the CPU, and later as CUDA, through thin compatibility headers | Cycles and Adobe's OpenPBR BSDF both do this. No extra toolchain, and the CPU build is a debuggable reference |
 | Hydra | A Hydra 1 `HdRenderDelegate` that keeps its Rprims thin and **observes the terminal scene index** (`SetTerminalSceneIndex` + `Update`), plus an `HdRendererPlugin` and our own scene index plugins | Works in usdview, Houdini, Maya and usdcc today. Ready for `HdRenderer` when that gets a real API |
 | Metal API | **Metal 4** (`MTL4CommandQueue`, argument tables, residency sets, `MTL4Compiler`). The fast path needs Apple9+ (M3 and later) | Hardware RT, intersection function buffers, MetalFX denoiser. M1/M2 are served by a slower path or not at all (open question §14) |
-| Execution | **Wavefront with sorting by material** as the default. The same stage functions also build a megakernel for previews; both are measured on the M5 in milestone 1 | Metal has no shader execution reordering for our shading code; many USD materials make coherence matter |
+| Execution | **Megakernel** as the default. A wavefront driver (no sorting by default) is there behind `ucr:wavefront`: 9-23% faster on scenes heavy with OpenPBR features, 30% slower on simple ones such as Kitchen Set (§7.1) | Measured on the M5 Pro: the wavefront's path traffic costs more than its lower register pressure saves, except where the BSDF dominates. Sorting by material pays only once materials get their own MSL |
 | Materials | **Our own compiler**: Hydra network → flattened MaterialX → our IR → (a) bytecode at once, (b) specialised MSL compiled in the background and swapped in | No compile wait on the first pixel or on an edit; full speed once compiled |
 | BSDF | **OpenPBR 1.1** for every surface model, through Adobe's open-source implementation (already in our deps) | UsdPreviewSurface, standard_surface and glTF PBR map onto it; one closure to optimise |
 | Sampling | Owen-scrambled Sobol and blue-noise variants from **OpenQMC** (already in our deps) | Progressive, low-discrepancy, a known library |
@@ -107,7 +107,7 @@ usdcc-render/
     core/          host side, no GPU API: scene model, material IR, LPE compiler, settings
     kernel/        single-source device code (.h only), compiled per backend
       compat/      metal.h, cpu.h, cuda.h: address spaces, math, atomics, textures
-      integrator/  stages: camera, intersect, shade_surface, shade_volume, shadow, film
+      integrator/  path_trace.h (the megakernel), wavefront.h (its bounce in stages), guiding, cache, reuse
       closure/     OpenPBR wrapper (Adobe lib), emission, volume phase
       material/    bytecode interpreter, MaterialX noise (shared with codegen)
       light/       light tree, environment, area, point/spot/distant, IES
@@ -449,27 +449,89 @@ texture coordinate set is kept, used or not; nothing is streamed.
 
 ## 7. Integrator
 
-### 7.1 Stages (wavefront)
+### 7.1 Drivers: megakernel and wavefront
+
+Two drivers trace the same paths. The **megakernel** (`kernel/integrator/path_trace.h`,
+`ucr_path_trace_kernel`) runs a pixel's whole path in one thread. It is the default. The
+**wavefront** driver (`kernel/integrator/wavefront.h`, `ucr:wavefront`) cuts the bounce where it
+traces rays and runs each part as its own kernel over a queue of paths:
 
 ```
-camera rays ─► intersect ─► sort by material ─► shade_surface[material bucket] ─┐
-                    ▲            └► shade_volume, shade_background                │
-                    └──────────── continue/shadow queues ◄──────────────────────┘
-                                   shadow ─► film (AOVs, LPEs, cryptomatte)
+generate ─► intersect ─► [sort by material] ─► shade ─► shadow ─┐
+                ▲                                │               │
+                └───────── paths that go on ─────┘     film ◄────┘ (once no path is left)
 ```
 
-- Each stage is a function in `kernel/integrator/`. The wavefront driver dispatches them as
-  separate kernels over compacted queues. A megakernel driver calls them in a loop per pixel.
-- **"Paths travel light"** applies to both: sample the next direction before the shadow
-  ray, write denoiser inputs at the first hit, keep live state small.
-- Measure both drivers on the M5 in milestone 1 and keep both if each wins somewhere
-  (megakernel for simple scenes and previews, wavefront for many materials).
-- **Measured in M2:** with the full OpenPBR BSDF in the megakernel, register pressure made
-  `m1_features` 30-40 times slower than M1's Lambert. Specialising the pipeline on the scene's
-  OpenPBR features and tracing the shadow ray after BSDF sampling (so the prepared BSDF is not
-  live across a ray query) brought it to 3.2-3.5 ms per sample, against M1's 1.06. The wavefront
-  split, which keeps the BSDF and the ray queries in different kernels, is the next step for
-  this.
+- **Stages.** *Generate* makes a pixel's camera path. *Intersect* finds the closest hit and, when
+  sorting, counts each material's paths. *Sort* is an exclusive prefix sum of those counts in one
+  threadgroup, then a scatter of the paths to their material's place. *Shade* is the rest of the
+  bounce: lights along the ray, the material program, cut-outs, emission, the light sample, the
+  BSDF sample and Russian roulette. It queues a shadow ray and, if the path goes on, the path for
+  the next bounce. *Shadow* traces the shadow ray through cut-outs and adds what gets through.
+  *Film* adds each pixel's sample as `ucr_film_pixel` does. The stages reuse the megakernel's
+  functions (`ucr_surface_at`, `ucr_sample_a_light`, `ucr_shadow_transmittance` and the rest).
+  The megakernel is unchanged.
+- **Queues.** They are compacted by appending: one atomic per SIMD group (`ucr_wf_append`), so a
+  group's paths stay together and in order. A one-thread *prepare* kernel turns the counts into the
+  next stage's indirect dispatch arguments, so the host never waits for a count. A frame is one
+  submission per sample. Its bounces are encoded `maxBounces + 3` times; empty queues dispatch no
+  threadgroups. The film and the passes after it (blend, re-weighting, adaptive sampling) go through
+  indirect arguments too, which a *finish* kernel leaves empty while any path is still going. A path
+  that passes through more cut-outs than that gets another batch of 8 bounces.
+- **Paths travel light.** A path keeps 116 bytes in device memory between stages
+  (`UcrWavefrontPath`): its ray, throughput, radiance, where it last scattered, its ray cone, and
+  counters. The 40 bytes of its own wavelengths and the medium it is in (`UcrWavefrontMedium`) are
+  read and written only by paths that have them. The sampler keeps no state: each stage makes the
+  path's random numbers again from pixel, sample and bounce, with the megakernel's domains. Both
+  drivers therefore draw the same numbers, and with the same seed their images match to rounding.
+  A finished path writes back only its radiance and alpha. With hits (24 bytes), shadow rays (48),
+  four queues and sort keys, the driver takes about 250 bytes a pixel: 0.67 GB at 1920×1401.
+- **What it leaves to the megakernel.** Path guiding, the radiance cache, light sample reuse,
+  AOVs besides colour, depth and ids, interactive frames, volumes, a lens and debug views. A frame
+  that needs any of these is traced by the megakernel, with a log line. Motion blur, hair, curves,
+  cut-outs, translucency, dispersion and adaptive sampling are supported.
+- **Checked by** `wavefront_test`, against the megakernel on `m1_features`, `m2_materials`,
+  `m3_lights`, `dispersion` and a motion-blurred `denoise_hard`, sorted and unsorted. Depth, ids and
+  alpha are the same. Colour differs by at most 6e-6 in four of the five scenes. In `dispersion`,
+  0.2% of pixels differ where rounding sends a path through the glass another way. The 8×8 tile
+  means are 0.00017 apart there, against 0.0095 between two seeds of the megakernel.
+
+**Measured** on an M5 Pro, as ms per sample: `wavefront_test --bench stage WxH samples
+[camera]`, the best of three images after one to warm up, adaptive sampling off, 8 bounces.
+`m1_features` is seen from `/World/Camera`. Kitchen Set (`Kitchen_set.usd`) is framed from its
+bounds: eye (71, -801, 542), looking at (71, -28, 155). 960×700 is the viewport resolution.
+
+| Scene | Resolution | Megakernel | Wavefront, unsorted | Wavefront, sorted |
+|---|---|---|---|---|
+| `m1_features` | 1920×1401 | 28.9 | **22.3** (-23%) | 24.4 |
+| `m1_features` | 960×700 | 6.74 | **6.13** (-9%) | 6.60 |
+| Kitchen Set | 1920×1401 | **7.84** | 10.2 (+30%) | 12.5 |
+| Kitchen Set | 960×700 | **2.27** | 3.03 (+33%) | 3.57 |
+
+- **Where the time goes.** At 32×24 pixels the wavefront takes 0.13 ms more per sample than the
+  megakernel (0.49 against 0.36 ms). That is its fixed cost: about 50 dispatches and barriers a
+  sample unsorted, 70 sorted.
+  The rest of the difference grows with the pixels and comes from moving path state through
+  memory. Moving the medium out of the path state (156 to 116 bytes) took 0.5 ms off Kitchen Set
+  at 960×700 and 0.55 ms off `m1_features`.
+- **`m1_features`** spends its time in the OpenPBR BSDF (metal, coat, gold, MaterialX). Splitting
+  off the ray queries lowers the shading kernel's register pressure enough to pay for the traffic.
+  This is the effect the split was expected to have.
+- **Kitchen Set** has 137 simple materials and a dome of one colour as its only light. Next event
+  estimation has nothing to sample, so its paths are BSDF samples and ray queries. The megakernel
+  there is not limited by registers, so the wavefront's path traffic is pure cost.
+- **Sorting by material** is slower everywhere. `m1_features` has only 10 materials. In both
+  scenes every material runs through the same specialised kernel and bytecode interpreter, so
+  grouping paths by material id buys little coherence. Sorting costs a prefix sum, a scatter and
+  the loss of the paths' screen order. It can only pay once materials get their own MSL (§8.1),
+  with a kernel for each bucket.
+
+**Decision.** The megakernel stays the default for every frame, preview or final. The wavefront
+driver stays in the tree, unsorted, behind `ucr:wavefront`. It is 9-23% faster on scenes heavy
+with OpenPBR features and 30% slower on scenes of simple materials. It may become the default for
+such scenes once a scene-level heuristic (§8.1's feature mask, material count) picks it, or once
+per-material MSL makes sorting pay. Next steps if it is worth more: drop the path state the shade
+stage does not change, and process the film in chunks of about 1M paths to cap its memory.
 
 ### 7.2 Light transport
 
@@ -1029,9 +1091,9 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 | M0 | CMake project that builds against OpenUSD 26.08 (`~/deps/usd`, `~/deps/usd-onetbb`) and 26.11, plugin loads in usdview and usdcc, Metal toolchain installed, CI build | Delegate is listed and renders a constant colour |
 | | **State 2026-12-18:** builds against `usd-onetbb` (26.08) and `usd-26.11` with no warnings; listed and rendering through `usdrecord`, Metal and CPU giving identical pixels. Kernels compiled offline into `ucr_kernels.metallib`. `ucr:` settings from the active RenderSettings prim. Open: load in usdcc, CI | |
 | M1 | Meshes, instancing, camera, dome + distant lights, UsdPreviewSurface constants, `color`/`depth`/`primId` AOVs, GPU render buffer, progressive accumulation. Megakernel and wavefront drivers measured | Kitchen Set renders interactively in usdcc; driver choice made with numbers |
-| | **State 2026-12-18:** path-traced megakernel on Metal hardware ray tracing (one primitive acceleration structure per mesh, kept while the mesh is unchanged; instance acceleration structure rebuilt per scene change). Scene read from the terminal scene index by an observer (`src/hydra/sceneObserver.cpp`): meshes (triangulated, authored vertex/uniform/face-varying normals, smooth normals for subdivision surfaces), implicit surfaces via a scene index plugin, point instancers and native instances including nesting, invisible ids, visibility and guide/proxy purpose. UsdPreviewSurface, `ND_standard_surface` and `ND_open_pbr_surface` constants (a connected input takes its texture's fallback), displayColor otherwise. Dome (constant colour) and distant lights with UsdLux units. `color` (alpha is coverage), `depth`, `primId`, `instanceId`, `elementId`; progressive accumulation within a per-call time budget; `domeLightCameraVisibility`. Matches Storm's geometry, camera and instancing on `tests/scenes/m1_features.usda`; 40 000 instances of an 8 192-triangle mesh at 1920×1401: 3.97 ms per sample at up to 8 bounces on an M5 Pro. Kitchen Set through `usdrecord`: 1788 meshes (1462 unique in `Kitchen_set_instanced.usd`), 1280×934 at 2.2 ms per sample, same pixels on 26.08 and 26.11. Builds against 26.11 with no warnings. `ucr:` settings now come from the active RenderSettings prim via the scene globals (works on both versions; the Bprim alone did not). Open: Kitchen Set interactively in usdcc, GPU render buffer handoff, wavefront driver for the comparison, AOVs other than colour checked only through debug views (usdrecord writes colour alone), CPU backend shows the dome colour only (tracing is M7) | |
+| | **State 2026-12-18:** path-traced megakernel on Metal hardware ray tracing (one primitive acceleration structure per mesh, kept while the mesh is unchanged; instance acceleration structure rebuilt per scene change). Scene read from the terminal scene index by an observer (`src/hydra/sceneObserver.cpp`): meshes (triangulated, authored vertex/uniform/face-varying normals, smooth normals for subdivision surfaces), implicit surfaces via a scene index plugin, point instancers and native instances including nesting, invisible ids, visibility and guide/proxy purpose. UsdPreviewSurface, `ND_standard_surface` and `ND_open_pbr_surface` constants (a connected input takes its texture's fallback), displayColor otherwise. Dome (constant colour) and distant lights with UsdLux units. `color` (alpha is coverage), `depth`, `primId`, `instanceId`, `elementId`; progressive accumulation within a per-call time budget; `domeLightCameraVisibility`. Matches Storm's geometry, camera and instancing on `tests/scenes/m1_features.usda`; 40 000 instances of an 8 192-triangle mesh at 1920×1401: 3.97 ms per sample at up to 8 bounces on an M5 Pro. Kitchen Set through `usdrecord`: 1788 meshes (1462 unique in `Kitchen_set_instanced.usd`), 1280×934 at 2.2 ms per sample, same pixels on 26.08 and 26.11. Builds against 26.11 with no warnings. `ucr:` settings now come from the active RenderSettings prim via the scene globals (works on both versions; the Bprim alone did not). Open: Kitchen Set interactively in usdcc, GPU render buffer handoff, AOVs other than colour checked only through debug views (usdrecord writes colour alone), CPU backend shows the dome colour only (tracing is M7). **2026-12-21:** drivers measured (§7.1): the wavefront driver is 23% faster on `m1_features` at 1920×1401 and 30% slower on Kitchen Set, so the megakernel stays the default | |
 | M2 | Material compiler: IR, bytecode, MSL generation, OpenPBR closure, textures with colour spaces, MaterialX stdlib nodes | MaterialX examples match the reference renders |
-| | **State 2026-12-18:** material compiler to OpenPBR slots and bytecode with host folding through the kernel's own interpreter (§8.1); open_pbr, standard_surface (MaterialX translation graph) and UsdPreviewSurface; 668 of the 678 stdlib/pbrlib/cmlib nodedefs with value outputs compile (missing: bump, heighttonormal, hextiled image and normal map, flake2d/3d, hair helpers); MaterialX noise ported from its GLSL and matching Storm to 0.2 / 255; textures through Hio with sRGB/raw/auto and MaterialX address modes, bindless on Metal; all mesh primvars; Adobe's OpenPBR BSDF with function-constant specialisation, volumes, thin walls and stochastic cut-outs. `m1_features` 3.2-3.5 ms per sample (M1: 1.06), Kitchen Set 6.5 ms at 1280×934. Open: MSL generation per material, MaterialX example suite against MaterialXView, texture filtering by ray footprint, the wavefront driver for the BSDF's register pressure | |
+| | **State 2026-12-18:** material compiler to OpenPBR slots and bytecode with host folding through the kernel's own interpreter (§8.1); open_pbr, standard_surface (MaterialX translation graph) and UsdPreviewSurface; 668 of the 678 stdlib/pbrlib/cmlib nodedefs with value outputs compile (missing: bump, heighttonormal, hextiled image and normal map, flake2d/3d, hair helpers); MaterialX noise ported from its GLSL and matching Storm to 0.2 / 255; textures through Hio with sRGB/raw/auto and MaterialX address modes, bindless on Metal; all mesh primvars; Adobe's OpenPBR BSDF with function-constant specialisation, volumes, thin walls and stochastic cut-outs. `m1_features` 3.2-3.5 ms per sample (M1: 1.06), Kitchen Set 6.5 ms at 1280×934. Open: MSL generation per material, MaterialX example suite against MaterialXView, texture filtering by ray footprint. **2026-12-21:** the wavefront driver (`ucr:wavefront`, §7.1) keeps the BSDF and the ray queries apart: `m1_features` takes 22.3 against 28.9 ms per sample at 1920×1401 and 6.13 against 6.74 at 960×700. Sorting by material does not pay before per-material MSL | |
 | M3 | All lights (rect, disk, sphere, cylinder, IES, emissive meshes), light tree, light linking, ordered environment sampling, OpenQMC | Equal-noise comparison with Cycles Metal on the benchmark scenes. **Done, §13.1** |
 | M4 | Interactive: MetalFX denoised upscaler, resolution scaling, background specialisation, binary archives, edit latency budgets | Budgets in §11 met and in tests |
 | | **State 2026-12-19:** done as §11.1 describes, numbers in §11.2, checked by `latency_test` and `interactive_test`. Open: primary surface replacement, refitting deforming meshes, GPU handoff of the colour buffer (it is still copied) | |

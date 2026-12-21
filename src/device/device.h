@@ -51,6 +51,11 @@ struct FrameRequest
     bool pathGuiding = false;
     // Unbiased cascade firefly re-weighting (kernel/film/film.h, Zirr et al. 2018).
     bool fireflyReweight = false;
+    // The wavefront driver (kernel/integrator/wavefront.h) in place of the megakernel, where the
+    // backend has one and the frame needs nothing it leaves out; and whether it sorts paths by
+    // material before shading them (slower in every scene measured, docs/ARCHITECTURE.md §7.1).
+    bool wavefront = false;
+    bool wavefrontSort = false;
     // Motion blur: when the frame itself is, from 0 where the shutter opens to 1 where it closes, and
     // clipToWorld at even times of the shutter, 16 floats each (up to UCR_MAX_CAMERA_KEYS); empty
     // when the camera stands still. The scene's meshes and instances have their own keys.
@@ -143,6 +148,8 @@ public:
     virtual int64_t activePixels() const { return -1; }
     // Pipelines and upscalers still being made in the background.
     virtual int backgroundWork() const { return 0; }
+    // What traced the last render()'s paths: "megakernel" or "wavefront" (kernel/integrator/).
+    virtual const char* driver() const { return "megakernel"; }
 
     // Memory the scene's meshes take, with their acceleration structures.
     virtual size_t geometryBytes() const { return 0; }

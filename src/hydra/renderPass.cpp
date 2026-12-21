@@ -446,6 +446,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.fireflyReweight =
         _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->fireflyReweight, false);
     request.pathGuiding = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->pathGuiding, false);
+    request.wavefront = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->wavefront, false);
+    request.wavefrontSort = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->wavefrontSort, false);
     request.seed = uint32_t(std::max(0, _renderDelegate->GetRenderSetting<int>(HdUcrSettingsTokens->seed, 0)));
     request.glossyFilter = std::clamp(
         _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->glossyFilter, 1.0f), 0.0f, 1.0f);
@@ -562,6 +564,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         progress.sceneUpdateMs = sceneUpdateMs;
         progress.deviceUpdateMs = deviceUpdateMs;
         progress.backgroundWork = device->backgroundWork();
+        progress.driver = device->driver();
         progress.meshes = scene ? int64_t(scene->meshes.size()) : 0;
         progress.geometryBytes = int64_t(device->geometryBytes());
         progress.aovMetadata = _aovMetadata;
@@ -573,10 +576,10 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _renderSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
     if (verbose && _converged && !wasConverged)
-        TF_STATUS("usdcc Render: %ux%u, %u samples in %.3f s, %.2f ms per sample, %lld pixels "
+        TF_STATUS("usdcc Render: %ux%u, %u samples in %.3f s, %.2f ms per sample (%s), %lld pixels "
                   "still sampling",
                   unsigned(width), unsigned(height), _samples, _renderSeconds,
-                  1000.0 * _renderSeconds / _samples,
+                  1000.0 * _renderSeconds / _samples, device->driver(),
                   (long long)(device->activePixels() < 0 ? int64_t(width) * height : device->activePixels()));
     if (!rendered && !restart && !newlyDenoised)
         return;

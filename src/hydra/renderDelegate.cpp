@@ -113,6 +113,10 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Firefly re-weighting (asymptotically unbiased)", HdUcrSettingsTokens->fireflyReweight, VtValue(false)},
         {"Glossy filter (0 = off)", HdUcrSettingsTokens->glossyFilter, VtValue(1.0f)},
         {"Path guiding", HdUcrSettingsTokens->pathGuiding, VtValue(false)},
+        // UCR_WAVEFRONT=1 sets the default, for measuring the driver through other tools.
+        {"Wavefront driver (prototype; Metal, base features)", HdUcrSettingsTokens->wavefront,
+         VtValue(TfGetenvBool("UCR_WAVEFRONT", false))},
+        {"Wavefront: sort paths by material", HdUcrSettingsTokens->wavefrontSort, VtValue(false)},
         {"Motion blur (as the camera's shutter)", HdUcrSettingsTokens->motionBlur, VtValue(true)},
         {"Depth of field (as the camera's f-stop and focus distance)", HdUcrSettingsTokens->depthOfField, VtValue(true)},
         {"Edge length of refined surfaces in pixels (0 = as the complexity)", HdUcrSettingsTokens->edgePixels,
@@ -165,6 +169,7 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     stats["geometryBytes"] = VtValue(progress.geometryBytes);
     stats["denoiseMs"] = VtValue(progress.denoiseMs);
     stats["denoisedSamples"] = VtValue(int(progress.denoisedSamples));
+    stats["driver"] = VtValue(std::string(progress.driver));
     if (progress.aovMetadata)
         stats["aovMetadata"] = VtValue(*progress.aovMetadata);
     // For an application to show as it is: samples taken of the most there will be.

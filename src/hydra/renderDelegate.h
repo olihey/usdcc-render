@@ -31,6 +31,8 @@ class HdCamera;
     ((fireflyReweight, "ucr:fireflyReweight")) \
     ((glossyFilter, "ucr:glossyFilter"))  \
     ((pathGuiding, "ucr:pathGuiding"))    \
+    ((wavefront, "ucr:wavefront"))        \
+    ((wavefrontSort, "ucr:wavefrontSort")) \
     ((seed, "ucr:seed"))                  \
     ((motionBlur, "ucr:motionBlur"))      \
     ((depthOfField, "ucr:depthOfField"))  \
@@ -131,6 +133,7 @@ public:
         std::shared_ptr<const VtDictionary> aovMetadata;  // null without any
         double denoiseMs = 0.0;
         uint32_t denoisedSamples = 0;  // of the denoised image that is shown; 0 without one
+        const char* driver = "megakernel";  // ucr::Device::driver() of the last samples
     };
     void SetProgress(const Progress& progress);
 

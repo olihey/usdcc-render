@@ -56,6 +56,13 @@ public:
         _engine.SetRendererAovs(_names);
     }
     void set(const char* setting, const VtValue& value) { _engine.SetRendererSetting(TfToken(setting), value); }
+    // In place of the AOVs it was made with.
+    void setAovs(const TfTokenVector& names)
+    {
+        _names = names;
+        _engine.SetRendererAovs(_names);
+    }
+    VtDictionary stats() const { return _engine.GetRenderStats(); }
     std::map<std::string, Image> at(int level, UsdTimeCode time = UsdTimeCode::Default())
     {
         UsdImagingGLRenderParams params;

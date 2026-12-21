@@ -6,6 +6,7 @@
 #include "device/metal/metal_textures.h"
 #include "kernel/compat/compat.h"
 #include "kernel/film/film.h"
+#include "kernel/integrator/wavefront.h"
 
 using namespace metal::raytracing;
 
@@ -317,6 +318,273 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     film.pixelCount = pixelCount;
     film.cascades = aovFrame.cascades;
     ucr_film_pixel(params, scene, tracer, textures, aov, film, gid.x, gid.y);
+}
+
+// The wavefront driver (kernel/integrator/wavefront.h): a kernel a stage, over queues of paths.
+// They take the path tracer's bindings, and the wavefront's memory in slot 22, which is path
+// guiding's in the megakernel (the wavefront has no guiding). Paths are pixels of the film.
+#define UCR_WF_SCENE_ARGS                                                                                         \
+    constant UcrFrameParams &params [[buffer(0)]], device const UcrMeshGpu *meshes [[buffer(1)]],                 \
+        device const UcrInstanceGpu *instances [[buffer(2)]], device const UcrMaterialGpu *materials [[buffer(3)]], \
+        device const UcrLightGpu *lights [[buffer(4)]],                                                           \
+        instance_acceleration_structure accel [[buffer(5), function_constant(ucr_feature_still)]],               \
+        UcrMovingAccel movingAccel [[buffer(5), function_constant(ucr_feature_motion)]],                          \
+        device const UcrInstr *materialCode [[buffer(12)]], device const float *materialConstants [[buffer(13)]], \
+        device const UcrTextureMetal *textureTable [[buffer(14)]], device const float *lightData [[buffer(19)]],  \
+        device const UcrLightTreeNodeGpu *lightTree [[buffer(20)]], device const UcrEmitterGpu *emitters [[buffer(21)]], \
+        constant UcrWavefrontFrame &wf [[buffer(22)]], device const float *motionKeys [[buffer(28)]],               \
+        device const UcrVolumeGpu *volumes [[buffer(29)]], device const uint32_t *blueNoise [[buffer(30)]]
+
+#define UCR_WF_FILM_ARGS                                                                                        \
+    device float4 *accum [[buffer(6)]], device float4 *color [[buffer(7)]], device float *depth [[buffer(8)]],   \
+        device int32_t *primId [[buffer(9)]], device int32_t *instanceId [[buffer(10)]],                        \
+        device int32_t *elementId [[buffer(11)]], device float4 *accumHalf [[buffer(15)]],                      \
+        device uint32_t *pixelCount [[buffer(16)]], constant UcrAovFrame &aovFrame [[buffer(27)]]
+
+#define UCR_WF_SCENE_VIEW                                                                    \
+    UcrSceneView scene;                                                                      \
+    scene.meshes = meshes;                                                                   \
+    scene.instances = instances;                                                             \
+    scene.materials = materials;                                                             \
+    scene.lights = lights;                                                                   \
+    scene.lightData = lightData;                                                             \
+    scene.lightTree = lightTree;                                                             \
+    scene.emitters = emitters;                                                               \
+    scene.materialCode = materialCode;                                                       \
+    scene.materialConstants = materialConstants;                                             \
+    scene.motion = motionKeys;                                                               \
+    scene.volumes = volumes;                                                                 \
+    scene.blueNoise = blueNoise;                                                             \
+    scene.time = params.frameTime;                                                           \
+    UcrMetalTextures textures;                                                               \
+    textures.table = textureTable;                                                           \
+    textures.count = params.textureCount;                                                    \
+    UcrMetalTracer tracer;                                                                   \
+    if (ucr_feature_motion)                                                                  \
+        tracer.movingAccel = movingAccel;                                                    \
+    else                                                                                     \
+        tracer.accel = accel;                                                                \
+    tracer.time = params.frameTime;                                                          \
+    tracer.empty = params.instanceCount == 0;
+
+#define UCR_WF_FILM_VIEW                     \
+    UcrFilm film;                            \
+    film.accum = accum;                      \
+    film.accumHalf = accumHalf;              \
+    film.color = color;                      \
+    film.depth = depth;                      \
+    film.primId = primId;                    \
+    film.instanceId = instanceId;            \
+    film.elementId = elementId;              \
+    film.pixelCount = pixelCount;            \
+    film.cascades = aovFrame.cascades;
+
+// A place at the end of a queue for each thread that wants one, by one atomic a SIMD group: the
+// group's paths stay together, in order. Every thread of the group that is still running calls it.
+inline uint32_t ucr_wf_append(device uint32_t* counter, bool want)
+{
+    const uint32_t one = want ? 1u : 0u;
+    const uint32_t before = simd_prefix_exclusive_sum(one);
+    const uint32_t total = simd_sum(one);
+    uint32_t base = 0u;
+    if (simd_is_first() && total > 0u)
+        base = atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(counter), total, memory_order_relaxed);
+    return simd_broadcast_first(base) + before;
+}
+
+inline device uint32_t* ucr_wf_queue(constant UcrWavefrontFrame& wf, uint32_t q)
+{
+    return wf.queues + q * wf.capacity;
+}
+
+// Generate: a camera path for each pixel still sampling, queued for the first bounce.
+kernel void ucr_wf_generate_kernel(UCR_WF_SCENE_ARGS, UCR_WF_FILM_ARGS, uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= params.width || gid.y >= params.height)
+        return;
+    UCR_WF_SCENE_VIEW
+    UCR_WF_FILM_VIEW
+    (void)tracer;
+    (void)textures;
+    const uint32_t pixel = gid.y * params.width + gid.x;
+    const bool samples = ucr_wf_samples(params, film, pixel);
+    if (samples)
+    {
+        wf.paths[pixel] = ucr_wf_generate(params, scene, pixel, params.sampleIndex);
+        if (params.sampleIndex == 0u)
+        {
+            depth[pixel] = 1.0f;
+            primId[pixel] = instanceId[pixel] = elementId[pixel] = -1;
+        }
+    }
+    device UcrWavefrontControl& c = *wf.control;
+    const uint32_t slot = ucr_wf_append(&c.queued[c.current ^ 1u], samples);
+    if (samples)
+        ucr_wf_queue(wf, c.current ^ 1u)[slot] = pixel;
+}
+
+// Between stages, one thread: the paths the shade stage queued become those of the next bounce,
+// and its shadow rays those of the shadow stage.
+kernel void ucr_wf_prepare_kernel(constant UcrWavefrontFrame& wf [[buffer(22)]])
+{
+    device UcrWavefrontControl& c = *wf.control;
+    c.shadows = c.shadowQueued;
+    c.shadowQueued = 0u;
+    c.shadowGroups[0] = (c.shadows + UCR_WF_GROUP - 1u) / UCR_WF_GROUP;
+    c.shadowGroups[1] = c.shadowGroups[2] = 1u;
+    c.queued[c.current] = 0u;
+    c.current ^= 1u;
+    c.paths = c.queued[c.current];
+    c.pathGroups[0] = (c.paths + UCR_WF_GROUP - 1u) / UCR_WF_GROUP;
+    c.pathGroups[1] = c.pathGroups[2] = 1u;
+}
+
+// After a batch of bounces, one thread: the film's stages run once every path has finished.
+kernel void ucr_wf_finish_kernel(constant UcrFrameParams& params [[buffer(0)]], constant UcrWavefrontFrame& wf [[buffer(22)]])
+{
+    device UcrWavefrontControl& c = *wf.control;
+    const bool done = c.paths == 0u;
+    c.filmGroups[0] = done ? (params.width + 7u) / 8u : 0u;
+    c.filmGroups[1] = done ? (params.height + 7u) / 8u : 0u;
+    c.filmGroups[2] = 1u;
+}
+
+// Intersect: the closest hit of each path's ray, and how many hit each material.
+kernel void ucr_wf_intersect_kernel(UCR_WF_SCENE_ARGS, uint id [[thread_position_in_grid]])
+{
+    device UcrWavefrontControl& c = *wf.control;
+    if (id >= c.paths)
+        return;
+    UCR_WF_SCENE_VIEW
+    (void)textures;
+    const uint32_t p = ucr_wf_queue(wf, c.current)[id];
+    device const UcrWavefrontPath& path = wf.paths[p];
+    if (ucr_feature_motion)
+        tracer.time = ucr_wf_time(params, scene, p, path.sample, (path.flags & UCR_WF_FIRST) != 0u);
+    const float3 origin(path.origin[0], path.origin[1], path.origin[2]);
+    const float3 direction(path.direction[0], path.direction[1], path.direction[2]);
+    const UcrHit hit = tracer.intersect(origin, direction, UCR_RAY_FAR);
+    const uint32_t key = ucr_wf_sort_key(scene, hit, c.buckets);
+    wf.hits[p] = ucr_wf_pack_hit(hit, key);
+    if (c.sorted != 0u)
+    {
+        wf.keys[id] = key;
+        atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(wf.buckets + key), 1u, memory_order_relaxed);
+    }
+}
+
+// Sort, first part, one group of UCR_WF_SCAN threads: where each material's paths start in the
+// sorted queue (an exclusive prefix sum of the counts, after them in buckets), and the counts
+// emptied for the next bounce.
+#define UCR_WF_SCAN 1024u
+kernel void ucr_wf_scan_kernel(constant UcrWavefrontFrame& wf [[buffer(22)]], uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint32_t sums[UCR_WF_SCAN];
+    const uint32_t n = wf.control->buckets;
+    const uint32_t chunk = (n + UCR_WF_SCAN - 1u) / UCR_WF_SCAN;
+    const uint32_t begin = min(tid * chunk, n), end = min(begin + chunk, n);
+    uint32_t sum = 0u;
+    for (uint32_t k = begin; k < end; ++k)
+        sum += wf.buckets[k];
+    sums[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Hillis-Steele over the threads' sums.
+    for (uint32_t step = 1u; step < UCR_WF_SCAN; step <<= 1u)
+    {
+        const uint32_t add = tid >= step ? sums[tid - step] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sums[tid] += add;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint32_t at = sums[tid] - sum;
+    for (uint32_t k = begin; k < end; ++k)
+    {
+        const uint32_t count = wf.buckets[k];
+        wf.buckets[n + k] = at;
+        wf.buckets[k] = 0u;
+        at += count;
+    }
+}
+
+// Sort, second part: each path to its material's place.
+kernel void ucr_wf_scatter_kernel(constant UcrWavefrontFrame& wf [[buffer(22)]], uint id [[thread_position_in_grid]])
+{
+    device UcrWavefrontControl& c = *wf.control;
+    if (id >= c.paths)
+        return;
+    const uint32_t key = wf.keys[id];
+    const uint32_t slot = atomic_fetch_add_explicit(
+        reinterpret_cast<device atomic_uint*>(wf.buckets + c.buckets + key), 1u, memory_order_relaxed);
+    ucr_wf_queue(wf, 2u)[slot] = ucr_wf_queue(wf, c.current)[id];
+}
+
+// Shade: the rest of the bounce, with the BSDF; paths that go on are queued for the next one,
+// shadow rays for the shadow stage.
+kernel void ucr_wf_shade_kernel(UCR_WF_SCENE_ARGS, UCR_WF_FILM_ARGS, uint id [[thread_position_in_grid]])
+{
+    device UcrWavefrontControl& c = *wf.control;
+    if (id >= c.paths)
+        return;
+    UCR_WF_SCENE_VIEW
+    UCR_WF_FILM_VIEW
+    (void)tracer;
+    const uint32_t p = ucr_wf_queue(wf, c.sorted != 0u ? 2u : c.current)[id];
+    UcrWavefrontPath path = wf.paths[p];
+    UcrWavefrontMedium medium = (path.flags & UCR_WF_MEDIUM) != 0u ? wf.media[p] : ucr_wf_no_medium();
+    UcrWavefrontShadow shadow;
+    bool shadowed = false;
+    const uint32_t outcome =
+        ucr_wf_shade(params, scene, textures, film, p, path, medium, ucr_wf_unpack_hit(wf.hits[p]), shadow, shadowed);
+    const bool goesOn = outcome == UCR_WF_CONTINUE;
+    // A finished path has only its sample left for the shadow and film stages.
+    if (goesOn)
+        wf.paths[p] = path;
+    else
+    {
+        device UcrWavefrontPath& done = wf.paths[p];
+        done.radiance[0] = path.radiance[0];
+        done.radiance[1] = path.radiance[1];
+        done.radiance[2] = path.radiance[2];
+        done.alpha = path.alpha;
+    }
+    if ((path.flags & UCR_WF_MEDIUM) != 0u && goesOn)
+        wf.media[p] = medium;
+    if (shadowed)
+        wf.shadows[p] = shadow;
+    const uint32_t next = ucr_wf_append(&c.queued[c.current ^ 1u], goesOn);
+    if (goesOn)
+        ucr_wf_queue(wf, c.current ^ 1u)[next] = p;
+    const uint32_t slot = ucr_wf_append(&c.shadowQueued, shadowed);
+    if (shadowed)
+        ucr_wf_queue(wf, 3u)[slot] = p;
+}
+
+// Shadow: next event estimation's rays, and the light they let through.
+kernel void ucr_wf_shadow_kernel(UCR_WF_SCENE_ARGS, uint id [[thread_position_in_grid]])
+{
+    device UcrWavefrontControl& c = *wf.control;
+    if (id >= c.shadows)
+        return;
+    UCR_WF_SCENE_VIEW
+    const uint32_t p = ucr_wf_queue(wf, 3u)[id];
+    device UcrWavefrontPath& path = wf.paths[p];
+    if (ucr_feature_motion)
+        scene.time = tracer.time = ucr_wf_time(params, scene, p, path.sample, (path.flags & UCR_WF_FIRST) != 0u);
+    const float3 l = ucr_wf_shadow(params, scene, tracer, textures, wf.shadows[p]);
+    path.radiance[0] += l.x;
+    path.radiance[1] += l.y;
+    path.radiance[2] += l.z;
+}
+
+// Film: each pixel's finished sample.
+kernel void ucr_wf_film_kernel(constant UcrFrameParams& params [[buffer(0)]], constant UcrWavefrontFrame& wf [[buffer(22)]],
+                               UCR_WF_FILM_ARGS, uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= params.width || gid.y >= params.height)
+        return;
+    UCR_WF_FILM_VIEW
+    const uint32_t pixel = gid.y * params.width + gid.x;
+    ucr_wf_film(params, film, pixel, wf.paths[pixel]);
 }
 
 // Path guiding (kernel/integrator/guiding.h): the grid emptied when the image starts again,

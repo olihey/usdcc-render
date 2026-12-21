@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace ucr {
 
@@ -34,6 +35,9 @@ public:
     void requestPlain(NSString* name);
     // A kernel without variants; waits for it. Nil when it failed to compile.
     id<MTLComputePipelineState> plain(NSString* name);
+    // Another kernel specialised for exactly these features (the wavefront driver's stages); waits
+    // for it. Nil when it failed to compile.
+    id<MTLComputePipelineState> specialized(NSString* name, uint32_t features);
 
     // Pipelines still compiling.
     int pending() const;
@@ -42,6 +46,9 @@ public:
     static bool compileForArchive(id<MTL4Compiler> compiler, id<MTLLibrary> library);
 
 private:
+    void request(const std::string& key, MTL4ComputePipelineDescriptor* descriptor);
+    id<MTLComputePipelineState> wait(const std::string& key);
+
     struct State;
     std::shared_ptr<State> _state;  // shared with compiles that outlive the cache
     id<MTL4Compiler> _compiler = nil;

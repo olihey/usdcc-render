@@ -15,6 +15,7 @@
 #include "device/scene_tables.h"
 #include "kernel/integrator/cache_types.h"
 #include "kernel/integrator/reuse_types.h"
+#include "kernel/integrator/wavefront_types.h"
 
 #include "kernel/scene/scene_types.h"
 
@@ -67,6 +68,7 @@ enum : NSUInteger
     kSlotGuideTrain = 23,
     kSlotGuideCounts = 24,
     kSlotGuideModel = 25,
+    kSlotWavefront = 22,  // UcrWavefrontFrame, in the wavefront driver's kernels (which have no guiding)
     kSlotPreviousInstances = 26,
     kSlotActiveTiles = 26,  // in progressive/final frames (shares slot with interactive-only kSlotPreviousInstances)
     kSlotAovs = 27,
@@ -240,6 +242,7 @@ public:
     FilmView film() const override;
     int64_t activePixels() const override { return _activePixels; }
     int backgroundWork() const override { return _pipelines.pending() + (_pendingInteractive ? 1 : 0); }
+    const char* driver() const override { return _wavefrontUsed ? "wavefront" : "megakernel"; }
     size_t geometryBytes() const override
     {
         size_t bytes = 0;
@@ -279,6 +282,13 @@ private:
     }
     void bindScene();
     bool renderInteractive(const FrameRequest& request);
+    // The wavefront driver (kernel/integrator/wavefront.h): its memory for the film's pixels and
+    // buckets sort keys, and a frame's samples through it. post encodes what follows the samples
+    // (blend, re-weighting, adaptive sampling), its 2D dispatches through the indirect arguments it is
+    // given.
+    bool prepareWavefront(uint32_t buckets);
+    bool renderWavefront(const UcrFrameParams& params, bool sort,
+                         void (^post)(id<MTL4ComputeCommandEncoder> encoder, uint64_t indirect));
     bool prepareReuse();
     bool prepareCache();
     // Whether the scene has lights that next event estimation samples: domes of one colour are left to
@@ -391,6 +401,20 @@ private:
     id<MTLBuffer> _cacheMoments = nil;
     id<MTLBuffer> _cacheSamples = nil;
     uint32_t _cacheStep = 0;
+    // The wavefront driver's memory (kernel/integrator/wavefront_types.h), made when a frame first
+    // asks for it, for the film's pixels.
+    id<MTLBuffer> _wfFrame = nil;
+    id<MTLBuffer> _wfPaths = nil;
+    id<MTLBuffer> _wfMedia = nil;
+    id<MTLBuffer> _wfHits = nil;
+    id<MTLBuffer> _wfShadows = nil;
+    id<MTLBuffer> _wfQueues = nil;
+    id<MTLBuffer> _wfKeys = nil;
+    id<MTLBuffer> _wfBuckets = nil;
+    id<MTLBuffer> _wfControl = nil;
+    uint32_t _wfCapacity = 0;
+    uint32_t _wfBucketCount = 0;
+    bool _wavefrontUsed = false;  // by the last render()
     bool _reuseHistory = false;       // whether the last interactive frame left reservoirs
     int _width = 0;
     int _height = 0;
@@ -1059,6 +1083,8 @@ bool MetalDevice::resizeFilm(int width, int height)
     _belowThreshold = below;
     _activeTiles = activeTiles;
     _cascades = nil;
+    _wfPaths = _wfMedia = _wfHits = _wfShadows = _wfQueues = _wfKeys = nil;  // made again for the new size
+    _wfCapacity = 0;
     _totalTileCount = totalTiles;
     _activeTileCount = totalTiles;
     _accum = accum;
@@ -1223,6 +1249,8 @@ void MetalDevice::updateResidency()
     add(_cacheGradients);
     add(_cacheMoments);
     add(_cacheSamples);
+    for (id<MTLBuffer> buffer : {_wfFrame, _wfPaths, _wfMedia, _wfHits, _wfShadows, _wfQueues, _wfKeys, _wfBuckets, _wfControl})
+        add(buffer);
     std::vector<id<MTLAllocation>> interactive;
     _interactive->allocations(&interactive);
     for (id<MTLAllocation> allocation : interactive)
@@ -1497,7 +1525,10 @@ bool MetalDevice::render(const FrameRequest& request)
         return false;
 
     if (request.interactive)
+    {
+        _wavefrontUsed = false;
         return renderInteractive(request);
+    }
 
     // An image without AOVs frees the memory of the one before that had some.
     const bool gathering = !request.aovs.empty() || request.cryptoMask != 0u;
@@ -1604,10 +1635,19 @@ bool MetalDevice::render(const FrameRequest& request)
 
     _gathers = gathering;
     _guided = guiding;
+    // The wavefront driver, where the frame needs nothing it leaves out.
+    const bool wavefront = request.wavefront && !guiding && !gathering && params.volumeCount == 0u &&
+                           (_sceneFeatures & UCR_FEATURE_VOLUMES) == 0u && params.debugView == UCR_DEBUG_VIEW_NONE &&
+                           params.lensNear[0] == 0.0f && params.lensNear[1] == 0.0f && params.lensFar[0] == 0.0f &&
+                           params.lensFar[1] == 0.0f;
+    if (request.wavefront && !wavefront && params.sampleIndex == 0u)
+        NSLog(@"usdcc-render: the wavefront driver leaves this frame to the megakernel (it needs guiding, AOVs, "
+              @"volumes, a lens or a debug view)");
     id<MTLComputePipelineState> pipeline =
-        _pipelines.pathTrace(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) |
-                             (gathering ? UCR_FEATURE_AOVS : 0u));
-    if (!pipeline)
+        wavefront ? nil
+                  : _pipelines.pathTrace(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) |
+                                         (gathering ? UCR_FEATURE_AOVS : 0u));
+    if (!pipeline && !wavefront)
         return false;
     const bool check = checksNoise(params);
     id<MTLComputePipelineState> errorPipeline = check ? _pipelines.plain(@"ucr_adaptive_error_kernel") : nil;
@@ -1645,7 +1685,41 @@ bool MetalDevice::render(const FrameRequest& request)
     const MTLSize stopGrid =
         MTLSizeMake(((NSUInteger(_width) + kGroupWidth - 1) / kGroupWidth) * kGroupWidth,
                     ((NSUInteger(_height) + kGroupHeight - 1) / kGroupHeight) * kGroupHeight, 1);
-    const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+    id<MTL4ArgumentTable> presentArguments = _presentArguments;
+    // What follows the samples. The wavefront driver has it dispatched over the tiles of an indirect
+    // argument buffer, which is empty until every path has finished.
+    void (^post)(id<MTL4ComputeCommandEncoder>, uint64_t) = ^(id<MTL4ComputeCommandEncoder> encoder, uint64_t indirect) {
+        auto dispatch = [&](MTLSize threads) {
+            if (indirect)
+                [encoder dispatchThreadgroupsWithIndirectBuffer:indirect threadsPerThreadgroup:group];
+            else
+                [encoder dispatchThreads:threads threadsPerThreadgroup:group];
+        };
+        if (blendPipeline || reweightPipeline)
+        {
+            [encoder barrierAfterEncoderStages:MTLStageDispatch
+                           beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+            [encoder setComputePipelineState:blendPipeline ? blendPipeline : reweightPipeline];
+            [encoder setArgumentTable:presentArguments];
+            dispatch(grid);
+            [encoder setArgumentTable:arguments];
+        }
+        if (!checking)
+            return;
+        [encoder barrierAfterEncoderStages:MTLStageDispatch
+                       beforeEncoderStages:MTLStageDispatch
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+        [encoder setComputePipelineState:errorPipeline];
+        dispatch(grid);
+        [encoder barrierAfterEncoderStages:MTLStageDispatch
+                       beforeEncoderStages:MTLStageDispatch
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+        [encoder setComputePipelineState:stopPipeline];
+        dispatch(stopGrid);
+    };
+    _wavefrontUsed = wavefront;
+    const bool ok = wavefront ? renderWavefront(params, request.wavefrontSort, post) : submit(^(id<MTL4ComputeCommandEncoder> encoder) {
         if (guidePipeline)
         {
             [encoder setComputePipelineState:guidePipeline];
@@ -1658,28 +1732,7 @@ bool MetalDevice::render(const FrameRequest& request)
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:arguments];
         [encoder dispatchThreads:traceGrid threadsPerThreadgroup:group];
-        if (blendPipeline || reweightPipeline)
-        {
-            [encoder barrierAfterEncoderStages:MTLStageDispatch
-                           beforeEncoderStages:MTLStageDispatch
-                             visibilityOptions:MTL4VisibilityOptionDevice];
-            [encoder setComputePipelineState:blendPipeline ? blendPipeline : reweightPipeline];
-            [encoder setArgumentTable:_presentArguments];
-            [encoder dispatchThreads:grid threadsPerThreadgroup:group];
-            [encoder setArgumentTable:arguments];
-        }
-        if (!checking)
-            return;
-        [encoder barrierAfterEncoderStages:MTLStageDispatch
-                       beforeEncoderStages:MTLStageDispatch
-                         visibilityOptions:MTL4VisibilityOptionDevice];
-        [encoder setComputePipelineState:errorPipeline];
-        [encoder dispatchThreads:grid threadsPerThreadgroup:group];
-        [encoder barrierAfterEncoderStages:MTLStageDispatch
-                       beforeEncoderStages:MTLStageDispatch
-                         visibilityOptions:MTL4VisibilityOptionDevice];
-        [encoder setComputePipelineState:stopPipeline];
-        [encoder dispatchThreads:stopGrid threadsPerThreadgroup:group];
+        post(encoder, 0);
     });
     if (!ok)
         return false;
@@ -1691,6 +1744,164 @@ bool MetalDevice::render(const FrameRequest& request)
     }
     else if (params.sampleIndex == 0)
         _activePixels = params.noiseThreshold > 0.0f ? int64_t(_width) * _height : -1;
+    return true;
+}
+
+bool MetalDevice::prepareWavefront(uint32_t buckets)
+{
+    const uint32_t capacity = uint32_t(_width) * uint32_t(_height);
+    bool made = false;
+    if (!_wfFrame || !_wfControl)
+    {
+        _wfFrame = makeBuffer(nullptr, sizeof(UcrWavefrontFrame), @"wavefront frame");
+        _wfControl = makeBuffer(nullptr, sizeof(UcrWavefrontControl), @"wavefront control");
+        made = true;
+    }
+    if (_wfCapacity != capacity || !_wfPaths)
+    {
+        _wfPaths = makeBuffer(nullptr, size_t(capacity) * sizeof(UcrWavefrontPath), @"wavefront paths");
+        _wfMedia = makeBuffer(nullptr, size_t(capacity) * sizeof(UcrWavefrontMedium), @"wavefront media");
+        _wfHits = makeBuffer(nullptr, size_t(capacity) * sizeof(UcrWavefrontHit), @"wavefront hits");
+        _wfShadows = makeBuffer(nullptr, size_t(capacity) * sizeof(UcrWavefrontShadow), @"wavefront shadow rays");
+        _wfQueues = makeBuffer(nullptr, size_t(capacity) * 4 * sizeof(uint32_t), @"wavefront queues");
+        _wfKeys = makeBuffer(nullptr, size_t(capacity) * sizeof(uint32_t), @"wavefront sort keys");
+        _wfCapacity = capacity;
+        made = true;
+    }
+    if (_wfBucketCount < buckets || !_wfBuckets)
+    {
+        // Zeros to begin with; the scan stage leaves the counts at zero after itself.
+        _wfBuckets = makeBuffer(nullptr, size_t(buckets) * 2 * sizeof(uint32_t), @"wavefront sort buckets");
+        if (_wfBuckets)
+            std::memset(_wfBuckets.contents, 0, _wfBuckets.length);
+        _wfBucketCount = buckets;
+        made = true;
+    }
+    if (!_wfFrame || !_wfControl || !_wfPaths || !_wfMedia || !_wfHits || !_wfShadows || !_wfQueues || !_wfKeys || !_wfBuckets)
+    {
+        _wfFrame = _wfControl = _wfPaths = _wfMedia = _wfHits = _wfShadows = _wfQueues = _wfKeys = _wfBuckets = nil;
+        _wfCapacity = _wfBucketCount = 0;
+        NSLog(@"usdcc-render: could not allocate the wavefront driver's memory");
+        return false;
+    }
+    if (made)
+    {
+        UcrWavefrontFrame frame = {};
+        const uint64_t addresses[] = {_wfPaths.gpuAddress, _wfMedia.gpuAddress, _wfHits.gpuAddress, _wfShadows.gpuAddress,
+                                      _wfQueues.gpuAddress, _wfKeys.gpuAddress, _wfBuckets.gpuAddress,
+                                      _wfControl.gpuAddress};
+        static_assert(sizeof(addresses) == offsetof(UcrWavefrontFrame, capacity), "UcrWavefrontFrame's pointers");
+        std::memcpy(&frame, addresses, sizeof(addresses));
+        frame.capacity = capacity;
+        std::memcpy(_wfFrame.contents, &frame, sizeof(frame));
+        updateResidency();
+        [_residency commit];
+    }
+    return true;
+}
+
+bool MetalDevice::renderWavefront(const UcrFrameParams& params, bool sort,
+                                  void (^post)(id<MTL4ComputeCommandEncoder> encoder, uint64_t indirect))
+{
+    // A bucket for each material, and one for rays that hit nothing.
+    const uint32_t buckets = uint32_t(std::max<size_t>(_scene ? _scene->materials.size() : 0, 1)) + 1u;
+    if (!prepareWavefront(buckets))
+        return false;
+    const uint32_t features = _sceneFeatures;
+    id<MTLComputePipelineState> generate = _pipelines.specialized(@"ucr_wf_generate_kernel", features);
+    id<MTLComputePipelineState> intersect = _pipelines.specialized(@"ucr_wf_intersect_kernel", features);
+    id<MTLComputePipelineState> shade = _pipelines.specialized(@"ucr_wf_shade_kernel", features);
+    id<MTLComputePipelineState> shadow = _pipelines.specialized(@"ucr_wf_shadow_kernel", features);
+    id<MTLComputePipelineState> prepare = _pipelines.plain(@"ucr_wf_prepare_kernel");
+    id<MTLComputePipelineState> finish = _pipelines.plain(@"ucr_wf_finish_kernel");
+    id<MTLComputePipelineState> scan = _pipelines.plain(@"ucr_wf_scan_kernel");
+    id<MTLComputePipelineState> scatter = _pipelines.plain(@"ucr_wf_scatter_kernel");
+    id<MTLComputePipelineState> film = _pipelines.plain(@"ucr_wf_film_kernel");
+    if (!generate || !intersect || !shade || !shadow || !prepare || !finish || !scan || !scatter || !film)
+        return false;
+    [_arguments setAddress:_wfFrame.gpuAddress atIndex:kSlotWavefront];
+
+    id<MTL4ArgumentTable> arguments = _arguments;
+    const uint64_t control = _wfControl.gpuAddress;
+    const uint64_t pathGroups = control + offsetof(UcrWavefrontControl, pathGroups);
+    const uint64_t shadowGroups = control + offsetof(UcrWavefrontControl, shadowGroups);
+    const uint64_t filmGroups = control + offsetof(UcrWavefrontControl, filmGroups);
+    const MTLSize line = MTLSizeMake(UCR_WF_GROUP, 1, 1);
+    const MTLSize grid = MTLSizeMake(NSUInteger(_width), NSUInteger(_height), 1);
+    const MTLSize tile = MTLSizeMake(kGroupWidth, kGroupHeight, 1);
+    auto* state = static_cast<UcrWavefrontControl*>(_wfControl.contents);
+
+    // A wave of paths a sample. Its bounces go in batches; the film's stages follow in the same
+    // batch and run once no path is left, so a frame usually takes one submission a sample. Cut-outs
+    // a path passes through do not count as bounces, so a few more go in the first batch.
+    for (uint32_t s = 0; s < params.samplesPerPixel; ++s)
+    {
+        UcrFrameParams wave = params;
+        wave.sampleIndex = params.sampleIndex + s;
+        wave.samplesPerPixel = 1;
+        std::memcpy(_params.contents, &wave, sizeof(wave));
+        std::memset(state, 0, sizeof(*state));
+        state->buckets = buckets;
+        state->sorted = sort ? 1u : 0u;
+        const bool last = s + 1 == params.samplesPerPixel;
+        for (uint32_t batch = 0;; ++batch)
+        {
+            const uint32_t bounces = batch == 0 ? params.maxBounces + 3u : 8u;
+            const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+                auto barrier = [&] {
+                    [encoder barrierAfterEncoderStages:MTLStageDispatch
+                                   beforeEncoderStages:MTLStageDispatch
+                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                };
+                auto single = [&](id<MTLComputePipelineState> pipeline) {
+                    [encoder setComputePipelineState:pipeline];
+                    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    barrier();
+                };
+                [encoder setArgumentTable:arguments];
+                if (batch == 0)
+                {
+                    [encoder setComputePipelineState:generate];
+                    [encoder dispatchThreads:grid threadsPerThreadgroup:tile];
+                    barrier();
+                    single(prepare);
+                }
+                for (uint32_t b = 0; b < bounces; ++b)
+                {
+                    [encoder setComputePipelineState:intersect];
+                    [encoder dispatchThreadgroupsWithIndirectBuffer:pathGroups threadsPerThreadgroup:line];
+                    barrier();
+                    if (sort)
+                    {
+                        [encoder setComputePipelineState:scan];
+                        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                        barrier();
+                        [encoder setComputePipelineState:scatter];
+                        [encoder dispatchThreadgroupsWithIndirectBuffer:pathGroups threadsPerThreadgroup:line];
+                        barrier();
+                    }
+                    [encoder setComputePipelineState:shade];
+                    [encoder dispatchThreadgroupsWithIndirectBuffer:pathGroups threadsPerThreadgroup:line];
+                    barrier();
+                    single(prepare);
+                    [encoder setComputePipelineState:shadow];
+                    [encoder dispatchThreadgroupsWithIndirectBuffer:shadowGroups threadsPerThreadgroup:line];
+                    barrier();
+                }
+                single(finish);
+                [encoder setComputePipelineState:film];
+                [encoder dispatchThreadgroupsWithIndirectBuffer:filmGroups threadsPerThreadgroup:tile];
+                if (last)
+                    post(encoder, filmGroups);
+            });
+            if (!ok)
+                return false;
+            if (state->paths == 0u)
+                break;
+        }
+    }
+    // The frame's own parameters again, for what reads them later.
+    std::memcpy(_params.contents, &params, sizeof(params));
     return true;
 }
 

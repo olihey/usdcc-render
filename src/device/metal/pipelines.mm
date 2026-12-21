@@ -19,15 +19,16 @@ NSArray<NSString*>* plainKernels()
     return @[
         @"ucr_guide_clear_kernel", @"ucr_guide_build_kernel", @"ucr_adaptive_error_kernel",
         @"ucr_adaptive_stop_kernel", @"ucr_present_kernel", @"ucr_blend_kernel", @"ucr_reweight_kernel",
-        @"ucr_cache_gradient_kernel", @"ucr_cache_update_kernel"
+        @"ucr_cache_gradient_kernel", @"ucr_cache_update_kernel", @"ucr_wf_prepare_kernel", @"ucr_wf_finish_kernel", @"ucr_wf_scan_kernel",
+        @"ucr_wf_scatter_kernel", @"ucr_wf_film_kernel"
     ];
 }
 
 API_AVAILABLE(macos(26.0))
-MTL4ComputePipelineDescriptor* pathTraceDescriptor(id<MTLLibrary> library, uint32_t features)
+MTL4ComputePipelineDescriptor* specializedDescriptor(id<MTLLibrary> library, NSString* name, uint32_t features)
 {
     MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
-    function.name = @"ucr_path_trace_kernel";
+    function.name = name;
     function.library = library;
     MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
     for (NSUInteger bit = 0; bit < UCR_FEATURE_COUNT; ++bit)
@@ -41,6 +42,12 @@ MTL4ComputePipelineDescriptor* pathTraceDescriptor(id<MTLLibrary> library, uint3
     MTL4ComputePipelineDescriptor* descriptor = [MTL4ComputePipelineDescriptor new];
     descriptor.computeFunctionDescriptor = specialized;
     return descriptor;
+}
+
+API_AVAILABLE(macos(26.0))
+MTL4ComputePipelineDescriptor* pathTraceDescriptor(id<MTLLibrary> library, uint32_t features)
+{
+    return specializedDescriptor(library, @"ucr_path_trace_kernel", features);
 }
 
 API_AVAILABLE(macos(26.0))
@@ -107,14 +114,20 @@ void PipelineCache::requestPathTrace(uint32_t features)
 
 void PipelineCache::requestPlain(NSString* name)
 {
-    const std::string key = name.UTF8String;
+    request(name.UTF8String, plainDescriptor(_library, name));
+}
+
+void PipelineCache::request(const std::string& requested, MTL4ComputePipelineDescriptor* descriptor)
+{
+    const std::string key = requested;  // a copy: the block below outlives the caller's string
+    NSString* name = @(key.c_str());
     {
         std::lock_guard<std::mutex> lock(_state->mutex);
         if (!_state->plain.emplace(key, State::Entry{}).second)
             return;
     }
     std::shared_ptr<State> state = _state;
-    [_compiler newComputePipelineStateWithDescriptor:plainDescriptor(_library, name)
+    [_compiler newComputePipelineStateWithDescriptor:descriptor
                                  compilerTaskOptions:_options
                                    completionHandler:^(id<MTLComputePipelineState> pipeline, NSError* error) {
                                        if (!pipeline)
@@ -154,10 +167,21 @@ id<MTLComputePipelineState> PipelineCache::pathTrace(uint32_t features)
     }
 }
 
+id<MTLComputePipelineState> PipelineCache::specialized(NSString* name, uint32_t features)
+{
+    const std::string key = std::string(name.UTF8String) + "#" + std::to_string(features);
+    request(key, specializedDescriptor(_library, name, features));
+    return wait(key);
+}
+
 id<MTLComputePipelineState> PipelineCache::plain(NSString* name)
 {
     requestPlain(name);
-    const std::string key = name.UTF8String;
+    return wait(name.UTF8String);
+}
+
+id<MTLComputePipelineState> PipelineCache::wait(const std::string& key)
+{
     std::unique_lock<std::mutex> lock(_state->mutex);
     _state->changed.wait(lock, [&] { return _state->plain[key].done; });
     return _state->plain[key].pipeline;
