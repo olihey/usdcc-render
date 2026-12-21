@@ -240,10 +240,21 @@ struct TextureImage
     }
     std::function<std::vector<uint8_t>()> reload;
 
+    struct MipLevel
+    {
+        int width = 0;
+        int height = 0;
+        std::vector<uint8_t> pixels;
+    };
+
 private:
     mutable std::mutex _mutex;
     mutable std::shared_ptr<const std::vector<uint8_t>> _pixels;
 };
+
+// Builds mip levels 1 .. N-1 for image via linear-space 2x2 box filtering (sRGB decoded before
+// averaging and re-encoded after). Empty for 1x1 or unloaded images.
+std::vector<TextureImage::MipLevel> buildTextureMipChain(const TextureImage& image);
 
 // A texture a material reads, by file and the colour space its texels are in ("auto" decides by
 // the file's format, as UsdUVTexture does). image is null when the file could not be read; the

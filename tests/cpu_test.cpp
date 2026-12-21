@@ -638,6 +638,146 @@ void testVolumeParity()
 }
 #endif
 
+// ================================================================================================
+// 9. Chiang hair BSDF curves + trilinear mipmap parity (Metal vs CPU)
+// ================================================================================================
+void testChiangHairAndMipParity()
+{
+    // 9a. Chiang hair BSDF on curved hair strands with strong backlighting (TT glow) + key light.
+    {
+        auto makeStage = [] {
+            UsdStageRefPtr stage = UsdStage::CreateInMemory();
+            UsdLuxDomeLight dome = UsdLuxDomeLight::Define(stage, SdfPath("/Dome"));
+            dome.CreateIntensityAttr().Set(0.25f);
+            UsdLuxDistantLight back = UsdLuxDistantLight::Define(stage, SdfPath("/BackLight"));
+            back.CreateIntensityAttr().Set(4.0f);
+            back.CreateColorAttr().Set(GfVec3f(1.0f, 0.9f, 0.75f));
+            // Points from -z toward +z (behind the strands, lighting through TT).
+            UsdGeomXformCommonAPI(back).SetRotate(GfVec3f(15.0f, 180.0f, 0.0f));
+            UsdLuxDistantLight key = UsdLuxDistantLight::Define(stage, SdfPath("/KeyLight"));
+            key.CreateIntensityAttr().Set(2.0f);
+            UsdGeomXformCommonAPI(key).SetRotate(GfVec3f(-25.0f, 35.0f, 0.0f));
+
+            UsdGeomBasisCurves hair = UsdGeomBasisCurves::Define(stage, SdfPath("/Hair"));
+            hair.CreateTypeAttr().Set(UsdGeomTokens->cubic);
+            hair.CreateBasisAttr().Set(UsdGeomTokens->bezier);
+            VtIntArray counts;
+            VtVec3fArray pts;
+            VtFloatArray widths;
+            for (int i = -4; i <= 4; ++i)
+            {
+                const float x = float(i) * 0.22f;
+                const float z = float((i & 1) ? 0.08f : -0.08f);
+                counts.push_back(4);
+                pts.push_back(GfVec3f(x, -1.5f, z));
+                pts.push_back(GfVec3f(x + 0.12f, -0.5f, z + 0.1f));
+                pts.push_back(GfVec3f(x - 0.12f, 0.5f, z - 0.1f));
+                pts.push_back(GfVec3f(x, 1.5f, z));
+                for (int k = 0; k < 4; ++k)
+                    widths.push_back(0.16f);
+            }
+            hair.CreateCurveVertexCountsAttr().Set(counts);
+            hair.CreatePointsAttr().Set(pts);
+            hair.CreateWidthsAttr().Set(widths);
+
+            UsdShadeMaterial mat = UsdShadeMaterial::Define(stage, SdfPath("/HairMat"));
+            UsdShadeShader mel = UsdShadeShader::Define(stage, SdfPath("/HairMat/Melanin"));
+            mel.CreateIdAttr().Set(TfToken("ND_deon_hair_absorption_from_melanin"));
+            mel.CreateInput(TfToken("melanin_concentration"), SdfValueTypeNames->Float).Set(0.45f);
+            mel.CreateInput(TfToken("melanin_redness"), SdfValueTypeNames->Float).Set(0.55f);
+
+            UsdShadeShader rough = UsdShadeShader::Define(stage, SdfPath("/HairMat/Rough"));
+            rough.CreateIdAttr().Set(TfToken("ND_chiang_hair_roughness"));
+            rough.CreateInput(TfToken("longitudinal"), SdfValueTypeNames->Float).Set(0.28f);
+            rough.CreateInput(TfToken("azimuthal"), SdfValueTypeNames->Float).Set(0.35f);
+
+            UsdShadeShader bsdf = UsdShadeShader::Define(stage, SdfPath("/HairMat/Chiang"));
+            bsdf.CreateIdAttr().Set(TfToken("ND_chiang_hair_bsdf"));
+            bsdf.CreateInput(TfToken("ior"), SdfValueTypeNames->Float).Set(1.55f);
+            bsdf.CreateInput(TfToken("cuticle_angle"), SdfValueTypeNames->Float).Set(0.515f);
+            bsdf.CreateInput(TfToken("absorption_coefficient"), SdfValueTypeNames->Vector3f)
+                .ConnectToSource(mel.CreateOutput(TfToken("out"), SdfValueTypeNames->Vector3f));
+            bsdf.CreateInput(TfToken("roughness_R"), SdfValueTypeNames->Float2)
+                .ConnectToSource(rough.CreateOutput(TfToken("roughness_R"), SdfValueTypeNames->Float2));
+            bsdf.CreateInput(TfToken("roughness_TT"), SdfValueTypeNames->Float2)
+                .ConnectToSource(rough.CreateOutput(TfToken("roughness_TT"), SdfValueTypeNames->Float2));
+            bsdf.CreateInput(TfToken("roughness_TRT"), SdfValueTypeNames->Float2)
+                .ConnectToSource(rough.CreateOutput(TfToken("roughness_TRT"), SdfValueTypeNames->Float2));
+
+            UsdShadeShader surf = UsdShadeShader::Define(stage, SdfPath("/HairMat/Surface"));
+            surf.CreateIdAttr().Set(TfToken("ND_surface"));
+            surf.CreateInput(TfToken("bsdf"), SdfValueTypeNames->Token)
+                .ConnectToSource(bsdf.CreateOutput(TfToken("out"), SdfValueTypeNames->Token));
+            mat.CreateSurfaceOutput().ConnectToSource(surf.CreateOutput(TfToken("out"), SdfValueTypeNames->Token));
+            UsdShadeMaterialBindingAPI::Apply(hair.GetPrim()).Bind(mat);
+            return stage;
+        };
+        auto [metal, cpu] = renderPair(makeStage, GfVec3d(0, 0, 4), 48);
+        checkStatParity("chiang_hair/color", metal["color"], cpu["color"], 0.025, 0.06);
+    }
+
+    // 9b. Mipmapped tilted plane parity (Metal hardware trilinear vs CPU software trilinear).
+    {
+        const std::string png = tempPath("mip_tilted.png");
+        {
+            std::vector<uint8_t> data(16 * 16 * 4);
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 16; ++x)
+                {
+                    const bool odd = ((x + y) & 1) != 0;
+                    const size_t i = size_t(y * 16 + x) * 4;
+                    data[i + 0] = odd ? 240 : 20;
+                    data[i + 1] = odd ? 180 : 60;
+                    data[i + 2] = odd ? 40 : 220;
+                    data[i + 3] = 255;
+                }
+            HioImage::StorageSpec spec;
+            spec.width = 16;
+            spec.height = 16;
+            spec.format = HioFormatUNorm8Vec4;
+            spec.data = data.data();
+            HioImageSharedPtr img = HioImage::OpenForWriting(png);
+            check(img && img->Write(spec), "wrote mipmap parity png");
+        }
+        auto makeStage = [&] {
+            UsdStageRefPtr stage = UsdStage::CreateInMemory();
+            UsdGeomMesh floor = UsdGeomMesh::Define(stage, SdfPath("/Floor"));
+            floor.CreatePointsAttr().Set(VtVec3fArray{{-6, -1.2f, 2}, {6, -1.2f, 2}, {6, -1.2f, -14}, {-6, -1.2f, -14}});
+            floor.CreateFaceVertexCountsAttr().Set(VtIntArray{4});
+            floor.CreateFaceVertexIndicesAttr().Set(VtIntArray{0, 1, 2, 3});
+            floor.CreateSubdivisionSchemeAttr().Set(UsdGeomTokens->none);
+            UsdGeomPrimvarsAPI(floor)
+                .CreatePrimvar(TfToken("st"), SdfValueTypeNames->TexCoord2fArray, UsdGeomTokens->vertex)
+                .Set(VtVec2fArray{{0, 0}, {1, 0}, {1, 1}, {0, 1}});
+
+            UsdShadeMaterial mat = UsdShadeMaterial::Define(stage, SdfPath("/Mat"));
+            UsdShadeShader surf = UsdShadeShader::Define(stage, SdfPath("/Mat/Surf"));
+            surf.CreateIdAttr().Set(TfToken("ND_open_pbr_surface_surfaceshader"));
+            surf.CreateInput(TfToken("base_weight"), SdfValueTypeNames->Float).Set(0.0f);
+            surf.CreateInput(TfToken("specular_weight"), SdfValueTypeNames->Float).Set(0.0f);
+            surf.CreateInput(TfToken("emission_luminance"), SdfValueTypeNames->Float).Set(1.0f);
+
+            UsdShadeShader tile = UsdShadeShader::Define(stage, SdfPath("/Mat/Tile"));
+            tile.CreateIdAttr().Set(TfToken("ND_tiledimage_color3"));
+            UsdShadeInput fIn = tile.CreateInput(TfToken("file"), SdfValueTypeNames->Asset);
+            fIn.Set(SdfAssetPath(png));
+            fIn.GetAttr().SetColorSpace(TfToken("srgb_texture"));
+            tile.CreateInput(TfToken("uvtiling"), SdfValueTypeNames->Float2).Set(GfVec2f(16.0f, 16.0f));
+            surf.CreateInput(TfToken("emission_color"), SdfValueTypeNames->Color3f)
+                .ConnectToSource(tile.CreateOutput(TfToken("out"), SdfValueTypeNames->Color3f));
+            mat.CreateSurfaceOutput().ConnectToSource(surf.CreateOutput(TfToken("out"), SdfValueTypeNames->Token));
+            UsdShadeMaterialBindingAPI::Apply(floor.GetPrim()).Bind(mat);
+            return stage;
+        };
+        auto [metal, cpu] = renderPair(makeStage, GfVec3d(0, 1.0, 5), 4);
+        const Stats s = compareColor(metal["color"], cpu["color"]);
+        char text[180];
+        std::snprintf(text, sizeof(text), "mipmap_tilted/color: relMean=%.3f%% apart=%.3f%% tileRelRms=%.3f%%",
+                      s.relMean * 100.0, s.apart * 100.0, s.tileRelRms * 100.0);
+        check(s.relMean < 0.005 && s.apart < 0.01 && s.tileRelRms < 0.01, text);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -653,6 +793,7 @@ int main(int argc, char** argv)
 #ifdef UCR_HAS_OPENVDB
     testVolumeParity();
 #endif
+    testChiangHairAndMipParity();
     cleanupTempFiles();
     return failures == 0 ? 0 : 1;
 }

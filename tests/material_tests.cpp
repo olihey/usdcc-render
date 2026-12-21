@@ -288,7 +288,7 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         float st[2] = {0.5f, 0.5f};
         uint32_t stId = ~0u;
         std::vector<float> pvs;
-        bool texture(uint32_t, float, float, uint32_t, uint32_t, float*) { return false; }
+        bool texture(uint32_t, float, float, uint32_t, uint32_t, float*, float = 0.0f) { return false; }
         bool primvar(uint32_t id, float* out)
         {
             if (id == stId)
@@ -733,6 +733,95 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         evalHairRough("roughness_TRT", &x, &y);
         checkNear("chiang_rough_TRT_x", x, v * 4.0f);
         checkNear("chiang_rough_TRT_y", y, s);
+    }
+
+    // Native Chiang hair BSDF compilation (ND_deon_hair_absorption_from_melanin +
+    // ND_chiang_hair_roughness -> ND_chiang_hair_bsdf -> multiply -> ND_surface).
+    {
+        ucr::NetworkDesc net;
+        net.surfaceNode = "s";
+        auto& mel = net.nodes["mel"];
+        mel.nodeDef = "ND_deon_hair_absorption_from_melanin";
+        mel.inputs["melanin_concentration"].value = {ucr::ParamValue::Kind::Floats, {0.5f}, {}};
+        mel.inputs["melanin_redness"].value = {ucr::ParamValue::Kind::Floats, {0.3f}, {}};
+
+        auto& rough = net.nodes["rough"];
+        rough.nodeDef = "ND_chiang_hair_roughness";
+        rough.inputs["longitudinal"].value = {ucr::ParamValue::Kind::Floats, {0.25f}, {}};
+        rough.inputs["azimuthal"].value = {ucr::ParamValue::Kind::Floats, {0.35f}, {}};
+
+        auto& hair = net.nodes["hair"];
+        hair.nodeDef = "ND_chiang_hair_bsdf";
+        hair.inputs["tint_R"].value = {ucr::ParamValue::Kind::Floats, {0.9f, 0.8f, 0.7f}, {}};
+        hair.inputs["ior"].value = {ucr::ParamValue::Kind::Floats, {1.58f}, {}};
+        hair.inputs["cuticle_angle"].value = {ucr::ParamValue::Kind::Floats, {0.52f}, {}};
+        hair.inputs["absorption_coefficient"].upstreamNode = "mel";
+        hair.inputs["absorption_coefficient"].upstreamOutput = "out";
+        hair.inputs["roughness_R"].upstreamNode = "rough";
+        hair.inputs["roughness_R"].upstreamOutput = "roughness_R";
+        hair.inputs["roughness_TT"].upstreamNode = "rough";
+        hair.inputs["roughness_TT"].upstreamOutput = "roughness_TT";
+        hair.inputs["roughness_TRT"].upstreamNode = "rough";
+        hair.inputs["roughness_TRT"].upstreamOutput = "roughness_TRT";
+
+        auto& mul = net.nodes["mul"];
+        mul.nodeDef = "ND_multiply_bsdfF";
+        mul.inputs["in1"].upstreamNode = "hair";
+        mul.inputs["in1"].upstreamOutput = "out";
+        mul.inputs["in2"].value = {ucr::ParamValue::Kind::Floats, {0.5f}, {}};
+
+        auto& s = net.nodes["s"];
+        s.nodeDef = "ND_surface";
+        s.inputs["bsdf"].upstreamNode = "mul";
+        s.inputs["bsdf"].upstreamOutput = "out";
+
+        Resources res;
+        ucr::CompiledMaterial mat;
+        const bool ok = c.compile(net, res, &mat);
+        ++checks;
+        if (!ok || !mat.warnings.empty() || (mat.flags & UCR_MATERIAL_HAIR) == 0u ||
+            (mat.flags >> UCR_MATERIAL_FEATURE_SHIFT) != 0u)
+        {
+            ++failures;
+            std::printf("FAIL chiang_hair_bsdf compile flags=0x%x warnings=%zu\n", mat.flags, mat.warnings.size());
+        }
+        checkNear("chiang_tint_R_r", mat.slots[UCR_HAIR_SLOT_TINT_R + 0], 0.45f);
+        checkNear("chiang_tint_TT_r", mat.slots[UCR_HAIR_SLOT_TINT_TT + 0], 0.5f);
+        checkNear("chiang_ior", mat.slots[UCR_HAIR_SLOT_IOR], 1.58f);
+        checkNear("chiang_cuticle", mat.slots[UCR_HAIR_SLOT_CUTICLE_ANGLE], 0.52f);
+        checkNear("chiang_opacity", mat.slots[UCR_SLOT_GEOMETRY_OPACITY], 1.0f);
+        ++checks;
+        if (!(mat.slots[UCR_HAIR_SLOT_ABSORPTION + 2] > mat.slots[UCR_HAIR_SLOT_ABSORPTION + 0] &&
+              mat.slots[UCR_HAIR_SLOT_ABSORPTION + 0] > 0.1f))
+        {
+            ++failures;
+            std::printf("FAIL chiang_melanin_absorption (%g,%g,%g)\n",
+                        mat.slots[UCR_HAIR_SLOT_ABSORPTION + 0],
+                        mat.slots[UCR_HAIR_SLOT_ABSORPTION + 1],
+                        mat.slots[UCR_HAIR_SLOT_ABSORPTION + 2]);
+        }
+    }
+
+    // UCR_OP_IMAGE LOD bias propagation from ND_tiledimage_color3 (uvtiling = 16 -> lodBias = +4.0).
+    {
+        ucr::NetworkDesc net;
+        net.surfaceNode = "s";
+        auto& t = net.nodes["t"];
+        t.nodeDef = "ND_tiledimage_color3";
+        t.inputs["file"].value = {ucr::ParamValue::Kind::String, {}, "checker.png"};
+        t.inputs["uvtiling"].value = {ucr::ParamValue::Kind::Floats, {16.0f, 16.0f}, {}};
+        auto& s = net.nodes["s"];
+        s.nodeDef = "ND_open_pbr_surface_surfaceshader";
+        s.inputs["base_color"].upstreamNode = "t";
+        s.inputs["base_color"].upstreamOutput = "out";
+        Resources res;
+        ucr::CompiledMaterial mat;
+        c.compile(net, res, &mat);
+        float foundBias = -999.0f;
+        for (const UcrInstr& ins : mat.code)
+            if (ucr_instr_opcode(ins) == UCR_OP_IMAGE)
+                foundBias = ucr_instr_lod_bias(ins);
+        checkNear("tiledimage_lod_bias", foundBias, 4.0f, 1e-4f);
     }
 }
 

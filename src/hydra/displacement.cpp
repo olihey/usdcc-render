@@ -115,7 +115,7 @@ struct PointEnv
         std::copy_n(v.data(), 3, out);
         out[3] = 0.0f;
     }
-    bool texture(uint32_t id, float u, float v, uint32_t addressU, uint32_t addressV, float* out)
+    bool texture(uint32_t id, float u, float v, uint32_t addressU, uint32_t addressV, float* out, float = 0.0f)
     {
         return textures->Sample(id, u, v, addressU, addressV, out);
     }

@@ -278,7 +278,7 @@ struct PixelEnv
     float posObj[3] = {0, 0, 0};
     float posWorld[3] = {0, 0, 0};
 
-    bool texture(uint32_t, float, float, uint32_t, uint32_t, float*) { return false; }
+    bool texture(uint32_t, float, float, uint32_t, uint32_t, float*, float = 0.0f) { return false; }
     bool primvar(uint32_t id, float* out)
     {
         if (id == stPrimvarId)
@@ -835,7 +835,7 @@ int main(int argc, char** argv)
                 struct CpuExampleEnv
                 {
                     const std::vector<Float4>* pvs;
-                    bool texture(uint32_t, float, float, uint32_t, uint32_t, float*) { return false; }
+                    bool texture(uint32_t, float, float, uint32_t, uint32_t, float*, float = 0.0f) { return false; }
                     bool primvar(uint32_t id, float* out)
                     {
                         if (id >= pvs->size()) return false;

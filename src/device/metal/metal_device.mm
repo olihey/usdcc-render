@@ -605,11 +605,13 @@ bool MetalDevice::buildTextures(const SceneDesc& scene)
             case TextureImage::Format::Rgba16Float: format = MTLPixelFormatRGBA16Float; break;
             case TextureImage::Format::Rgba32Float: format = MTLPixelFormatRGBA32Float; break;
             }
+            const std::vector<TextureImage::MipLevel> mips = buildTextureMipChain(*image);
             MTLTextureDescriptor* desc =
                 [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                    width:NSUInteger(image->width)
                                                                   height:NSUInteger(image->height)
-                                                               mipmapped:NO];
+                                                               mipmapped:!mips.empty()];
+            desc.mipmapLevelCount = NSUInteger(1 + mips.size());
             desc.storageMode = MTLStorageModeShared;
             desc.usage = MTLTextureUsageShaderRead;
             // Grey reads as (g, g, g, 1), grey and alpha as (g, g, g, a).
@@ -623,10 +625,16 @@ bool MetalDevice::buildTextures(const SceneDesc& scene)
             if (!texture)
                 return entry;
             texture.label = @"material texture";
+            const size_t bpp = image->bytesPerPixel();
             [texture replaceRegion:MTLRegionMake2D(0, 0, NSUInteger(image->width), NSUInteger(image->height))
                        mipmapLevel:0
                          withBytes:pixels->data()
-                       bytesPerRow:NSUInteger(image->width) * image->bytesPerPixel()];
+                       bytesPerRow:NSUInteger(image->width) * bpp];
+            for (size_t l = 0; l < mips.size(); ++l)
+                [texture replaceRegion:MTLRegionMake2D(0, 0, NSUInteger(mips[l].width), NSUInteger(mips[l].height))
+                           mipmapLevel:NSUInteger(l + 1)
+                             withBytes:mips[l].pixels.data()
+                           bytesPerRow:NSUInteger(mips[l].width) * bpp];
             found = _textures.emplace(image, texture).first;
             // The GPU copy is the one in use: the texels are read from the file again if needed.
             pixels.reset();

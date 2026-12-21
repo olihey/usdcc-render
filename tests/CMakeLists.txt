@@ -158,7 +158,7 @@ if(UCR_ENABLE_METAL)
         )
         add_custom_target(texture_parity_kernel_metallib DEPENDS "${_tex_parity_lib}")
 
-        add_executable(texture_parity_test texture_parity_test.mm)
+        add_executable(texture_parity_test texture_parity_test.mm "${PROJECT_SOURCE_DIR}/src/core/scene.cpp")
         target_include_directories(texture_parity_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
         target_link_libraries(texture_parity_test PRIVATE ucr_kernel "-framework Metal" "-framework Foundation")
         add_dependencies(texture_parity_test texture_parity_kernel_metallib)

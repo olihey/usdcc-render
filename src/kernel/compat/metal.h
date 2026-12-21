@@ -20,6 +20,12 @@ using namespace metal;
 
 typedef float4 ucr_float4;
 typedef float3 ucr_float3;
+typedef float2 ucr_float2;
+
+ucr_device_fn ucr_float2 ucr_make_float2(float x, float y)
+{
+    return float2(x, y);
+}
 
 ucr_device_fn ucr_float3 ucr_make_float3(float x, float y, float z)
 {

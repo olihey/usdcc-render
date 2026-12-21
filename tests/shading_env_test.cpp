@@ -814,6 +814,52 @@ void testFrameColorSpaceAndHextile()
         const GfVec3f exp(102.0f / 255.0f, 204.0f / 255.0f, 51.0f / 255.0f);
         check(near3(px, exp, 0.015f), "hextiledimage solid got " + fmt3(px) + " exp " + fmt3(exp));
     }
+
+    // 5d. Texture mipmapping & ray differentials: a high-frequency 16x16 black/white checkerboard
+    // tiled 32x via ND_tiledimage_color3 at 1 spp must filter smoothly to linear 0.5 (not alias to
+    // binary 0/1, and sRGB mip downsampling must average in linear space -> 0.5, not srgb(0.5)=0.214).
+    {
+        std::vector<uint8_t> checker(16 * 16 * 4);
+        for (int y = 0; y < 16; ++y)
+            for (int x = 0; x < 16; ++x)
+            {
+                const uint8_t v = ((x + y) & 1) ? 255 : 0;
+                const size_t i = size_t(y * 16 + x) * 4;
+                checker[i + 0] = checker[i + 1] = checker[i + 2] = v;
+                checker[i + 3] = 255;
+            }
+        const std::string checkerPng = writePng8("mip_checker16.png", 16, 16, 4, checker);
+        for (const char* cs : {"raw", "srgb_texture"})
+        {
+            UsdStageRefPtr stage = makeQuadStage(0.0f, 1.0f, 0.0f, 1.0f);
+            UsdShadeShader surf = makeEmissiveOpenPbr(stage);
+            UsdShadeShader tile = UsdShadeShader::Define(stage, SdfPath("/Mat/Tile"));
+            tile.CreateIdAttr().Set(TfToken("ND_tiledimage_color3"));
+            UsdShadeInput fIn = tile.CreateInput(TfToken("file"), SdfValueTypeNames->Asset);
+            fIn.Set(SdfAssetPath(checkerPng));
+            fIn.GetAttr().SetColorSpace(TfToken(cs));
+            tile.CreateInput(TfToken("uvtiling"), SdfValueTypeNames->Float2).Set(GfVec2f(32.0f, 32.0f));
+            surf.CreateInput(TfToken("emission_color"), SdfValueTypeNames->Color3f)
+                .ConnectToSource(tile.CreateOutput(TfToken("out"), SdfValueTypeNames->Color3f));
+            const Image img = renderStage(stage, GfVec3d(0, 0, 5), GfVec3d(0, 0, 0), GfVec3d(0, 1, 0), 1);
+
+            double sum = 0.0, sum2 = 0.0;
+            int n = 0;
+            for (int y = kSize / 2 - 12; y <= kSize / 2 + 12; ++y)
+                for (int x = kSize / 2 - 12; x <= kSize / 2 + 12; ++x)
+                {
+                    const float v = pixelAt(img, x, y)[0];
+                    sum += v;
+                    sum2 += double(v) * double(v);
+                    ++n;
+                }
+            const double mean = sum / double(n);
+            const double var = sum2 / double(n) - mean * mean;
+            check(std::fabs(mean - 0.5) < 0.025 && var < 0.005,
+                  std::string("mipmap antialiasing (") + cs + ") mean=" + std::to_string(mean) +
+                  " var=" + std::to_string(var));
+        }
+    }
 }
 
 }  // namespace

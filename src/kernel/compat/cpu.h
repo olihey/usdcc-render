@@ -18,6 +18,12 @@
 
 typedef vec4 ucr_float4;
 typedef vec3 ucr_float3;
+typedef vec2 ucr_float2;
+
+ucr_device_fn ucr_float2 ucr_make_float2(float x, float y)
+{
+    return ucr_float2{x, y};
+}
 
 ucr_device_fn ucr_float4 ucr_make_float4(float x, float y, float z, float w)
 {
