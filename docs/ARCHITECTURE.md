@@ -361,7 +361,7 @@ Rays go through the Embree of the OpenUSD install (`device/cpu/embree_scene.cpp`
 kept while it is in use. Round Bezier curves are open at their ends in Embree, so discs close them.
 
 With the same random numbers the test scenes differ from Metal in at most 0.13% of the pixels
-(`cpu_test`). In Kitchen Set rounding sends more paths another way (18% of the pixels are over 5% apart at
+(`metal_parity_test`; how parity is checked is in [PARITY.md](PARITY.md)). In Kitchen Set rounding sends more paths another way (18% of the pixels are over 5% apart at
 32 samples), but the difference falls as noise does, fourfold for 16 times the samples, and the averages
 are the same to four digits. It takes 200 ms per sample there (1280×934, 18 threads) to Metal's 15-18.
 
@@ -400,10 +400,20 @@ backend starts (it is delay-loaded), so one build runs on machines with and with
 - **Film.** Device buffers; `film()` copies colour, depth, ids, sample counts and AOVs to host mirrors
   when Hydra asks, because its buffers keep host pointers.
 
-`optix_cpu_test` (`cpu_test` with OptiX in Metal's place) renders every test scene and feature on OptiX
-and the CPU with the same random numbers: depth, ids, normals, AOVs, Cryptomatte and colour agree to
-within rounding (at most 0.01% of the pixels over 5% apart), except under path guiding, whose atomic
-training sums arrive in another order, so paths go other ways (the mean is 0.02% apart).
+- **Points and curves from inside.** Embree's spheres and tubes are solid: a ray that starts inside
+  one hits its wall on the way out. OptiX's built-in ones report no hit from inside, so the points and
+  curves whose material is not hair are in a second instance acceleration structure as well, and a
+  ray that starts inside the sphere around them searches it backwards, from no further than the
+  longest way through one of them: the first wall it leaves through is one that a ray coming the
+  other way enters. Hair needs none of it (its BSDF has the inside of the fibre).
+
+`optix_parity_test` renders every test scene and feature on OptiX and the CPU with the same random
+numbers: depth, ids, normals, AOVs, Cryptomatte and colour agree to within rounding (at most 0.01% of
+the pixels over 5% apart; 0.2–0.3% for the ends of straight curves and for deforming points and
+curves), except under path guiding, whose atomic training sums arrive in another order, so paths go
+other ways (the mean is 0.0–0.3% apart). Converged, with different seeds, OptiX is as far from the
+CPU as the CPU is from itself (`optix_converged_test`). [PARITY.md](PARITY.md) has the method and
+figures.
 `m1_features` at 1280×720 takes 21.9 ms per sample on an RTX 4090, against 182 ms on the CPU with
 32 threads; nothing is tuned yet (no shader execution reordering, no specialisation, software texture
 filtering).
@@ -1083,7 +1093,7 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | CPU and Metal images agree in tests; the other two measured |
 | | **State 2026-12-19:** done: §5.1, §7.2 and §11.3, §11.4, checked by `cpu_test`, the geometry, light, AOV and volume tests on the CPU backend, and `interactive_test` with reuse and with the cache. Reuse is on, the cache off | |
 | M8 | OptiX backend | OptiX and CPU images agree in tests |
-| | **State 2026-12-21:** Windows build and CPU backend (MSVC), the kernels as CUDA checked against the CPU function by function (`cuda_parity_test`), and the OptiX device for final frames, §5.2, checked by `optix_cpu_test`. Open: interactive frames, golden images between the CPUs of macOS and Windows, Windows CI, speed | |
+| | **State 2026-12-21:** Windows build and CPU backend (MSVC), the kernels as CUDA checked against the CPU function by function (`cuda_parity_test`), and the OptiX device for final frames, §5.2, checked by `optix_parity_test` and `optix_converged_test`; golden images tie the CPU of each platform to Windows' (`golden_test`, [PARITY.md](PARITY.md)). Open: interactive frames, Windows CI, speed | |
 
 ---
 

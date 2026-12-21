@@ -19,6 +19,13 @@ if(MSVC)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
 endif()
 
+# The CPU backend is the reference the others are held to, on every platform the same: a multiply
+# and an add stay two roundings, as MSVC keeps them and the OptiX kernels are built (UCR_CUDA_FMAD).
+# clang fuses them by default, gcc even across statements.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-ffp-contract=off>)
+endif()
+
 # The OpenUSD install to build against: the folder that holds pxrConfig.cmake.
 if(DEFINED ENV{HOME})
     set(_ucr_home "$ENV{HOME}")

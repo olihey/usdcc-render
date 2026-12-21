@@ -33,11 +33,67 @@ __forceinline__ __device__ float ucr_hit_curve_parameter()
 struct OptixTracer
 {
     OptixTraversableHandle scene;
+    OptixTraversableHandle solids;  // the points and curves a ray can start inside (optix_accel.h)
     float time;
 
     UcrHit intersect(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask = UCR_LINK_ALL)
     {
-        traverse(origin, direction, tMax, mask, 0u);
+        traverse(scene, origin, direction, tMax, mask, 0u);
+        UcrHit hit = read();
+        // OptiX's points and curves report no hit to a ray that starts inside one, Embree's do: the
+        // wall it leaves through, which a ray coming the other way enters.
+        float far;
+        if (solids && searchFrom(origin, direction, hit.hit ? hit.t : tMax, &far))
+        {
+            traverse(solids, origin + direction * far, -direction, far, mask, 0u);
+            if (optixHitObjectIsHit())
+            {
+                const float t = ucr_max(far - optixHitObjectGetRayTmax(), 0.0f);
+                // Not the wall the first search found, seen from the other side.
+                if (!hit.hit || t < hit.t * 0.99999f)
+                {
+                    hit = read();
+                    hit.t = t;
+                }
+            }
+        }
+        return hit;
+    }
+
+    bool occluded(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask)
+    {
+        traverse(scene, origin, direction, tMax, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
+        if (optixHitObjectIsHit())
+            return true;
+        float far;
+        if (!solids || !searchFrom(origin, direction, tMax, &far))
+            return false;
+        traverse(solids, origin + direction * far, -direction, far, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
+        return optixHitObjectIsHit();
+    }
+
+private:
+    // Where a backward search for walls before end starts: no further than a ray that starts inside
+    // one of the solids goes before it leaves it, nor than where it leaves the sphere around them.
+    // False when the ray starts outside that sphere.
+    static bool searchFrom(ucr_float3 origin, ucr_float3 direction, float end, float* far)
+    {
+        const float* bounds = ucr_launch.solidBounds;
+        const ucr_float3 oc = origin - ucr_float3(bounds[0], bounds[1], bounds[2]);
+        const float a = dot(direction, direction);
+        const float b = dot(oc, direction);
+        const float c = dot(oc, oc) - bounds[3] * bounds[3];
+        // A ray from outside the sphere starts inside none of them.
+        const float disc = b * b - a * c;
+        if (c > 0.0f || disc <= 0.0f || a <= 0.0f)
+            return false;
+        const float leave = (-b + sqrtf(disc)) / a;
+        *far = ucr_min(ucr_min(end, ucr_launch.solidReach), leave);
+        return *far > 0.0f;
+    }
+
+    static UcrHit read()
+    {
         UcrHit hit;
         hit.hit = optixHitObjectIsHit();
         hit.t = 0.0f;
@@ -68,14 +124,8 @@ struct OptixTracer
         return hit;
     }
 
-    bool occluded(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask)
-    {
-        traverse(origin, direction, tMax, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
-        return optixHitObjectIsHit();
-    }
-
-private:
-    void traverse(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask, uint32_t flags)
+    void traverse(OptixTraversableHandle handle, ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask,
+                  uint32_t flags)
     {
         uint32_t visible = 255u;
         uint32_t payload = mask;
@@ -91,7 +141,7 @@ private:
                     visible |= ucr_launch.linkVisibility[__ffs(int(bits)) - 1];
             }
         }
-        optixTraverse(scene, make_float3(origin.x, origin.y, origin.z), make_float3(direction.x, direction.y, direction.z),
+        optixTraverse(handle, make_float3(origin.x, origin.y, origin.z), make_float3(direction.x, direction.y, direction.z),
                       0.0f, tMax, time, OptixVisibilityMask(visible), flags, 0u, 1u, 0u, payload);
     }
 };
@@ -99,7 +149,8 @@ private:
 extern "C" __global__ void __raygen__ucr_film_pixel()
 {
     const uint3 at = optixGetLaunchIndex();
-    OptixTracer tracer{OptixTraversableHandle(ucr_launch.traversable), ucr_launch.frame.frameTime};
+    OptixTracer tracer{OptixTraversableHandle(ucr_launch.traversable), OptixTraversableHandle(ucr_launch.solids),
+                       ucr_launch.frame.frameTime};
     UcrBufferTextures textures = ucr_launch.textures;
     UcrAovPixel aov;
     aov.frame = ucr_launch.gathering != 0u ? &ucr_launch.aovs : nullptr;

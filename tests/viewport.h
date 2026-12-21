@@ -24,16 +24,20 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 PXR_NAMESPACE_USING_DIRECTIVE
 
 constexpr int kSize = 160;
 inline int failures = 0;
+// Every check, in order, for a test that reports them (parity_test's report).
+inline std::vector<std::pair<bool, std::string>> checks;
 
 inline void check(bool ok, const std::string& what)
 {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    checks.emplace_back(ok, what);
     if (!ok)
         ++failures;
 }

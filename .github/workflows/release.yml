@@ -209,7 +209,7 @@ jobs:
           UCR_VIEWPORT_DENOISE: '0'
         run: |
           ctest --test-dir build --output-on-failure --timeout 600 \
-            -R '^(material_tests|lpe_test|render_stats_test|exr_test|mesh_sharing_test|subdivision_test|displacement_test|cpu_(curves|motion|dof|light|aov|bsdf|shading_env|lookdev|volume)_test)$'
+            -R '^(material_tests|lpe_test|render_stats_test|golden_test|exr_test|mesh_sharing_test|subdivision_test|displacement_test|cpu_(curves|motion|dof|light|aov|bsdf|shading_env|lookdev|volume)_test)$'
 
       # Smoke-check the installed plugin over OpenUSD using usdcc's own check.usda scene.
       - name: Verify installed plugin against usdcc check scene

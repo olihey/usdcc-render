@@ -556,6 +556,9 @@ bool OptixDevice::render(const FrameRequest& request)
     launch.textures.images = _texelImages.as<const UcrTexelImage>();
     launch.textures.srgb = _srgb.as<const float>();
     launch.traversable = _geometry.handle();
+    launch.solids = _geometry.solids();
+    std::memcpy(launch.solidBounds, _geometry.solidBounds, sizeof(launch.solidBounds));
+    launch.solidReach = _geometry.solidReach;
     launch.below = _below.as<uint8_t>();
     launch.active = _counters.as<uint32_t>();
     launch.linkAnyHit = _geometry.linkAnyHit;

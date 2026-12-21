@@ -100,4 +100,4 @@ jobs:
           UCR_VIEWPORT_DENOISE: '0'
         run: |
           ctest --test-dir build --output-on-failure --timeout 600 \
-            -R '^(cpu_test|bsdf_test|cpu_bsdf_test|shading_env_test|cpu_shading_env_test|lookdev_test|cpu_lookdev_test|light_test|cpu_light_test|aov_test|cpu_aov_test|curves_test|cpu_curves_test|motion_test|cpu_motion_test|dof_test|cpu_dof_test|volume_test|cpu_volume_test|subdivision_test|displacement_test|mesh_sharing_test|exr_test)$'
+            -R '^(metal_parity_test|metal_converged_test|golden_test|bsdf_test|cpu_bsdf_test|shading_env_test|cpu_shading_env_test|lookdev_test|cpu_lookdev_test|light_test|cpu_light_test|aov_test|cpu_aov_test|curves_test|cpu_curves_test|motion_test|cpu_motion_test|dof_test|cpu_dof_test|volume_test|cpu_volume_test|subdivision_test|displacement_test|mesh_sharing_test|exr_test)$'

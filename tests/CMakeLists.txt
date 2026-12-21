@@ -118,17 +118,18 @@ target_link_libraries(aov_test PRIVATE ucr_device usdImagingGL usd kind)
 add_dependencies(aov_test hdUcr)
 set_target_properties(aov_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
-# The CPU backend against the Metal one: full scenes, AOVs, curves, motion blur, DoF, textures/ACEScg,
-# adaptive sampling, firefly re-weighting, and (when OpenVDB is present) volumes.
-add_executable(cpu_test cpu_test.cpp)
-target_link_libraries(cpu_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade hio)
+# A backend against the reference (the CPU), or the reference against golden images: full scenes,
+# AOVs, curves, motion blur, DoF, textures/ACEScg, adaptive sampling, firefly re-weighting, volumes
+# (when OpenVDB is present), hair, mipmaps and the hazards of hardware traversal.
+add_executable(parity_test parity_test.cpp)
+target_link_libraries(parity_test PRIVATE OpenEXR::OpenEXR usdImagingGL usd usdGeom usdLux usdShade hio)
 if(UCR_OPENVDB_INCLUDE AND UCR_OPENVDB_LIBRARY)
-    target_compile_definitions(cpu_test PRIVATE ${_vdb_defines})
-    target_include_directories(cpu_test SYSTEM PRIVATE ${UCR_OPENVDB_INCLUDES})
-    target_link_libraries(cpu_test PRIVATE usdVol "${UCR_OPENVDB_LIBRARY}" TBB::tbb)
+    target_compile_definitions(parity_test PRIVATE ${_vdb_defines})
+    target_include_directories(parity_test SYSTEM PRIVATE ${UCR_OPENVDB_INCLUDES})
+    target_link_libraries(parity_test PRIVATE usdVol "${UCR_OPENVDB_LIBRARY}" TBB::tbb)
 endif()
-add_dependencies(cpu_test hdUcr)
-set_target_properties(cpu_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+add_dependencies(parity_test hdUcr)
+set_target_properties(parity_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # OpenPBR BSDF invariants, rendered white furnace, and specialization-constant invariance.
 add_executable(bsdf_test bsdf_test.cpp)
@@ -258,12 +259,22 @@ if(TARGET volume_test)
 endif()
 ucr_test_env(${_auto_tests} ENV UCR_VIEWPORT_DENOISE=0)
 
+# The reference: the CPU against images it rendered before, on Windows (tests/golden), which links
+# the CPU of one platform with the CPU of another. UCR_WRITE_GOLDENS=1 ctest -R golden_test
+# renders them again.
+if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
+    add_test(NAME golden_test
+             COMMAND parity_test --test golden --goldens "${CMAKE_CURRENT_SOURCE_DIR}/golden" "${_scenes}")
+    ucr_test_env(golden_test ENV UCR_VIEWPORT_DENOISE=0)
+endif()
+
 # The same tests on the CPU backend, where "auto" can be another one, and Metal against the CPU
-# (OptiX against the CPU is optix_cpu_test, below).
+# (OptiX against the CPU is below).
 if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
     if(UCR_ENABLE_METAL)
-        add_test(NAME cpu_test COMMAND cpu_test "${_scenes}")
-        ucr_test_env(cpu_test ENV UCR_VIEWPORT_DENOISE=0)
+        add_test(NAME metal_parity_test COMMAND parity_test --test metal "${_scenes}")
+        add_test(NAME metal_converged_test COMMAND parity_test --test metal --converged "${_scenes}")
+        ucr_test_env(metal_parity_test metal_converged_test ENV UCR_VIEWPORT_DENOISE=0)
     endif()
     add_test(NAME cpu_curves_test COMMAND curves_test)
     add_test(NAME cpu_motion_test COMMAND motion_test)
@@ -319,10 +330,32 @@ if(UCR_ENABLE_OPTIX)
     set_tests_properties(cuda_parity_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
     set_target_properties(cuda_parity_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
-    # The CPU parity suite (cpu_test) with OptiX in Metal's place.
+    # OptiX against the CPU, and the tests of each feature on OptiX by name, as on the CPU above.
     if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
-        add_test(NAME optix_cpu_test COMMAND cpu_test "${_scenes}")
-        ucr_test_env(optix_cpu_test ENV UCR_VIEWPORT_DENOISE=0 UCR_PARITY_BACKEND=optix)
-        set_tests_properties(optix_cpu_test PROPERTIES LABELS gpu)
+        add_test(NAME optix_parity_test COMMAND parity_test --test optix "${_scenes}")
+        add_test(NAME optix_converged_test COMMAND parity_test --test optix --converged "${_scenes}")
+        ucr_test_env(optix_parity_test optix_converged_test ENV UCR_VIEWPORT_DENOISE=0)
+        set_tests_properties(optix_parity_test optix_converged_test PROPERTIES LABELS gpu)
     endif()
+    add_test(NAME optix_curves_test COMMAND curves_test)
+    add_test(NAME optix_motion_test COMMAND motion_test)
+    add_test(NAME optix_dof_test COMMAND dof_test)
+    add_test(NAME optix_light_test COMMAND light_test)
+    add_test(NAME optix_aov_test COMMAND aov_test "${_scenes}")
+    add_test(NAME optix_bsdf_test COMMAND bsdf_test)
+    add_test(NAME optix_shading_env_test COMMAND shading_env_test)
+    add_test(NAME optix_lookdev_test COMMAND lookdev_test)
+    add_test(NAME optix_exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${_scenes}/m5_products.usda")
+    add_test(NAME optix_mesh_sharing_test COMMAND mesh_sharing_test)
+    add_test(NAME optix_subdivision_test COMMAND subdivision_test)
+    add_test(NAME optix_displacement_test COMMAND displacement_test)
+    set(_optix_tests optix_curves_test optix_motion_test optix_dof_test optix_light_test optix_aov_test
+        optix_bsdf_test optix_shading_env_test optix_lookdev_test optix_exr_test optix_mesh_sharing_test
+        optix_subdivision_test optix_displacement_test)
+    if(TARGET volume_test)
+        add_test(NAME optix_volume_test COMMAND volume_test)
+        list(APPEND _optix_tests optix_volume_test)
+    endif()
+    ucr_test_env(${_optix_tests} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
+    set_tests_properties(${_optix_tests} PROPERTIES LABELS gpu)
 endif()

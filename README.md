@@ -305,8 +305,8 @@ and what is not is in the design doc, §4.4 to §4.8.
 
 ## Checking M7
 
-In `ctest`: `cpu_test` renders the test scenes on the CPU and on Metal with the same random numbers
-and compares them pixel by pixel; `cpu_curves_test`, `cpu_motion_test`, `cpu_dof_test`, `cpu_light_test`,
+In `ctest`: `metal_parity_test` renders the test scenes on the CPU and on Metal with the same random
+numbers and compares them pixel by pixel ([docs/PARITY.md](docs/PARITY.md)); `cpu_curves_test`, `cpu_motion_test`, `cpu_dof_test`, `cpu_light_test`,
 `cpu_aov_test` and `cpu_volume_test` are the tests above on the CPU backend. They need the Embree that
 OpenUSD installs when it is built with it; without one the CPU backend shows domes only.
 
@@ -315,12 +315,21 @@ OpenUSD installs when it is built with it; without one the CPU backend shows dom
 In `ctest`, with the label `gpu` (`ctest -LE gpu` leaves them out): `cuda_parity_test` runs the
 sampler, the BSDFs, light sampling, texture filtering and the material programs on the GPU and on
 the CPU from the same inputs and compares the results, and skips by itself without an NVIDIA GPU;
-`optix_cpu_test` is `cpu_test` with OptiX in Metal's place (`UCR_PARITY_BACKEND=optix`): every test
-scene, every AOV, curves and points, motion blur, depth of field, textures, re-weighting, adaptive
-sampling, volumes and hair on OptiX and on the CPU with the same random numbers. Apart from path
-guiding, whose training sums in whatever order the GPU's threads arrive, the images agree to
-within rounding. Where OptiX starts, the tests that run on `auto` run on it as well, and the
+`optix_parity_test` renders every test scene, every AOV, curves and points, motion blur, depth of
+field, textures, re-weighting, adaptive sampling, volumes, hair and the hazards of hardware traversal
+on OptiX and on the CPU with the same random numbers; `optix_converged_test` compares them converged,
+with different seeds; `optix_curves_test` … `optix_volume_test` are the feature tests on OptiX. Apart
+from path guiding, whose training sums in whatever order the GPU's threads arrive, the images agree
+to within rounding. Where OptiX starts, the tests that run on `auto` run on it as well, and the
 `cpu_*` ones on the CPU.
+
+## Checking parity
+
+[docs/PARITY.md](docs/PARITY.md) has the method, the thresholds and the figures. `golden_test` (every
+build with Embree) compares the CPU with images it rendered on Windows (`tests/golden`), which ties the
+CPU of each platform to the others; `python3 tools/update_goldens.py build` renders them again.
+`python3 tools/parity_report.py build` writes a page of every case on every backend the build has,
+with the differences.
 
 ## Checking memory
 
@@ -359,8 +368,10 @@ src/output/    final frames: denoising, Cryptomatte, OpenEXR files
 cmake/         build helpers
 tools/ci/      CI and release helpers (updating the pin in olihey/usdcc)
 tools/ucr/     the command that renders stages to files
+tools/parity_report.py, update_goldens.py   parity between the backends (docs/PARITY.md)
 tests/         tests and benchmarks
 tests/scenes/  test stages
+tests/golden/  the CPU's images of the parity cases, rendered on Windows
 tests/compare/ the comparison with Cycles, convergence.py (error against a converged reference over samples and time)
-docs/          architecture and research
+docs/          architecture, research, parity between the backends
 ```
