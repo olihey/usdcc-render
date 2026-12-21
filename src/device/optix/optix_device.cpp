@@ -8,6 +8,7 @@
 // OptiX's headers after the kernels': they bring windows.h.
 #include "device/optix/optix_accel.h"
 #include "device/optix/optix_common.h"
+#include "device/optix/optix_interactive.h"
 #include "device/optix/optix_pipeline.h"
 
 #include <optix_function_table_definition.h>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <map>
 #include <unordered_map>
@@ -28,6 +30,7 @@ namespace {
 using namespace optix;
 
 constexpr const char* kKernelFile = "ucr_kernels.ptx";
+constexpr const char* kInteractiveFile = "ucr_interactive.ptx";
 static_assert(sizeof(UcrOptixLaunch) <= 64 * 1024, "launch parameters live in constant memory");
 
 bool verbose()
@@ -84,7 +87,10 @@ public:
     bool render(const FrameRequest& request) override;
     FilmView film() const override;
     int64_t activePixels() const override { return _activePixels; }
+    bool prepareInteractive(int width, int height, float scale) override;
+    InteractiveCaptureView interactiveCapture() const override;
     size_t geometryBytes() const override { return _geometry.bytes(); }
+    int backgroundWork() const override;
 
 private:
     bool current() const { return _cuda.context && cuCtxSetCurrent(_cuda.context) == CUDA_SUCCESS; }
@@ -93,6 +99,14 @@ private:
     bool buildVolumes(const SceneDesc& scene, std::string* why);
     bool resizeFilm(int width, int height, std::string* why);
     bool download(std::string* why) const;
+    // The scene, textures and traversables of a launch, as every frame has them.
+    void fillLaunch(UcrOptixLaunch& launch) const;
+    bool renderInteractive(const FrameRequest& request, std::string* why);
+    // The pipeline of interactive frames, for scenes that move or for those that do not: made on a
+    // thread of its own when first asked for, and waited for only with wait.
+    const Pipeline* interactivePipeline(bool moving, bool wait, std::string* why);
+    bool prepareCache(size_t samples, std::string* why);
+    bool samplesLights() const { return _scene->infiniteLightCount > 0 || !_scene->emitters.empty(); }
     static void report(const std::string& why) { std::fprintf(stderr, "usdcc-render: OptiX: %s\n", why.c_str()); }
 
     // First, so that it goes last: what comes after frees its memory in this context.
@@ -114,6 +128,16 @@ private:
     std::vector<char> _kernels;
     std::unique_ptr<Pipeline> _still;   // for scenes that stand still while the shutter is open
     std::unique_ptr<Pipeline> _moving;  // and for those that do not, made when one comes
+    // The same for interactive frames, still and moving, from their own kernels.
+    struct Made
+    {
+        std::unique_ptr<Pipeline> pipeline;
+        std::string why;
+    };
+    std::vector<char> _interactiveKernels;
+    std::unique_ptr<Pipeline> _interactivePipelines[2];
+    std::future<Made> _pendingPipelines[2];
+    std::string _interactiveFailure;
 
     std::shared_ptr<const SceneDesc> _scene = std::make_shared<SceneDesc>();
     std::shared_ptr<const SceneDesc> _built;
@@ -150,17 +174,94 @@ private:
     mutable std::vector<uint32_t> _hostPixelCount;
     mutable std::vector<float> _hostAovs;
     mutable std::vector<UcrCryptoSlot> _hostCrypto;
+
+    // Interactive frames (optix_interactive.h). What the frame before saw, for motion and reuse, as
+    // on Metal.
+    TemporalDenoiser _denoiser;
+    bool _denoiserFailed = false;
+    int _inputWidth = 0;
+    int _inputHeight = 0;
+    Buffer _interactiveDepth, _interactivePrimId, _interactiveInstanceId, _interactiveElementId, _shown;
+    Buffer _previousInstances, _reservoirs[2];
+    uint32_t _previousInstanceCount = 0;
+    uint64_t _previousSceneVersion = 0;
+    uint64_t _previousShadingVersion = 0;
+    float _previousWorldToClip[16] = {};
+    bool _interactiveHistory = false;
+    bool _reuseHistory = false;
+    Buffer _cacheParameters, _cacheGradients, _cacheMoments, _cacheSamples;
+    uint32_t _cacheStep = 0;
+    Buffer _capture;
+    int _captureWidth = 0;
+    int _captureHeight = 0;
+    mutable bool _captureStale = false;
+    mutable std::vector<UcrInteractiveCapture> _hostCapture;
 };
 
 OptixDevice::~OptixDevice()
 {
+    for (std::future<Made>& pending : _pendingPipelines)
+        if (pending.valid())
+            pending.wait();
     // The members free their memory after this; it is the context's, which has to be current then.
     if (current())
         cuCtxSynchronize();
 }
 
+const Pipeline* OptixDevice::interactivePipeline(bool moving, bool wait, std::string* why)
+{
+    std::unique_ptr<Pipeline>& made = _interactivePipelines[moving ? 1 : 0];
+    if (made)
+        return made.get();
+    if (!_interactiveFailure.empty())
+    {
+        *why = _interactiveFailure;
+        return nullptr;
+    }
+    std::future<Made>& pending = _pendingPipelines[moving ? 1 : 0];
+    if (!pending.valid())
+        pending = std::async(std::launch::async, [this, moving] {
+            Made result;
+            const auto begin = std::chrono::steady_clock::now();
+            result.pipeline = std::make_unique<Pipeline>();
+            if (_interactiveKernels.empty())
+                result.why = std::string("the kernels of interactive frames (") + kInteractiveFile + ") are missing";
+            else if (cuCtxSetCurrent(_cuda.context) != CUDA_SUCCESS)
+                result.why = "the CUDA context is not there";
+            else if (result.pipeline->create(_cuda.optix, _interactiveKernels, moving, true, &result.why) &&
+                     verbose())
+                std::fprintf(stderr, "usdcc-render: OptiX pipeline of interactive frames made in %.2f s\n",
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+            return result;
+        });
+    if (!wait && pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return nullptr;
+    Made result = pending.get();
+    if (!result.pipeline || !result.pipeline->ready())
+    {
+        _interactiveFailure = "no pipeline for interactive frames: " + result.why;
+        report(_interactiveFailure);
+        *why = _interactiveFailure;
+        return nullptr;
+    }
+    made = std::move(result.pipeline);
+    return made.get();
+}
+
+int OptixDevice::backgroundWork() const
+{
+    int work = 0;
+    for (const std::future<Made>& pending : _pendingPipelines)
+        work += pending.valid() && pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready ? 1 : 0;
+    return work;
+}
+
 bool OptixDevice::start(const DeviceOptions& options, std::string* why)
 {
+    const auto started = std::chrono::steady_clock::now();
+    const auto since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+    };
 #if defined(_WIN32)
     // The CUDA driver comes with NVIDIA's display driver, not with this plugin, which loads it only
     // when it is called (CMakeLists.txt): without it there is no OptiX here.
@@ -206,6 +307,7 @@ bool OptixDevice::start(const DeviceOptions& options, std::string* why)
         *why = "the GPU's CUDA context cannot be made current";
         return false;
     }
+    const double cudaSeconds = since(started);
     if (!optixOk(optixInit(), "optixInit (OptiX needs NVIDIA driver 590 or newer)", why))
         return false;
     OptixDeviceContextOptions contextOptions{};
@@ -239,11 +341,14 @@ bool OptixDevice::start(const DeviceOptions& options, std::string* why)
     }
     const auto begin = std::chrono::steady_clock::now();
     _still = std::make_unique<Pipeline>();
-    if (!_still->create(_cuda.optix, _kernels, false, why))
+    if (!_still->create(_cuda.optix, _kernels, false, false, why))
         return false;
+    // Those of interactive frames are made when they are first wanted; without them there are none.
+    std::ifstream interactive(options.kernelDirectory + "/" + kInteractiveFile, std::ios::binary);
+    _interactiveKernels.assign(std::istreambuf_iterator<char>(interactive), std::istreambuf_iterator<char>());
     if (verbose())
-        std::fprintf(stderr, "usdcc-render: OptiX pipeline made in %.2f s\n",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+        std::fprintf(stderr, "usdcc-render: OptiX pipeline made in %.2f s; started in %.2f s, CUDA %.2f s of it\n",
+                     since(begin), since(started), cudaSeconds);
 
     if (!_blueNoise.upload(sobolBlueNoiseTable(), kSobolBlueNoiseWords * sizeof(uint32_t), why) ||
         !_srgb.upload(CpuTexture::srgbTable(), 256 * sizeof(float), why) ||
@@ -281,7 +386,7 @@ bool OptixDevice::buildScene(std::string* why)
     if (moves && !_moving)
     {
         auto pipeline = std::make_unique<Pipeline>();
-        if (!pipeline->create(_cuda.optix, _kernels, true, why))
+        if (!pipeline->create(_cuda.optix, _kernels, true, false, why))
             return false;
         _moving = std::move(pipeline);
     }
@@ -437,6 +542,8 @@ bool OptixDevice::buildTextures(const SceneDesc& scene, std::string* why)
 
 bool OptixDevice::resizeFilm(int width, int height, std::string* why)
 {
+    // What interactive frames showed was of the other size.
+    _interactiveHistory = _reuseHistory = false;
     const size_t pixels = size_t(width) * size_t(height);
     const float one = 1.0f;
     unsigned int oneBits = 0;
@@ -464,9 +571,303 @@ bool OptixDevice::resizeFilm(int width, int height, std::string* why)
     return true;
 }
 
+void OptixDevice::fillLaunch(UcrOptixLaunch& launch) const
+{
+    UcrSceneView& scene = launch.scene;
+    scene.meshes = _meshTable.as<const UcrMeshGpu>();
+    scene.instances = _instanceTable.as<const UcrInstanceGpu>();
+    scene.materials = _materialTable.as<const UcrMaterialGpu>();
+    scene.lights = _lights.as<const UcrLightGpu>();
+    scene.lightData = _lightData.as<const float>();
+    scene.lightTree = _lightTree.as<const UcrLightTreeNodeGpu>();
+    scene.emitters = _emitters.as<const UcrEmitterGpu>();
+    scene.materialCode = _materialCode.as<const UcrInstr>();
+    scene.materialConstants = _materialConstants.as<const float>();
+    scene.motion = _motion.as<const float>();
+    scene.volumes = _volumeTable.as<const UcrVolumeGpu>();
+    scene.blueNoise = _blueNoise.as<const uint32_t>();
+    scene.time = launch.frame.frameTime;
+    launch.textures.table = _textureTable.as<const UcrTextureGpu>();
+    launch.textures.count = _textureCount;
+    launch.textures.images = _texelImages.as<const UcrTexelImage>();
+    launch.textures.srgb = _srgb.as<const float>();
+    launch.traversable = _geometry.handle();
+    launch.solids = _geometry.solids();
+    launch.linkAnyHit = _geometry.linkAnyHit;
+    std::memcpy(launch.linkVisibility, _geometry.linkVisibility, sizeof(launch.linkVisibility));
+}
+
+bool OptixDevice::prepareInteractive(int width, int height, float scale)
+{
+    if (_denoiserFailed || !current())
+        return false;
+    // Until the pipeline is there, changes go to the film.
+    std::string failure;
+    if (!interactivePipeline(sceneMoves(*_scene), false, &failure))
+        return false;
+    int inputWidth = 0, inputHeight = 0;
+    interactiveSize(width, height, scale, &inputWidth, &inputHeight);
+    // At half the size or less the denoiser doubles it; the present program scales the rest.
+    const bool upscale = scale <= 0.5f;
+    if (_denoiser.matches(inputWidth, inputHeight, upscale))
+        return true;
+    std::string why;
+    const auto begin = std::chrono::steady_clock::now();
+    if (!_denoiser.create(_cuda.optix, inputWidth, inputHeight, upscale, &why))
+    {
+        report("no denoiser for interactive frames: " + why);
+        _denoiserFailed = true;
+        return false;
+    }
+    // A new denoiser has no frames before.
+    _interactiveHistory = _reuseHistory = false;
+    if (verbose())
+        std::fprintf(stderr, "usdcc-render: OptiX %s denoiser for %dx%d made in %.3f s\n",
+                     upscale ? "upscaling" : "temporal", inputWidth, inputHeight,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+    return true;
+}
+
+bool OptixDevice::prepareCache(size_t samples, std::string* why)
+{
+    if (!_cacheParameters.ptr())
+    {
+        const std::vector<float> parameters = initialCacheParameters();
+        const size_t bytes = parameters.size() * sizeof(float);
+        if (!_cacheParameters.upload(parameters, why) || !_cacheGradients.reserve(bytes, why) ||
+            !_cacheMoments.reserve(bytes * 2, why) ||
+            !cudaOk(cuMemsetD32(_cacheGradients.ptr(), 0u, parameters.size()), "cuMemsetD32", why) ||
+            !cudaOk(cuMemsetD32(_cacheMoments.ptr(), 0u, parameters.size() * 2), "cuMemsetD32", why))
+            return false;
+        _cacheStep = 0;
+    }
+    return _cacheSamples.reserve(samples * sizeof(UcrCacheSample), why);
+}
+
+// An interactive frame (kernel/integrator/interactive.h), denoised by OptiX's temporal denoiser and
+// presented at the film's size; as Metal's (MetalDevice::renderInteractive).
+bool OptixDevice::renderInteractive(const FrameRequest& request, std::string* why)
+{
+    const bool capture = request.interactiveCapture;
+    // A capture shows the frame as it was traced, which needs no denoiser.
+    if (!capture && !prepareInteractive(request.width, request.height, request.interactiveScale))
+        return false;
+    int inputWidth = 0, inputHeight = 0;
+    interactiveSize(request.width, request.height, request.interactiveScale, &inputWidth, &inputHeight);
+    const size_t traced = size_t(inputWidth) * size_t(inputHeight);
+    const size_t pixels = size_t(_width) * size_t(_height);
+    if (inputWidth != _inputWidth || inputHeight != _inputHeight)
+    {
+        _inputWidth = inputWidth;
+        _inputHeight = inputHeight;
+        _interactiveHistory = _reuseHistory = false;
+    }
+    const int layerWidth = TemporalDenoiser::layerSize(inputWidth), layerHeight = TemporalDenoiser::layerSize(inputHeight);
+    if (capture)
+    {
+        // The layers the program writes, which a capture may have without a denoiser.
+        const size_t layers = size_t(layerWidth) * size_t(layerHeight);
+        if (!_denoiser.color.reserve(layers * 4 * sizeof(float), why) ||
+            !_denoiser.albedo.reserve(layers * 4 * sizeof(float), why) ||
+            !_denoiser.normal.reserve(layers * 3 * sizeof(float), why) ||
+            !_denoiser.flow.reserve(layers * 2 * sizeof(float), why) ||
+            !_denoiser.trust.reserve(layers * sizeof(float), why))
+            return false;
+    }
+    if (!_interactiveDepth.reserve(traced * sizeof(float), why) ||
+        !_interactivePrimId.reserve(traced * sizeof(int32_t), why) ||
+        !_interactiveInstanceId.reserve(traced * sizeof(int32_t), why) ||
+        !_interactiveElementId.reserve(traced * sizeof(int32_t), why) ||
+        !_shown.reserve(pixels * sizeof(ucr_float4), why) ||
+        (capture && !_capture.reserve(traced * sizeof(UcrInteractiveCapture), why)))
+        return false;
+
+    UcrOptixLaunch launch{};
+    launch.frame = frameParams(request, _scene.get(), _counts);
+    UcrFrameParams& params = launch.frame;
+    interactiveParams(params, inputWidth, inputHeight);
+    params.flags |= capture ? UCR_FRAME_CAPTURE : UCR_FRAME_PIXEL_JITTER;
+    fillLaunch(launch);
+    launch.scene.blueNoise = nullptr;
+
+    // The frame before: the camera then, and the instances as they were.
+    const size_t instanceBytes = size_t(_counts.instances) * sizeof(UcrInstanceGpu);
+    const bool moved = _builtVersion != _previousSceneVersion;
+    if (!_interactiveHistory)
+    {
+        std::memcpy(_previousWorldToClip, params.worldToClip, sizeof(_previousWorldToClip));
+        _previousShadingVersion = _scene->shadingVersion;
+    }
+    if (!_interactiveHistory || !_previousInstances.ptr())
+    {
+        if (!_previousInstances.reserve(std::max<size_t>(instanceBytes, 16), why) ||
+            (instanceBytes > 0 &&
+             !cudaOk(cuMemcpyDtoD(_previousInstances.ptr(), _instanceTable.ptr(), instanceBytes), "cuMemcpyDtoD", why)))
+            return false;
+        _previousInstanceCount = _counts.instances;
+        _previousSceneVersion = _builtVersion;
+    }
+    std::memcpy(params.previousWorldToClip, _previousWorldToClip, sizeof(_previousWorldToClip));
+    params.previousInstanceCount = _previousInstanceCount;
+    // After an edit the frames before it say less: little less where prims moved (their shadows and
+    // reflections did too), much less where materials or lights changed.
+    if (_scene->shadingVersion != _previousShadingVersion)
+        params.reactive = 0.9f;
+    else if (_interactiveHistory && moved)
+        params.reactive = 0.3f;
+
+    const bool reuse = request.interactiveReuse && samplesLights();
+    if (reuse)
+    {
+        for (Buffer& r : _reservoirs)
+            if (r.bytes() < traced * sizeof(UcrReservoir) || !_reuseHistory)
+            {
+                if (!r.reserve(traced * sizeof(UcrReservoir), why) ||
+                    !cudaOk(cuMemsetD8(r.ptr(), 0, traced * sizeof(UcrReservoir)), "cuMemsetD8", why))
+                    return false;
+            }
+        UcrReuseView& view = launch.scene.reuse;
+        view.now = _reservoirs[0].as<UcrReservoir>();
+        view.before = _reservoirs[1].as<const UcrReservoir>();
+        view.previousInstances = _previousInstances.as<const UcrInstanceGpu>();
+        // Samples name lights by their place in the scene, and their weights are for the lights as
+        // they were.
+        view.history = _reuseHistory && _interactiveHistory && _scene->shadingVersion == _previousShadingVersion;
+        // Measured on Metal (docs/ARCHITECTURE.md §11.3): more of either costs time and brings little.
+        view.candidates = 4;
+        view.neighbours = 1;
+        view.radius = 16.0f;
+        view.countLimit = 20.0f;
+    }
+
+    const size_t cacheSamples = size_t(inputWidth / UCR_CACHE_BLOCK) * size_t(inputHeight / UCR_CACHE_BLOCK);
+    const bool cache = request.interactiveCache && cacheSamples > 0 && prepareCache(cacheSamples, why);
+    UcrOptixInteractive& frame = launch.interactive;
+    if (cache)
+    {
+        UcrCacheFrame& c = frame.cache;
+        c.parameters = _cacheParameters.as<float>();
+        c.gradients = _cacheGradients.as<float>();
+        c.moments = _cacheMoments.as<float>();
+        c.samples = _cacheSamples.as<UcrCacheSample>();
+        // The eye: where the rays of the near plane's middle start.
+        const float* m = params.clipToWorld;
+        const float w = -m[11] + m[15];
+        for (int k = 0; k < 3; ++k)
+            c.eye[k] = (-m[8 + k] + m[12 + k]) / w;
+        c.step = _cacheStep;
+        c.sampleCount = uint32_t(cacheSamples);
+        c.use = _cacheStep >= 16;
+        c.gridRate = 0.02f;
+        c.networkRate = 0.003f;
+        launch.scene.cache.parameters = c.parameters;
+        launch.scene.cache.samples = c.samples;
+        launch.scene.cache.eye = ucr_make_float3(c.eye[0], c.eye[1], c.eye[2]);
+        launch.scene.cache.use = c.use;
+        ++_cacheStep;
+    }
+
+    frame.layerWidth = uint32_t(layerWidth);
+    frame.layerHeight = uint32_t(layerHeight);
+    frame.color = _denoiser.color.as<ucr_float4>();
+    frame.albedo = _denoiser.albedo.as<ucr_float4>();
+    frame.normal = _denoiser.normal.as<float>();
+    frame.flow = _denoiser.flow.as<float>();
+    frame.trust = _denoiser.trust.as<float>();
+    frame.depth = _interactiveDepth.as<float>();
+    frame.primId = _interactivePrimId.as<int32_t>();
+    frame.instanceId = _interactiveInstanceId.as<int32_t>();
+    frame.elementId = _interactiveElementId.as<int32_t>();
+    frame.capture = capture ? _capture.as<UcrInteractiveCapture>() : nullptr;
+    frame.previousInstances = _previousInstances.as<const UcrInstanceGpu>();
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            frame.worldToView[r * 3 + c] = float(request.worldToView[r * 4 + c]);
+    frame.shown = _shown.as<ucr_float4>();
+    UcrFilm& film = launch.film;
+    film.color = _color.as<ucr_float4>();
+    film.depth = _depth.as<float>();
+    film.primId = _primId.as<int32_t>();
+    film.instanceId = _instanceId.as<int32_t>();
+    film.elementId = _elementId.as<int32_t>();
+
+    // Ready already unless this is a capture, which waits for it.
+    const Pipeline* interactive = interactivePipeline(_moves, true, why);
+    if (!interactive)
+        return false;
+    const Pipeline& pipeline = *interactive;
+    const auto run = [&](Program program, unsigned w, unsigned h) {
+        return cudaOk(cuMemcpyHtoD(_launch.ptr(), &launch, sizeof(launch)), "cuMemcpyHtoD", why) &&
+               pipeline.launch(program, _launch.ptr(), sizeof(launch), w, h, why);
+    };
+    if (!run(kInteractive, unsigned(inputWidth), unsigned(inputHeight)))
+        return false;
+    if (cache && (!run(kCacheGradient, unsigned(cacheSamples), 1) || !run(kCacheUpdate, UCR_CACHE_PARAMETERS, 1)))
+        return false;
+    // A capture is shown as traced.
+    if (capture)
+    {
+        frame.denoised = frame.color;
+        frame.denoisedPitch = uint32_t(layerWidth);
+        frame.denoisedWidth = uint32_t(inputWidth);
+        frame.denoisedHeight = uint32_t(inputHeight);
+    }
+    else
+    {
+        if ((inputWidth < layerWidth || inputHeight < layerHeight) &&
+            !run(kPad, unsigned(layerWidth), unsigned(layerHeight)))
+            return false;
+        if (!_denoiser.denoise(_interactiveHistory, why))
+            return false;
+        frame.denoised = _denoiser.output().as<const ucr_float4>();
+        frame.denoisedPitch = uint32_t(layerWidth * _denoiser.scale());
+        frame.denoisedWidth = uint32_t(inputWidth * _denoiser.scale());
+        frame.denoisedHeight = uint32_t(inputHeight * _denoiser.scale());
+    }
+    if (!run(kPresent, unsigned(_width), unsigned(_height)) || !cudaOk(cuCtxSynchronize(), "the kernels", why))
+        return false;
+
+    if (reuse)
+        std::swap(_reservoirs[0], _reservoirs[1]);
+    _reuseHistory = reuse;
+    _interactiveHistory = true;
+    _previousShadingVersion = _scene->shadingVersion;
+    std::memcpy(_previousWorldToClip, params.worldToClip, sizeof(_previousWorldToClip));
+    if (moved)
+    {
+        if (!_previousInstances.reserve(std::max<size_t>(instanceBytes, 16), why) ||
+            (instanceBytes > 0 &&
+             !cudaOk(cuMemcpyDtoD(_previousInstances.ptr(), _instanceTable.ptr(), instanceBytes), "cuMemcpyDtoD", why)))
+            return false;
+        _previousInstanceCount = _counts.instances;
+        _previousSceneVersion = _builtVersion;
+    }
+    _captureWidth = capture ? inputWidth : 0;
+    _captureHeight = capture ? inputHeight : 0;
+    _captureStale = capture;
+    _colorStale = _idsStale = true;
+    _activePixels = -1;
+    return true;
+}
+
+InteractiveCaptureView OptixDevice::interactiveCapture() const
+{
+    if (_captureWidth == 0)
+        return {};
+    if (_captureStale)
+    {
+        _hostCapture.resize(size_t(_captureWidth) * size_t(_captureHeight));
+        if (!current() || cuMemcpyDtoH(_hostCapture.data(), _capture.ptr(),
+                                       _hostCapture.size() * sizeof(UcrInteractiveCapture)) != CUDA_SUCCESS)
+            return {};
+        _captureStale = false;
+    }
+    return {_captureWidth, _captureHeight, _hostCapture.data()};
+}
+
 bool OptixDevice::render(const FrameRequest& request)
 {
-    if (request.width <= 0 || request.height <= 0 || request.interactive || !current())
+    if (request.width <= 0 || request.height <= 0 || !current())
         return false;
     std::string why;
     const auto fail = [&] {
@@ -477,6 +878,14 @@ bool OptixDevice::render(const FrameRequest& request)
         return fail();
     if ((request.width != _width || request.height != _height) && !resizeFilm(request.width, request.height, &why))
         return fail();
+    if (request.interactive)
+    {
+        if (renderInteractive(request, &why))
+            return true;
+        if (!why.empty())
+            report(why);
+        return false;
+    }
     const size_t pixels = size_t(_width) * size_t(_height);
 
     UcrOptixLaunch launch{};
@@ -508,20 +917,8 @@ bool OptixDevice::render(const FrameRequest& request)
     }
     launch.gathering = gathering ? 1u : 0u;
 
+    fillLaunch(launch);
     UcrSceneView& scene = launch.scene;
-    scene.meshes = _meshTable.as<const UcrMeshGpu>();
-    scene.instances = _instanceTable.as<const UcrInstanceGpu>();
-    scene.materials = _materialTable.as<const UcrMaterialGpu>();
-    scene.lights = _lights.as<const UcrLightGpu>();
-    scene.lightData = _lightData.as<const float>();
-    scene.lightTree = _lightTree.as<const UcrLightTreeNodeGpu>();
-    scene.emitters = _emitters.as<const UcrEmitterGpu>();
-    scene.materialCode = _materialCode.as<const UcrInstr>();
-    scene.materialConstants = _materialConstants.as<const float>();
-    scene.motion = _motion.as<const float>();
-    scene.volumes = _volumeTable.as<const UcrVolumeGpu>();
-    scene.blueNoise = _blueNoise.as<const uint32_t>();
-    scene.time = params.frameTime;
 
     GuideStep step = GuideStep::None;
     if (request.pathGuiding)
@@ -552,16 +949,19 @@ bool OptixDevice::render(const FrameRequest& request)
     film.pixelCount = _pixelCount.as<uint32_t>();
     film.cascades = request.fireflyReweight ? _cascades.as<ucr_float4>() : nullptr;
 
-    launch.textures.table = _textureTable.as<const UcrTextureGpu>();
-    launch.textures.count = _textureCount;
-    launch.textures.images = _texelImages.as<const UcrTexelImage>();
-    launch.textures.srgb = _srgb.as<const float>();
-    launch.traversable = _geometry.handle();
-    launch.solids = _geometry.solids();
     launch.below = _below.as<uint8_t>();
     launch.active = _counters.as<uint32_t>();
-    launch.linkAnyHit = _geometry.linkAnyHit;
-    std::memcpy(launch.linkVisibility, _geometry.linkVisibility, sizeof(launch.linkVisibility));
+    // The film's first samples fade in over the last interactive frame (Hydra's renderPass says how
+    // many); pixels that stopped sampling are not written again by the path tracer, so the fade is
+    // one pass more than it needs, at the film's full share.
+    const bool blending = _interactiveHistory && _shown.bytes() >= pixels * sizeof(ucr_float4) &&
+                          request.blendSamples > 0u && launch.frame.sampleIndex < request.blendSamples;
+    if (blending)
+    {
+        launch.frame.blend = std::min(1.0f, float(launch.frame.sampleIndex + launch.frame.samplesPerPixel) /
+                                                float(request.blendSamples));
+        launch.interactive.shown = _shown.as<ucr_float4>();
+    }
     if (!cudaOk(cuMemcpyHtoD(_launch.ptr(), &launch, sizeof(launch)), "cuMemcpyHtoD", &why))
         return fail();
 
@@ -574,7 +974,9 @@ bool OptixDevice::render(const FrameRequest& request)
         return fail();
     if (!run(kFilmPixel, width, height))
         return fail();
-    if (request.fireflyReweight && params.debugView != UCR_DEBUG_VIEW_SAMPLE_COUNT && !run(kReweight, width, height))
+    if (blending ? !run(kBlend, width, height)
+                 : request.fireflyReweight && params.debugView != UCR_DEBUG_VIEW_SAMPLE_COUNT &&
+                       !run(kReweight, width, height))
         return fail();
     if (checksNoise(params))
     {

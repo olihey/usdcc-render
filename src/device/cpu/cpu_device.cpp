@@ -5,11 +5,13 @@
 #include "device/cpu/embree_scene.h"
 #include "device/scene_tables.h"
 #include "kernel/film/film.h"
+#include "kernel/integrator/interactive.h"
 
 #include <tbb/blocked_range.h>
 #include <tbb/blocked_range2d.h>
 #include <tbb/parallel_for.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -62,6 +64,10 @@ public:
     bool render(const FrameRequest& request) override;
     FilmView film() const override;
     int64_t activePixels() const override { return _activePixels; }
+    InteractiveCaptureView interactiveCapture() const override
+    {
+        return {_captureWidth, _captureHeight, _capture.empty() ? nullptr : _capture.data()};
+    }
     size_t geometryBytes() const override
     {
         size_t bytes = _rays.bytes();
@@ -73,6 +79,8 @@ public:
 private:
     void buildTextures();
     void resizeFilm(const FrameRequest& request);
+    UcrSceneView sceneView(const UcrFrameParams& params) const;
+    bool renderInteractive(const FrameRequest& request);
 
     std::shared_ptr<const SceneDesc> _scene = std::make_shared<SceneDesc>();
     uint64_t _builtVersion = ~0ull;
@@ -105,6 +113,20 @@ private:
     // Path guiding's grid (kernel/integrator/guiding.h), made the first time a frame asks for it.
     std::vector<uint32_t> _guideKeys;
     std::vector<float> _guideTrain, _guideCounts, _guideModel;
+
+    // Interactive frames: what the frame before saw, for motion and reuse, as on the GPUs.
+    bool _interactiveHistory = false;
+    int _inputWidth = 0;
+    int _inputHeight = 0;
+    float _previousWorldToClip[16] = {};
+    std::vector<UcrInstanceGpu> _previousInstances;
+    uint64_t _previousShadingVersion = 0;
+    std::vector<UcrReservoir> _reservoirs[2];  // this frame's and the last one's, by turns
+    bool _reuseHistory = false;
+    std::vector<UcrInteractiveSample> _traced;
+    std::vector<UcrInteractiveCapture> _capture;
+    int _captureWidth = 0;
+    int _captureHeight = 0;
 };
 
 void CpuDevice::buildTextures()
@@ -219,10 +241,152 @@ void CpuDevice::resizeFilm(const FrameRequest& request)
     _below.assign(pixels, 0);
 }
 
+UcrSceneView CpuDevice::sceneView(const UcrFrameParams& params) const
+{
+    UcrSceneView scene{};
+    scene.meshes = _meshes.data();
+    scene.instances = _instances.data();
+    scene.materials = _materials.data();
+    scene.lights = _scene->lights.data();
+    scene.lightData = _scene->lightData.data();
+    scene.lightTree = _scene->lightTree.data();
+    scene.emitters = _scene->emitters.data();
+    scene.materialCode = _scene->materialCode.data();
+    scene.materialConstants = _scene->materialConstants.data();
+    scene.motion = _scene->motion.data();
+    scene.volumes = _volumes.data();
+    scene.blueNoise = sobolBlueNoiseTable();
+    scene.time = params.frameTime;
+    return scene;
+}
+
+// An interactive frame as Metal and OptiX trace it (kernel/integrator/interactive.h), with light
+// samples reused as there; without a denoiser it is shown as traced, the nearest pixel of it.
+bool CpuDevice::renderInteractive(const FrameRequest& request)
+{
+    resizeFilm(request);
+    int inputWidth = 0, inputHeight = 0;
+    interactiveSize(request.width, request.height, request.interactiveScale, &inputWidth, &inputHeight);
+    if (inputWidth != _inputWidth || inputHeight != _inputHeight)
+    {
+        _inputWidth = inputWidth;
+        _inputHeight = inputHeight;
+        _interactiveHistory = _reuseHistory = false;
+    }
+    UcrFrameParams params = frameParams(request, _scene.get(), _counts);
+    interactiveParams(params, inputWidth, inputHeight);
+    if (request.interactiveCapture)
+        params.flags |= UCR_FRAME_CAPTURE;
+    else
+        interactiveJitter(request.sampleIndex, params.jitter);
+    if (!_interactiveHistory)
+    {
+        std::memcpy(_previousWorldToClip, params.worldToClip, sizeof(_previousWorldToClip));
+        _previousInstances = _instances;
+        _previousShadingVersion = _scene->shadingVersion;
+    }
+    const bool moved = _previousInstances.size() != _instances.size() ||
+                       std::memcmp(_previousInstances.data(), _instances.data(),
+                                   _instances.size() * sizeof(UcrInstanceGpu)) != 0;
+    std::memcpy(params.previousWorldToClip, _previousWorldToClip, sizeof(_previousWorldToClip));
+    params.previousInstanceCount = uint32_t(_previousInstances.size());
+    if (_scene->shadingVersion != _previousShadingVersion)
+        params.reactive = 0.9f;
+    else if (moved)
+        params.reactive = 0.3f;
+
+    UcrSceneView scene = sceneView(params);
+    scene.blueNoise = nullptr;
+    const size_t traced = size_t(inputWidth) * size_t(inputHeight);
+    const bool reuse = request.interactiveReuse && (_scene->infiniteLightCount > 0 || !_scene->emitters.empty());
+    if (reuse)
+    {
+        for (std::vector<UcrReservoir>& r : _reservoirs)
+            if (r.size() != traced)
+            {
+                r.assign(traced, UcrReservoir{});
+                _reuseHistory = false;
+            }
+        scene.reuse.now = _reservoirs[0].data();
+        scene.reuse.before = _reservoirs[1].data();
+        scene.reuse.previousInstances = _previousInstances.data();
+        // Samples name lights by their place in the scene, and their weights are for the lights as
+        // they were.
+        scene.reuse.history = _reuseHistory && _interactiveHistory && _scene->shadingVersion == _previousShadingVersion;
+        scene.reuse.candidates = 4;
+        scene.reuse.neighbours = 1;
+        scene.reuse.radius = 16.0f;
+        scene.reuse.countLimit = 20.0f;
+    }
+
+    _traced.resize(traced);
+    const tbb::blocked_range2d<uint32_t> tiles(0, params.height, 16, 0, params.width, 16);
+    tbb::parallel_for(tiles, [&](const tbb::blocked_range2d<uint32_t>& tile) {
+        CpuTracer tracer{&_rays, params.frameTime};
+        CpuTextures textures{_textureTable.data(), uint32_t(_textureTable.size()), _images.data()};
+        UcrSceneView here = scene;
+        for (uint32_t y = tile.rows().begin(); y != tile.rows().end(); ++y)
+            for (uint32_t x = tile.cols().begin(); x != tile.cols().end(); ++x)
+            {
+                const uint32_t pixel = y * params.width + x;
+                if (reuse)
+                {
+                    here.reuse.x = x;
+                    here.reuse.y = y;
+                    _reservoirs[0][pixel].count = 0.0f;  // until a surface has one
+                }
+                UcrAovPixel aov;
+                aov.frame = nullptr;
+                aov.pixel = pixel;
+                _traced[pixel] = ucr_interactive_pixel(params, here, tracer, textures, aov, _previousInstances.data(), x, y);
+            }
+    });
+    if (request.interactiveCapture)
+    {
+        _capture.resize(traced);
+        for (size_t p = 0; p < traced; ++p)
+            ucr_interactive_capture(&_capture[p], _traced[p]);
+        _captureWidth = inputWidth;
+        _captureHeight = inputHeight;
+    }
+
+    // Shown as traced: each pixel of the film takes the one it is in, without the frame's jitter.
+    tbb::parallel_for(0, _height, [&](int y) {
+        for (int x = 0; x < _width; ++x)
+        {
+            const float u = (float(x) + 0.5f) / float(_width) - params.jitter[0] / float(inputWidth);
+            const float v = (float(y) + 0.5f) / float(_height) - params.jitter[1] / float(inputHeight);
+            const int lx = std::clamp(int(u * float(inputWidth)), 0, inputWidth - 1);
+            const int ly = std::clamp(int(v * float(inputHeight)), 0, inputHeight - 1);
+            const UcrInteractiveSample& s = _traced[size_t(ly) * size_t(inputWidth) + size_t(lx)];
+            const size_t pixel = size_t(y) * size_t(_width) + size_t(x);
+            _color[pixel] = ucr_float4(std::max(s.color.x, 0.0f), std::max(s.color.y, 0.0f), std::max(s.color.z, 0.0f),
+                                       s.color.w);
+            _depth[pixel] = s.depth;
+            _primId[pixel] = s.primId;
+            _instanceId[pixel] = s.instanceId;
+            _elementId[pixel] = s.elementId;
+        }
+    });
+
+    if (reuse)
+        std::swap(_reservoirs[0], _reservoirs[1]);
+    _reuseHistory = reuse;
+    _interactiveHistory = true;
+    _previousShadingVersion = _scene->shadingVersion;
+    std::memcpy(_previousWorldToClip, params.worldToClip, sizeof(_previousWorldToClip));
+    if (moved)
+        _previousInstances = _instances;
+    _activePixels = -1;
+    return true;
+}
+
 bool CpuDevice::render(const FrameRequest& request)
 {
-    if (request.width <= 0 || request.height <= 0 || request.interactive || !prepareScene())
+    if (request.width <= 0 || request.height <= 0 || !prepareScene())
         return false;
+    if (request.interactive)
+        return renderInteractive(request);
     resizeFilm(request);
     const UcrFrameParams params = frameParams(request, _scene.get(), _counts);
 
@@ -242,20 +406,7 @@ bool CpuDevice::render(const FrameRequest& request)
         aovs.lpeAccept = request.lpes->accept.data();
     }
 
-    UcrSceneView scene{};
-    scene.meshes = _meshes.data();
-    scene.instances = _instances.data();
-    scene.materials = _materials.data();
-    scene.lights = _scene->lights.data();
-    scene.lightData = _scene->lightData.data();
-    scene.lightTree = _scene->lightTree.data();
-    scene.emitters = _scene->emitters.data();
-    scene.materialCode = _scene->materialCode.data();
-    scene.materialConstants = _scene->materialConstants.data();
-    scene.motion = _scene->motion.data();
-    scene.volumes = _volumes.data();
-    scene.blueNoise = sobolBlueNoiseTable();
-    scene.time = params.frameTime;
+    UcrSceneView scene = sceneView(params);
     if (request.pathGuiding)
     {
         const size_t cells = UCR_GUIDE_CELLS;

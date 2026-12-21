@@ -344,7 +344,7 @@ class Device {
   QoS threads.
 - **CPU**: the same kernel headers compiled as C++, Embree 4 for traversal, TBB over tiles.
   It is the correctness reference for tests and runs on CI machines without a GPU. §5.1.
-- **OptiX**: the same kernels as CUDA, OptiX for traversal; final frames so far. §5.2.
+- **OptiX**: the same kernels as CUDA, OptiX for traversal; final and interactive frames. §5.2.
 
 The single-source rule: kernel code uses only what the three targets share (no virtual
 functions, no exceptions, no dynamic allocation, explicit address-space macros). The Adobe
@@ -365,8 +365,9 @@ With the same random numbers the test scenes differ from Metal in at most 0.13% 
 32 samples), but the difference falls as noise does, fourfold for 16 times the samples, and the averages
 are the same to four digits. It takes 200 ms per sample there (1280×934, 18 threads) to Metal's 15-18.
 
-Known limits: no interactive frames; a ray that runs exactly in the plane between two segments of a
-curve can pass between them.
+Known limits: no frames while navigating (it traces interactive frames only for the parity test, as
+they were traced); a ray that runs exactly in the plane between two segments of a curve can pass
+between them.
 
 ### 5.2 The OptiX backend
 
@@ -380,8 +381,11 @@ backend starts (it is delay-loaded), so one build runs on machines with and with
   view, film and AOV frame as the other backends. NVRTC compiles them rather than `nvcc`, for its
   `--device-as-default-execution-space`: the kernels and the vendored OpenPBR and OpenQMC have no
   `__device__` on their functions, and so stay unchanged. They are PTX, not OptiX-IR: OptiX 9.1 makes
-  modules of NVRTC's OptiX-IR but links no pipeline of them. OptiX compiles the PTX on first use
-  (20 s) and keeps it in its disk cache. No fused multiply-adds, no fast math (`UCR_CUDA_FMAD`,
+  modules of NVRTC's OptiX-IR but links no pipeline of them. Two PTX files, each with one copy of the
+  path tracer: the film's programs and those of interactive frames (`UCR_OPTIX_INTERACTIVE_PROGRAMS`).
+  OptiX compiles each on first use (32-36 s) and keeps it in its disk cache; together
+  they took 66 s, which a first image would have waited for. The interactive one compiles on a thread
+  of its own when frames are first wanted, and until it is there changes go to the film. No fused multiply-adds, no fast math (`UCR_CUDA_FMAD`,
   `UCR_CUDA_FAST_MATH` turn them on).
 - **Rays.** `OptixTracer` is `optixTraverse` on a hit object, read with the hit object getters; there
   are no closest-hit or miss programs, since the kernels reconstruct the surface themselves. Two of
@@ -406,6 +410,16 @@ backend starts (it is delay-loaded), so one build runs on machines with and with
   ray that starts inside the sphere around them searches it backwards, from no further than the
   longest way through one of them: the first wall it leaves through is one that a ray coming the
   other way enters. Hair needs none of it (its BSDF has the inside of the fibre).
+- **Interactive frames** (`optix_interactive.cpp`, §11.1). The frame is Metal's: one sample a pixel
+  from `kernel/integrator/interactive.h`, with light sample reuse and the radiance cache when asked
+  for. OptiX's temporal denoiser takes MetalFX's place: `TEMPORAL_UPSCALE2X` at
+  `ucr:interactiveScale` 0.5, `TEMPORAL_AOV` above it, and the present program scales the rest
+  bilinearly. It is given colour, albedo (diffuse plus specular), normals in camera space, flow from
+  the frame before to this one and its trustworthiness (one minus the reactive mask), its layers
+  top-down. It is told no jitter, so its frames take a random point in each pixel, Metal's a Halton
+  sequence. It leaves the noise of a last block of 32 pixels that is not whole, so the layers are
+  whole blocks, the frame mirrored beyond its edge (repeating the last row made the band worse).
+  Making it takes 13 ms, on the render thread. The film fades in over the last frame as on Metal.
 
 `optix_parity_test` renders every test scene and feature on OptiX and the CPU with the same random
 numbers: depth, ids, normals, AOVs, Cryptomatte and colour agree to within rounding (at most 0.01% of
@@ -418,7 +432,13 @@ figures.
 32 threads; nothing is tuned yet (no shader execution reordering, no specialisation, software texture
 filtering).
 
-Known limits: no interactive frames yet; the first start compiles for 20 s.
+Interactive frames at 1280×720 (`latency_test`, RTX 4090 shared with another program): 16–19 ms while
+the camera moves, 16–18 ms while a prim moves or a colour changes; they have 16–21 dB less error than
+one plain sample (`interactive_test`). The first image of a scene takes 460–520 ms, of which starting
+CUDA and OptiX takes 0.2–0.3 s; `optix_latency_test` holds it to 750 ms, the rest to Metal's
+budgets. Nothing of this is tuned yet.
+
+Known limits: the first start compiles for about 35 s.
 
 ---
 
@@ -808,7 +828,7 @@ Not built: motion vectors as an AOV, deep output, and Cryptomatte's manifest as 
 |---|---|---|
 | Resolution | 50-67% while navigating, full when still | Full |
 | Samples | 1 spp per frame, accumulating when still; adaptive (`ucr:noiseThreshold`) | Adaptive, to a noise threshold (`ucr:noiseThreshold`, `ucr:minSamples`) |
-| Denoiser | MetalFX denoised upscaler while moving, OIDN when still | OIDN 2.5+ (Metal), per lobe optionally |
+| Denoiser | MetalFX denoised upscaler (Metal) or OptiX's temporal denoiser (OptiX) while moving, OIDN when still | OIDN 2.5+, per lobe optionally |
 | Lights | Light tree + ReSTIR DI | Light tree, MIS |
 | Kernels | Generic → scene-specialised, hot-swapped | Fully specialised before the first sample |
 | Acceleration structures | Fast build and refit | Compacted, fast intersection |
@@ -930,6 +950,10 @@ until the next one. It takes over from the last interactive frame, so nothing fa
 - **Not final frames.** Hydra does not say what a render is for. Applications that show frames hand the
   delegate a graphics device (`SetDrivers`); usdrecord, `ucr` and usdcc's Final Render do not.
 - An image of an earlier view is dropped when it comes out late.
+- **On an NVIDIA GPU** OIDN's default device is its CUDA one, whose buffers are managed memory: on
+  Windows the CPU must not touch that while the GPU works, and the pass writes it while OIDN denoises
+  the image before (with the CPU backend the process died of an in-page error). So for OIDN's CUDA, HIP and SYCL devices the buffers are
+  pinned memory of the host, which both may use at any time.
 
 The error of what is shown, after an orbit stops (as §11.3, × 10⁻⁴, 1280×934, 256 samples at most):
 
@@ -1093,7 +1117,7 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | CPU and Metal images agree in tests; the other two measured |
 | | **State 2026-12-19:** done: §5.1, §7.2 and §11.3, §11.4, checked by `cpu_test`, the geometry, light, AOV and volume tests on the CPU backend, and `interactive_test` with reuse and with the cache. Reuse is on, the cache off | |
 | M8 | OptiX backend | OptiX and CPU images agree in tests |
-| | **State 2026-12-21:** Windows build and CPU backend (MSVC), the kernels as CUDA checked against the CPU function by function (`cuda_parity_test`), and the OptiX device for final frames, §5.2, checked by `optix_parity_test` and `optix_converged_test`; golden images tie the CPU of each platform to Windows' (`golden_test`, [PARITY.md](PARITY.md)). Open: interactive frames, Windows CI, speed | |
+| | **State 2026-12-21:** Windows build and CPU backend (MSVC), the kernels as CUDA checked against the CPU function by function (`cuda_parity_test`), and the OptiX device for final and interactive frames, §5.2, checked by `optix_parity_test` and `optix_converged_test`; golden images tie the CPU of each platform to Windows' (`golden_test`, [PARITY.md](PARITY.md)); interactive frames as traced and their guides are compared on all three backends. Open: Windows CI, speed | |
 
 ---
 

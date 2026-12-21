@@ -60,6 +60,7 @@ enum : NSUInteger
     kSlotBelowThreshold = 17,
     kSlotCache = 17,  // in interactive frames
     kSlotActivePixels = 18,
+    kSlotCapture = 18,  // in interactive frames
     kSlotLightData = 19,
     kSlotLightTree = 20,
     kSlotEmitters = 21,
@@ -238,6 +239,7 @@ public:
     bool prepareScene() override { return buildScene(); }
     bool render(const FrameRequest& request) override;
     FilmView film() const override;
+    InteractiveCaptureView interactiveCapture() const override;
     int64_t activePixels() const override { return _activePixels; }
     int backgroundWork() const override { return _pipelines.pending() + (_pendingInteractive ? 1 : 0); }
     size_t geometryBytes() const override
@@ -382,6 +384,10 @@ private:
     bool _interactiveHistory = false;
     float _previousWorldToClip[16] = {};
     id<MTLBuffer> _previousInstances = nil;
+    // Interactive frames as traced, for the parity test (FrameRequest::interactiveCapture).
+    id<MTLBuffer> _capture = nil;
+    int _captureWidth = 0;
+    int _captureHeight = 0;
     uint32_t _previousInstanceCount = 0;
     uint64_t _previousShadingVersion = 0;
     id<MTLBuffer> _reuseFrame = nil;  // UcrReuseFrame
@@ -1219,6 +1225,7 @@ void MetalDevice::updateResidency()
     add(_aovLpeAccept);
     add(_cryptoIds);
     add(_previousInstances);
+    add(_capture);
     add(_reuseFrame);
     add(_cacheFrame);
     add(_cacheParameters);
@@ -1315,17 +1322,7 @@ bool MetalDevice::prepareCache()
         return true;
     if (!_cacheFrame)
     {
-        std::vector<float> parameters(UCR_CACHE_PARAMETERS);
-        std::mt19937 random(1);
-        std::uniform_real_distribution<float> small(-1e-2f, 1e-2f), even(-1.0f, 1.0f);
-        for (size_t i = 0; i < parameters.size(); ++i)
-        {
-            const size_t w = i - std::min<size_t>(i, UCR_CACHE_GRID);
-            const bool bias = w % (UCR_CACHE_WIDTH + 1) == UCR_CACHE_WIDTH;
-            parameters[i] = i < UCR_CACHE_GRID ? small(random) : bias ? 0.0f : even(random) * std::sqrt(6.0f / float(UCR_CACHE_WIDTH));
-            if (w >= 2 * UCR_CACHE_LAYER)
-                parameters[i] = bias ? -1.0f : parameters[i] * 0.1f;
-        }
+        const std::vector<float> parameters = initialCacheParameters();
         const std::vector<float> zero(UCR_CACHE_PARAMETERS * 2, 0.0f);
         const size_t bytes = parameters.size() * sizeof(float);
         _cacheParameters = makeBuffer(parameters.data(), bytes, @"radiance cache");
@@ -1356,14 +1353,24 @@ bool MetalDevice::renderInteractive(const FrameRequest& request)
         return false;
 
     UcrFrameParams params = frameParams(request);
-    params.width = uint32_t(_interactive->inputWidth());
-    params.height = uint32_t(_interactive->inputHeight());
-    params.ndcScale[0] *= float(_width) / float(params.width);
-    params.ndcScale[1] *= float(_height) / float(params.height);
-    params.samplesPerPixel = 1;
-    params.cameraKeys = 0;
-    params.debugView = UCR_DEBUG_VIEW_NONE;
-    InteractiveFrame::jitter(request.sampleIndex, params.jitter);
+    interactiveParams(params, _interactive->inputWidth(), _interactive->inputHeight());
+    // A capture is traced through pixel centres and kept as it is.
+    const bool capture = request.interactiveCapture;
+    if (capture)
+    {
+        params.flags |= UCR_FRAME_CAPTURE;
+        const size_t bytes = size_t(params.width) * size_t(params.height) * sizeof(UcrInteractiveCapture);
+        if (_capture.length < bytes)
+        {
+            _capture = makeBuffer(nullptr, bytes, @"interactive capture");
+            if (!_capture)
+                return false;
+            updateResidency();
+            [_residency commit];
+        }
+    }
+    else
+        interactiveJitter(request.sampleIndex, params.jitter);
     if (!_interactiveHistory)
     {
         std::memcpy(_previousWorldToClip, params.worldToClip, sizeof(_previousWorldToClip));
@@ -1429,6 +1436,8 @@ bool MetalDevice::renderInteractive(const FrameRequest& request)
     [_arguments setAddress:_interactive->instanceId.gpuAddress atIndex:kSlotInstanceId];
     [_arguments setAddress:_interactive->elementId.gpuAddress atIndex:kSlotElementId];
     [_arguments setAddress:_previousInstances.gpuAddress atIndex:kSlotPreviousInstances];
+    // Bound always; written only in a capture.
+    [_arguments setAddress:(capture ? _capture : _params).gpuAddress atIndex:kSlotCapture];
     _interactive->bindTrace(_arguments);
 
     NSUInteger slot = 0;
@@ -1484,8 +1493,17 @@ bool MetalDevice::renderInteractive(const FrameRequest& request)
         _previousInstances = _instanceTable;
         _previousInstanceCount = _instanceCount;
     }
+    _captureWidth = capture ? int(params.width) : 0;
+    _captureHeight = capture ? int(params.height) : 0;
     _activePixels = -1;
     return true;
+}
+
+InteractiveCaptureView MetalDevice::interactiveCapture() const
+{
+    if (_captureWidth == 0 || !_capture)
+        return {};
+    return {_captureWidth, _captureHeight, static_cast<const UcrInteractiveCapture*>(_capture.contents)};
 }
 
 bool MetalDevice::render(const FrameRequest& request)

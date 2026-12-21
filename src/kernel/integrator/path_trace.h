@@ -41,7 +41,8 @@ struct UcrHit
     bool hit;
 };
 
-// The variant for interactive frames (material_types.h); the CPU backend has none.
+// The variant for interactive frames (material_types.h). The backends without pipeline variants
+// look at the frame, and at whether the scene has reservoirs or a cache (reuse.h, cache.h).
 #if defined(__METAL_VERSION__)
 constant bool ucr_feature_interactive_fc [[function_constant(9)]];
 constant bool ucr_feature_interactive =
@@ -53,7 +54,7 @@ constant bool ucr_feature_curves = is_function_constant_defined(ucr_feature_curv
 constant bool ucr_feature_motion_fc [[function_constant(12)]];
 constant bool ucr_feature_motion = is_function_constant_defined(ucr_feature_motion_fc) ? ucr_feature_motion_fc : false;
 #else
-#define ucr_feature_interactive false
+#define ucr_feature_interactive ((params.flags & UCR_FRAME_INTERACTIVE) != 0u)
 #define ucr_feature_curves true
 #define ucr_feature_motion true
 #endif

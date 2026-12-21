@@ -21,6 +21,9 @@ using Object = void*;
 constexpr int kFormatFloat3 = 3;
 constexpr int kQualityBalanced = 5;
 constexpr int kQualityHigh = 6;
+constexpr int kDeviceTypeCpu = 1;
+constexpr int kDeviceTypeMetal = 5;
+constexpr int kStorageHost = 1;
 
 struct Api
 {
@@ -30,6 +33,7 @@ struct Api
     int (*getDeviceInt)(Object device, const char* name);
     int (*getDeviceError)(Object device, const char** message);
     Object (*newBuffer)(Object device, size_t size);
+    Object (*newBufferWithStorage)(Object device, size_t size, int storage);
     void (*releaseBuffer)(Object buffer);
     void* (*getBufferData)(Object buffer);
     void (*writeBuffer)(Object buffer, size_t offset, size_t size, const void* from);
@@ -80,7 +84,9 @@ bool load(void* library, Api* api)
            load(library, "oidnReleaseDevice", &api->releaseDevice) &&
            load(library, "oidnGetDeviceInt", &api->getDeviceInt) &&
            load(library, "oidnGetDeviceError", &api->getDeviceError) &&
-           load(library, "oidnNewBuffer", &api->newBuffer) && load(library, "oidnReleaseBuffer", &api->releaseBuffer) &&
+           load(library, "oidnNewBuffer", &api->newBuffer) &&
+           load(library, "oidnNewBufferWithStorage", &api->newBufferWithStorage) &&
+           load(library, "oidnReleaseBuffer", &api->releaseBuffer) &&
            load(library, "oidnGetBufferData", &api->getBufferData) &&
            load(library, "oidnWriteBuffer", &api->writeBuffer) && load(library, "oidnReadBuffer", &api->readBuffer) &&
            load(library, "oidnNewFilter", &api->newFilter) && load(library, "oidnReleaseFilter", &api->releaseFilter) &&
@@ -117,9 +123,9 @@ public:
             releaseBuffers();
             _width = width;
             _height = height;
-            _color = _api.newBuffer(_device, bytes);
-            _albedo = _api.newBuffer(_device, bytes);
-            _normal = _api.newBuffer(_device, bytes);
+            _color = newHostBuffer(bytes);
+            _albedo = newHostBuffer(bytes);
+            _normal = newHostBuffer(bytes);
             if (!_color || !_albedo || !_normal ||
                 !makeFinalFilter(&_albedoFilter, "albedo", _albedo, false, why) ||
                 !makeFinalFilter(&_normalFilter, "normal", _normal, false, why) ||
@@ -182,9 +188,10 @@ public:
         {
             releaseImages();
             const size_t bytes = size_t(width) * size_t(height) * kPixel;
+            // The renderer writes the images and the viewport reads them while the denoiser runs.
             for (Object& buffer : _imageBuffers)
             {
-                buffer = _api.newBuffer(_device, bytes);
+                buffer = newHostBuffer(bytes);
                 if (failed(why) || !buffer || !_api.getBufferData(buffer))
                 {
                     if (why && why->empty())
@@ -261,6 +268,17 @@ public:
 private:
     static constexpr int kFilters = 4;  // of each Care: albedo, normal, colour to either output
     static constexpr int kOutput = 3;   // the first of two outputs: one is shown while the other is written
+
+    // A buffer the CPU may write and read at any time. OIDN's CUDA, HIP and SYCL devices give
+    // managed memory, which on Windows the CPU must not touch while the GPU works (another thread may
+    // be rendering on it), so theirs are pinned memory of the host; the CPU's and Metal's buffers are
+    // the host's already.
+    Object newHostBuffer(size_t bytes) const
+    {
+        const int type = _api.getDeviceInt(_device, "type");
+        return type == kDeviceTypeCpu || type == kDeviceTypeMetal ? _api.newBuffer(_device, bytes)
+                                                                   : _api.newBufferWithStorage(_device, bytes, kStorageHost);
+    }
 
     float* data(int buffer) const { return static_cast<float*>(_api.getBufferData(_imageBuffers[buffer])); }
 

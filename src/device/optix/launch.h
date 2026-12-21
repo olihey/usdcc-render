@@ -6,9 +6,38 @@
 
 #include "kernel/film/aov_types.h"
 #include "kernel/film/film_types.h"
+#include "kernel/integrator/interactive_types.h"
 #include "kernel/integrator/scene_view.h"
 #include "kernel/scene/scene_types.h"
 #include "kernel/scene/texture_sample.h"
+
+// An interactive frame's own buffers (device/optix/optix_interactive.h): what it traces for the
+// denoiser at the size it is traced at, and what the denoiser made of it at its own.
+struct UcrOptixInteractive
+{
+    // The denoiser's layers, rows top-down, layerWidth x layerHeight: the frame at the top left,
+    // its last row and column repeated to the size the denoiser takes (optix_interactive.h).
+    uint32_t layerWidth;
+    uint32_t layerHeight;
+    ucr_float4* color;
+    ucr_float4* albedo;
+    float* normal;          // three floats a pixel, camera space
+    float* flow;            // two: from where the point was in the frame before, in traced pixels
+    float* trust;           // one: how far the flow is to be believed
+    float* depth;           // and what the film shows of the frame besides colour
+    int32_t* primId;
+    int32_t* instanceId;
+    int32_t* elementId;
+    UcrInteractiveCapture* capture;  // for tests (FrameRequest::interactiveCapture)
+    const UcrInstanceGpu* previousInstances;
+    float worldToView[9];   // the camera's rotation, rows for row vectors
+    const ucr_float4* denoised;  // the frame denoised, at the top left of rows of denoisedPitch
+    uint32_t denoisedPitch;
+    uint32_t denoisedWidth;
+    uint32_t denoisedHeight;
+    ucr_float4* shown;      // the last image presented, at the film's size, which the film fades in over
+    UcrCacheFrame cache;    // the radiance cache, when the frame uses it
+};
 
 struct UcrOptixLaunch
 {
@@ -28,4 +57,5 @@ struct UcrOptixLaunch
     // an any-hit program, which compares the instance's whole linkMask.
     uint32_t linkAnyHit;
     uint8_t linkVisibility[32];
+    UcrOptixInteractive interactive;
 };

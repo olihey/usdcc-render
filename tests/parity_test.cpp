@@ -1271,10 +1271,138 @@ void testConverged(const std::string& scenes, int samples)
 
 }  // namespace
 
+// ================================================================================================
+// Interactive frames: what each backend traces for its denoiser (kernel/integrator/interactive.h),
+// before it is denoised, is the CPU's. Two frames with the camera moved between them, so that
+// motion and the light samples reused from the frame before are compared too.
+// ================================================================================================
+Images capturedFrame(Viewport& view, const std::string& label)
+{
+    const VtDictionary stats = view.stats();
+    const VtFloatArray floats =
+        VtDictionaryGet<VtFloatArray>(stats, "interactiveCapture", VtDefault = VtFloatArray());
+    const int width = VtDictionaryGet<int>(stats, "interactiveCaptureWidth", VtDefault = 0);
+    const int height = VtDictionaryGet<int>(stats, "interactiveCaptureHeight", VtDefault = 0);
+    const bool whole = width == kSize && height == kSize && floats.size() == size_t(kSize * kSize) * 22u;
+    check(whole, label + ": the backend kept the frame at " + std::to_string(kSize) + "x" + std::to_string(kSize) +
+                     " (it kept " + std::to_string(width) + "x" + std::to_string(height) + ")");
+    if (!whole)
+        return {};
+    // Channels of the capture (UcrInteractiveCapture), up to four an image.
+    const std::pair<const char*, std::pair<int, int>> layout[] = {
+        {"color", {0, 4}},   {"depth", {4, 1}},      {"motion", {5, 2}},     {"normal", {7, 3}},
+        {"diffuse", {10, 3}}, {"specular", {13, 3}}, {"roughness", {16, 1}}, {"hitDistance", {17, 1}},
+        {"noiseFree", {18, 1}}, {"primId", {19, 1}}, {"instanceId", {20, 1}}, {"elementId", {21, 1}},
+    };
+    Images images;
+    for (const auto& [name, at] : layout)
+    {
+        Image image(size_t(kSize * kSize) * 4, 0.0f);
+        for (size_t p = 0; p < size_t(kSize * kSize); ++p)
+            for (int c = 0; c < at.second; ++c)
+                image[p * 4 + size_t(c)] = floats[p * 22u + size_t(at.first + c)];
+        images[name] = std::move(image);
+    }
+    return images;
+}
+
+// The share of pixels where a guide is further apart than tolerance in any channel.
+void checkGuideParity(const std::string& label, const Image& test, const Image& ref, double tolerance,
+                      double maxApart = 0.01)
+{
+    size_t apart = 0;
+    double sum = 0.0;
+    const size_t pixels = test.size() / 4;
+    for (size_t p = 0; p < pixels; ++p)
+    {
+        double most = 0.0;
+        for (size_t c = 0; c < 4; ++c)
+            most = std::max(most, std::abs(double(test[p * 4 + c]) - double(ref[p * 4 + c])));
+        sum += most;
+        apart += most > tolerance ? 1 : 0;
+    }
+    char text[200];
+    std::snprintf(text, sizeof(text), "%s: meanAbs=%.5f, %.3f%% > %g", label.c_str(), sum / double(pixels),
+                  100.0 * double(apart) / double(pixels), tolerance);
+    check(double(apart) / double(pixels) < maxApart, text);
+}
+
+void testInteractiveParity(const std::string& scenes)
+{
+    struct Case
+    {
+        const char* name;
+        const char* file;
+        GfVec3d eye;
+        GfVec3d moved;
+    };
+    const Case cases[] = {
+        {"features", "m1_features.usda", {3, 2.5, 5}, {3.3, 2.4, 4.8}},
+        {"materials", "m2_materials.usda", {0, 4, 12}, {0.6, 4, 11.9}},
+        {"lights", "m3_lights.usda", {0, 4, 12}, {0.6, 4, 11.9}},
+    };
+    for (const Case& c : cases)
+    {
+        Images frames[2][2];  // backend, frame
+        double seconds[2] = {0.0, 0.0};
+        for (int i = 0; i < 2; ++i)
+        {
+            UsdStageRefPtr stage = openScene(scenes + "/" + c.file)();
+            Viewport view(stage, c.eye, 1, {});
+            const std::string backend = i == 0 ? gOptions.test : gOptions.ref;
+            view.set("ucr:backend", VtValue(backend));
+            view.set("ucr:interactiveCapture", VtValue(true));
+            view.set("ucr:interactiveScale", VtValue(1.0f));
+            const auto start = std::chrono::steady_clock::now();
+            view.at(0);
+            frames[i][0] = capturedFrame(view, std::string("interactive_") + c.name + " on " + backend);
+            view.look(c.moved);
+            view.at(0);
+            frames[i][1] = capturedFrame(view, std::string("interactive_") + c.name + " moved, on " + backend);
+            seconds[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        }
+        std::printf("interactive_%s: %s %.2f s, %s %.2f s\n", c.name, gOptions.test.c_str(), seconds[0],
+                    gOptions.ref.c_str(), seconds[1]);
+        for (int f = 0; f < 2; ++f)
+        {
+            const Images& test = frames[0][f];
+            const Images& ref = frames[1][f];
+            if (test.empty() || ref.empty())
+                continue;
+            const std::string name = std::string("interactive_") + c.name + (f ? "_moved" : "");
+            reportCase(name, test, ref, seconds);
+            // Something to compare: light, and after the camera moved, motion.
+            double light = 0.0, motion = 0.0;
+            for (size_t p = 0; p < size_t(kSize * kSize); ++p)
+            {
+                light += ref.at("color")[p * 4] + ref.at("color")[p * 4 + 1] + ref.at("color")[p * 4 + 2];
+                motion += std::hypot(ref.at("motion")[p * 4], ref.at("motion")[p * 4 + 1]);
+            }
+            motion /= double(kSize * kSize);
+            check(light > 0.0, name + ": there is something to see");
+            if (f == 1)
+                check(motion > 0.5, name + ": the camera moved by " + std::to_string(motion) + " pixels on average");
+            const Stats d = compareColor(test.at("color"), ref.at("color"));
+            char text[200];
+            std::snprintf(text, sizeof(text), "%s/color: relMean=%.2f%% tileRelRms=%.2f%% apart=%.2f%%",
+                          name.c_str(), d.relMean * 100.0, d.tileRelRms * 100.0, d.apart * 100.0);
+            check(d.relMean < 0.01 && d.apart < 0.03, text);
+            checkDepthParity(name + "/depth", test.at("depth"), ref.at("depth"));
+            checkIdParity(name + "/primId", test.at("primId"), ref.at("primId"));
+            checkIdParity(name + "/instanceId", test.at("instanceId"), ref.at("instanceId"));
+            for (const char* guide : {"normal", "diffuse", "specular", "roughness", "noiseFree"})
+                checkGuideParity(name + "/" + guide, test.at(guide), ref.at(guide), 0.01);
+            checkGuideParity(name + "/motion", test.at("motion"), ref.at("motion"), 0.01);
+            checkGuideParity(name + "/hitDistance", test.at("hitDistance"), ref.at("hitDistance"), 0.01, 0.02);
+        }
+    }
+}
+
 int main(int argc, char** argv)
 {
     std::string scenes = "tests/scenes";
     int convergedSamples = 256;
+    bool interactiveOnly = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -1287,6 +1415,8 @@ int main(int argc, char** argv)
             gOptions.goldens = argv[++i];
         else if (arg == "--converged")
             gOptions.converged = true;
+        else if (arg == "--interactive")
+            interactiveOnly = true;
         else if (arg == "--samples" && hasValue)
             convergedSamples = std::atoi(argv[++i]);
         else if (!arg.empty() && arg[0] != '-')
@@ -1295,7 +1425,7 @@ int main(int argc, char** argv)
         {
             std::fprintf(stderr,
                          "usage: parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] "
-                         "[--converged [--samples N]] [scenes]\n");
+                         "[--converged [--samples N] | --interactive] [scenes]\n");
             return 2;
         }
     }
@@ -1327,6 +1457,13 @@ int main(int argc, char** argv)
         testConverged(scenes, convergedSamples);
         return failures == 0 ? 0 : 1;
     }
+    if (interactiveOnly)
+    {
+        if (!fromGoldens())
+            testInteractiveParity(scenes);
+        writeReport();
+        return failures == 0 ? 0 : 1;
+    }
     testSceneParity(scenes);
     testAllAovsParity(scenes);
     testCurvesAndPointsParity();
@@ -1339,6 +1476,9 @@ int main(int argc, char** argv)
 #endif
     testChiangHairAndMipParity();
     testHazards();
+    // The goldens are of the film alone.
+    if (!fromGoldens())
+        testInteractiveParity(scenes);
     writeReport();
     cleanupTempFiles();
     return failures == 0 ? 0 : 1;

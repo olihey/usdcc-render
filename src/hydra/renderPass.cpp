@@ -271,8 +271,11 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     }
     const std::string debugView =
         _renderDelegate->GetRenderSetting<std::string>(HdUcrSettingsTokens->debugView, "none");
+    // For tests (parity_test): every change is one interactive frame, kept as traced
+    // (FrameRequest::interactiveCapture), and the film takes no samples.
+    const bool capture = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->interactiveCapture, false);
     bool viewportDenoise =
-        _renderDelegate->IsForViewport() && region == wholeBuffer && debugView == "none" &&
+        !capture && _renderDelegate->IsForViewport() && region == wholeBuffer && debugView == "none" &&
         _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->viewportDenoise, true) &&
         (!_viewportDenoiser || _viewportDenoiser->state() != ucr::ViewportDenoiser::State::Failed);
     if (!viewportDenoise)
@@ -482,8 +485,11 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.interactiveCache = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->interactiveCache, false);
     // Asked for every time, so that they are ready before the first change comes. Until then
     // changes go to the film.
+    request.interactiveCapture = capture;
     const bool ready = interactive && device->prepareInteractive(width, height, scale);
-    if (ready && edited)
+    if (capture)
+        _settleFrames = restart ? 1 : _settleFrames;
+    else if (ready && edited)
         _settleFrames = 1 + kSettleFrames;
     else if (!ready)
         _settleFrames = 0;
@@ -497,15 +503,21 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     {
         // One frame a call: what moves next is a frame away.
         request.interactive = true;
-        request.sampleIndex = _interactiveFrames++;
+        request.sampleIndex = _interactiveFrames;
         const GfMatrix4d viewToClip = renderPassState->GetProjectionMatrix();
         std::copy(viewToClip.data(), viewToClip.data() + 16, request.viewToClip);
         if (!device->render(request))
         {
-            TF_WARN("usdcc Render: the %s backend failed to render an interactive frame",
-                    ucr::backendName(device->backend()));
+            // With capture the backend may not be ready yet (Metal makes its upscaler in the
+            // background): the next call tries again.
+            if (capture)
+                _converged = false;
+            else
+                TF_WARN("usdcc Render: the %s backend failed to render an interactive frame",
+                        ucr::backendName(device->backend()));
             return;
         }
+        ++_interactiveFrames;
         rendered = true;
         --_settleFrames;
         _fadeFromInteractive = true;
@@ -516,7 +528,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _fades = _fadeFromInteractive && !(viewportDenoise && _viewportDenoiser->state() == ucr::ViewportDenoiser::State::Ready);
     request.blendSamples =
         _fades ? std::min({kFadeSamples, maxSamples, noiseThreshold > 0.0f ? minSamples : maxSamples}) : 0u;
-    while (!interactiveFrame && _samples < maxSamples && !_allStopped && !_denoisedConverged)
+    while (!capture && !interactiveFrame && _samples < maxSamples && !_allStopped && !_denoisedConverged)
     {
         request.sampleIndex = _samples;
         request.samplesPerPixel = 1;
@@ -536,7 +548,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const bool wasConverged = _converged && !restart;
     const bool canFinish = _refinedView == _lastView;
     const bool sampled = _samples >= maxSamples || _allStopped || _denoisedConverged;
-    _converged = sampled && canFinish;
+    _converged = capture ? _settleFrames == 0 : sampled && canFinish;
     const ucr::FilmView film = device->film();
     bool newlyDenoised = false;
     if (viewportDenoise && !interactiveFrame && _samples >= request.blendSamples)
@@ -568,6 +580,30 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         progress.aovMetadata = _aovMetadata;
         progress.denoiseMs = _viewport && _denoiseMs == 0.0 ? _viewportDenoiser->milliseconds() : _denoiseMs;
         progress.denoisedSamples = !_denoised.empty() ? _samples : _viewport ? _viewportSamples : 0u;
+        if (capture && _interactiveFrames > 0)
+        {
+            const ucr::InteractiveCaptureView kept = device->interactiveCapture();
+            if (kept.samples)
+            {
+                const size_t pixels = size_t(kept.width) * size_t(kept.height);
+                auto floats = std::make_shared<VtFloatArray>(pixels * UCR_INTERACTIVE_CAPTURE_FLOATS);
+                static_assert(sizeof(UcrInteractiveCapture) == UCR_INTERACTIVE_CAPTURE_FLOATS * sizeof(float),
+                              "the capture is floats and ids");
+                for (size_t p = 0; p < pixels; ++p)
+                {
+                    const UcrInteractiveCapture& c = kept.samples[p];
+                    float* to = floats->data() + p * UCR_INTERACTIVE_CAPTURE_FLOATS;
+                    std::memcpy(to, &c, sizeof(c));
+                    to[19] = float(c.primId);
+                    to[20] = float(c.instanceId);
+                    to[21] = float(c.elementId);
+                }
+                progress.capture = floats;
+                progress.captureWidth = kept.width;
+                progress.captureHeight = kept.height;
+                progress.captureFrame = _interactiveFrames - 1;
+            }
+        }
         _renderDelegate->SetProgress(progress);
     }
     if (!interactiveFrame)

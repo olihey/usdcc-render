@@ -48,6 +48,19 @@ struct SceneCounts
 };
 UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, const SceneCounts& counts);
 
+// Interactive frames (kernel/integrator/interactive.h): the size a film's are traced at,
+void interactiveSize(int width, int height, float scale, int* inputWidth, int* inputHeight);
+// the jitter of one, from the pixel centre in traced pixels with y up (Halton 2, 3 over 32 frames),
+void interactiveJitter(uint32_t frame, float* out);
+// and frameParams for one traced at inputWidth x inputHeight: a sample a pixel through the lens's
+// centre at the frame's own time, without a debug view. Its jitter and the frame before it are the
+// backend's to fill in.
+void interactiveParams(UcrFrameParams& params, int inputWidth, int inputHeight);
+// The radiance cache's parameters before it has learnt anything (kernel/integrator/cache.h): small
+// features, the layers' weights at random for their width, the last layer's tenfold smaller and its
+// biases at -1 (little light, at first).
+std::vector<float> initialCacheParameters();
+
 // A frame's AOVs but for its pointers.
 UcrAovFrame aovFrame(const FrameRequest& request);
 

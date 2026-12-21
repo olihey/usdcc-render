@@ -63,6 +63,8 @@ The cases, each rendered at 160×160 on both sides:
    - `inside_point`: the camera inside a glass sphere;
    - `straight_curves`: the joints and the ends of wide straight curves, close up;
    - `deforming`: a mesh, points and curves whose points move while the shutter is open.
+5. Interactive frames (`interactive_features`, `_materials`, `_lights`), before and after the camera
+   moves, below.
 
 The measures (`compareColor`): **relMean**, the difference of the image means over the larger;
 **apart**, the share of pixels more than 5% apart in some channel; **tileRelRms**, the RMS of the
@@ -72,6 +74,21 @@ The thresholds, per case in the source, are mostly relMean < 1% and apart < 3% f
 relMean < 1.5–2%, tileRelRms < 3–5% for the features; path guiding gets relMean < 3% and
 tileRelRms < 12%, because its training sums arrive in another order on a GPU and so its paths go
 other ways.
+
+### Interactive frames
+
+The denoised frame cannot be compared: MetalFX and OptiX's denoiser are different networks, and the
+CPU has none. What they are given can. With `ucr:interactiveCapture` (for tests), every change is one
+interactive frame (`kernel/integrator/interactive.h`) traced through the pixels' centres, at full
+size, and kept as traced: its colour, depth, ids and every guide, which the render stats return
+(`interactiveCapture`). The CPU traces the same frame. Each case is a frame of a scene and one after
+the camera moved a little, which has motion (4.5–5.6 pixels on average) and, from the second frame
+on, light sample reuse across frames.
+
+Colour is held to what the scenes are (relMean < 1%, apart < 3%), depth and ids as in the AOVs; the
+normals, albedos, roughness, the denoise mask and the motion per pixel: more than 0.01 off in at
+most 1% of the pixels; the distance to what a glossy bounce hit in at most 2%, since a path that
+rounding sends elsewhere hits something else.
 
 ### Converged
 
@@ -169,6 +186,8 @@ OptiX against the CPU, RTX 4090 and 32 threads, at the state of this page:
 | glass points and curves, camera inside a glass point | 0.00% | ≤ 0.2% |
 | straight curves, deforming points and curves | 0.02–0.05% | 0.2–0.3% |
 | converged, all scenes | ratio 1.00, guiding 0.93–1.07 | |
+| interactive frames as traced: colour | 0.00% | ≤ 0.01% |
+| their depth, ids, normals, albedos, roughness, denoise mask, motion, hit distance | identical: no value 0.01 apart | |
 
 The CPU of Windows against its own goldens is exact but for the halfs' rounding (relMean ≤ 0.02%).
 The CPU of macOS (Apple clang 21, arm64) against them: every case within its checks but the colour

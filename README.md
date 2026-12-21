@@ -67,10 +67,11 @@ without one and renders on the CPU there. `auto` picks OptiX when it starts; whe
 log says why and the `backend` render stat says `cpu`.
 
 The kernels are compiled at build time by NVRTC, not `nvcc` (`cmake/UcrCuda.cmake` says why),
-into `ucr_kernels.ptx` beside `plugInfo.json`, without fused multiply-adds and without fast math,
-so that they compute what the CPU computes. OptiX compiles that PTX for the GPU the first time it
-runs (about 20 s) and keeps the result in its disk cache, so later starts take a fraction of a
-second. `UCR_OPTIX_LOG=1` to `4` sets how much OptiX logs (warnings with `UCR_VERBOSE`, else
+into `ucr_kernels.ptx` (the film's programs) and `ucr_interactive.ptx` (those of frames while
+navigating) beside `plugInfo.json`, without fused multiply-adds and without fast math, so that they
+compute what the CPU computes. OptiX compiles each for the GPU the first time it runs (about 35 s;
+the second in the background, the viewport showing the film until it is there) and keeps the
+result in its disk cache, so later starts take a fraction of a second. `UCR_OPTIX_LOG=1` to `4` sets how much OptiX logs (warnings with `UCR_VERBOSE`, else
 errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
 
 Volumes need an OpenUSD install that was built with OpenVDB. Configuring prints which one it found,
@@ -131,6 +132,10 @@ A light joins a light group with the attribute `inputs:ucr:lightGroup` (or Rende
 it is first needed. `UCR_OIDN_LIBRARY` names its library, as an environment variable or when
 configuring with CMake; a copy beside the plugin's kernels is found by itself, and on macOS
 common Homebrew (`/opt/homebrew/lib`, `/usr/local/lib`) and Blender installs are checked as fallbacks.
+On Windows, OpenUSD does not ship it: OIDN's own release (`oidn-2.5.1.x64.windows.zip`) works,
+named with `-DUCR_OIDN_LIBRARY=<its bin>/OpenImageDenoise.dll`, and denoises on an NVIDIA GPU with
+its CUDA device (the images stay in pinned memory of the host, which the CPU may write while the GPU
+works).
 Without it images stay as rendered, with a warning if `ucr:denoise` asked for it.
 An application that renders an image in tiles gets each tile denoised alone,
 which may show at their edges: render whole frames with it.
@@ -145,7 +150,7 @@ bytecode of every compiled material.
 
 | Key | Default | |
 |---|---|---|
-| `ucr:backend` | `auto` | `auto` (Metal, else OptiX, where available), `metal`, `optix` or `cpu` (Embree). OptiX and the CPU render final quality only, no frames while navigating |
+| `ucr:backend` | `auto` | `auto` (Metal, else OptiX, where available), `metal`, `optix` or `cpu` (Embree). The CPU renders final quality only, no frames while navigating |
 | `ucr:maxSamples` | 256 | Samples per pixel; the image is converged after these |
 | `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off), with 8×8 tile compaction on Metal and 16×16-tile denoiser-aware early stopping in denoised viewports. Lower is cleaner and slower; 0.01 is a final-frame level |
 | `ucr:minSamples` | 16 | Samples every pixel takes before adaptive sampling may stop it |
@@ -159,7 +164,7 @@ bytecode of every compiled material.
 | `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |
 | `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
-| `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX; the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Metal only |
+| `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX (Metal) or OptiX's temporal denoiser (OptiX); the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Not on the CPU |
 | `ucr:interactiveScale` | 0.5 | Resolution of those frames, 0.5 to 1. 0.67 is sharper and costs about 45% more per frame |
 | `ucr:interactiveReuse` | on | Those frames choose their light samples among the last frame's too (ReSTIR): 26-67% less error where lights are sampled, for about 1 ms |
 | `ucr:interactiveCache` | off | Experiment: those frames' paths end at a small neural network that learns the light as you move. Better in some scenes, worse in others (design doc, §11.4) |

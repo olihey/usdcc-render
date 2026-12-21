@@ -172,6 +172,13 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     stats["denoisedSamples"] = VtValue(int(progress.denoisedSamples));
     if (progress.aovMetadata)
         stats["aovMetadata"] = VtValue(*progress.aovMetadata);
+    if (progress.capture)
+    {
+        stats["interactiveCapture"] = VtValue(*progress.capture);
+        stats["interactiveCaptureWidth"] = VtValue(progress.captureWidth);
+        stats["interactiveCaptureHeight"] = VtValue(progress.captureHeight);
+        stats["interactiveCaptureFrame"] = VtValue(int(progress.captureFrame));
+    }
     // For an application to show as it is: samples taken of the most there will be.
     stats["progressText"] = VtValue(std::to_string(progress.samples) + "/" + std::to_string(progress.maxSamples));
     return stats;

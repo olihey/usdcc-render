@@ -4,6 +4,7 @@
 #include "core/lpe.h"
 #include "core/scene.h"
 #include "kernel/film/aov_types.h"
+#include "kernel/integrator/interactive_types.h"
 
 #include <cstdint>
 #include <memory>
@@ -92,6 +93,19 @@ struct FrameRequest
     // Samples over which the film fades in over the last interactive frame; 0 shows the film
     // alone.
     uint32_t blendSamples = 0;
+    // For tests: interactive frames through the pixels' centres, so that every backend traces the
+    // same rays, kept as they were traced (Device::interactiveCapture). Backends without a denoiser
+    // render them too, then.
+    bool interactiveCapture = false;
+};
+
+// The last interactive frame of FrameRequest::interactiveCapture, at the size it was traced at,
+// rows bottom-up; valid until the next render().
+struct InteractiveCaptureView
+{
+    int width = 0;
+    int height = 0;
+    const UcrInteractiveCapture* samples = nullptr;
 };
 
 // A view of the finished film, valid until the next render() or until the device is destroyed.
@@ -142,6 +156,7 @@ public:
     // The pixels still taking samples after the last render(); -1 when the backend does not
     // sample adaptively.
     virtual int64_t activePixels() const { return -1; }
+    virtual InteractiveCaptureView interactiveCapture() const { return {}; }
     // Pipelines and upscalers still being made in the background.
     virtual int backgroundWork() const { return 0; }
 

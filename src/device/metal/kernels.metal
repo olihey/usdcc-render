@@ -6,6 +6,7 @@
 #include "device/metal/metal_textures.h"
 #include "kernel/compat/compat.h"
 #include "kernel/film/film.h"
+#include "kernel/integrator/interactive.h"
 #include "kernel/integrator/solids.h"
 
 using namespace metal::raytracing;
@@ -185,6 +186,7 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device float* guideCounts [[buffer(24)]],
                                   device const float* guideModel [[buffer(25)]],
                                   device const UcrInstanceGpu* previousInstances [[buffer(26), function_constant(ucr_feature_interactive_fc)]],
+                                  device UcrInteractiveCapture* capture [[buffer(18), function_constant(ucr_feature_interactive_fc)]],
                                   device const uint32_t* activeTiles [[buffer(26), function_constant(ucr_feature_film)]],
                                   constant UcrAovFrame& aovFrame [[buffer(27)]],
                                   device const float* motionKeys [[buffer(28)]],
@@ -288,64 +290,26 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
 
     if (ucr_feature_interactive)
     {
-        UcrRng rng = ucr_rng_init(gid.x, gid.y, params.sampleIndex, params.seed);
-        float unused0, unused1;
-        ucr_rng_next2(rng, unused0, unused1);  // the film's jitter: keeps the dimensions the same
-        // Through the lens's centre: one sample of a wide lens is more noise than MetalFX takes out.
-        float3 origin, direction;
-        const float px = float(gid.x) + 0.5f + params.jitter[0];
-        const float py = float(gid.y) + 0.5f + params.jitter[1];
-        ucr_camera_ray(params, px, py, params.frameTime, 0.0f, 0.0f, origin, direction);
-        const UcrRayDiff rayDiff =
-            ucr_camera_ray_diff(params, px, py, params.frameTime, 0.0f, 0.0f, origin, direction);
-        UcrPrimaryAovs aovs;
-        aovs.alpha = 0.0f;
-        aovs.depth = 1.0f;
-        aovs.primId = aovs.instanceId = aovs.elementId = -1;
-        aovs.position = aovs.objectPosition = origin + direction * 1e6f;
-        aovs.instance = UCR_NO_EMITTER;
-        aovs.normal = -direction;
-        aovs.diffuseAlbedo = float3(1.0f);
-        aovs.specularAlbedo = float3(0.0f);
-        aovs.roughness = 1.0f;
-        aovs.specularHitDistance = 0.0f;
-        aovs.noiseFree = 1.0f;
-        float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, true, aovs, aov, 0.0f, rayDiff);
-        if (!all(isfinite(l)))
-            l = float3(0.0f);
-
-        // Where this point was in the last frame: the camera then, and its instance's place
-        // then if the same prim is still at that index.
-        float3 before = aovs.position;
-        if (aovs.instance < params.previousInstanceCount)
-        {
-            const UcrInstanceGpu now = instances[aovs.instance], then = previousInstances[aovs.instance];
-            if (now.primId == then.primId && now.instanceId == then.instanceId)
-                before = ucr_instance_point(then, aovs.objectPosition);
-        }
-        float w = 1.0f, beforeW = 1.0f;
-        const float3 clip = ucr_transform_point_rows(params.worldToClip, aovs.position, w);
-        const float3 beforeClip = ucr_transform_point_rows(params.previousWorldToClip, before, beforeW);
-        float2 motion = (beforeClip.xy - clip.xy) / float2(params.ndcScale[0], params.ndcScale[1]);
-        if (!(beforeW > 0.0f) || !all(isfinite(motion)))
-            motion = float2(0.0f);
-
+        const UcrInteractiveSample s =
+            ucr_interactive_pixel(params, scene, tracer, textures, aov, previousInstances, gid.x, gid.y);
         // MetalFX has its rows top-down, the film bottom-up.
         const uint2 at = uint2(gid.x, params.height - 1u - gid.y);
-        colorOut.write(float4(min(l, float3(60000.0f)), aovs.alpha), at);
-        depthOut.write(float4(aovs.depth), at);
-        motionOut.write(float4(motion.x, -motion.y, 0.0f, 0.0f), at);
-        diffuseOut.write(float4(aovs.diffuseAlbedo, 1.0f), at);
-        specularOut.write(float4(aovs.specularAlbedo, 1.0f), at);
-        normalOut.write(float4(aovs.normal, 0.0f), at);
-        roughnessOut.write(float4(aovs.roughness), at);
-        hitDistanceOut.write(float4(max(aovs.specularHitDistance, 0.0f)), at);
+        colorOut.write(s.color, at);
+        depthOut.write(float4(s.depth), at);
+        motionOut.write(float4(s.motionX, -s.motionY, 0.0f, 0.0f), at);
+        diffuseOut.write(float4(s.diffuseAlbedo, 1.0f), at);
+        specularOut.write(float4(s.specularAlbedo, 1.0f), at);
+        normalOut.write(float4(s.normal, 0.0f), at);
+        roughnessOut.write(float4(s.roughness), at);
+        hitDistanceOut.write(float4(s.hitDistance), at);
         reactiveOut.write(float4(params.reactive), at);
-        noiseFreeOut.write(float4(aovs.noiseFree), at);
-        depth[pixel] = aovs.depth;
-        primId[pixel] = aovs.primId;
-        instanceId[pixel] = aovs.instanceId;
-        elementId[pixel] = aovs.elementId;
+        noiseFreeOut.write(float4(s.noiseFree), at);
+        depth[pixel] = s.depth;
+        primId[pixel] = s.primId;
+        instanceId[pixel] = s.instanceId;
+        elementId[pixel] = s.elementId;
+        if ((params.flags & UCR_FRAME_CAPTURE) != 0u)
+            ucr_interactive_capture(capture + pixel, s);
         return;
     }
 
@@ -515,104 +479,21 @@ kernel void ucr_reweight_kernel(constant UcrFrameParams& params [[buffer(0)]],
 
 // The radiance cache learns (kernel/integrator/cache.h). Each thread takes one sample through the
 // network and back; a SIMD group adds its threads' gradients up before they go to memory.
+struct UcrCacheSimdGroup
+{
+    float sum(float v) const { return simd_sum(v); }
+    bool first() const { return simd_is_first(); }
+};
+
 kernel void ucr_cache_gradient_kernel(constant UcrCacheFrame& cache [[buffer(17)]],
                                       uint id [[thread_position_in_grid]])
 {
-    constexpr uint W = UCR_CACHE_WIDTH, R = W + 1u;
-    device const UcrCacheSample& sample = cache.samples[min(id, cache.sampleCount - 1u)];
-    const bool valid = id < cache.sampleCount && sample.valid > 0.0f;
-    const float count = simd_sum(valid ? 1.0f : 0.0f);
-    if (count == 0.0f)
-        return;
-    const float3 p(sample.position[0], sample.position[1], sample.position[2]);
-    const float3 n(sample.normal[0], sample.normal[1], sample.normal[2]);
-    const float3 v(sample.view[0], sample.view[1], sample.view[2]);
-    const float3 eye(cache.eye[0], cache.eye[1], cache.eye[2]);
-    float a[W], b[W], c[W], o[3];
-    for (uint i = 0; i < W; ++i)
-        a[i] = 0.0f;
-    if (valid)
-        ucr_cache_inputs(cache.parameters, p, n, v, sample.roughness, eye, a);
-    device const float* w = cache.parameters + UCR_CACHE_GRID;
-    device atomic_float* g = reinterpret_cast<device atomic_float*>(cache.gradients);
-    device atomic_float* gw = g + UCR_CACHE_GRID;
-    ucr_cache_layer(w, a, W, true, b);
-    ucr_cache_layer(w + UCR_CACHE_LAYER, b, W, true, c);
-    ucr_cache_layer(w + 2u * UCR_CACHE_LAYER, c, 3u, false, o);
-
-    // Squared error relative to the answer itself, which is right on average.
-    float d3[3], d2[W], d1[W];
-    for (uint k = 0; k < 3u; ++k)
-    {
-        const float y = exp(clamp(o[k], -12.0f, 8.0f));
-        const float e = (y - sample.light[k]) * y / ((y + 0.01f) * (y + 0.01f));
-        d3[k] = valid ? clamp(e, -16.0f, 1.0f) : 0.0f;
-    }
-    for (uint i = 0; i < W; ++i)
-    {
-        float sum = 0.0f;
-        for (uint k = 0; k < 3u; ++k)
-            sum += w[2u * UCR_CACHE_LAYER + k * R + i] * d3[k];
-        d2[i] = sum * (c[i] < 0.0f ? 0.01f : 1.0f);
-    }
-    for (uint i = 0; i < W; ++i)
-    {
-        float sum = 0.0f;
-        for (uint k = 0; k < W; ++k)
-            sum += w[UCR_CACHE_LAYER + k * R + i] * d2[k];
-        d1[i] = sum * (b[i] < 0.0f ? 0.01f : 1.0f);
-    }
-    // The grid first: after the sums below, behind a return, the compiler left these additions out.
-    if (valid)
-        for (uint level = 0; level < UCR_CACHE_LEVELS; ++level)
-        {
-            uint32_t cells[8];
-            float weights[8];
-            ucr_cache_cells(p, eye, level, cells, weights);
-            for (uint f = 0; f < UCR_CACHE_FEATURES; ++f)
-            {
-                float sum = 0.0f;
-                for (uint k = 0; k < W; ++k)
-                    sum += w[k * R + level * UCR_CACHE_FEATURES + f] * d1[k];
-                for (uint k = 0; k < 8u; ++k)
-                    atomic_fetch_add_explicit(g + cells[k] * UCR_CACHE_FEATURES + f, sum * weights[k], memory_order_relaxed);
-            }
-        }
-    const bool first = simd_is_first();
-    for (uint k = 0; k < 3u; ++k)
-        for (uint i = 0; i < R; ++i)
-        {
-            const float sum = simd_sum(d3[k] * (i < W ? c[min(i, W - 1u)] : 1.0f));
-            if (first)
-                atomic_fetch_add_explicit(gw + 2u * UCR_CACHE_LAYER + k * R + i, sum, memory_order_relaxed);
-        }
-    for (uint k = 0; k < W; ++k)
-        for (uint i = 0; i < R; ++i)
-        {
-            const float outer = simd_sum(d2[k] * (i < W ? b[min(i, W - 1u)] : 1.0f));
-            const float inner = simd_sum(d1[k] * (i < W ? a[min(i, W - 1u)] : 1.0f));
-            if (first)
-            {
-                atomic_fetch_add_explicit(gw + UCR_CACHE_LAYER + k * R + i, outer, memory_order_relaxed);
-                atomic_fetch_add_explicit(gw + k * R + i, inner, memory_order_relaxed);
-            }
-        }
+    ucr_cache_gradient(cache, id, UcrCacheSimdGroup());
 }
 
-// One step of Adam for each parameter; cells no sample was near stay as they are.
+// One step of Adam for each parameter.
 kernel void ucr_cache_update_kernel(constant UcrCacheFrame& cache [[buffer(17)]],
                                     uint id [[thread_position_in_grid]])
 {
-    const float g = cache.gradients[id];
-    if (id >= UCR_CACHE_PARAMETERS || g == 0.0f)
-        return;
-    cache.gradients[id] = 0.0f;
-    if (!isfinite(g))
-        return;
-    const float m = mix(cache.moments[id * 2u], g, 0.1f), s = mix(cache.moments[id * 2u + 1u], g * g, 0.01f);
-    cache.moments[id * 2u] = m;
-    cache.moments[id * 2u + 1u] = s;
-    const float t = float(cache.step + 1u);
-    const float rate = id < UCR_CACHE_GRID ? cache.gridRate : cache.networkRate;
-    cache.parameters[id] -= rate * (m / (1.0f - pow(0.9f, t))) / (sqrt(s / (1.0f - pow(0.99f, t))) + 1e-8f);
+    ucr_cache_update(cache, id);
 }

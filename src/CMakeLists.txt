@@ -110,15 +110,20 @@ endif()
 
 if(UCR_ENABLE_OPTIX)
     # The kernels as PTX beside plugInfo.json, where the Metal backend has its metallib; the device
-    # loads them from there.
-    set(UCR_OPTIX_KERNELS "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.ptx")
+    # loads them from there. Twice: the film's programs, and those of interactive frames, which
+    # compile in the background when they are first wanted (device/optix/kernels.cu).
+    set(UCR_OPTIX_KERNELS "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.ptx"
+        "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_interactive.ptx")
     set(UCR_OPTIX_KERNELS "${UCR_OPTIX_KERNELS}" PARENT_SCOPE)
-    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu" "${UCR_OPTIX_KERNELS}")
-    add_custom_target(ucr_optix_kernels ALL DEPENDS "${UCR_OPTIX_KERNELS}")
+    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu"
+                     "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.ptx")
+    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu"
+                     "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_interactive.ptx" DEFINES UCR_OPTIX_INTERACTIVE_PROGRAMS)
+    add_custom_target(ucr_optix_kernels ALL DEPENDS ${UCR_OPTIX_KERNELS})
     add_dependencies(ucr_device ucr_optix_kernels)
 
     target_sources(ucr_device PRIVATE device/optix/optix_device.cpp device/optix/optix_accel.cpp
-        device/optix/optix_pipeline.cpp device/optix/optix_common.cpp)
+        device/optix/optix_pipeline.cpp device/optix/optix_common.cpp device/optix/optix_interactive.cpp)
     target_compile_definitions(ucr_device PUBLIC UCR_HAS_OPTIX=1)
     target_include_directories(ucr_device SYSTEM PRIVATE "${UCR_OPTIX_INCLUDE}" ${CUDAToolkit_INCLUDE_DIRS})
     # The CUDA driver is NVIDIA's display driver's, not something this plugin ships: it is loaded
@@ -221,7 +226,7 @@ install(TARGETS hdUcr LIBRARY DESTINATION plugin/usd RUNTIME DESTINATION plugin/
 install(FILES "${UCR_PLUGIN_DIR}/hdUcr/resources/plugInfo.json"
         DESTINATION plugin/usd/hdUcr/resources)
 if(UCR_OPTIX_KERNELS)
-    install(FILES "${UCR_OPTIX_KERNELS}" DESTINATION plugin/usd/hdUcr/resources)
+    install(FILES ${UCR_OPTIX_KERNELS} DESTINATION plugin/usd/hdUcr/resources)
 endif()
 if(UCR_METALLIB)
     install(FILES "${UCR_METALLIB}" DESTINATION plugin/usd/hdUcr/resources)

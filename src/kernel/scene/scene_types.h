@@ -222,6 +222,14 @@ struct UcrVolumeGpu
 #define UCR_FRAME_HAS_CUTOUTS 0x2u
 // Dispatch covers only active 8x8 tiles listed in activeTiles (packed tileX | (tileY << 16)).
 #define UCR_FRAME_COMPACT_TILES 0x4u
+// An interactive frame (kernel/integrator/interactive.h). Metal knows from its pipeline variant;
+// the other backends, which have none, from this.
+#define UCR_FRAME_INTERACTIVE 0x8u
+// Each pixel of an interactive frame takes the film's random place in it rather than the frame's
+// jitter: for denoisers that are not told the jitter (OptiX's).
+#define UCR_FRAME_PIXEL_JITTER 0x10u
+// And its samples are kept for tests too (FrameRequest::interactiveCapture).
+#define UCR_FRAME_CAPTURE 0x20u
 
 // The path guiding grid (kernel/integrator/guiding.h): cells of the hash table and the
 // direction bins of each (16 x 16 over the sphere).

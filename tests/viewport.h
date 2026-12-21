@@ -69,6 +69,14 @@ public:
             _wanted = value.UncheckedGet<std::string>();
         _engine.SetRendererSetting(TfToken(setting), value);
     }
+    // The camera, looking at the origin from eye.
+    void look(const GfVec3d& eye)
+    {
+        UsdGeomCamera(_stage->GetPrimAtPath(SdfPath("/Camera")))
+            .MakeMatrixXform()
+            .Set(GfMatrix4d(1.0).SetLookAt(eye, GfVec3d(0), GfVec3d(0, 1, 0)).GetInverse());
+    }
+    VtDictionary stats() const { return _engine.GetRenderStats(); }
     // The backend that rendered the last image.
     std::string backend() const
     {

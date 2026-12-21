@@ -10,7 +10,8 @@
 
 namespace ucr::optix {
 
-// The ray generation programs, each launched on its own.
+// The ray generation programs, each launched on its own. Those of the film are in one pipeline,
+// those of interactive frames in another (kernels.cu says why).
 enum Program : uint32_t
 {
     kFilmPixel,
@@ -19,8 +20,15 @@ enum Program : uint32_t
     kReweight,
     kAdaptiveError,
     kAdaptiveStop,
+    kBlend,           // the film's first samples faded in over the last interactive frame
+    kInteractive,     // an interactive frame (kernel/integrator/interactive.h)
+    kPad,             // its layers' edges repeated to the denoiser's size
+    kPresent,         // its denoised image to the film's
+    kCacheGradient,   // the radiance cache learns
+    kCacheUpdate,
     kProgramCount,
 };
+constexpr Program kFirstInteractive = kInteractive;
 
 class Pipeline
 {
@@ -30,8 +38,10 @@ public:
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
 
-    // For scenes that move while the shutter is open, or for those that do not.
-    bool create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, std::string* why);
+    // For scenes that move while the shutter is open, or for those that do not; with the programs
+    // of interactive frames (ucr_interactive.ptx) or those of the film (ucr_kernels.ptx).
+    bool create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, bool interactive,
+                std::string* why);
     bool ready() const { return _pipeline != nullptr; }
     // Runs program over width x height threads, reading the launch parameters at params.
     bool launch(Program program, CUdeviceptr params, size_t bytes, unsigned width, unsigned height,
@@ -45,6 +55,7 @@ private:
     OptixPipeline _pipeline = nullptr;
     Buffer _records;
     OptixShaderBindingTable _sbt[kProgramCount] = {};
+    bool _has[kProgramCount] = {};
 };
 
 }  // namespace ucr::optix

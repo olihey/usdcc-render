@@ -22,7 +22,7 @@
 constant bool ucr_feature_reuse_fc [[function_constant(14)]];
 constant bool ucr_feature_reuse = is_function_constant_defined(ucr_feature_reuse_fc) ? ucr_feature_reuse_fc : false;
 #else
-#define ucr_feature_reuse false
+#define ucr_feature_reuse (scene.reuse.now != nullptr)
 #endif
 
 struct UcrReuseView

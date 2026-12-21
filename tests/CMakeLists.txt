@@ -268,6 +268,13 @@ if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
     ucr_test_env(golden_test ENV UCR_VIEWPORT_DENOISE=0)
 endif()
 
+# Open Image Denoise for the denoised viewport, where the build knows of one: named by
+# UCR_OIDN_LIBRARY or beside OpenUSD (on macOS it is found where it is installed, at run time).
+set(_oidn OFF)
+if(UCR_OIDN_LIBRARY OR EXISTS "${UCR_PXR_ROOT}/bin/OpenImageDenoise.dll" OR EXISTS "${UCR_PXR_ROOT}/lib/OpenImageDenoise.dll")
+    set(_oidn ON)
+endif()
+
 # The same tests on the CPU backend, where "auto" can be another one, and Metal against the CPU
 # (OptiX against the CPU is below).
 if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
@@ -290,9 +297,13 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
         list(APPEND _cpu_tests cpu_volume_test)
     endif()
     ucr_test_env(${_cpu_tests} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=cpu)
+    if(_oidn AND NOT UCR_ENABLE_METAL)
+        add_test(NAME cpu_viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
+        ucr_test_env(cpu_viewport_denoise_test ENV UCR_BACKEND=cpu)
+    endif()
 endif()
 
-# Frames while navigating, which only the Metal backend has.
+# Frames while navigating, on Metal (and on OptiX below).
 if(UCR_ENABLE_METAL)
     add_test(NAME latency_test COMMAND latency_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic --check)
     add_test(NAME interactive_test COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic)
@@ -358,4 +369,31 @@ if(UCR_ENABLE_OPTIX)
     endif()
     ucr_test_env(${_optix_tests} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
     set_tests_properties(${_optix_tests} PROPERTIES LABELS gpu)
+
+    # Frames while navigating, with OptiX's temporal denoiser in MetalFX's place, under the same
+    # budgets as on Metal but the first image's: CUDA and OptiX take 0.2-0.3 s to start, and that
+    # image came in 460-520 ms on an RTX 4090.
+    add_test(NAME optix_latency_test
+             COMMAND latency_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic --first-image 750 --check)
+    add_test(NAME optix_interactive_test COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/RedPlastic)
+    add_test(NAME optix_interactive_lights_test COMMAND interactive_test "${_scenes}/m3_lights.usda")
+    add_test(NAME optix_interactive_cache_test COMMAND interactive_test "${_scenes}/m1_features.usda"
+             --prim /World/RedPlastic --set interactiveCache=1)
+    add_test(NAME optix_interactive_instancer_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
+    # A size whose half is no whole number of the denoiser's blocks (__raygen__ucr_pad).
+    add_test(NAME optix_interactive_odd_size_test
+             COMMAND interactive_test "${_scenes}/m3_lights.usda" --size 600x360)
+    set(_optix_interactive optix_latency_test optix_interactive_test optix_interactive_lights_test
+        optix_interactive_cache_test optix_interactive_instancer_test optix_interactive_odd_size_test)
+    ucr_test_env(${_optix_interactive} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
+    # OIDN on its default device, which is its CUDA one beside an NVIDIA GPU.
+    if(_oidn)
+        add_test(NAME optix_viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
+        ucr_test_env(optix_viewport_denoise_test ENV UCR_BACKEND=optix)
+        list(APPEND _optix_interactive optix_viewport_denoise_test)
+    endif()
+    set_tests_properties(${_optix_interactive} PROPERTIES LABELS gpu)
+    # It measures time: nothing may run beside it.
+    set_tests_properties(optix_latency_test PROPERTIES RUN_SERIAL TRUE)
 endif()

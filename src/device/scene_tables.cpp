@@ -1,7 +1,10 @@
 #include "device/scene_tables.h"
 
+#include "kernel/integrator/cache_types.h"
+
 #include <algorithm>
 #include <cmath>
+#include <random>
 #include <unordered_map>
 
 namespace ucr {
@@ -376,6 +379,58 @@ UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, 
     params.cameraKeys = uint32_t(std::min<size_t>(request.cameraMotion.size() / 16, UCR_MAX_CAMERA_KEYS));
     std::copy_n(request.cameraMotion.begin(), params.cameraKeys * 16, params.cameraMotion);
     return params;
+}
+
+void interactiveSize(int width, int height, float scale, int* inputWidth, int* inputHeight)
+{
+    *inputWidth = std::clamp(int(std::ceil(float(width) * scale)), 1, std::max(width, 1));
+    *inputHeight = std::clamp(int(std::ceil(float(height) * scale)), 1, std::max(height, 1));
+}
+
+void interactiveJitter(uint32_t frame, float* out)
+{
+    const auto radicalInverse = [](uint32_t i, uint32_t base) {
+        float f = 1.0f, r = 0.0f;
+        for (; i > 0u; i /= base)
+        {
+            f /= float(base);
+            r += f * float(i % base);
+        }
+        return r;
+    };
+    const uint32_t i = frame % 32u + 1u;
+    out[0] = radicalInverse(i, 2) - 0.5f;
+    out[1] = radicalInverse(i, 3) - 0.5f;
+}
+
+void interactiveParams(UcrFrameParams& params, int inputWidth, int inputHeight)
+{
+    params.width = uint32_t(inputWidth);
+    params.height = uint32_t(inputHeight);
+    params.ndcScale[0] *= float(params.outputWidth) / float(params.width);
+    params.ndcScale[1] *= float(params.outputHeight) / float(params.height);
+    params.samplesPerPixel = 1;
+    params.cameraKeys = 0;
+    params.debugView = UCR_DEBUG_VIEW_NONE;
+    params.flags |= UCR_FRAME_INTERACTIVE;
+}
+
+std::vector<float> initialCacheParameters()
+{
+    std::vector<float> parameters(UCR_CACHE_PARAMETERS);
+    std::mt19937 random(1);
+    std::uniform_real_distribution<float> small(-1e-2f, 1e-2f), even(-1.0f, 1.0f);
+    for (size_t i = 0; i < parameters.size(); ++i)
+    {
+        const size_t w = i - std::min<size_t>(i, UCR_CACHE_GRID);
+        const bool bias = w % (UCR_CACHE_WIDTH + 1) == UCR_CACHE_WIDTH;
+        parameters[i] = i < UCR_CACHE_GRID ? small(random)
+                        : bias             ? 0.0f
+                                           : even(random) * std::sqrt(6.0f / float(UCR_CACHE_WIDTH));
+        if (w >= 2 * UCR_CACHE_LAYER)
+            parameters[i] = bias ? -1.0f : parameters[i] * 0.1f;
+    }
+    return parameters;
 }
 
 UcrAovFrame aovFrame(const FrameRequest& request)

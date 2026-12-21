@@ -13,17 +13,6 @@ constexpr MTLPixelFormat kAlbedoFormat = MTLPixelFormatRGBA8Unorm;
 constexpr MTLPixelFormat kNormalFormat = MTLPixelFormatRGBA16Float;
 constexpr MTLPixelFormat kScalarFormat = MTLPixelFormatR16Float;
 
-float radicalInverse(uint32_t i, uint32_t base)
-{
-    float f = 1.0f, r = 0.0f;
-    for (; i > 0; i /= base)
-    {
-        f /= float(base);
-        r += f * float(i % base);
-    }
-    return r;
-}
-
 // Hydra's matrices are for row vectors, row-major: their rows are the columns of the matrix
 // for column vectors.
 simd_float4x4 toSimd(const double* m)
@@ -35,13 +24,6 @@ simd_float4x4 toSimd(const double* m)
 }
 
 }  // namespace
-
-void InteractiveFrame::jitter(uint32_t frame, float* out)
-{
-    const uint32_t i = frame % 32u + 1u;
-    out[0] = radicalInverse(i, 2) - 0.5f;
-    out[1] = radicalInverse(i, 3) - 0.5f;
-}
 
 void InteractiveFrame::make(id<MTLDevice> device, id<MTL4Compiler> compiler, int width, int height, float scale)
 {

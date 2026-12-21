@@ -54,12 +54,15 @@ option(UCR_CUDA_FAST_MATH "Compile CUDA kernels with --use_fast_math" OFF)
 set(UCR_CUDA_ARCH "sm_75" CACHE STRING "The oldest GPU architecture the CUDA kernels run on")
 
 function(ucr_cuda_compile source output)
-    cmake_parse_arguments(_a "" "" "INCLUDES" ${ARGN})
+    cmake_parse_arguments(_a "" "" "INCLUDES;DEFINES" ${ARGN})
     # NDEBUG, as the CPU backend's release builds have it: no asserts in OpenPBR.
     # PTX for the virtual architecture: the driver compiles it for the GPU it runs on. For a real
     # one NVRTC would assemble it too, and OptiX's functions are not there to link.
     string(REPLACE "sm_" "compute_" _arch "${UCR_CUDA_ARCH}")
     set(_options -std=c++17 "-arch=${_arch}" --device-as-default-execution-space -DNDEBUG)
+    foreach(_define ${_a_DEFINES})
+        list(APPEND _options "-D${_define}")
+    endforeach()
     if(UCR_CUDA_FAST_MATH)
         list(APPEND _options --use_fast_math)
     elseif(UCR_CUDA_FMAD)

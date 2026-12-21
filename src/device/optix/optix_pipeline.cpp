@@ -13,6 +13,8 @@ namespace {
 constexpr const char* kRayGeneration[kProgramCount] = {
     "__raygen__ucr_film_pixel",      "__raygen__ucr_guide_clear",    "__raygen__ucr_guide_build",
     "__raygen__ucr_reweight",        "__raygen__ucr_adaptive_error", "__raygen__ucr_adaptive_stop",
+    "__raygen__ucr_blend",           "__raygen__ucr_interactive",    "__raygen__ucr_pad",
+    "__raygen__ucr_present",         "__raygen__ucr_cache_gradient", "__raygen__ucr_cache_update",
 };
 
 // What a call wrote to its log, after what went wrong.
@@ -37,7 +39,8 @@ Pipeline::~Pipeline()
             optixModuleDestroy(module);
 }
 
-bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, std::string* why)
+bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, bool interactive,
+                      std::string* why)
 {
     OptixModuleCompileOptions moduleOptions{};
     moduleOptions.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
@@ -83,14 +86,18 @@ bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kerne
 
     // Ray generation programs, the miss program, then the hit groups in HitGroup's order.
     std::vector<OptixProgramGroupDesc> descs;
-    for (const char* name : kRayGeneration)
-    {
-        OptixProgramGroupDesc desc{};
-        desc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-        desc.raygen.module = _module;
-        desc.raygen.entryFunctionName = name;
-        descs.push_back(desc);
-    }
+    std::vector<Program> programs;
+    for (uint32_t p = 0; p < kProgramCount; ++p)
+        if ((p >= kFirstInteractive) == interactive)
+        {
+            OptixProgramGroupDesc desc{};
+            desc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+            desc.raygen.module = _module;
+            desc.raygen.entryFunctionName = kRayGeneration[p];
+            descs.push_back(desc);
+            programs.push_back(Program(p));
+        }
+    const size_t raygens = programs.size();
     {
         OptixProgramGroupDesc desc{};
         desc.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
@@ -148,14 +155,15 @@ bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kerne
     if (!_records.upload(records, why))
         return false;
     const CUdeviceptr base = _records.ptr();
-    for (uint32_t p = 0; p < kProgramCount; ++p)
+    for (size_t i = 0; i < raygens; ++i)
     {
-        OptixShaderBindingTable& sbt = _sbt[p];
-        sbt.raygenRecord = base + p * kRecord;
-        sbt.missRecordBase = base + kProgramCount * kRecord;
+        _has[programs[i]] = true;
+        OptixShaderBindingTable& sbt = _sbt[programs[i]];
+        sbt.raygenRecord = base + i * kRecord;
+        sbt.missRecordBase = base + raygens * kRecord;
         sbt.missRecordStrideInBytes = unsigned(kRecord);
         sbt.missRecordCount = 1;
-        sbt.hitgroupRecordBase = base + (kProgramCount + 1) * kRecord;
+        sbt.hitgroupRecordBase = base + (raygens + 1) * kRecord;
         sbt.hitgroupRecordStrideInBytes = unsigned(kRecord);
         sbt.hitgroupRecordCount = kHitGroupCount;
     }
@@ -167,6 +175,11 @@ bool Pipeline::launch(Program program, CUdeviceptr params, size_t bytes, unsigne
 {
     if (width == 0 || height == 0)
         return true;
+    if (!_has[program])
+    {
+        *why = std::string(kRayGeneration[program]) + " is not in this pipeline";
+        return false;
+    }
     return optixOk(optixLaunch(_pipeline, 0, params, bytes, &_sbt[program], width, height, 1), "optixLaunch", why);
 }
 

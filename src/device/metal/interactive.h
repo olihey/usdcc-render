@@ -29,9 +29,6 @@ public:
     NSUInteger inputWidth() const { return _inputWidth; }
     NSUInteger inputHeight() const { return _inputHeight; }
 
-    // The jitter of a frame, from the pixel centre, in traced pixels with y up.
-    static void jitter(uint32_t frame, float* out);
-
     // Binds what the path tracer writes besides its buffers.
     void bindTrace(id<MTL4ArgumentTable> arguments) const;
     // Encodes the scaler between the encoders that trace and present; they order themselves

@@ -22,8 +22,10 @@ struct UcrSceneView
     ucr_global const UcrInstr* materialCode;
     ucr_global const float* materialConstants;
     UcrGuideView guide;  // path guiding, with the UCR_FEATURE_GUIDING variant
-    UcrCacheView cache;  // with the UCR_FEATURE_CACHE variant
-    UcrReuseView reuse;  // light samples of the frame before, with the UCR_FEATURE_REUSE variant
+    UcrCacheView cache;  // with the UCR_FEATURE_CACHE variant; elsewhere where parameters is not null
+    // Light samples of the frame before, with the UCR_FEATURE_REUSE variant; elsewhere where now is
+    // not null.
+    UcrReuseView reuse;
     // With the UCR_FEATURE_MOTION variant: the places of moving instances (SceneDesc::motion), and
     // when in the shutter the path is, 0 to 1.
     ucr_global const float* motion;

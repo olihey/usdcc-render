@@ -123,11 +123,13 @@ public:
         params.frame = timeCode;
         _engine.Render(_stage->GetPseudoRoot(), params);
     }
-    // Renders until everything made in the background (the upscaler, pipelines) is there.
+    // Renders until everything made in the background (the upscaler, pipelines) is there. OptiX
+    // compiles its pipelines for half a minute each when its cache does not have them, as after a
+    // change to the kernels.
     void waitUntilReady()
     {
         for (const auto start = std::chrono::steady_clock::now();
-             std::chrono::steady_clock::now() - start < std::chrono::seconds(60);)
+             std::chrono::steady_clock::now() - start < std::chrono::seconds(180);)
         {
             frame();
             const VtDictionary stats = _engine.GetRenderStats();
