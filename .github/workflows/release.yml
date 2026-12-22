@@ -398,7 +398,8 @@ jobs:
             -DUCR_BUILD_CLI=ON `
             -DBUILD_TESTING=ON
           if ($LASTEXITCODE) { throw 'configure failed' }
-          cmake --build build --parallel
+          # Past the first error: a run shows them all.
+          cmake --build build --parallel -- -k 0
           if ($LASTEXITCODE) { throw 'build failed' }
           cmake --install build --prefix "$env:RUNNER_TEMP\install"
           if ($LASTEXITCODE) { throw 'install failed' }
