@@ -4,6 +4,8 @@
 # every function of the kernels and of the vendored sources they include would need __device__
 # (src/kernel/compat/cuda.h). cmake/nvrtc_compile.py loads the toolkit's NVRTC library.
 #
+# On by default on x64 only: elsewhere the CPU backend is what is supported.
+#
 # Sets UCR_ENABLE_OPTIX, and with it on:
 #   ucr_cuda_compile(<source> <output> [INCLUDES <dir>...])
 # compiles a CUDA source to PTX when the source or a header it includes changes. PTX, not OptiX-IR:
@@ -30,7 +32,7 @@ if(CUDAToolkit_FOUND)
 endif()
 
 set(_optix_default OFF)
-if(CUDAToolkit_FOUND AND UCR_OPTIX_INCLUDE AND UCR_NVRTC_LIBRARY)
+if(CUDAToolkit_FOUND AND UCR_OPTIX_INCLUDE AND UCR_NVRTC_LIBRARY AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     set(_optix_default ON)
 endif()
 option(UCR_ENABLE_OPTIX "Build the kernels for the OptiX backend" ${_optix_default})
