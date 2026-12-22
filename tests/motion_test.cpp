@@ -183,7 +183,7 @@ int main()
         const auto open = blurred.at(0, 1.0), shut = frames.at(0, 1.0);
         check(open.at("elementId") == shut.at("elementId"), "ids show the frame's own moment");
         blurred.set("ucr:motionBlur", VtValue(false));
-        check(blurred.at(0, 1.0).at("color") == shut.at("color"), "ucr:motionBlur turns it off");
+        checkSame(blurred.at(0, 1.0).at("color"), shut.at("color"), "ucr:motionBlur turns it off");
         blurred.set("ucr:motionBlur", VtValue(true));
         // Edits: the instance alone, without reading the scene again.
         blurred.at(0, 1.0);
@@ -193,7 +193,7 @@ int main()
         const Image edited = blurred.at(0, 1.0).at("color");
         UsdStageRefPtr again = UsdStage::Open(moving->Flatten());
         Viewport fresh(again, eye, 16, {});
-        check(edited == fresh.at(0, 1.0).at("color"), "an edited motion is that of a fresh scene");
+        checkSame(edited, fresh.at(0, 1.0).at("color"), "an edited motion is that of a fresh scene");
     }
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);
     return failures ? 1 : 0;

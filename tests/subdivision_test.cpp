@@ -44,7 +44,8 @@ int main()
               " away at 2, " + std::to_string(at4) + " at 4, normals " + std::to_string(turned));
         view.at(1);
         const Frame last = view.at(0);
-        check(back == cage && last == cage, "back at level 0 it is the cage, to the bit");
+        checkSame(back, cage, "back at level 0 it is the cage");
+        checkSame(last, cage, "and from another level again");
         bool faces = true;
         for (const size_t p : inside(four))
             faces = faces && std::abs(four.at("elementId")[p * 4] - four.at("primvars:face")[p * 4]) < 1e-4f;
@@ -74,7 +75,7 @@ int main()
         check(difference(c, f, "Peye") < 1e-3 && covered(c) == covered(f), "and is as large as the cage");
         check(difference(c, f, "primvars:st") < 1e-3, "with its texture coordinates: " +
               std::to_string(difference(c, f, "primvars:st")));
-        check(flat.at(0) == f, "a polygonal mesh has no levels");
+        checkSame(flat.at(0), f, "a polygonal mesh has no levels");
     }
     {
         // Flattened texture coordinates, as a stage without indices has them, give the same.
@@ -86,7 +87,7 @@ int main()
             st.Set(values);
         }));
         const Frame a = indexed.at(3), b = flattened.at(3);
-        check(difference(a, b, "Peye") == 0.0, "the surface does not depend on its texture coordinates");
+        checkSame(a.at("Peye"), b.at("Peye"), "the surface does not depend on its texture coordinates");
         double low = 1.0, high = 0.0;
         for (const size_t p : inside(b))
             for (size_t c = 0; c < 2; ++c)

@@ -77,14 +77,6 @@ Spread spread(const Image& image)
     return s;
 }
 
-double most(const Image& a, const Image& b)
-{
-    double d = 0.0;
-    for (size_t i = 0; i < a.size(); ++i)
-        d = std::max(d, double(std::abs(a[i] - b[i])));
-    return d;
-}
-
 std::string number(double v)
 {
     char text[32];
@@ -133,12 +125,9 @@ int main()
         check(std::abs(few / many - 1.0) < 0.06, "four samples spread as 1024 do: " + number(few) + " and " + number(many));
     }
 
-    // Off in every way there is. Not to the bit: Metal swaps its generic pipeline for the scene's
-    // specialised one once that is compiled, at any sample, and the two round differently. A lens
-    // that is on moves edge samples, each worth 1 / kSamples of a pixel.
+    // Off in every way there is. (A lens that is on moves edge samples, each worth 1 / kSamples.)
     const auto same = [&](const std::string& what, const UsdStageRefPtr& stage, const std::function<void(Viewport&)>& settings) {
-        const double apart = most(render(stage, kSamples, settings).at("color"), pinhole.at("color"));
-        check(apart < 1e-5, what + " is a pinhole" + TfStringPrintf(", %.2e from it", apart));
+        checkSame(render(stage, kSamples, settings).at("color"), pinhole.at("color"), what + " is a pinhole");
     };
     same("a focus without an f-stop", card(8.0, {0.0f, 5.0f}), {});
     same("an f-stop without a focus", card(8.0, {6.0f, 0.0f}), {});

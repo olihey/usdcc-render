@@ -44,6 +44,45 @@ inline void check(bool ok, const std::string& what)
 
 using Image = std::vector<float>;  // four floats a pixel
 
+// The largest difference between two images, and between any of the AOVs of two frames.
+inline double most(const Image& a, const Image& b)
+{
+    if (a.size() != b.size())
+        return HUGE_VAL;
+    double d = 0.0;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i] != b[i])  // infinities may be the same
+        {
+            const double off = std::abs(double(a[i]) - double(b[i]));
+            d = std::max(d, std::isnan(off) ? HUGE_VAL : off);
+        }
+    return d;
+}
+
+inline double most(const std::map<std::string, Image>& a, const std::map<std::string, Image>& b)
+{
+    if (a.size() != b.size())
+        return HUGE_VAL;
+    double d = 0.0;
+    for (const auto& [name, image] : a)
+        d = std::max(d, b.count(name) ? most(image, b.at(name)) : HUGE_VAL);
+    return d;
+}
+
+// Two renders of one thing are the same but for rounding, not to the bit: Metal swaps its generic
+// pipeline for the scene's specialised one once that is compiled, at any sample, and the two round
+// differently.
+constexpr double kRounding = 1e-5;
+
+template <typename T>
+void checkSame(const T& a, const T& b, const std::string& what)
+{
+    const double apart = most(a, b);
+    char text[48];
+    std::snprintf(text, sizeof(text), " (%.2e apart)", apart);
+    check(apart < kRounding, what + text);
+}
+
 class Viewport
 {
 public:
