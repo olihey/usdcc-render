@@ -119,21 +119,18 @@ What a random number picks must not depend on the platform's standard library: `
 where two lights at one height changed sides and `m3_lights` had 79% of its pixels apart, with the
 right mean but other noise. Ties are broken by index now (`core/light_tree.cpp`).
 
-That fix moved the noise of a few scenes on Windows too, and the goldens are from before it. Every
-platform is now the same distance from them, Windows among them (each row of `release.yml` prints its
-own figures):
+Since then the platforms agree: win64, linux-x64, linux-arm64 and macos-arm64 differed from the
+goldens of before that fix by the same amounts, to the digit. Path guiding is the exception, whose
+training sums arrive in another order in every run: 73-94% of the pixels of `scene_guided` are apart,
+its mean within 0.4% and its tiles 0.7-1.2%. Each row of `release.yml` prints its own figures.
+`golden_test` holds the scenes' colour to the mean (< 1%) and the tiles (< 2%), not to the share of
+pixels apart, and no threshold is wider for any platform.
 
-| case, colour | relMean | tileRelRms | apart |
-|---|---|---|---|
-| `scene_features` | 0.00% | 0.14% | 2.27% |
-| `scene_materials` | 0.00% | 0.02% | 0.45% |
-| `scene_products` | 0.01% | 0.18% | 5.62% |
-| `adaptive` | 0.00% | 0.10% | 0.97% |
-| `scene_guided` (path guiding, another image in every run) | 0.02-0.22% | 0.7-1.1% | 73-94% |
-
-These are win64, linux-x64, linux-arm64 and macos-arm64 alike. Ids are the same in every pixel on
-Linux x64 and arm64. No threshold is wider for any platform. `golden_test` holds the scenes' colour to
-the mean (< 1%) and the tiles (< 2%), not to the share of pixels apart.
+What every backend gets wrong alike, no comparison between them shows. Shadow rays kept the direction
+and length from the surface although they start a little off it, so close to an emissive mesh they hit
+the light itself: a third of its light was missing in `light_test`'s cases,
+on the CPU and on OptiX alike. `light_test` has the
+exact answer for a panel close to the surface now, and the goldens are from after the fix.
 
 They change only when the CPU's images are meant to change. Then, on Windows, with the build the
 others are held to:
