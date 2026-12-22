@@ -271,7 +271,8 @@ endif()
 # Open Image Denoise for the denoised viewport, where the build knows of one: named by
 # UCR_OIDN_LIBRARY or beside OpenUSD (on macOS it is found where it is installed, at run time).
 set(_oidn OFF)
-if(UCR_OIDN_LIBRARY OR EXISTS "${UCR_PXR_ROOT}/bin/OpenImageDenoise.dll" OR EXISTS "${UCR_PXR_ROOT}/lib/OpenImageDenoise.dll")
+if(UCR_OIDN_LIBRARY OR EXISTS "${UCR_PXR_ROOT}/bin/OpenImageDenoise.dll" OR EXISTS "${UCR_PXR_ROOT}/lib/OpenImageDenoise.dll"
+   OR EXISTS "${UCR_PXR_ROOT}/lib/libOpenImageDenoise.so.2")
     set(_oidn ON)
 endif()
 

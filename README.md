@@ -74,6 +74,23 @@ the second in the background, the viewport showing the film until it is there) a
 result in its disk cache, so later starts take a fraction of a second. `UCR_OPTIX_LOG=1` to `4` sets how much OptiX logs (warnings with `UCR_VERBOSE`, else
 errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
 
+### Linux
+
+The CPU backend builds on x64 with GCC 13 or 14 and Ninja, against usdcc's OpenUSD 26.11.1 for
+Linux. On Ubuntu 24.04 that takes the packages `g++-14 cmake ninja-build libgl1-mesa-dev
+libx11-dev libxt-dev`, and the Python OpenUSD was built with (3.13):
+
+```bash
+CXX=g++-14 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUCR_PXR_ROOT=$HOME/deps/usd-26.11 -DPython3_ROOT_DIR=/path/to/python3.13
+```
+
+```bash
+cmake --build build && ctest --test-dir build -LE gpu --output-on-failure
+```
+
+An installed `hdUcr.so` finds OpenUSD's libraries from where it is (`$ORIGIN/../../lib`), so it
+belongs in an OpenUSD install's `plugin/usd`; `bin/ucr` finds them the same way.
+
 `cmake --install build --prefix <folder>` lays the plugin out for an OpenUSD install's
 `plugin/usd`: `hdUcr.dll`, and `hdUcr/resources` with `plugInfo.json` and the two `.ptx` files.
 Open Image Denoise is not part of it (below); usdcc's pack adds it.
@@ -353,10 +370,10 @@ Publishing a GitHub Release in this repository runs `.github/workflows/release.y
 1. Builds and tests every supported OS variant against `olihey/usdcc`'s currently pinned OpenUSD
    install, and verifies the installed `hdUcr` plugin against `olihey/usdcc`'s `check.usda` scene
    (`tools/ci/check_plugin.py`): `macos-arm64` on `macos-26`, which also compiles the Metal
-   kernels, and `win64` on `windows-2022` (Visual Studio 2022), which builds the OptiX kernels with
+   kernels, `win64` on `windows-2022` (Visual Studio 2022), which builds the OptiX kernels with
    CUDA 12.8.1's NVRTC from NVIDIA's redistributable archives and the OptiX 9.1 headers from
-   `NVIDIA/optix-dev`. Hosted runners have neither GPU, so both run the CPU tests (`ctest -LE gpu`
-   on Windows); the Metal and OptiX tests run on a developer's machine
+   `NVIDIA/optix-dev`, and `linux-x64` on `ubuntu-24.04` (GCC 14). Hosted runners have neither GPU,
+   so all run the CPU tests (`ctest -LE gpu` on Windows and Linux); the Metal and OptiX tests run on a developer's machine
    ([docs/PARITY.md](docs/PARITY.md)). The same workflow runs on every pull request, without step 2.
 2. Only after **all** OS builds succeed (and for non-prerelease releases), opens a pull request in
    `olihey/usdcc` updating `commit` and `version` in `deps/usd-plugins/usdcc-render.json` and

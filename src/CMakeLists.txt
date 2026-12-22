@@ -178,13 +178,19 @@ add_library(hdUcr SHARED
 )
 target_link_libraries(hdUcr PRIVATE ucr_device ucr_output ucr_material hd hdsi hdMtlx hio hf tf gf vt sdf
     plug pxOsd work cameraUtil usdLux ar ${UCR_OSD_TARGET})
+# Installed in an OpenUSD install's plugin/usd, OpenUSD's libraries are in the install's lib. (On
+# macOS usdcc's pack writes the relative path itself.)
+set(_ucr_install_rpath "${UCR_PXR_ROOT}/lib")
+if(UNIX AND NOT APPLE)
+    set(_ucr_install_rpath "$ORIGIN/../../lib")
+endif()
 # A DLL is a runtime artifact on Windows; its import library is of no use beside the plugin.
 set_target_properties(hdUcr PROPERTIES
     PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${UCR_PLUGIN_DIR}"
     RUNTIME_OUTPUT_DIRECTORY "${UCR_PLUGIN_DIR}"
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-    INSTALL_RPATH "${UCR_PXR_ROOT}/lib"
+    INSTALL_RPATH "${_ucr_install_rpath}"
     BUILD_RPATH "${UCR_PXR_ROOT}/lib"
 )
 # OpenVDB files, where OpenUSD was built with it.

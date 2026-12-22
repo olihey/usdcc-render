@@ -115,8 +115,9 @@ jobs:
           # machine (docs/PARITY.md).
           - platform: win64
             runner: windows-2022
-          # Add future OS variants here (e.g. linux-x64 on ubuntu-24.04) once usdcc-render and
-          # usdcc support them.
+          # The image olihey/usdcc builds the linux-x64 OpenUSD on. The CPU backend.
+          - platform: linux-x64
+            runner: ubuntu-24.04
     name: build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -154,6 +155,17 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install --quiet ninja uv
 
+      # OpenUSD's imaging targets link OpenGL and X11. GCC 14 is on the image: what usdcc builds its
+      # Linux packs with.
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ninja-build libgl1-mesa-dev libx11-dev libxt-dev
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
+          g++-14 --version | head -1
+
       # Hosted runners have no Metal 4 GPU to run the kernels on, but they can compile them, with
       # the flags of the offline build (src/CMakeLists.txt): an MSL error in the shared kernel
       # headers fails here rather than at start-up on a Mac. Xcode 26 ships the Metal toolchain as
@@ -180,12 +192,16 @@ jobs:
           "$python" -c "import platform, sys; print(sys.version, platform.machine(), sys.prefix)"
 
       # The Python OpenUSD was built with: its bindings load only in that one.
-      - name: Set up Python (Windows)
-        if: runner.os == 'Windows'
+      - name: Set up Python (Windows, Linux)
+        if: runner.os != 'macOS'
         uses: actions/setup-python@v7
         with:
           python-version: ${{ steps.asset.outputs.python }}
           architecture: x64
+
+      - name: Name Python's folder (Linux)
+        if: runner.os == 'Linux'
+        run: echo "PYTHON_ROOT=$pythonLocation" >> "$GITHUB_ENV"
 
       # MSVC's environment for every later step, from the image's Visual Studio 2022; it has
       # CMake's Ninja on its PATH.
@@ -278,6 +294,10 @@ jobs:
       - name: Configure and build
         if: runner.os != 'Windows'
         run: |
+          flags=()
+          if [ "$RUNNER_OS" = macOS ]; then
+            flags=(-DUCR_METAL_KERNELS=SOURCE -DUCR_BUILD_PIPELINE_ARCHIVE=OFF -DCMAKE_OSX_ARCHITECTURES=arm64)
+          fi
           cmake -S . -B build \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -287,9 +307,7 @@ jobs:
             -DUCR_PXR_ROOT="$USD_INSTALL" \
             -DUCR_BUILD_CLI=ON \
             -DBUILD_TESTING=ON \
-            -DUCR_METAL_KERNELS=SOURCE \
-            -DUCR_BUILD_PIPELINE_ARCHIVE=OFF \
-            -DCMAKE_OSX_ARCHITECTURES=arm64
+            "${flags[@]}"
           cmake --build build --parallel
           cmake --install build --prefix "$RUNNER_TEMP/install"
 
@@ -317,17 +335,17 @@ jobs:
           if ($LASTEXITCODE) { throw 'install failed' }
 
       # Hosted runners have no Metal 4 GPU nor an NVIDIA one, so run the full CPU test suite. On
-      # Windows that is every test not labelled gpu (OIDN's viewport test is not registered: the
-      # runner has no OIDN).
-      - name: Run CPU tests (Windows)
-        if: runner.os == 'Windows'
+      # Windows and Linux that is every test not labelled gpu (OIDN's viewport test is not
+      # registered: the runner has no OIDN).
+      - name: Run CPU tests (Windows, Linux)
+        if: runner.os != 'macOS'
         env:
           UCR_BACKEND: cpu
           UCR_VIEWPORT_DENOISE: '0'
         run: ctest --test-dir build --output-on-failure --timeout 600 -LE gpu
 
-      - name: Run CPU tests
-        if: runner.os != 'Windows'
+      - name: Run CPU tests (macOS)
+        if: runner.os == 'macOS'
         env:
           UCR_BACKEND: cpu
           UCR_VIEWPORT_DENOISE: '0'
@@ -359,7 +377,9 @@ jobs:
           UCR_BACKEND: cpu
           UCR_VIEWPORT_DENOISE: '0'
         run: |
-          test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr.dylib"
+          library=hdUcr.dylib
+          if [ "$RUNNER_OS" = Linux ]; then library=hdUcr.so; fi
+          test -f "$RUNNER_TEMP/install/plugin/usd/$library"
           test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/plugInfo.json"
           cp -R "$RUNNER_TEMP/install/plugin/usd/." "$USD_INSTALL/plugin/usd/"
           pxr_python=""
@@ -373,6 +393,7 @@ jobs:
             echo "::error::Could not find pxr Python bindings under $USD_INSTALL/lib"
             exit 1
           fi
+          # Nothing names OpenUSD's lib on Linux: the plugin has to find it from where it is.
           PYTHONPATH="$pxr_python" \
           DYLD_LIBRARY_PATH="$USD_INSTALL/lib" \
           "$PYTHON_ROOT/bin/python3" tools/ci/check_plugin.py "$PWD/_usdcc/test_data/usdcc-render/check.usda"
