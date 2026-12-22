@@ -78,7 +78,7 @@ errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
 
 The CPU backend builds on x64 with GCC 13 or 14 and Ninja, against usdcc's OpenUSD 26.11.1 for
 Linux. On Ubuntu 24.04 that takes the packages `g++-14 cmake ninja-build libgl1-mesa-dev
-libx11-dev libxt-dev`, and the Python OpenUSD was built with (3.13):
+libx11-dev libxext-dev libxt-dev`, and the Python OpenUSD was built with (3.13):
 
 ```bash
 CXX=g++-14 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUCR_PXR_ROOT=$HOME/deps/usd-26.11 -DPython3_ROOT_DIR=/path/to/python3.13

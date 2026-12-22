@@ -155,13 +155,13 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install --quiet ninja uv
 
-      # OpenUSD's imaging targets link OpenGL and X11. GCC 14 is on the image: what usdcc builds its
+      # OpenUSD's imaging targets link OpenGL, X11 and Xext. GCC 14 is on the image: what usdcc builds its
       # Linux packs with.
       - name: Install Linux build tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends ninja-build libgl1-mesa-dev libx11-dev libxt-dev
+          sudo apt-get install -y -q --no-install-recommends ninja-build libgl1-mesa-dev libx11-dev libxext-dev libxt-dev
           echo "CC=gcc-14" >> "$GITHUB_ENV"
           echo "CXX=g++-14" >> "$GITHUB_ENV"
           g++-14 --version | head -1
