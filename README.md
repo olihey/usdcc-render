@@ -15,6 +15,19 @@ textures and the MaterialX standard library (668 of its 678 value nodes), shaded
 OpenPBR BSDF with volumes, thin walls and cut-outs. The CPU backend runs the same code on Embree
 and is the reference for the others.
 
+## Platforms
+
+| Platform | Backends | Compiler | Where the GPU backend was tested |
+|---|---|---|---|
+| macOS arm64 | Metal 4 (macOS 26 and newer), CPU | Apple clang | Apple Silicon Macs |
+| Windows x64 | OptiX, CPU | Visual Studio 2022 | an RTX 4090 |
+| Linux x64 | OptiX, CPU | GCC 13, 14 | an RTX 4090 in WSL2 only, a setup NVIDIA does not support |
+| Linux arm64 | CPU | GCC 14 | |
+| Windows on Arm | CPU; OptiX is built | Visual Studio 2026 | **nowhere**: no such PC with an NVIDIA GPU was at hand |
+
+All five pass the same CPU tests in CI, against the same golden images with the same thresholds
+([docs/PARITY.md](docs/PARITY.md)).
+
 ## Build
 
 Needs Xcode (Metal 4 SDK) with the Metal toolchain, CMake 3.24+, Ninja, and an OpenUSD install
@@ -73,6 +86,35 @@ compute what the CPU computes. OptiX compiles each for the GPU the first time it
 the second in the background, the viewport showing the film until it is there) and keeps the
 result in its disk cache, so later starts take a fraction of a second. `UCR_OPTIX_LOG=1` to `4` sets how much OptiX logs (warnings with `UCR_VERBOSE`, else
 errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
+
+On Windows on Arm the CPU backend builds the same way with Visual Studio 2026 (MSVC, arm64), against
+usdcc's `win-arm64` OpenUSD and with an arm64 Python 3.13. The OptiX kernels can be built too, with the
+x64 CUDA 12.8 toolkit under emulation (`CUDAToolkit_ROOT`) and an x64 Python to load its NVRTC:
+`-DUCR_ENABLE_OPTIX=ON -DUCR_NVRTC_PYTHON=C:/path/to/x64/python.exe`. They come out byte for byte as on
+x64. No one has run them on an Arm PC with an NVIDIA GPU;
+where OptiX does not start, the plugin renders on the CPU.
+
+### Linux
+
+It builds on x64 and arm64 with GCC 13 or 14 and Ninja, against usdcc's OpenUSD 26.11.1 for
+Linux. On Ubuntu 24.04 that takes the packages `g++-14 cmake ninja-build libgl1-mesa-dev
+libx11-dev libxext-dev libxt-dev`, and the Python OpenUSD was built with (3.13):
+
+```bash
+CXX=g++-14 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUCR_PXR_ROOT=$HOME/deps/usd-26.11 -DPython3_ROOT_DIR=/path/to/python3.13
+```
+
+```bash
+cmake --build build && ctest --test-dir build -LE gpu --output-on-failure
+```
+
+An installed `hdUcr.so` finds OpenUSD's libraries from where it is (`$ORIGIN/../../lib`), so it
+belongs in an OpenUSD install's `plugin/usd`; `bin/ucr` finds them the same way.
+
+On arm64 the CPU backend is all there is. On x64 the OptiX backend builds as on Windows, with
+`-DUCR_OPTIX_ROOT=/path/to/optix` and the CUDA toolkit (`-DCUDAToolkit_ROOT=/path/to/cuda` where it is
+not on `PATH`), and needs the same GPUs and NVIDIA's driver, R590 or newer. NVIDIA does not support OptiX in WSL yet: CUDA works there, but its
+`libnvoptix.so.1` is a stand-in and the plugin renders on the CPU.
 
 `cmake --install build --prefix <folder>` lays the plugin out for an OpenUSD install's
 `plugin/usd`: `hdUcr.dll`, and `hdUcr/resources` with `plugInfo.json` and the two `.ptx` files.
@@ -358,11 +400,14 @@ Publishing a GitHub Release in this repository runs `.github/workflows/release.y
 1. Builds and tests every supported OS variant against `olihey/usdcc`'s currently pinned OpenUSD
    install, and verifies the installed `hdUcr` plugin against `olihey/usdcc`'s `check.usda` scene
    (`tools/ci/check_plugin.py`): `macos-arm64` on `macos-26`, which also compiles the Metal
-   kernels, and `win64` on `windows-2022` (Visual Studio 2022), which builds the OptiX kernels with
-   CUDA 12.8.1's NVRTC from NVIDIA's redistributable archives and the OptiX 9.1 headers from
-   `NVIDIA/optix-dev`. Hosted runners have neither GPU, so both run the CPU tests (`ctest -LE gpu`
-   on Windows); the Metal and OptiX tests run on a developer's machine
-   ([docs/PARITY.md](docs/PARITY.md)). The same workflow runs on every pull request, without step 2.
+   kernels, `win64` on `windows-2022` (Visual Studio 2022) and `linux-x64` on `ubuntu-24.04`
+   (GCC 14), which build the OptiX kernels with CUDA 12.8.1's NVRTC from NVIDIA's redistributable
+   archives and the OptiX 9.1 headers from `NVIDIA/optix-dev`, `linux-arm64` on
+   `ubuntu-24.04-arm` (GCC 14), the CPU backend alone, and `win-arm64` on `windows-11-arm` (Visual
+   Studio 2026), with the OptiX kernels of `win64`. Hosted runners have neither GPU,
+   so all run the CPU tests (`ctest -LE gpu` on Windows and Linux); the Metal and OptiX tests run on a
+   developer's machine ([docs/PARITY.md](docs/PARITY.md)). The same workflow runs on every pull
+   request, without step 2.
 2. Only after **all** OS builds succeed (and for non-prerelease releases), opens a pull request in
    `olihey/usdcc` updating `commit` and `version` in `deps/usd-plugins/usdcc-render.json` and
    enables squash auto-merge.

@@ -26,6 +26,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     add_compile_options($<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-ffp-contract=off>)
 endif()
 
+# Linux shares every library's symbols among a process's libraries unless they are hidden, and
+# another plugin's of the same name would stand in for ours. Windows exports nothing unasked.
+if(UNIX AND NOT APPLE)
+    set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+    set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+    # OpenUSD's headers include <ext/hash_set>, which warns without what OpenUSD's own build defines.
+    add_compile_definitions(_GLIBCXX_PERMIT_BACKWARD_HASH)
+endif()
+
 # The OpenUSD install to build against: the folder that holds pxrConfig.cmake.
 if(DEFINED ENV{HOME})
     set(_ucr_home "$ENV{HOME}")
@@ -97,7 +106,7 @@ endif()
 include(cmake/UcrCuda.cmake)
 
 # Plugins are laid out as USD expects, in the build tree and in the install tree alike:
-#   <plugin dir>/hdUcr.dylib
+#   <plugin dir>/hdUcr.dylib (.dll, .so)
 #   <plugin dir>/hdUcr/resources/plugInfo.json
 # so PXR_PLUGINPATH_NAME=<plugin dir> finds the delegate without installing.
 set(UCR_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugin/usd")

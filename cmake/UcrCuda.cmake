@@ -4,12 +4,23 @@
 # every function of the kernels and of the vendored sources they include would need __device__
 # (src/kernel/compat/cuda.h). cmake/nvrtc_compile.py loads the toolkit's NVRTC library.
 #
+# On by default on x64 only: elsewhere the CPU backend is what is supported. Windows on Arm can have
+# the kernels all the same, by the x64 toolkit under emulation: PTX is for the GPU, whatever the
+# processor. That takes an x64 Python to load its NVRTC, UCR_NVRTC_PYTHON.
+#
 # Sets UCR_ENABLE_OPTIX, and with it on:
 #   ucr_cuda_compile(<source> <output> [INCLUDES <dir>...])
 # compiles a CUDA source to PTX when the source or a header it includes changes. PTX, not OptiX-IR:
 # OptiX 9.1 makes modules of NVRTC's OptiX-IR, but no pipeline of them links ("COMPILE ERROR: failed
 # to create pipeline", even for a module of empty programs), while the same kernels as PTX do.
 
+set(UCR_NVRTC_PYTHON "" CACHE FILEPATH "The Python that loads NVRTC, where Python3's is for another processor")
+# CMake knows a toolkit by its runtime's import library, which it looks for in the folder of the
+# processor built for; an x64 toolkit has it for x64 only. Nothing links it.
+if(WIN32 AND UCR_NVRTC_PYTHON)
+    find_library(CUDA_CUDART cudart HINTS "${CUDAToolkit_ROOT}" ENV CUDAToolkit_ROOT ENV CUDA_PATH
+                 PATH_SUFFIXES lib/x64 NO_DEFAULT_PATH)
+endif()
 find_package(CUDAToolkit QUIET)
 set(UCR_OPTIX_ROOT "$ENV{OPTIX_ROOT}" CACHE PATH "The OptiX SDK or headers: the folder that holds include/optix.h")
 file(TO_CMAKE_PATH "${UCR_OPTIX_ROOT}" UCR_OPTIX_ROOT)
@@ -30,7 +41,7 @@ if(CUDAToolkit_FOUND)
 endif()
 
 set(_optix_default OFF)
-if(CUDAToolkit_FOUND AND UCR_OPTIX_INCLUDE AND UCR_NVRTC_LIBRARY)
+if(CUDAToolkit_FOUND AND UCR_OPTIX_INCLUDE AND UCR_NVRTC_LIBRARY AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     set(_optix_default ON)
 endif()
 option(UCR_ENABLE_OPTIX "Build the kernels for the OptiX backend" ${_optix_default})
@@ -38,8 +49,12 @@ option(UCR_ENABLE_OPTIX "Build the kernels for the OptiX backend" ${_optix_defau
 if(NOT UCR_ENABLE_OPTIX)
     return()
 endif()
-if(NOT CUDAToolkit_FOUND OR NOT UCR_NVRTC_LIBRARY)
-    message(FATAL_ERROR "UCR_ENABLE_OPTIX needs the CUDA toolkit with NVRTC")
+if(NOT CUDAToolkit_FOUND)
+    find_package(CUDAToolkit) # Says what it misses.
+    message(FATAL_ERROR "UCR_ENABLE_OPTIX needs the CUDA toolkit: set CUDAToolkit_ROOT to its folder")
+endif()
+if(NOT UCR_NVRTC_LIBRARY)
+    message(FATAL_ERROR "UCR_ENABLE_OPTIX needs NVRTC, which the CUDA toolkit in ${CUDAToolkit_BIN_DIR} has not")
 endif()
 if(NOT UCR_OPTIX_INCLUDE)
     message(FATAL_ERROR "UCR_ENABLE_OPTIX needs the OptiX headers: set UCR_OPTIX_ROOT to the folder that holds "
@@ -77,9 +92,13 @@ function(ucr_cuda_compile source output)
     endforeach()
     get_filename_component(_name "${output}" NAME)
     set(_depfile "${CMAKE_CURRENT_BINARY_DIR}/${_name}.d")
+    set(_python Python3::Interpreter)
+    if(UCR_NVRTC_PYTHON)
+        set(_python "${UCR_NVRTC_PYTHON}")
+    endif()
     add_custom_command(
         OUTPUT "${output}"
-        COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/cmake/nvrtc_compile.py" "${UCR_NVRTC_LIBRARY}"
+        COMMAND ${_python} "${PROJECT_SOURCE_DIR}/cmake/nvrtc_compile.py" "${UCR_NVRTC_LIBRARY}"
                 "${source}" "${output}" --depfile "${_depfile}" ${_options}
         DEPENDS "${source}" "${PROJECT_SOURCE_DIR}/cmake/nvrtc_compile.py"
         DEPFILE "${_depfile}"

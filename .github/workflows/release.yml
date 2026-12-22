@@ -115,8 +115,16 @@ jobs:
           # machine (docs/PARITY.md).
           - platform: win64
             runner: windows-2022
-          # Add future OS variants here (e.g. linux-x64 on ubuntu-24.04) once usdcc-render and
-          # usdcc support them.
+          # The image olihey/usdcc builds the linux-x64 OpenUSD on. With the OptiX kernels, as win64.
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          # The same on arm64, the CPU backend alone (cmake/UcrCuda.cmake).
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          # Visual Studio 2026, as olihey/usdcc builds the win-arm64 OpenUSD with. The OptiX kernels
+          # are the win64 ones, from the same x64 NVRTC under emulation.
+          - platform: win-arm64
+            runner: windows-11-arm
     name: build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -145,6 +153,14 @@ jobs:
             tools
             test_data/usdcc-render
 
+      # The asset is named by the architecture of the Python that asks: any arm64 one will do.
+      - name: Set up Python for the asset's name (Windows on Arm)
+        if: matrix.platform == 'win-arm64'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: arm64
+
       # The image's own Python (python3 is not one on Windows).
       - name: Name the pinned OpenUSD asset
         id: asset
@@ -153,6 +169,17 @@ jobs:
       - name: Install macOS build tools
         if: runner.os == 'macOS'
         run: brew install --quiet ninja uv
+
+      # OpenUSD's imaging targets link OpenGL, X11 and Xext. GCC 14 is what usdcc builds its Linux packs
+      # with.
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends g++-14 ninja-build libgl1-mesa-dev libx11-dev libxext-dev libxt-dev
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
+          g++-14 --version | head -1
 
       # Hosted runners have no Metal 4 GPU to run the kernels on, but they can compile them, with
       # the flags of the offline build (src/CMakeLists.txt): an MSL error in the shared kernel
@@ -180,29 +207,56 @@ jobs:
           "$python" -c "import platform, sys; print(sys.version, platform.machine(), sys.prefix)"
 
       # The Python OpenUSD was built with: its bindings load only in that one.
-      - name: Set up Python (Windows)
-        if: runner.os == 'Windows'
+      - name: Set up Python (Windows x64, Linux)
+        if: runner.os != 'macOS' && matrix.platform != 'win-arm64'
         uses: actions/setup-python@v7
         with:
           python-version: ${{ steps.asset.outputs.python }}
-          architecture: x64
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
-      # MSVC's environment for every later step, from the image's Visual Studio 2022; it has
-      # CMake's Ninja on its PATH.
+      # setup-python cannot install the pinned version beside the image's newer 3.13 (olihey/usdcc's
+      # deps-usd.yml); python.org's NuGet packages are plain archives. The x64 one runs the x64
+      # NVRTC (UCR_NVRTC_PYTHON).
+      - name: Set up Python (Windows on Arm)
+        if: matrix.platform == 'win-arm64'
+        shell: pwsh
+        run: |
+          $version = '${{ steps.asset.outputs.python }}'
+          foreach ($package in 'pythonarm64', 'python') {
+            $zip = "$env:RUNNER_TEMP\$package.zip"
+            Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg" -OutFile $zip
+            Expand-Archive $zip "$env:RUNNER_TEMP\$package" -Force
+            Remove-Item $zip
+            & "$env:RUNNER_TEMP\$package\tools\python.exe" -c "import sys, sysconfig; print(sys.version, sysconfig.get_platform())"
+            if ($LASTEXITCODE) { throw "$package does not run" }
+          }
+          $dir = "$env:RUNNER_TEMP\pythonarm64\tools"
+          Add-Content $env:GITHUB_PATH $dir
+          foreach ($name in 'pythonLocation', 'Python_ROOT_DIR', 'Python3_ROOT_DIR') { "$name=$dir" | Add-Content $env:GITHUB_ENV }
+          "NVRTC_PYTHON=$env:RUNNER_TEMP\python\tools\python.exe" | Add-Content $env:GITHUB_ENV
+
+      - name: Name Python's folder (Linux)
+        if: runner.os == 'Linux'
+        run: echo "PYTHON_ROOT=$pythonLocation" >> "$GITHUB_ENV"
+
+      # MSVC's environment for every later step, from the image's Visual Studio: 2022, or 2026 on
+      # Arm. It has CMake's Ninja on its PATH.
       - name: Set up MSVC (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version '[17.0,18.0)' -latest -property installationPath
-          if (-not $vs) { throw 'No Visual Studio 2022 on the image' }
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+          $arm = '${{ matrix.platform }}' -eq 'win-arm64'
+          $versions = if ($arm) { '[18.0,19.0)' } else { '[17.0,18.0)' }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version $versions -latest -products * -property installationPath
+          if (-not $vs) { throw "No Visual Studio $versions on the image" }
+          $target = if ($arm) { 'arm64' } else { 'x64' }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $target >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') { "$($matches[1])=$($matches[2])" | Add-Content $env:GITHUB_ENV }
           }
           "PYTHON_ROOT=$env:pythonLocation" | Add-Content $env:GITHUB_ENV
 
-      # The OptiX kernels need NVRTC, CUDA's headers and cuda.lib (the driver API's import
-      # library; the driver itself is not on the runner and is not called). NVIDIA's
-      # redistributable archives of the CUDA version developers build with, checked against
+      # The OptiX kernels need NVRTC and CUDA's headers (the plugin loads the driver itself at run
+      # time; there is none on the runner). NVIDIA's redistributable archives of the CUDA version developers build with, checked against
       # NVIDIA's manifest, without the static libraries; cached.
       - name: Cache CUDA (Windows)
         if: runner.os == 'Windows'
@@ -239,9 +293,37 @@ jobs:
         shell: pwsh
         run: '"CUDAToolkit_ROOT=$env:RUNNER_TEMP\cuda" | Add-Content $env:GITHUB_ENV'
 
+      - name: Cache CUDA (Linux x64)
+        if: matrix.platform == 'linux-x64'
+        id: cuda-cache-linux
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cuda
+          key: cuda-12.8.1-nvcc-cudart-nvrtc-cccl-linux-x86_64-1
+
+      - name: Fetch CUDA (Linux x64)
+        if: matrix.platform == 'linux-x64' && steps.cuda-cache-linux.outputs.cache-hit != 'true'
+        run: |
+          base=https://developer.download.nvidia.com/compute/cuda/redist
+          curl -fsSL --retry 3 "$base/redistrib_12.8.1.json" -o "$RUNNER_TEMP/cuda.json"
+          mkdir -p "$RUNNER_TEMP/cuda"
+          for name in cuda_nvcc cuda_cudart cuda_nvrtc cuda_cccl; do
+            entry=$(jq -r --arg name "$name" '.[$name]["linux-x86_64"] | "\(.sha256) \(.relative_path)"' "$RUNNER_TEMP/cuda.json")
+            curl -fsSL --retry 3 "$base/${entry#* }" -o "$RUNNER_TEMP/$name.tar.xz"
+            echo "${entry%% *}  $RUNNER_TEMP/$name.tar.xz" | sha256sum -c -
+            tar -xJf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP/cuda" --strip-components=1
+            rm "$RUNNER_TEMP/$name.tar.xz"
+          done
+          rm -f "$RUNNER_TEMP"/cuda/lib/*static*
+          "$RUNNER_TEMP/cuda/bin/nvcc" --version | tail -2
+
+      - name: Point the build at CUDA (Linux x64)
+        if: matrix.platform == 'linux-x64'
+        run: echo "CUDAToolkit_ROOT=$RUNNER_TEMP/cuda" >> "$GITHUB_ENV"
+
       # OptiX's headers, NVIDIA's SDK licence: used to build, not kept in this repository.
-      - name: Checkout the OptiX 9.1 headers (Windows)
-        if: runner.os == 'Windows'
+      - name: Checkout the OptiX 9.1 headers (Windows, Linux x64)
+        if: runner.os == 'Windows' || matrix.platform == 'linux-x64'
         uses: actions/checkout@v7
         with:
           repository: NVIDIA/optix-dev
@@ -278,6 +360,12 @@ jobs:
       - name: Configure and build
         if: runner.os != 'Windows'
         run: |
+          flags=()
+          if [ "$RUNNER_OS" = macOS ]; then
+            flags=(-DUCR_METAL_KERNELS=SOURCE -DUCR_BUILD_PIPELINE_ARCHIVE=OFF -DCMAKE_OSX_ARCHITECTURES=arm64)
+          elif [ '${{ matrix.platform }}' = linux-x64 ]; then
+            flags=(-DUCR_OPTIX_ROOT="$PWD/_optix" -DUCR_ENABLE_OPTIX=ON)
+          fi
           cmake -S . -B build \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -287,9 +375,7 @@ jobs:
             -DUCR_PXR_ROOT="$USD_INSTALL" \
             -DUCR_BUILD_CLI=ON \
             -DBUILD_TESTING=ON \
-            -DUCR_METAL_KERNELS=SOURCE \
-            -DUCR_BUILD_PIPELINE_ARCHIVE=OFF \
-            -DCMAKE_OSX_ARCHITECTURES=arm64
+            "${flags[@]}"
           cmake --build build --parallel
           cmake --install build --prefix "$RUNNER_TEMP/install"
 
@@ -307,33 +393,42 @@ jobs:
             "-DPython3_ROOT_DIR=$env:PYTHON_ROOT" `
             "-DUCR_PXR_ROOT=$env:USD_INSTALL" `
             "-DUCR_OPTIX_ROOT=$env:GITHUB_WORKSPACE\_optix" `
+            "-DUCR_NVRTC_PYTHON=$env:NVRTC_PYTHON" `
             -DUCR_ENABLE_OPTIX=ON `
             -DUCR_BUILD_CLI=ON `
             -DBUILD_TESTING=ON
           if ($LASTEXITCODE) { throw 'configure failed' }
-          cmake --build build --parallel
+          # Past the first error: a run shows them all.
+          cmake --build build --parallel -- -k 0
           if ($LASTEXITCODE) { throw 'build failed' }
           cmake --install build --prefix "$env:RUNNER_TEMP\install"
           if ($LASTEXITCODE) { throw 'install failed' }
 
       # Hosted runners have no Metal 4 GPU nor an NVIDIA one, so run the full CPU test suite. On
-      # Windows that is every test not labelled gpu (OIDN's viewport test is not registered: the
-      # runner has no OIDN).
-      - name: Run CPU tests (Windows)
-        if: runner.os == 'Windows'
+      # Windows and Linux that is every test not labelled gpu (OIDN's viewport test is not
+      # registered: the runner has no OIDN).
+      - name: Run CPU tests (Windows, Linux)
+        if: runner.os != 'macOS'
         env:
           UCR_BACKEND: cpu
           UCR_VIEWPORT_DENOISE: '0'
         run: ctest --test-dir build --output-on-failure --timeout 600 -LE gpu
 
-      - name: Run CPU tests
-        if: runner.os != 'Windows'
+      - name: Run CPU tests (macOS)
+        if: runner.os == 'macOS'
         env:
           UCR_BACKEND: cpu
           UCR_VIEWPORT_DENOISE: '0'
         run: |
           ctest --test-dir build --output-on-failure --timeout 600 \
             -R '^(material_tests|lpe_test|render_stats_test|golden_test|exr_test|mesh_sharing_test|subdivision_test|displacement_test|cpu_(curves|motion|dof|light|aov|bsdf|shading_env|lookdev|volume)_test)$'
+
+      # How far this platform's CPU is from the Windows goldens, image by image: what docs/PARITY.md
+      # records.
+      - name: Print the golden images' differences
+        run: |
+          ctest --test-dir build -V -R '^golden_test$' |
+            grep -E 'relMean|pixels differ|meanAbs|mismatch|golden=|FAIL|tests passed'
 
       # Smoke-check the installed plugin over OpenUSD using usdcc's own check.usda scene.
       - name: Verify installed plugin against usdcc check scene (Windows)
@@ -347,6 +442,8 @@ jobs:
           foreach ($file in 'hdUcr.dll', 'hdUcr\resources\plugInfo.json', 'hdUcr\resources\ucr_kernels.ptx', 'hdUcr\resources\ucr_interactive.ptx') {
             if (-not (Test-Path "$plugin\$file")) { throw "The install has no $file" }
           }
+          # The same on x64 and on Arm.
+          Get-FileHash "$plugin\hdUcr\resources\*.ptx" | ForEach-Object { "$($_.Hash) $(Split-Path -Leaf $_.Path)" }
           Copy-Item "$plugin\*" "$env:USD_INSTALL\plugin\usd" -Recurse -Force
           $env:PYTHONPATH = "$env:USD_INSTALL\lib\site-packages"
           $env:PATH = "$env:USD_INSTALL\lib;$env:USD_INSTALL\bin;$env:PATH"
@@ -359,7 +456,13 @@ jobs:
           UCR_BACKEND: cpu
           UCR_VIEWPORT_DENOISE: '0'
         run: |
-          test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr.dylib"
+          library=hdUcr.dylib
+          if [ "$RUNNER_OS" = Linux ]; then library=hdUcr.so; fi
+          if [ '${{ matrix.platform }}' = linux-x64 ]; then
+            test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/ucr_kernels.ptx"
+            test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/ucr_interactive.ptx"
+          fi
+          test -f "$RUNNER_TEMP/install/plugin/usd/$library"
           test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/plugInfo.json"
           cp -R "$RUNNER_TEMP/install/plugin/usd/." "$USD_INSTALL/plugin/usd/"
           pxr_python=""
@@ -373,6 +476,7 @@ jobs:
             echo "::error::Could not find pxr Python bindings under $USD_INSTALL/lib"
             exit 1
           fi
+          # Nothing names OpenUSD's lib on Linux: the plugin has to find it from where it is.
           PYTHONPATH="$pxr_python" \
           DYLD_LIBRARY_PATH="$USD_INSTALL/lib" \
           "$PYTHON_ROOT/bin/python3" tools/ci/check_plugin.py "$PWD/_usdcc/test_data/usdcc-render/check.usda"

@@ -55,6 +55,10 @@ def main():
         for name in sorted(os.listdir(folder)):
             if name.startswith("nvrtc-builtins64_") and name.endswith(".dll"):
                 ctypes.CDLL(os.path.join(folder, name))
+    else:
+        for name in sorted(os.listdir(folder)):
+            if name.startswith("libnvrtc-builtins.so."):
+                ctypes.CDLL(os.path.join(folder, name))
     nvrtc = ctypes.CDLL(library)
     nvrtc.nvrtcGetErrorString.restype = ctypes.c_char_p
 

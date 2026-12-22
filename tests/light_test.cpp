@@ -29,6 +29,7 @@ namespace {
 int failures = 0;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kHeight = 2.0;  // of every light above the plane
+int gFocalLength = 2000;         // of the next render's camera, which sees a square of 0.2 with it
 
 // The scene: a white plane at y = 0 with a Lambertian OpenPBR surface, a camera far above
 // looking down at the origin through a narrow field of view, and the light under test.
@@ -43,7 +44,7 @@ def Xform "World"
 {
     def Camera "Camera"
     {
-        float focalLength = 2000
+        float focalLength = )" + std::to_string(gFocalLength) + R"(
         float2 clippingRange = (1, 100)
         double3 xformOp:translate = (0, 20, 0)
         float xformOp:rotateX = -90
@@ -351,6 +352,24 @@ int main()
            3.0 * offsetRect);
     std::string twoSided = flipped;
     twoSided.replace(twoSided.find("        int[] faceVertexCounts"), 0, "        uniform bool doubleSided = 1\n");
+    // Close to the surface, beside the camera's view of the origin: shadow rays start a little off the
+    // surface and must not end behind the light they go to. The camera sees a square
+    // of 0.001, as the irradiance changes quickly beside the quad.
+    gFocalLength = 400000;
+    for (const double height : {0.05, 0.01})
+    {
+        const std::string y = std::to_string(height);
+        std::string close = quad;
+        const size_t at = close.find("point3f[] points = [");
+        close.replace(at, close.find(']', at + 20) + 1 - at,
+                      "point3f[] points = [(0.02, " + y + ", -0.2), (0.4, " + y + ", -0.2), (0.4, " + y +
+                          ", 0.2), (0.02, " + y + ", 0.2)]");
+        expect("emissive quad, " + y.substr(0, 4) + " above",
+               close + "\n    def DistantLight \"Off\"\n    {\n        float inputs:intensity = 0\n    }",
+               2.0 * kPi * 3.0 *
+                   (cornerFormFactor(0.4 / height, 0.2 / height) - cornerFormFactor(0.02 / height, 0.2 / height)));
+    }
+    gFocalLength = 2000;
     expect("emissive quad, double-sided", twoSided + "\n    def DistantLight \"Off\"\n    {\n        float inputs:intensity = 0\n    }",
            3.0 * offsetRect);
     // Several at once: the tree's two emitters (the quad, a rect light over the point) against a

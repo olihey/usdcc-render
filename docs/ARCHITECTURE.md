@@ -373,7 +373,7 @@ between them.
 
 `device/optix/` is the CPU backend's twin on NVIDIA GPUs (Turing and later, OptiX 9.1, a driver of the
 R590 series or newer). It uses the CUDA driver API only, and the plugin loads `nvcuda.dll` when the
-backend starts (it is delay-loaded), so one build runs on machines with and without NVIDIA GPUs.
+backend starts (`device/optix/cuda_api.h`), so one build runs on machines with and without NVIDIA GPUs.
 
 - **Kernels.** `kernels.cu` holds ray generation programs: one runs `ucr_film_pixel` for a pixel, as the
   CPU's tiles do; the others are the plain passes of a frame (guide clear and refit, firefly re-weighting,
@@ -1121,7 +1121,9 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 | M7 | CPU backend complete as reference; ReSTIR DI; neural radiance cache experiment | CPU and Metal images agree in tests; the other two measured |
 | | **State 2026-12-19:** done: §5.1, §7.2 and §11.3, §11.4, checked by `cpu_test`, the geometry, light, AOV and volume tests on the CPU backend, and `interactive_test` with reuse and with the cache. Reuse is on, the cache off | |
 | M8 | OptiX backend | OptiX and CPU images agree in tests |
-| | **State 2026-12-21:** Windows build and CPU backend (MSVC), the kernels as CUDA checked against the CPU function by function (`cuda_parity_test`), and the OptiX device for final and interactive frames, §5.2, checked by `optix_parity_test` and `optix_converged_test`; golden images tie the CPU of each platform to Windows' (`golden_test`, [PARITY.md](PARITY.md)); interactive frames as traced and their guides are compared on all three backends. CI builds the Windows plugin with the OptiX kernels on a hosted runner and runs the CPU tests and usdcc's check scene through it (`release.yml`); the tests labelled `gpu` run on a developer's RTX machine. Open: speed, and the `win64` usdcc-render pack in usdcc (`deps/usd-plugins/usdcc-render.json` and its hook) | |
+| | **State 2026-12-21:** Windows build and CPU backend (MSVC), the kernels as CUDA checked against the CPU function by function (`cuda_parity_test`), and the OptiX device for final and interactive frames, §5.2, checked by `optix_parity_test` and `optix_converged_test`; golden images tie the CPU of each platform to Windows' (`golden_test`, [PARITY.md](PARITY.md)); interactive frames as traced and their guides are compared on all three backends. CI builds the Windows plugin with the OptiX kernels on a hosted runner and runs the CPU tests and usdcc's check scene through it (`release.yml`); the tests labelled `gpu` run on a developer's RTX machine. Open: speed | |
+| M9 | Linux x64, Linux arm64, Windows on Arm | The CPU images of every platform agree with Windows' in tests; OptiX on Linux x64 |
+| | **State 2026-12-22:** the CPU backend on all three and OptiX on Linux x64, checked by the same tests, golden images and thresholds ([PARITY.md](PARITY.md)). The plugin loads the CUDA driver at run time, so it needs none to load. Windows on Arm has the OptiX kernels of Windows x64, and nobody has run them there; Linux arm64 has none. CI builds, tests and renders usdcc's check scene on all five platforms (`release.yml`). Open: OptiX on a machine that runs Linux itself, and on Windows on Arm | |
 
 ---
 

@@ -271,7 +271,8 @@ endif()
 # Open Image Denoise for the denoised viewport, where the build knows of one: named by
 # UCR_OIDN_LIBRARY or beside OpenUSD (on macOS it is found where it is installed, at run time).
 set(_oidn OFF)
-if(UCR_OIDN_LIBRARY OR EXISTS "${UCR_PXR_ROOT}/bin/OpenImageDenoise.dll" OR EXISTS "${UCR_PXR_ROOT}/lib/OpenImageDenoise.dll")
+if(UCR_OIDN_LIBRARY OR EXISTS "${UCR_PXR_ROOT}/bin/OpenImageDenoise.dll" OR EXISTS "${UCR_PXR_ROOT}/lib/OpenImageDenoise.dll"
+   OR EXISTS "${UCR_PXR_ROOT}/lib/libOpenImageDenoise.so.2")
     set(_oidn ON)
 endif()
 
@@ -331,9 +332,10 @@ if(UCR_ENABLE_OPTIX)
     ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/cuda_parity_kernels.cu" "${_parity_ptx}"
                      INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}")
     add_custom_target(cuda_parity_kernels DEPENDS "${_parity_ptx}")
-    add_executable(cuda_parity_test cuda_parity_test.cpp)
+    add_executable(cuda_parity_test cuda_parity_test.cpp "${PROJECT_SOURCE_DIR}/src/device/optix/cuda_api.cpp")
     target_include_directories(cuda_parity_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
-    target_link_libraries(cuda_parity_test PRIVATE ucr_material CUDA::cuda_driver)
+    target_include_directories(cuda_parity_test SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(cuda_parity_test PRIVATE ucr_material ${CMAKE_DL_LIBS})
     add_dependencies(cuda_parity_test cuda_parity_kernels)
     add_test(NAME cuda_parity_test
              COMMAND cuda_parity_test "${UCR_PXR_ROOT}/libraries" "${_parity_ptx}")
@@ -396,4 +398,7 @@ if(UCR_ENABLE_OPTIX)
     set_tests_properties(${_optix_interactive} PROPERTIES LABELS gpu)
     # It measures time: nothing may run beside it.
     set_tests_properties(optix_latency_test PROPERTIES RUN_SERIAL TRUE)
+    # Without OptiX the plugin renders on the CPU, where most of these pass too: that is a failure.
+    set_tests_properties(${_optix_tests} ${_optix_interactive} PROPERTIES
+                         FAIL_REGULAR_EXPRESSION "OptiX backend unavailable")
 endif()

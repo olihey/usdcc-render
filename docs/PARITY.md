@@ -44,11 +44,19 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 | `optix_curves_test` … `optix_volume_test` | the feature tests on OptiX, beside the `cpu_*` ones | `gpu` |
 | `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs | `gpu` |
 
-`ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s `win64` row
-runs on GitHub's runner, which builds the OptiX kernels but cannot run them. The `gpu` tests, and
-the Metal ones, run on a developer's machine before a change merges. Every test that asks for a backend
-by name checks that this backend rendered (the render stats' `backend`): one that cannot start falls
-back, and the test fails rather than compare the CPU with itself.
+`ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s Windows and
+`linux-x64` rows run on GitHub's runners, which build the OptiX kernels but cannot run them, and all
+there is on `linux-arm64`. The `gpu` tests, and the Metal ones, run on a developer's machine before a change merges. Every test that asks for a backend
+by name checks that this backend rendered (the render stats' `backend`, or for the `optix_*` tests the
+plugin's warning): one that cannot start falls back, and the test fails rather than compare the CPU
+with itself.
+
+OptiX on Linux passes the same `gpu` tests as on Windows. They ran on an RTX 4090 in WSL2 with OptiX's
+libraries of NVIDIA's Linux driver 620.85.02 on `LD_LIBRARY_PATH`, which NVIDIA does not support; no
+machine that runs Linux itself has been tried.
+
+On Windows on Arm OptiX has never run. Its kernels are those of Windows x64, byte for byte (`release.yml`
+prints their hashes in both rows); what calls them is compiled for another processor and unproven.
 
 The cases, each rendered at 160×160 on both sides:
 
@@ -108,11 +116,24 @@ that are not all 0), halfs where the checks allow for their rounding and floats 
 sample counts, ZIP-compressed, with `ucr:backend` and `ucr:platform` in the header. About 6 MB in
 all; noise does not pack smaller (PIZ was tried).
 
-Across platforms the scene itself can be a rounding apart (OpenUSD tessellates `Sphere` prims with
-the platform's libm), so a few paths go other ways: macOS's CPU had 5.4% of the pixels of
-`m5_products` (16 samples) more than 5% apart from Windows', with the mean 0.03% and the tiles 0.2%
-apart, while Metal and macOS's CPU were 0.01% apart, as OptiX and Windows' CPU are. So `golden_test`
-holds the scenes' colour to the mean (< 1%) and the tiles (< 2%), not to the share of pixels apart.
+What a random number picks must not depend on the platform's standard library: `std::sort` and
+`std::nth_element` leave the order of equal elements to it. The light tree did until Linux was added,
+where two lights at one height changed sides and `m3_lights` had 79% of its pixels apart, with the
+right mean but other noise. Ties are broken by index now (`core/light_tree.cpp`).
+
+Since then the platforms agree. Against the goldens (Windows x64) on GitHub's runners, in all five
+rows, no scene's colour has its mean more than 0.02% off or more than 0.03% of its pixels apart, on two
+processors, three compilers and Embree 4.3.3 and 4.5.0 (`win-arm64`). Path guiding is the exception, whose
+training sums arrive in another order in every run: 73-94% of the pixels of `scene_guided` are apart,
+its mean within 0.4% and its tiles 0.7-1.2%. Each row of `release.yml` prints its own figures.
+`golden_test` holds the scenes' colour to the mean (< 1%) and the tiles (< 2%), not to the share of
+pixels apart, and no threshold is wider for any platform.
+
+What every backend gets wrong alike, no comparison between them shows. Shadow rays kept the direction
+and length from the surface although they start a little off it, so close to an emissive mesh they hit
+the light itself: a third of its light was missing in `light_test`'s cases,
+on the CPU and on OptiX alike. `light_test` has the
+exact answer for a panel close to the surface now, and the goldens are from after the fix.
 
 They change only when the CPU's images are meant to change. Then, on Windows, with the build the
 others are held to:

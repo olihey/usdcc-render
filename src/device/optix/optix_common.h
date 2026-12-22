@@ -3,7 +3,8 @@
 // done in the order it is asked for.
 #pragma once
 
-#include <cuda.h>
+#include "device/optix/cuda_api.h"
+
 #include <optix.h>
 #include <optix_stubs.h>
 

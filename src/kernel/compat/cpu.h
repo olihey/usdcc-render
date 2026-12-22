@@ -3,9 +3,10 @@
 
 #include "kernel/compat/vec.h"
 
+#include <string.h>
+
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
-#include <string.h>
 #endif
 
 #define UCR_TARGET_CPU 1

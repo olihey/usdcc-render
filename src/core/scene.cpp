@@ -18,7 +18,8 @@ namespace ucr {
 
 namespace {
 
-// Whole pages, so that a GPU API may take the block as it is. The size is rounded up to pages.
+// Whole pages, so that Metal may take the block as it is. The size is rounded up to pages. Elsewhere
+// 4 KB will do: some arm64 Linux kernels have pages of 64 KB, which many small meshes would waste.
 void* allocatePages(size_t* size)
 {
 #ifdef _WIN32
@@ -26,7 +27,11 @@ void* allocatePages(size_t* size)
     *size = (*size + page - 1) / page * page;
     return _aligned_malloc(*size, page);
 #else
+#ifdef __APPLE__
     const size_t page = size_t(sysconf(_SC_PAGESIZE));
+#else
+    const size_t page = 4096;
+#endif
     *size = (*size + page - 1) / page * page;
     void* block = nullptr;
     return posix_memalign(&block, page, *size) == 0 ? block : nullptr;

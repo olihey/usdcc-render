@@ -2048,13 +2048,23 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             const ucr_float3 shadowOrigin =
                 isHair ? ucr_hair_exit_origin(surface, toLight)
                        : ucr_offset_origin(surface.position, above ? surface.geometricNormal : -surface.geometricNormal);
-            const float tMax = lightDistance >= UCR_LIGHT_INFINITE ? UCR_RAY_FAR : lightDistance * 0.999f;
+            // To the point on the light from where the ray starts, not from the surface: close to a light
+            // the offset is more than the 0.1% the ray stops short, and it would hit the light itself.
+            ucr_float3 shadowDirection = toLight;
+            float tMax = UCR_RAY_FAR;
+            if (lightDistance < UCR_LIGHT_INFINITE)
+            {
+                const ucr_float3 toPoint = surface.position + toLight * lightDistance - shadowOrigin;
+                const float distance = length(toPoint);
+                shadowDirection = toPoint / max(distance, 1e-20f);
+                tMax = distance * 0.999f;
+            }
             const float clear =
-                ucr_shadow_transmittance(params, scene, tracer, textures, shadowOrigin, toLight, tMax, shadowMask);
+                ucr_shadow_transmittance(params, scene, tracer, textures, shadowOrigin, shadowDirection, tMax, shadowMask);
             ucr_float3 transmittance = ucr_make_float3(clear, clear, clear);
             if (volumes && clear > 0.0f)
                 transmittance *=
-                    ucr_volume_transmittance(scene.volumes, params.volumeCount, shadowOrigin, toLight, tMax, volumeRng);
+                    ucr_volume_transmittance(scene.volumes, params.volumeCount, shadowOrigin, shadowDirection, tMax, volumeRng);
             const ucr_float3 reached = lightContribution * transmittance;
             const float scale = ucr_clamp_indirect_scale(reached, bounce >= 1u ? params.clampIndirect : 0.0f);
             radiance += reached * scale;
