@@ -76,7 +76,7 @@ errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
 
 ### Linux
 
-The CPU backend builds on x64 with GCC 13 or 14 and Ninja, against usdcc's OpenUSD 26.11.1 for
+It builds on x64 with GCC 13 or 14 and Ninja, against usdcc's OpenUSD 26.11.1 for
 Linux. On Ubuntu 24.04 that takes the packages `g++-14 cmake ninja-build libgl1-mesa-dev
 libx11-dev libxext-dev libxt-dev`, and the Python OpenUSD was built with (3.13):
 
@@ -90,6 +90,11 @@ cmake --build build && ctest --test-dir build -LE gpu --output-on-failure
 
 An installed `hdUcr.so` finds OpenUSD's libraries from where it is (`$ORIGIN/../../lib`), so it
 belongs in an OpenUSD install's `plugin/usd`; `bin/ucr` finds them the same way.
+
+The OptiX backend builds as on Windows, with `-DUCR_OPTIX_ROOT=/path/to/optix` and the CUDA toolkit
+(`-DCUDAToolkit_ROOT=/path/to/cuda` where it is not on `PATH`), and needs the same GPUs and NVIDIA's
+driver, R590 or newer. NVIDIA does not support OptiX in WSL yet: CUDA works there, but its
+`libnvoptix.so.1` is a stand-in and the plugin renders on the CPU.
 
 `cmake --install build --prefix <folder>` lays the plugin out for an OpenUSD install's
 `plugin/usd`: `hdUcr.dll`, and `hdUcr/resources` with `plugInfo.json` and the two `.ptx` files.
@@ -370,9 +375,9 @@ Publishing a GitHub Release in this repository runs `.github/workflows/release.y
 1. Builds and tests every supported OS variant against `olihey/usdcc`'s currently pinned OpenUSD
    install, and verifies the installed `hdUcr` plugin against `olihey/usdcc`'s `check.usda` scene
    (`tools/ci/check_plugin.py`): `macos-arm64` on `macos-26`, which also compiles the Metal
-   kernels, `win64` on `windows-2022` (Visual Studio 2022), which builds the OptiX kernels with
-   CUDA 12.8.1's NVRTC from NVIDIA's redistributable archives and the OptiX 9.1 headers from
-   `NVIDIA/optix-dev`, and `linux-x64` on `ubuntu-24.04` (GCC 14). Hosted runners have neither GPU,
+   kernels, `win64` on `windows-2022` (Visual Studio 2022) and `linux-x64` on `ubuntu-24.04`
+   (GCC 14), which build the OptiX kernels with CUDA 12.8.1's NVRTC from NVIDIA's redistributable
+   archives and the OptiX 9.1 headers from `NVIDIA/optix-dev`. Hosted runners have neither GPU,
    so all run the CPU tests (`ctest -LE gpu` on Windows and Linux); the Metal and OptiX tests run on a developer's machine
    ([docs/PARITY.md](docs/PARITY.md)). The same workflow runs on every pull request, without step 2.
 2. Only after **all** OS builds succeed (and for non-prerelease releases), opens a pull request in

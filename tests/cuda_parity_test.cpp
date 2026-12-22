@@ -10,10 +10,9 @@
 
 #include "cuda_parity_jobs.h"
 #include "device/cpu/cpu_textures.h"
+#include "device/optix/cuda_api.h"
 
 #include <MaterialXFormat/Util.h>
-
-#include <cuda.h>
 
 #include <algorithm>
 #include <cmath>
@@ -26,6 +25,8 @@
 #include <string>
 #include <vector>
 
+// In ucr, where the CUDA driver's functions are the loaded ones (device/optix/cuda_api.h).
+namespace ucr::parity {
 namespace {
 
 bool gVerbose = false;
@@ -50,7 +51,7 @@ public:
     // 0: ready; 77: no device; 1: an error, printed.
     int open(const std::string& ptxPath)
     {
-        if (cuInit(0) != CUDA_SUCCESS)
+        if (!ucr::loadCudaDriver(nullptr) || cuInit(0) != CUDA_SUCCESS)
             return 77;
         int count = 0;
         if (cuDeviceGetCount(&count) != CUDA_SUCCESS || count == 0)
@@ -845,6 +846,9 @@ int testMaterials(Gpu& gpu, const std::string& libraries)
 }
 
 }  // namespace
+}  // namespace ucr::parity
+
+using namespace ucr::parity;
 
 int main(int argc, char** argv)
 {

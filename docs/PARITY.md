@@ -45,10 +45,15 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 | `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs | `gpu` |
 
 `ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s `win64` and
-`linux-x64` rows run on GitHub's runners; `win64` builds the OptiX kernels but cannot run them. The `gpu` tests, and
+`linux-x64` rows run on GitHub's runners, which build the OptiX kernels but cannot run them. The `gpu` tests, and
 the Metal ones, run on a developer's machine before a change merges. Every test that asks for a backend
-by name checks that this backend rendered (the render stats' `backend`): one that cannot start falls
-back, and the test fails rather than compare the CPU with itself.
+by name checks that this backend rendered (the render stats' `backend`, or for the `optix_*` tests the
+plugin's warning): one that cannot start falls back, and the test fails rather than compare the CPU
+with itself.
+
+OptiX on Linux passes the same `gpu` tests as on Windows. They ran on an RTX 4090 in WSL2 with OptiX's
+libraries of NVIDIA's Linux driver 620.85.02 on `LD_LIBRARY_PATH`, which NVIDIA does not support; no
+machine that runs Linux itself has been tried.
 
 The cases, each rendered at 160×160 on both sides:
 

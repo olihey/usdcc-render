@@ -262,15 +262,8 @@ bool OptixDevice::start(const DeviceOptions& options, std::string* why)
     const auto since = [](std::chrono::steady_clock::time_point t) {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
     };
-#if defined(_WIN32)
-    // The CUDA driver comes with NVIDIA's display driver, not with this plugin, which loads it only
-    // when it is called (CMakeLists.txt): without it there is no OptiX here.
-    if (!LoadLibraryW(L"nvcuda.dll"))
-    {
-        *why = "there is no NVIDIA driver (nvcuda.dll)";
+    if (!loadCudaDriver(why))
         return false;
-    }
-#endif
     if (!cudaOk(cuInit(0), "cuInit", why))
         return false;
     int count = 0;

@@ -122,17 +122,16 @@ if(UCR_ENABLE_OPTIX)
     add_custom_target(ucr_optix_kernels ALL DEPENDS ${UCR_OPTIX_KERNELS})
     add_dependencies(ucr_device ucr_optix_kernels)
 
-    target_sources(ucr_device PRIVATE device/optix/optix_device.cpp device/optix/optix_accel.cpp
+    target_sources(ucr_device PRIVATE device/optix/cuda_api.cpp device/optix/optix_device.cpp
+        device/optix/optix_accel.cpp
         device/optix/optix_pipeline.cpp device/optix/optix_common.cpp device/optix/optix_interactive.cpp)
     target_compile_definitions(ucr_device PUBLIC UCR_HAS_OPTIX=1)
     target_include_directories(ucr_device SYSTEM PRIVATE "${UCR_OPTIX_INCLUDE}" ${CUDAToolkit_INCLUDE_DIRS})
-    # The CUDA driver is NVIDIA's display driver's, not something this plugin ships: it is loaded
-    # when the OptiX device first calls it, which it does only once LoadLibrary has found it, so the
-    # plugin still loads on machines without one. OptiX itself is loaded by optixInit.
-    target_link_libraries(ucr_device PUBLIC CUDA::cuda_driver)
+    # The CUDA driver is not linked: device/optix/cuda_api.h loads it where there is one, so the
+    # plugin still loads where there is none. OptiX itself is loaded by optixInit.
+    target_link_libraries(ucr_device PUBLIC ${CMAKE_DL_LIBS})
     if(WIN32)
-        target_link_libraries(ucr_device PUBLIC delayimp cfgmgr32)
-        target_link_options(ucr_device INTERFACE "/DELAYLOAD:nvcuda.dll")
+        target_link_libraries(ucr_device PUBLIC cfgmgr32)
     endif()
 endif()
 

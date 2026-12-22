@@ -373,7 +373,7 @@ between them.
 
 `device/optix/` is the CPU backend's twin on NVIDIA GPUs (Turing and later, OptiX 9.1, a driver of the
 R590 series or newer). It uses the CUDA driver API only, and the plugin loads `nvcuda.dll` when the
-backend starts (it is delay-loaded), so one build runs on machines with and without NVIDIA GPUs.
+backend starts (`device/optix/cuda_api.h`), so one build runs on machines with and without NVIDIA GPUs.
 
 - **Kernels.** `kernels.cu` holds ray generation programs: one runs `ucr_film_pixel` for a pixel, as the
   CPU's tiles do; the others are the plain passes of a frame (guide clear and refit, firefly re-weighting,

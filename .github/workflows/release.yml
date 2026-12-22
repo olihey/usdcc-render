@@ -115,7 +115,7 @@ jobs:
           # machine (docs/PARITY.md).
           - platform: win64
             runner: windows-2022
-          # The image olihey/usdcc builds the linux-x64 OpenUSD on. The CPU backend.
+          # The image olihey/usdcc builds the linux-x64 OpenUSD on. With the OptiX kernels, as win64.
           - platform: linux-x64
             runner: ubuntu-24.04
     name: build (${{ matrix.platform }})
@@ -216,9 +216,8 @@ jobs:
           }
           "PYTHON_ROOT=$env:pythonLocation" | Add-Content $env:GITHUB_ENV
 
-      # The OptiX kernels need NVRTC, CUDA's headers and cuda.lib (the driver API's import
-      # library; the driver itself is not on the runner and is not called). NVIDIA's
-      # redistributable archives of the CUDA version developers build with, checked against
+      # The OptiX kernels need NVRTC and CUDA's headers (the plugin loads the driver itself at run
+      # time; there is none on the runner). NVIDIA's redistributable archives of the CUDA version developers build with, checked against
       # NVIDIA's manifest, without the static libraries; cached.
       - name: Cache CUDA (Windows)
         if: runner.os == 'Windows'
@@ -255,9 +254,37 @@ jobs:
         shell: pwsh
         run: '"CUDAToolkit_ROOT=$env:RUNNER_TEMP\cuda" | Add-Content $env:GITHUB_ENV'
 
+      - name: Cache CUDA (Linux)
+        if: runner.os == 'Linux'
+        id: cuda-cache-linux
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cuda
+          key: cuda-12.8.1-nvcc-cudart-nvrtc-cccl-linux-x86_64-1
+
+      - name: Fetch CUDA (Linux)
+        if: runner.os == 'Linux' && steps.cuda-cache-linux.outputs.cache-hit != 'true'
+        run: |
+          base=https://developer.download.nvidia.com/compute/cuda/redist
+          curl -fsSL --retry 3 "$base/redistrib_12.8.1.json" -o "$RUNNER_TEMP/cuda.json"
+          mkdir -p "$RUNNER_TEMP/cuda"
+          for name in cuda_nvcc cuda_cudart cuda_nvrtc cuda_cccl; do
+            entry=$(jq -r --arg name "$name" '.[$name]["linux-x86_64"] | "\(.sha256) \(.relative_path)"' "$RUNNER_TEMP/cuda.json")
+            curl -fsSL --retry 3 "$base/${entry#* }" -o "$RUNNER_TEMP/$name.tar.xz"
+            echo "${entry%% *}  $RUNNER_TEMP/$name.tar.xz" | sha256sum -c -
+            tar -xJf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP/cuda" --strip-components=1
+            rm "$RUNNER_TEMP/$name.tar.xz"
+          done
+          rm -f "$RUNNER_TEMP"/cuda/lib/*static*
+          "$RUNNER_TEMP/cuda/bin/nvcc" --version | tail -2
+
+      - name: Point the build at CUDA (Linux)
+        if: runner.os == 'Linux'
+        run: echo "CUDAToolkit_ROOT=$RUNNER_TEMP/cuda" >> "$GITHUB_ENV"
+
       # OptiX's headers, NVIDIA's SDK licence: used to build, not kept in this repository.
-      - name: Checkout the OptiX 9.1 headers (Windows)
-        if: runner.os == 'Windows'
+      - name: Checkout the OptiX 9.1 headers (Windows, Linux)
+        if: runner.os != 'macOS'
         uses: actions/checkout@v7
         with:
           repository: NVIDIA/optix-dev
@@ -297,6 +324,8 @@ jobs:
           flags=()
           if [ "$RUNNER_OS" = macOS ]; then
             flags=(-DUCR_METAL_KERNELS=SOURCE -DUCR_BUILD_PIPELINE_ARCHIVE=OFF -DCMAKE_OSX_ARCHITECTURES=arm64)
+          else
+            flags=(-DUCR_OPTIX_ROOT="$PWD/_optix" -DUCR_ENABLE_OPTIX=ON)
           fi
           cmake -S . -B build \
             -G Ninja \
@@ -378,7 +407,11 @@ jobs:
           UCR_VIEWPORT_DENOISE: '0'
         run: |
           library=hdUcr.dylib
-          if [ "$RUNNER_OS" = Linux ]; then library=hdUcr.so; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            library=hdUcr.so
+            test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/ucr_kernels.ptx"
+            test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/ucr_interactive.ptx"
+          fi
           test -f "$RUNNER_TEMP/install/plugin/usd/$library"
           test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/plugInfo.json"
           cp -R "$RUNNER_TEMP/install/plugin/usd/." "$USD_INSTALL/plugin/usd/"
