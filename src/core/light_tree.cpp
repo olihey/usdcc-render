@@ -71,7 +71,8 @@ struct Builder
 {
     const std::vector<LightBounds>& bounds;
     LightTree& tree;
-    std::vector<uint32_t> order;
+    std::vector<uint32_t> order;    // ascending within every node's range
+    std::vector<uint32_t> scratch;
 
     // Fills node with the emitters order[begin, end), its subtree below it.
     void build(uint32_t node, uint32_t begin, uint32_t end, uint32_t trail, uint32_t depth)
@@ -122,11 +123,20 @@ struct Builder
             if (centroidMax[k] - centroidMin[k] > centroidMax[axis] - centroidMin[axis])
                 axis = k;
         const uint32_t mid = begin + (end - begin) / 2;
-        std::nth_element(order.begin() + begin, order.begin() + mid, order.begin() + end,
-                         [&](uint32_t a, uint32_t b) {
-                             return bounds[a].bboxMin[axis] + bounds[a].bboxMax[axis] <
-                                    bounds[b].bboxMin[axis] + bounds[b].bboxMax[axis];
-                         });
+        // The tree decides which light a random number picks, so it has to be the same whatever the
+        // standard library: nth_element leaves the order within the halves, and which of two equal
+        // centroids is in which, to the library. So it only finds the median, with ties broken by
+        // index, and a stable partition makes the halves.
+        const auto less = [&](uint32_t a, uint32_t b) {
+            const float ca = bounds[a].bboxMin[axis] + bounds[a].bboxMax[axis];
+            const float cb = bounds[b].bboxMin[axis] + bounds[b].bboxMax[axis];
+            return ca != cb ? ca < cb : a < b;
+        };
+        scratch.assign(order.begin() + begin, order.begin() + end);
+        std::nth_element(scratch.begin(), scratch.begin() + (mid - begin), scratch.end(), less);
+        const uint32_t median = scratch[mid - begin];
+        std::stable_partition(order.begin() + begin, order.begin() + end,
+                              [&](uint32_t i) { return less(i, median); });
         const uint32_t left = uint32_t(tree.nodes.size());
         tree.nodes.emplace_back();
         tree.nodes.emplace_back();
@@ -147,7 +157,7 @@ LightTree buildLightTree(const std::vector<LightBounds>& bounds)
     tree.trails.assign(bounds.size(), 0u);
     tree.nodes.reserve(2 * bounds.size());
     tree.nodes.emplace_back();
-    Builder builder{bounds, tree, {}};
+    Builder builder{bounds, tree, {}, {}};
     builder.order.resize(bounds.size());
     for (uint32_t i = 0; i < uint32_t(bounds.size()); ++i)
         builder.order[i] = i;

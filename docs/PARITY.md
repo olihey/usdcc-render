@@ -44,8 +44,8 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 | `optix_curves_test` … `optix_volume_test` | the feature tests on OptiX, beside the `cpu_*` ones | `gpu` |
 | `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs | `gpu` |
 
-`ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s `win64` row
-runs on GitHub's runner, which builds the OptiX kernels but cannot run them. The `gpu` tests, and
+`ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s `win64` and
+`linux-x64` rows run on GitHub's runners; `win64` builds the OptiX kernels but cannot run them. The `gpu` tests, and
 the Metal ones, run on a developer's machine before a change merges. Every test that asks for a backend
 by name checks that this backend rendered (the render stats' `backend`): one that cannot start falls
 back, and the test fails rather than compare the CPU with itself.
@@ -113,6 +113,11 @@ the platform's libm), so a few paths go other ways: macOS's CPU had 5.4% of the 
 `m5_products` (16 samples) more than 5% apart from Windows', with the mean 0.03% and the tiles 0.2%
 apart, while Metal and macOS's CPU were 0.01% apart, as OptiX and Windows' CPU are. So `golden_test`
 holds the scenes' colour to the mean (< 1%) and the tiles (< 2%), not to the share of pixels apart.
+
+What a random number picks must not depend on the platform's standard library either: `std::sort` and
+`std::nth_element` leave the order of equal elements to it. The light tree broke ties that way until
+Linux was added, where two lights at one height changed sides and `m3_lights` had 79% of its pixels
+apart, with the right mean but other noise. Ties are broken by index now (`core/light_tree.cpp`).
 
 They change only when the CPU's images are meant to change. Then, on Windows, with the build the
 others are held to:
