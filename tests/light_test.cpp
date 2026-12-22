@@ -269,6 +269,26 @@ int main()
            "    def DistantLight \"Light\"\n    {\n        float inputs:angle = 0\n        float inputs:intensity = 1\n"
            "        float xformOp:rotateX = -90\n        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
            1.0);
+    // Wide discs, normalized: UsdLux's size factor keeps a surface facing the light at its intensity up
+    // to a hemisphere. Past it the factor is pi (2 - sin^2), and the plane sees no more than pi.
+    const auto wideDistant = [](int angle) {
+        return "    def DistantLight \"Light\"\n    {\n        float inputs:angle = " + std::to_string(angle) +
+               "\n        float inputs:intensity = 1\n        bool inputs:normalize = 1\n"
+               "        float xformOp:rotateX = -90\n        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }";
+    };
+    expect("distant 60 wide, normalized", wideDistant(60), 1.0);
+    expect("distant 180 wide, normalized", wideDistant(180), 1.0);
+    expect("distant 240 wide, normalized", wideDistant(240), 1.0 / (2.0 - 0.75));
+    // The multipliers of a light's effect: the plane is all diffuse.
+    expect("rect, diffuse 0.5", downLight("RectLight", "        float inputs:diffuse = 0.5\n"), rectIrradiance(0.5, 1.0, 1.0, H));
+    expect("rect, diffuse 0", downLight("RectLight", "        float inputs:diffuse = 0\n"), 0.0);
+    expect("rect, specular 0", downLight("RectLight", "        float inputs:specular = 0\n"), rectIrradiance(1.0, 1.0, 1.0, H));
+    expect("dome, diffuse 0.5", "    def DomeLight \"Light\"\n    {\n        float inputs:diffuse = 0.5\n    }", 0.5 * kPi);
+    expect("distant, diffuse 0.5",
+           "    def DistantLight \"Light\"\n    {\n        float inputs:angle = 0\n        float inputs:intensity = 1\n"
+           "        float inputs:diffuse = 0.5\n        float xformOp:rotateX = -90\n"
+           "        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
+           0.5);
     // Shaping: a cone of 20 degrees pointed 60 degrees away from the plane's point lights
     // nothing there; one of 60 degrees straight down leaves it unchanged.
     expect("spot, outside its cone",
@@ -283,6 +303,25 @@ int main()
            "        double3 xformOp:translate = (0, 2, 0)\n        float xformOp:rotateX = -90\n"
            "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }",
            kPi * (0.1 / H) * (0.1 / H));
+
+    // Cones of 90 degrees and more, on a small sphere light turned by rotateX: at 90 its axis points up,
+    // 180 degrees from the plane's point; at 0 it is level, 90 degrees from it.
+    const auto wideCone = [](int rotate, const std::string& cone) {
+        return "    def SphereLight \"Light\" (\n        prepend apiSchemas = [\"ShapingAPI\"]\n    )\n    {\n"
+               "        float inputs:radius = 0.1\n" + cone +
+               "        double3 xformOp:translate = (0, 2, 0)\n        float xformOp:rotateX = " + std::to_string(rotate) +
+               "\n        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }";
+    };
+    const double small = kPi * (0.1 / H) * (0.1 / H);
+    expect("cone 90, facing away", wideCone(90, "        float inputs:shaping:cone:angle = 90\n"), 0.0);
+    expect("cone by default, facing away", wideCone(90, ""), 0.0);  // UsdLux's fallback is 90
+    expect("cone 120, facing away", wideCone(90, "        float inputs:shaping:cone:angle = 120\n"), 0.0);
+    expect("cone 120, level", wideCone(0, "        float inputs:shaping:cone:angle = 120\n"), small);
+    expect("cone 180, facing away", wideCone(90, "        float inputs:shaping:cone:angle = 180\n"), small);
+    // Softness 1 eases in over the whole cone, so halfway out half is left.
+    expect("cone 180, soft, level",
+           wideCone(0, "        float inputs:shaping:cone:angle = 180\n        float inputs:shaping:cone:softness = 1\n"),
+           0.5 * small);
 
     // Emissive meshes: a quad of OpenPBR emission, sampled through the light tree like a rect
     // light of the same radiance. It is beside the point under test, out of the camera's view:
@@ -382,11 +421,22 @@ int main()
         expect("IES, 60 degrees", iesLight(kPi / 3.0, ""), 1.5 * 2.0 * c60 * c60 * c60 / (H * H));
         expect("IES, angle scale 0.5", iesLight(kPi / 6.0, "        float inputs:shaping:ies:angleScale = 0.5\n"),
                1.5 * 2.0 * c30 * c30 * c30 / (H * H));
-        // The mean over the sphere: half the integral over the lower hemisphere of
-        // 1.5 * (4 - 6 theta / pi) sin(theta), which is 0.75 (4 - 6 / pi).
-        const double mean = 0.75 * (4.0 - 6.0 / kPi);
+        // The profile covers a hemisphere, so its mean is over that: the integral of
+        // 1.5 * (4 - 6 theta / pi) sin(theta), which is 1.5 (4 - 6 / pi).
+        const double mean = 1.5 * (4.0 - 6.0 / kPi);
         expect("IES, normalized", iesLight(kPi / 6.0, "        bool inputs:shaping:ies:normalize = 1\n"),
                1.5 * 3.0 / mean * c30 * c30 * c30 / (H * H));
+        // One that covers the sphere, of 2 candela below and 4 above, has the mean over that: 3.
+        const std::string sphere = "light_test_sphere.ies";
+        std::ofstream(sphere) << "IESNA:LM-63-2002\n[TEST] usdcc-render light_test\nTILT=NONE\n"
+                                 "1 1000 1 4 1 1 1 0 0 0\n1 1 100\n0 89.99 90.01 180\n0\n2 2 4 4\n";
+        expect("IES of a sphere, normalized",
+               "    def SphereLight \"Light\" (\n        prepend apiSchemas = [\"ShapingAPI\"]\n    )\n    {\n"
+               "        float inputs:radius = 0\n        asset inputs:shaping:ies:file = @" + sphere + "@\n"
+               "        bool inputs:shaping:ies:normalize = 1\n        double3 xformOp:translate = (0, 2, 0)\n"
+               "        float xformOp:rotateX = -90\n"
+               "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }",
+               2.0 / 3.0 / (H * H));
     }
 
     // Light linking: a rect light whose collection leaves the plane out lights nothing.

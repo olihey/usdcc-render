@@ -768,6 +768,32 @@ ucr_device_fn uint32_t ucr_light_end(UcrLightGpu light)
     return light.type == UCR_LIGHT_DOME ? UCR_LPE_END_DOME(light.group) : UCR_LPE_END_LIGHT(light.group);
 }
 
+// What scattered a path last, for the lights' diffuse and specular multipliers (UsdLux): the lobes of
+// a surface; the inside of one (subsurface scattering counts as diffuse, whatever lobe lets the path
+// out); or a volume, which they leave alone.
+#define UCR_RESPONSE_VOLUME 0u
+#define UCR_RESPONSE_LOBES 1u
+#define UCR_RESPONSE_SUBSURFACE 2u
+
+struct UcrLightResponse
+{
+    uint32_t kind;       // UCR_RESPONSE_*
+    ucr_float3 diffuse;  // LOBES: the share of the throughput that the diffuse lobes carry
+};
+
+// The multiplier of a light for one of the parts light path expressions tell apart (UCR_LPE_LOBES_*).
+ucr_device_fn ucr_float3 ucr_light_response(UcrLightResponse r, uint32_t lobes, float diffuse, float specular)
+{
+    const ucr_float3 one = ucr_make_float3(1.0f, 1.0f, 1.0f);
+    if (r.kind == UCR_RESPONSE_VOLUME || (diffuse == 1.0f && specular == 1.0f))
+        return one;
+    if (r.kind == UCR_RESPONSE_SUBSURFACE || lobes == UCR_LPE_LOBES_DIFFUSE)
+        return one * diffuse;
+    if (lobes == UCR_LPE_LOBES_REST)
+        return one * specular;
+    return r.diffuse * diffuse + (one - r.diffuse) * specular;
+}
+
 // What the path gets from the lights a BSDF ray passes between distance tStart and tEnd from
 // where it was scattered (at p, normal n), weighted against next event estimation, carried by the
 // throughput and clamped. bsdfPdf is 0 when the ray was not scattered by a BSDF that next event
@@ -778,7 +804,8 @@ template <typename Textures>
 ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& params, UcrSceneView scene,
                                              ucr_private Textures& textures, ucr_float3 p, ucr_float3 n,
                                              bool twoSided, ucr_float3 direction, float tStart, float tEnd,
-                                             float bsdfPdf, uint32_t receiverMask, ucr_float3 throughput,
+                                             float bsdfPdf, uint32_t receiverMask, UcrLightResponse response,
+                                             ucr_float3 throughput,
                                              float clampAt, bool escaped, ucr_float3 far, ucr_float3 origin,
                                              ucr_private UcrVolumeRng& rng, ucr_private UcrAovPixel& aov)
 {
@@ -822,7 +849,7 @@ ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& param
             L *= light.type == UCR_LIGHT_DISTANT || light.type == UCR_LIGHT_DOME
                      ? far
                      : ucr_volume_transmittance(scene.volumes, params.volumeCount, origin, direction, t - tStart, rng);
-        sum += L * w;
+        sum += L * w * ucr_light_response(response, UCR_LPE_LOBES_ALL, light.diffuse, light.specular);
         if (ucr_feature_aovs)
         {
             const uint32_t end = ucr_light_end(light);
@@ -830,7 +857,9 @@ ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& param
                 for (uint32_t b = i * 2u; b < i * 2u + 2u; ++b)
                     if ((aov.frame->lpeAccept[aov.lpe.state[b]] & end) != 0u)
                     {
-                        const ucr_float3 part = L * w * aov.weightOf(b);
+                        const ucr_float3 part =
+                            L * w * aov.weightOf(b) *
+                            ucr_light_response(response, aov.lpe.lobes[b], light.diffuse, light.specular);
                         parts[i][0] += part.x;
                         parts[i][1] += part.y;
                         parts[i][2] += part.z;
@@ -1065,10 +1094,12 @@ ucr_device_fn UcrLightSample ucr_sample_light(UcrSceneView scene, ucr_private Te
     ls.distance = UCR_LIGHT_INFINITE;
     ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
     ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
+    ls.diffuse = ls.specular = 1.0f;
     if (l == UCR_NO_EMITTER)
     {
         if (ucr_feature_emitters)
             ls = ucr_triangle_sample(scene, scene.emitters[emitter], p, u0, u1);
+        ls.diffuse = ls.specular = 1.0f;
         return ls;
     }
     const UcrLightGpu light = scene.lights[l];
@@ -1078,6 +1109,8 @@ ucr_device_fn UcrLightSample ucr_sample_light(UcrSceneView scene, ucr_private Te
         ls = ucr_dome_sample(light, scene.lightData, textures, u0, u1);
     else
         ls = ucr_light_sample(light, scene.lightData, p, u0, u1);
+    ls.diffuse = light.diffuse;
+    ls.specular = light.specular;
     shadowMask = light.shadowLinkMask;
     lightEnd = ucr_light_end(light);
     return ls;
@@ -1105,6 +1138,7 @@ ucr_device_fn UcrLightSample ucr_sample_a_light(ucr_constant UcrFrameParams& par
     ls.distance = UCR_LIGHT_INFINITE;
     ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
     ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
+    ls.diffuse = ls.specular = 1.0f;
     return ls;
 }
 
@@ -1311,6 +1345,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     ucr_float3 scatterNormal = ucr_make_float3(0.0f, 0.0f, 1.0f);
     bool scatterTwoSided = false;
     uint32_t scatterMask = UCR_LINK_ALL;  // the light linking categories of what scattered it
+    UcrLightResponse response;
+    response.kind = UCR_RESPONSE_VOLUME;
+    response.diffuse = ucr_make_float3(0.0f, 0.0f, 0.0f);
     float segmentStart = 0.0f;
     float scatterPdf = 0.0f;
     // Glossy filter: glossy surfaces after rough bounces are at least this rough, so that light
@@ -1383,7 +1420,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             radiance += ucr_lights_along_ray(params, scene, textures, scatterPoint, scatterNormal,
                                              scatterTwoSided, direction, segmentStart,
                                              hit.hit ? segmentStart + hit.t : UCR_RAY_FAR, scatterPdf,
-                                             scatterMask, throughput, clampHere, !hit.hit,
+                                             scatterMask, response, throughput, clampHere, !hit.hit,
                                              event.scattered ? ucr_make_float3(0.0f, 0.0f, 0.0f) : event.weight, origin,
                                              volumeRng, aov);
 
@@ -1467,6 +1504,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             scatterNormal = none;
             scatterTwoSided = true;
             scatterMask = medium.linkMask;
+            response.kind = UCR_RESPONSE_VOLUME;
             segmentStart = 0.0f;
             minRoughness = max(minRoughness, params.glossyFilter);
             coneWidth = coneWidth + coneSpread * event.t;
@@ -1495,6 +1533,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                     aov.scatterInVolume();
                 scatterPoint = origin;
                 scatterMask = UCR_LINK_ALL;
+                response.kind = UCR_RESPONSE_SUBSURFACE;
                 segmentStart = 0.0f;
                 scatterPdf = 0.0f;
                 minRoughness = max(minRoughness, params.glossyFilter);
@@ -1658,6 +1697,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         OpenPBR_DiffuseSpecular scattered = openpbr_make_zero_diffuse_specular();
         bool volumetric = false;
         bool transmissive = isHair;
+        // Light that gets out of the surface here was scattered inside it.
+        const bool subsurface = inVolume && response.kind == UCR_RESPONSE_SUBSURFACE;
         bool enteredVolume = false;
         OpenPBR_HomogeneousVolume nextVolume = volume;
         uint32_t guideCell = UCR_GUIDE_NO_CELL;
@@ -1715,7 +1756,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 lightDistance = ls.distance;
                 if (ls.pdf > 0.0f)
                 {
-                    const ucr_float3 f = ucr_chiang_hair_eval(hair, toLight);
+                    // All of hair counts as specular, as it does for light path expressions.
+                    const ucr_float3 f = ucr_chiang_hair_eval(hair, toLight) * ls.specular;
                     if (ucr_luminance(f) > 0.0f && ucr_luminance(ls.radiance) > 0.0f)
                     {
                         float w = 1.0f;
@@ -1897,6 +1939,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                     ls.distance = UCR_LIGHT_INFINITE;
                     ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
                     ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
+                    ls.diffuse = ls.specular = 1.0f;
                     pickPdf = 0.0f;
                     if (chosen.weight > 0.0f)
                     {
@@ -1918,7 +1961,12 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 lightDistance = ls.distance;
                 if (ls.pdf > 0.0f && (transmissive || dot(toLight, surface.geometricNormal) > 0.0f))
                 {
-                    const OpenPBR_DiffuseSpecular lobes = openpbr_eval(prepared, toLight);
+                    OpenPBR_DiffuseSpecular lobes = openpbr_eval(prepared, toLight);
+                    if (ls.diffuse != 1.0f || ls.specular != 1.0f)
+                    {
+                        lobes.diffuse *= ls.diffuse;
+                        lobes.specular *= subsurface ? ls.diffuse : ls.specular;
+                    }
                     const ucr_float3 f = openpbr_get_sum_of_diffuse_specular(lobes);
                     if (ucr_luminance(f) > 0.0f && ucr_luminance(ls.radiance) > 0.0f)
                     {
@@ -2029,15 +2077,16 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         const bool through = dot(wi, surface.geometricNormal) < 0.0f;
         if (through && !transmissive)
             break;
-        if (ucr_feature_aovs)
         {
             const ucr_float3 all = openpbr_get_sum_of_diffuse_specular(scattered), d = scattered.diffuse;
-            aov.scatter(ucr_make_float3(all.x > 0.0f ? clamp(d.x / all.x, 0.0f, 1.0f) : 0.0f,
-                                        all.y > 0.0f ? clamp(d.y / all.y, 0.0f, 1.0f) : 0.0f,
-                                        all.z > 0.0f ? clamp(d.z / all.z, 0.0f, 1.0f) : 0.0f),
-                        (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u, through,
-                        ucr_rng_at(rng, 0x40000000u + bounceBase + 1u));
+            response.kind = subsurface ? UCR_RESPONSE_SUBSURFACE : UCR_RESPONSE_LOBES;
+            response.diffuse = ucr_make_float3(all.x > 0.0f ? clamp(d.x / all.x, 0.0f, 1.0f) : 0.0f,
+                                               all.y > 0.0f ? clamp(d.y / all.y, 0.0f, 1.0f) : 0.0f,
+                                               all.z > 0.0f ? clamp(d.z / all.z, 0.0f, 1.0f) : 0.0f);
         }
+        if (ucr_feature_aovs)
+            aov.scatter(response.diffuse, (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u, through,
+                        ucr_rng_at(rng, 0x40000000u + bounceBase + 1u));
         if (volumetric)
         {
             // Inside after this event: refracted in from outside, or reflected back inside.

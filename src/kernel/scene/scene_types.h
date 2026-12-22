@@ -129,8 +129,8 @@ struct UcrLightGpu
     float area;          // of the emitting surface
     float focusTint[3];
     float focus;         // 0 is off
-    float coneAngle;     // radians; pi or more is off
-    float coneSmoothStart;
+    float coneAngle;        // radians
+    float coneSmoothStart;  // where the cone starts to fade; pi or more: there is no cone
     float cosHalfAngle;  // distant lights: 1 is a delta direction
     float power;         // a measure of the light's power for picking among lights
     // Domes: the lat-long texture and its importance map in the light data buffer, at
@@ -147,9 +147,10 @@ struct UcrLightGpu
     uint32_t lightLinkMask;   // the instances it lights (UCR_LINK_ALL, or one category's bit)
     uint32_t shadowLinkMask;  // the instances that shadow it
     uint32_t group;  // its light group, for light path expressions; 0 is none
+    // UsdLux's multipliers of what surfaces reflect of it by their diffuse and their other lobes.
+    float diffuse;
+    float specular;
     uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
 };
 
 // The light tree (kernel/light/light_tree.h) over local lights and emissive triangles: a binary

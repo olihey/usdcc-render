@@ -45,6 +45,8 @@ struct UcrLightSample
     ucr_float3 radiance;   // arriving along direction, shaping applied
     float pdf;             // solid angle; 0 when the sample is unusable
     bool delta;            // a point or a zero-angle distant light: no BSDF ray can hit it
+    float diffuse;         // the light's multipliers (UcrLightGpu), set by ucr_sample_light
+    float specular;
 };
 
 #define UCR_LIGHT_INFINITE 1e30f
@@ -67,7 +69,7 @@ ucr_device_fn ucr_float3 ucr_light_shaping(UcrLightGpu light, ucr_global const f
         scale = tint + (ucr_make_float3(1.0f, 1.0f, 1.0f) - tint) * f;
     }
     const float theta = acos(cosTheta);
-    if (light.coneAngle < UCR_PI)
+    if (light.coneSmoothStart < UCR_PI)
     {
         float cut = 1.0f;
         if (theta > light.coneAngle)

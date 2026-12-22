@@ -189,7 +189,7 @@ int main()
         const double coarse = meanDifference(pixels.at(0), six, "Peye");
         check(coarse > 4.0 * meanDifference(fine, six, "Peye"), "larger edges are coarser: " + std::to_string(coarse));
         pixels.set("ucr:edgePixels", VtValue(0.0f));
-        check(pixels.at(0) == cage, "and without it is the cage again");
+        checkSame(pixels.at(0), cage, "and without it is the cage again");
     }
     {
         const auto turn = [](UsdGeomMesh mesh) {
@@ -219,7 +219,7 @@ int main()
         camera.MakeMatrixXform().Set(GfMatrix4d(1.0).SetLookAt(GfVec3d(30, 25, 50), GfVec3d(0), GfVec3d(0, 1, 0)).GetInverse());
         view.at(0);
         camera.MakeMatrixXform().Set(close);
-        check(view.at(0) == before, "back from far away it is as fine as before");
+        checkSame(view.at(0), before, "back from far away it is as fine as before");
     }
     // Displacement.
     {
@@ -236,13 +236,14 @@ int main()
         check(std::abs(after - before - 0.3) < 2e-3, "a sphere moved out by 0.3 is as much larger: " +
               std::to_string(before) + ", " + std::to_string(after));
         surface.GetInput(TfToken("displacement")).Set(0.0f);
-        check(displaced.at(2) == original.at(2), "edited to nothing it is the sphere again");
+        checkSame(displaced.at(2), original.at(2), "edited to nothing it is the sphere again");
         surface.GetInput(TfToken("displacement")).Set(0.3f);
         const Frame again = displaced.at(0);
-        check(again == first, "and edited back the larger one, to the bit");
+        checkSame(again, first, "and edited back the larger one");
         surface.CreateInput(TfToken("diffuseColor"), SdfValueTypeNames->Color3f).Set(GfVec3f(0.9f, 0.1f, 0.1f));
         const Frame red = displaced.at(0);
-        check(red.at("Peye") == again.at("Peye") && red.at("color") != again.at("color"), "a new colour leaves the shape");
+        checkSame(red.at("Peye"), again.at("Peye"), "a new colour leaves the shape");
+        check(most(red.at("color"), again.at("color")) > 0.1, "and is seen");
     }
     const auto ramp = [](float u, float) { return u * 0.8f; };
     const auto waves = [](float u, float v) { return 0.15f * std::sin(u * 12.0f) * std::cos(v * 9.0f); };

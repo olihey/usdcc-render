@@ -28,7 +28,9 @@ bool parseIes(const std::string& text, IesProfile* profile, std::string* error);
 
 // The profile resampled for the kernel (kernel/light/light.h): height rows of theta from 0 to
 // 180 degrees inclusive, width columns of phi over [0, 360) (one for profiles that do not vary
-// with phi), each value candela, divided by the mean over the sphere when normalize is on.
+// with phi), each value candela. With normalize on they are divided by their mean over the sphere, or
+// over a hemisphere for a profile whose vertical angles span no more than one: UsdLux leaves the
+// divisor open, and this is that of its reference implementation (hdEmbree), Karma and RenderMan.
 // *mean is the mean over the sphere of what was stored.
 struct IesGrid
 {

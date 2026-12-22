@@ -134,6 +134,7 @@ def Xform "World"
         {
             float inputs:radius = 0
             float inputs:intensity = 8
+            float inputs:shaping:cone:angle = 180  # all round: the fallback is 90
             double3 xformOp:translate = (6, 3, 2)
             uniform token[] xformOpOrder = ["xformOp:translate"]
         }

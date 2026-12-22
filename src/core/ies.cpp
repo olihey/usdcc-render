@@ -197,9 +197,12 @@ IesGrid bakeIes(const IesProfile& profile, bool normalize)
     grid.mean = 0.5 * integral;  // 2 pi integral / 4 pi
     if (normalize && grid.mean > 0.0)
     {
+        // A profile of a hemisphere may go a little past it: hdEmbree allows 0.1 radians.
+        const bool hemisphere = profile.vertical.back() - profile.vertical.front() <= 90.0 + 18.0 / M_PI;
+        const double divisor = hemisphere ? 2.0 * grid.mean : grid.mean;
         for (float& value : grid.values)
-            value = float(value / grid.mean);
-        grid.mean = 1.0;
+            value = float(value / divisor);
+        grid.mean /= divisor;
     }
     return grid;
 }

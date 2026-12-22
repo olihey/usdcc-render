@@ -553,13 +553,17 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   Lights are not geometry: camera rays do not see them, other rays add their emission weighted
   against next event estimation. Radiance is intensity · 2^exposure · colour · blackbody
   (`UsdLuxBlackbodyTemperatureAsRgb`), over the surface's area with `normalize`; a distant
-  light's intensity is the radiance of its disc (over its solid angle with `normalize`, a
-  delta direction at angle 0; Hydra's fallback intensity for it is 50000). Sampling: rects by
+  light's intensity is the radiance of its disc (with `normalize` over UsdLux's size factor,
+  π sin² of the half angle up to a hemisphere and π (2 − sin²) past it; a delta direction at angle 0; Hydra's fallback intensity for it is 50000). Sampling: rects by
   solid angle (Ureña et al. 2013), spheres by the cone they subtend, disks and cylinders by
-  area, distant lights in their cone. Shaping: focus, a cone (90° or more is off, as other
-  renderers treat it) and IES profiles (LM-63 type C, resampled to a θ×φ grid in the light
+  area, distant lights in their cone. Shaping: focus, a cone (UsdLux's fallback of 90°
+  included, which halves a sphere light that has `ShapingAPI`) and IES profiles (LM-63 type C, resampled to a θ×φ grid in the light
   data, `angleScale` as UsdLux defines it; `normalize` divides by the mean intensity over the
-  sphere). A light's power for picking accounts for its shaping.
+  sphere, or over a hemisphere for a profile that spans no more than one, as hdEmbree does: UsdLux
+  leaves the divisor open). A light's power for picking accounts for its shaping. `inputs:diffuse` and
+  `inputs:specular` scale a light's part in the diffuse lobes and in the others, alike where the
+  light is sampled and where a BSDF ray reaches it (`UcrLightResponse` keeps the split of the last
+  scattering); subsurface scattering counts as diffuse, hair as specular, and volumes ignore both.
 - **Dome**: a lat-long texture (OpenEXR convention, +Y up; `poleAxis` is not read), importance
   sampled through a map of at most 1024×512 texels of luminance × cos(latitude) laid out along
   a generalised Hilbert curve, so one random number walks it in order and the next jitters in

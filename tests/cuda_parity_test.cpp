@@ -443,7 +443,8 @@ void testLights(Gpu& gpu)
         case UCR_LIGHT_CYLINDER: light.area = 4.0f * pi * light.halfV * light.halfU; break;
         default: break;
         }
-        light.coneAngle = pi;
+        light.coneAngle = light.coneSmoothStart = pi;
+        light.diffuse = light.specular = 1.0f;
         if (light.type != UCR_LIGHT_DISTANT && random.chance(0.3f))
         {
             light.flags = UCR_LIGHT_SHAPED;

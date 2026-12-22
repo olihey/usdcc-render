@@ -191,7 +191,11 @@ so the application's background shows through.
 
 Lights follow UsdLux: a distant light's intensity is the radiance of its disc, so with
 `normalize` off the irradiance is intensity times the disc's solid angle (and Hydra's fallback
-intensity for a distant light is 50000). Shaping cones of 90° or more are off. Lights are not
+intensity for a distant light is 50000); with it on, a surface facing the light gets the intensity
+itself. A light with `ShapingAPI` has a cone of 90° unless it authors `shaping:cone:angle`, so a
+sphere light lights only the half in front of it; 180 lights all round. `inputs:diffuse` and
+`inputs:specular` scale what surfaces reflect of a light by their diffuse lobes (and subsurface
+scattering) and by all others (hair included); volumes ignore them. Lights are not
 seen by camera rays. Emissive meshes are sampled as lights when their emission is constant;
 one-sided meshes from their front only. Applications such as `usdrecord` add a camera headlight
 of their own (a 0.53° distant light; `--disableCameraLight` turns it off).
@@ -242,7 +246,8 @@ python3 tests/scenes/compare_patterns.py pat_usdcc_Render.png pat_Storm.png Nois
 ## Checking M3
 
 `light_test` (in `ctest`) renders a white plane under each kind of light and compares the
-irradiance with its closed form: every light type, exposure and normalize, shaping and IES,
+irradiance with its closed form: every light type, exposure and normalize, the diffuse and
+specular multipliers, shaping and IES,
 emissive quads (both sides), cut-out shadows, light and shadow linking, and constant, textured
 and rotated domes. `tests/scenes/m3_lights.usda` shows every light over diffuse, glossy and
 mirror surfaces. For the comparison with Cycles see the design doc, §13.1, and

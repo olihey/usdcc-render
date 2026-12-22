@@ -19,6 +19,7 @@
 #include <pxr/usd/usd/attribute.h>
 #include <pxr/usd/usd/modelAPI.h>
 #include <pxr/usd/usd/prim.h>
+#include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usdImaging/usdImagingGL/engine.h>
 
@@ -186,6 +187,43 @@ void checkPasses(const UsdStageRefPtr& stage, const std::string& scene,
     check(alpha, scene + ": passes have the image's alpha");
 }
 
+// UsdLux's diffuse and specular multipliers on every light: with one bounce each pass scales by its
+// own, whether the light was sampled or a BSDF ray found it, and the passes still make up the image.
+void checkMultipliers(const std::string& file, const std::string& scene)
+{
+    const UsdStageRefPtr stage = UsdStage::Open(file);
+    if (!stage)
+        return check(false, scene + " opens");
+    stage->SetEditTarget(stage->GetSessionLayer());
+    const std::string diffuse = "lpe:C<.D>L", rest = "lpe:C<.[GS]>L";
+    const std::vector<std::string> names = {"color", diffuse, rest, "lpe:CL", "lpe:C.*O"};
+    const std::map<std::string, VtValue> settings = {{"ucr:maxBounces", VtValue(1)}};
+    const Frame before = render(stage, names, 64, settings);
+    int lights = 0;
+    for (const UsdPrim& prim : stage->Traverse())
+        if (TfStringEndsWith(prim.GetTypeName().GetString(), "Light"))
+        {
+            prim.CreateAttribute(TfToken("inputs:diffuse"), SdfValueTypeNames->Float).Set(0.25f);
+            prim.CreateAttribute(TfToken("inputs:specular"), SdfValueTypeNames->Float).Set(2.0f);
+            ++lights;
+        }
+    const Frame after = render(stage, names, 64, settings);
+    size_t differ = 0;
+    double lit[2] = {};
+    for (size_t p = 0; p < before["color"].pixels() && p < after["color"].pixels(); ++p)
+        for (size_t c = 0; c < 3; ++c)
+        {
+            const double d = 0.25 * before[diffuse].at(p)[c], s = 2.0 * before[rest].at(p)[c];
+            lit[0] += d;
+            lit[1] += s;
+            differ += std::abs(after[diffuse].at(p)[c] - d) > 2e-3 * (0.05 + d) ||
+                      std::abs(after[rest].at(p)[c] - s) > 2e-3 * (0.05 + s);
+        }
+    check(lights > 0 && lit[0] > 0.0 && lit[1] > 0.0 && differ < 10,
+          TfStringPrintf("%s: diffuse and specular scale their passes (%zu values differ)", scene.c_str(), differ));
+    checkSum(after, {diffuse, rest, "lpe:CL", "lpe:C.*O"}, "color", scene + ": scaled passes add up to the image");
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -201,6 +239,8 @@ int main(int argc, char** argv)
     checkPasses(features, "features");
     checkPasses(materials, "materials");
     checkPasses(lights, "lights", {{"ucr:clampIndirect", VtValue(1.0f)}});
+    checkMultipliers(scenes + "/m3_lights.usda", "lights");
+    checkMultipliers(scenes + "/m1_features.usda", "features");
     checkPasses(features, "guided features", {{"ucr:pathGuiding", VtValue(true)}}, false);
 
     // Light groups, in both spellings.
