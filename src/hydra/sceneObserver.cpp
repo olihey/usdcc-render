@@ -305,6 +305,16 @@ GfVec3f LightEmission(HdContainerDataSourceHandle const& light)
     return emission;
 }
 
+// UsdLux's multipliers of what surfaces reflect of a light, by diffuse lobes and by the others.
+void SetLightMultipliers(HdContainerDataSourceHandle const& light, UcrLightGpu* gpu)
+{
+    gpu->diffuse = gpu->specular = 1.0f;
+    ToFloat(SampledValue(light->Get(HdLightTokens->diffuse)), &gpu->diffuse);
+    ToFloat(SampledValue(light->Get(HdLightTokens->specular)), &gpu->specular);
+    gpu->diffuse = std::max(gpu->diffuse, 0.0f);
+    gpu->specular = std::max(gpu->specular, 0.0f);
+}
+
 float Luminance(GfVec3f const& c)
 {
     return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
@@ -398,7 +408,8 @@ bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, Gf
     put(gpu->axisU, axisX);
     put(gpu->axisV, axisY);
     put(gpu->normal, -axisZ);  // UsdLux lights emit along -Z
-    gpu->coneAngle = float(M_PI);
+    gpu->coneAngle = gpu->coneSmoothStart = float(M_PI);
+    SetLightMultipliers(light, gpu);
     gpu->cosHalfAngle = 1.0f;
 
     float area = 0.0f;
@@ -408,14 +419,20 @@ bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, Gf
         // surface facing it is intensity itself.
         gpu->type = UCR_LIGHT_DISTANT;
         put(gpu->normal, axisZ);  // towards the light
-        const float angle = std::max(param(HdLightTokens->angle, 0.53f), 0.0f);
+        const float angle = std::clamp(param(HdLightTokens->angle, 0.53f), 0.0f, 360.0f);
         gpu->cosHalfAngle = std::cos(0.5f * angle * float(M_PI) / 180.0f);
         const float solidAngle = 2.0f * float(M_PI) * (1.0f - gpu->cosHalfAngle);
         GfVec3f radiance = emission;
         if (solidAngle <= 1e-9f)
             gpu->cosHalfAngle = 1.0f;  // a delta direction: radiance stands for irradiance
         else if (normalize)
-            radiance /= solidAngle;
+        {
+            // UsdLux's size factor: the irradiance of a surface facing the disc, pi sin^2 of the half
+            // angle, and past a hemisphere pi (2 - sin^2). From the cosine sampling goes by, so that
+            // its rounding for small discs cancels.
+            const float c = gpu->cosHalfAngle, sin2 = (1.0f - c) * (1.0f + c);
+            radiance /= float(M_PI) * (c >= 0.0f ? sin2 : 2.0f - sin2);
+        }
         put(gpu->radiance, GfVec3d(radiance));
         gpu->power = Luminance(solidAngle <= 1e-9f ? radiance : radiance * solidAngle);
         return gpu->power > 0.0f;
@@ -458,40 +475,43 @@ bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, Gf
     // Emitted power: radiance * area * pi for each emitting side, 4 pi intensity for a point.
     gpu->power = Luminance(radiance) * (area > 0.0f ? area * float(M_PI) : 4.0f * float(M_PI));
 
-    // Shaping (UsdLuxShapingAPI): focus, and a cone that 90 degrees or more leaves off, as
-    // other renderers do.
+    // Shaping (UsdLuxShapingAPI): focus, and a cone. One that cuts nothing off is left out: it is hard
+    // and as wide as the directions the light emits in, 90 degrees from its axis for rect and disk
+    // lights and 180 for the others.
+    const bool oneSided = gpu->type == UCR_LIGHT_RECT || gpu->type == UCR_LIGHT_DISK;
     gpu->focus = std::max(param(HdLightTokens->shapingFocus, 0.0f), 0.0f);
     GfVec3f tint(0.0f);
     ToColor(SampledValue(light->Get(HdLightTokens->shapingFocusTint)), &tint);
     put(gpu->focusTint, GfVec3d(tint));
     const float cone = param(HdLightTokens->shapingConeAngle, 180.0f);
-    if (cone < 90.0f)
+    const float softness = std::clamp(param(HdLightTokens->shapingConeSoftness, 0.0f), 0.0f, 1.0f);
+    const bool hasCone = cone < (oneSided ? 90.0f : 180.0f) || softness > 0.0f;
+    if (hasCone)
     {
         gpu->coneAngle = std::max(cone, 0.0f) * float(M_PI) / 180.0f;
-        const float softness = std::clamp(param(HdLightTokens->shapingConeSoftness, 0.0f), 0.0f, 1.0f);
         gpu->coneSmoothStart = gpu->coneAngle * (1.0f - softness);
     }
-    if (gpu->focus > 0.0f || gpu->coneAngle < float(M_PI))
+    if (gpu->focus > 0.0f || hasCone)
         gpu->flags |= UCR_LIGHT_SHAPED;
     // The power the shaping lets through, for picking among lights: what focus keeps of the
     // light leaving each side (|cos|^focus averaged over a cosine-weighted hemisphere for rect
     // and disk lights, over all directions for the others, lerped towards the tint), and what
     // the cone keeps (its share of those directions).
-    const bool oneSided = gpu->type == UCR_LIGHT_RECT || gpu->type == UCR_LIGHT_DISK;
     if (gpu->focus > 0.0f)
     {
         const float kept = oneSided ? 2.0f / (gpu->focus + 2.0f) : 1.0f / (gpu->focus + 1.0f);
         const float tintLum = std::clamp(Luminance(tint), 0.0f, 1.0f);
         gpu->power *= tintLum + (1.0f - tintLum) * kept;
     }
-    if (gpu->coneAngle < float(M_PI))
+    if (hasCone)
     {
-        const float s = std::sin(gpu->coneAngle);
-        gpu->power *= oneSided ? s * s : 0.5f * (1.0f - std::cos(gpu->coneAngle));
+        const float widest = std::min(gpu->coneAngle, oneSided ? 0.5f * float(M_PI) : float(M_PI));
+        const float s = std::sin(widest);
+        gpu->power *= oneSided ? s * s : 0.5f * (1.0f - std::cos(widest));
     }
 
-    // An IES profile: candela scale the radiance, divided by their mean over the sphere with
-    // normalize on (core/ies.h).
+    // An IES profile: candela scale the radiance, divided by their mean over the directions
+    // the profile covers with normalize on (core/ies.h).
     const VtValue iesFile = SampledValue(light->Get(HdLightTokens->shapingIesFile));
     if (iesFile.IsHolding<SdfAssetPath>())
     {
@@ -1938,7 +1958,8 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
             gpu.normal[c] = float(axisZ[c]);
             gpu.radiance[c] = emission[c];
         }
-        gpu.coneAngle = float(M_PI);
+        gpu.coneAngle = gpu.coneSmoothStart = float(M_PI);
+        SetLightMultipliers(light, &gpu);
         gpu.power = Luminance(emission) * 4.0f * float(M_PI);
         const VtValue file = SampledValue(light->Get(HdLightTokens->textureFile));
         std::string path;
@@ -2021,7 +2042,8 @@ void HdUcrSceneObserver::_FinishLights()
         gpu.type = UCR_LIGHT_DOME;
         gpu.texture = UCR_LIGHT_NO_TEXTURE;
         gpu.axisU[0] = gpu.axisV[1] = gpu.normal[2] = 1.0f;
-        gpu.coneAngle = float(M_PI);
+        gpu.coneAngle = gpu.coneSmoothStart = float(M_PI);
+        gpu.diffuse = gpu.specular = 1.0f;
         for (int c = 0; c < 3; ++c)
             gpu.radiance[c] = kDefaultDomeRadiance;
         gpu.power = kDefaultDomeRadiance * 4.0f * float(M_PI);

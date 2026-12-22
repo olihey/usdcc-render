@@ -22,11 +22,17 @@ constant bool ucr_feature_aovs =
 #define ucr_feature_aovs (aov.frame != nullptr)
 #endif
 
+#define UCR_LPE_LOBES_ALL 0u
+#define UCR_LPE_LOBES_DIFFUSE 1u
+#define UCR_LPE_LOBES_REST 2u
+
 struct UcrLpePaths
 {
     // Two states an expression, and each one's weight; state 0 is dead.
     uint16_t state[UCR_MAX_LPES * 2];
     float weight[UCR_MAX_LPES * 2][3];
+    // The lobes the path's last scattering kept in each: a light may weigh them differently.
+    uint16_t lobes[UCR_MAX_LPES * 2];
 };
 
 // The film of one pixel, and the state of the path being traced.
@@ -103,6 +109,7 @@ struct UcrAovPixel
         {
             lpe.state[i * 2u] = uint16_t(frame->lpeStart[i]);
             lpe.state[i * 2u + 1u] = 0u;
+            lpe.lobes[i * 2u] = lpe.lobes[i * 2u + 1u] = UCR_LPE_LOBES_ALL;
             for (uint32_t k = 0; k < 3u; ++k)
                 lpe.weight[i * 2u][k] = 1.0f;
         }
@@ -167,12 +174,16 @@ struct UcrAovPixel
     void scatterInVolume() ucr_method
     {
         for (uint32_t b = 0; b < frame->lpeCount * 2u; ++b)
+        {
             lpe.state[b] = uint16_t(next(lpe.state[b], UCR_LPE_VOLUME));
+            lpe.lobes[b] = UCR_LPE_LOBES_ALL;
+        }
     }
 
-    void weigh(uint32_t branch, uint32_t state, ucr_float3 w) ucr_method
+    void weigh(uint32_t branch, uint32_t state, uint32_t lobes, ucr_float3 w) ucr_method
     {
         lpe.state[branch] = uint16_t(state);
+        lpe.lobes[branch] = uint16_t(lobes);
         lpe.weight[branch][0] = w.x;
         lpe.weight[branch][1] = w.y;
         lpe.weight[branch][2] = w.z;
@@ -197,24 +208,27 @@ struct UcrAovPixel
                 const uint32_t toDiffuse = next(state, d), toRest = next(state, g);
                 const ucr_float3 w = weightOf(b);
                 if (toDiffuse == toRest)
+                {
                     lpe.state[b] = uint16_t(toRest);
+                    lpe.lobes[b] = UCR_LPE_LOBES_ALL;
+                }
                 else if (toDiffuse == 0u || onlyRest)
-                    weigh(b, toRest, w * rest);
+                    weigh(b, toRest, UCR_LPE_LOBES_REST, w * rest);
                 else if (toRest == 0u || onlyDiffuse)
-                    weigh(b, toDiffuse, w * diffuse);
+                    weigh(b, toDiffuse, UCR_LPE_LOBES_DIFFUSE, w * diffuse);
                 else if (lpe.state[other] == 0u)
                 {
-                    weigh(b, toDiffuse, w * diffuse);
-                    weigh(other, toRest, w * rest);
+                    weigh(b, toDiffuse, UCR_LPE_LOBES_DIFFUSE, w * diffuse);
+                    weigh(other, toRest, UCR_LPE_LOBES_REST, w * rest);
                     break;
                 }
                 else
                 {
                     const float p = clamp(ucr_luminance(diffuse), 0.05f, 0.95f);
                     if (u < p)
-                        weigh(b, toDiffuse, w * diffuse * (1.0f / p));
+                        weigh(b, toDiffuse, UCR_LPE_LOBES_DIFFUSE, w * diffuse * (1.0f / p));
                     else
-                        weigh(b, toRest, w * rest * (1.0f / (1.0f - p)));
+                        weigh(b, toRest, UCR_LPE_LOBES_REST, w * rest * (1.0f / (1.0f - p)));
                 }
             }
     }
