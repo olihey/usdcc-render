@@ -121,6 +121,10 @@ jobs:
           # The same on arm64, the CPU backend alone (cmake/UcrCuda.cmake).
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
+          # Visual Studio 2026, as olihey/usdcc builds the win-arm64 OpenUSD with. The OptiX kernels
+          # are the win64 ones, from the same x64 NVRTC under emulation.
+          - platform: win-arm64
+            runner: windows-11-arm
     name: build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -148,6 +152,14 @@ jobs:
             deps
             tools
             test_data/usdcc-render
+
+      # The asset is named by the architecture of the Python that asks: any arm64 one will do.
+      - name: Set up Python for the asset's name (Windows on Arm)
+        if: matrix.platform == 'win-arm64'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: arm64
 
       # The image's own Python (python3 is not one on Windows).
       - name: Name the pinned OpenUSD asset
@@ -195,26 +207,50 @@ jobs:
           "$python" -c "import platform, sys; print(sys.version, platform.machine(), sys.prefix)"
 
       # The Python OpenUSD was built with: its bindings load only in that one.
-      - name: Set up Python (Windows, Linux)
-        if: runner.os != 'macOS'
+      - name: Set up Python (Windows x64, Linux)
+        if: runner.os != 'macOS' && matrix.platform != 'win-arm64'
         uses: actions/setup-python@v7
         with:
           python-version: ${{ steps.asset.outputs.python }}
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
+      # setup-python cannot install the pinned version beside the image's newer 3.13 (olihey/usdcc's
+      # deps-usd.yml); python.org's NuGet packages are plain archives. The x64 one runs the x64
+      # NVRTC (UCR_NVRTC_PYTHON).
+      - name: Set up Python (Windows on Arm)
+        if: matrix.platform == 'win-arm64'
+        shell: pwsh
+        run: |
+          $version = '${{ steps.asset.outputs.python }}'
+          foreach ($package in 'pythonarm64', 'python') {
+            $zip = "$env:RUNNER_TEMP\$package.zip"
+            Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg" -OutFile $zip
+            Expand-Archive $zip "$env:RUNNER_TEMP\$package" -Force
+            Remove-Item $zip
+            & "$env:RUNNER_TEMP\$package\tools\python.exe" -c "import sys, sysconfig; print(sys.version, sysconfig.get_platform())"
+            if ($LASTEXITCODE) { throw "$package does not run" }
+          }
+          $dir = "$env:RUNNER_TEMP\pythonarm64\tools"
+          Add-Content $env:GITHUB_PATH $dir
+          foreach ($name in 'pythonLocation', 'Python_ROOT_DIR', 'Python3_ROOT_DIR') { "$name=$dir" | Add-Content $env:GITHUB_ENV }
+          "NVRTC_PYTHON=$env:RUNNER_TEMP\python\tools\python.exe" | Add-Content $env:GITHUB_ENV
+
       - name: Name Python's folder (Linux)
         if: runner.os == 'Linux'
         run: echo "PYTHON_ROOT=$pythonLocation" >> "$GITHUB_ENV"
 
-      # MSVC's environment for every later step, from the image's Visual Studio 2022; it has
-      # CMake's Ninja on its PATH.
+      # MSVC's environment for every later step, from the image's Visual Studio: 2022, or 2026 on
+      # Arm. It has CMake's Ninja on its PATH.
       - name: Set up MSVC (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version '[17.0,18.0)' -latest -property installationPath
-          if (-not $vs) { throw 'No Visual Studio 2022 on the image' }
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+          $arm = '${{ matrix.platform }}' -eq 'win-arm64'
+          $versions = if ($arm) { '[18.0,19.0)' } else { '[17.0,18.0)' }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version $versions -latest -products * -property installationPath
+          if (-not $vs) { throw "No Visual Studio $versions on the image" }
+          $target = if ($arm) { 'arm64' } else { 'x64' }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $target >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') { "$($matches[1])=$($matches[2])" | Add-Content $env:GITHUB_ENV }
           }
           "PYTHON_ROOT=$env:pythonLocation" | Add-Content $env:GITHUB_ENV
@@ -287,7 +323,7 @@ jobs:
 
       # OptiX's headers, NVIDIA's SDK licence: used to build, not kept in this repository.
       - name: Checkout the OptiX 9.1 headers (Windows, Linux x64)
-        if: matrix.platform == 'win64' || matrix.platform == 'linux-x64'
+        if: runner.os == 'Windows' || matrix.platform == 'linux-x64'
         uses: actions/checkout@v7
         with:
           repository: NVIDIA/optix-dev
@@ -357,6 +393,7 @@ jobs:
             "-DPython3_ROOT_DIR=$env:PYTHON_ROOT" `
             "-DUCR_PXR_ROOT=$env:USD_INSTALL" `
             "-DUCR_OPTIX_ROOT=$env:GITHUB_WORKSPACE\_optix" `
+            "-DUCR_NVRTC_PYTHON=$env:NVRTC_PYTHON" `
             -DUCR_ENABLE_OPTIX=ON `
             -DUCR_BUILD_CLI=ON `
             -DBUILD_TESTING=ON
@@ -404,6 +441,8 @@ jobs:
           foreach ($file in 'hdUcr.dll', 'hdUcr\resources\plugInfo.json', 'hdUcr\resources\ucr_kernels.ptx', 'hdUcr\resources\ucr_interactive.ptx') {
             if (-not (Test-Path "$plugin\$file")) { throw "The install has no $file" }
           }
+          # The same on x64 and on Arm.
+          Get-FileHash "$plugin\hdUcr\resources\*.ptx" | ForEach-Object { "$($_.Hash) $(Split-Path -Leaf $_.Path)" }
           Copy-Item "$plugin\*" "$env:USD_INSTALL\plugin\usd" -Recurse -Force
           $env:PYTHONPATH = "$env:USD_INSTALL\lib\site-packages"
           $env:PATH = "$env:USD_INSTALL\lib;$env:USD_INSTALL\bin;$env:PATH"

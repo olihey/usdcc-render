@@ -74,6 +74,12 @@ the second in the background, the viewport showing the film until it is there) a
 result in its disk cache, so later starts take a fraction of a second. `UCR_OPTIX_LOG=1` to `4` sets how much OptiX logs (warnings with `UCR_VERBOSE`, else
 errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
 
+On Windows on Arm the CPU backend builds the same way with Visual Studio 2026 (MSVC, arm64), against
+usdcc's `win-arm64` OpenUSD and with an arm64 Python 3.13. The OptiX kernels can be built too, with the
+x64 CUDA 12.8 toolkit under emulation and an x64 Python to load its NVRTC: `-DUCR_ENABLE_OPTIX=ON
+-DUCR_NVRTC_PYTHON=C:/path/to/x64/python.exe`. No one has run them on an Arm PC with an NVIDIA GPU;
+where OptiX does not start, the plugin renders on the CPU.
+
 ### Linux
 
 It builds on x64 and arm64 with GCC 13 or 14 and Ninja, against usdcc's OpenUSD 26.11.1 for
@@ -377,10 +383,12 @@ Publishing a GitHub Release in this repository runs `.github/workflows/release.y
    (`tools/ci/check_plugin.py`): `macos-arm64` on `macos-26`, which also compiles the Metal
    kernels, `win64` on `windows-2022` (Visual Studio 2022) and `linux-x64` on `ubuntu-24.04`
    (GCC 14), which build the OptiX kernels with CUDA 12.8.1's NVRTC from NVIDIA's redistributable
-   archives and the OptiX 9.1 headers from `NVIDIA/optix-dev`, and `linux-arm64` on
-   `ubuntu-24.04-arm` (GCC 14), the CPU backend alone. Hosted runners have neither GPU,
+   archives and the OptiX 9.1 headers from `NVIDIA/optix-dev`, `linux-arm64` on
+   `ubuntu-24.04-arm` (GCC 14), the CPU backend alone, and `win-arm64` on `windows-11-arm` (Visual
+   Studio 2026), with the OptiX kernels of `win64`. Hosted runners have neither GPU,
    so all run the CPU tests (`ctest -LE gpu` on Windows and Linux); the Metal and OptiX tests run on a
-   developer's machine ([docs/PARITY.md](docs/PARITY.md)). The same workflow runs on every pull request, without step 2.
+   developer's machine ([docs/PARITY.md](docs/PARITY.md)). The same workflow runs on every pull
+   request, without step 2.
 2. Only after **all** OS builds succeed (and for non-prerelease releases), opens a pull request in
    `olihey/usdcc` updating `commit` and `version` in `deps/usd-plugins/usdcc-render.json` and
    enables squash auto-merge.

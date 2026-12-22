@@ -4,7 +4,9 @@
 # every function of the kernels and of the vendored sources they include would need __device__
 # (src/kernel/compat/cuda.h). cmake/nvrtc_compile.py loads the toolkit's NVRTC library.
 #
-# On by default on x64 only: elsewhere the CPU backend is what is supported.
+# On by default on x64 only: elsewhere the CPU backend is what is supported. Windows on Arm can have
+# the kernels all the same, by the x64 toolkit under emulation: PTX is for the GPU, whatever the
+# processor. That takes an x64 Python to load its NVRTC, UCR_NVRTC_PYTHON.
 #
 # Sets UCR_ENABLE_OPTIX, and with it on:
 #   ucr_cuda_compile(<source> <output> [INCLUDES <dir>...])
@@ -35,6 +37,7 @@ set(_optix_default OFF)
 if(CUDAToolkit_FOUND AND UCR_OPTIX_INCLUDE AND UCR_NVRTC_LIBRARY AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     set(_optix_default ON)
 endif()
+set(UCR_NVRTC_PYTHON "" CACHE FILEPATH "The Python that loads NVRTC, where Python3's is for another processor")
 option(UCR_ENABLE_OPTIX "Build the kernels for the OptiX backend" ${_optix_default})
 
 if(NOT UCR_ENABLE_OPTIX)
@@ -79,9 +82,13 @@ function(ucr_cuda_compile source output)
     endforeach()
     get_filename_component(_name "${output}" NAME)
     set(_depfile "${CMAKE_CURRENT_BINARY_DIR}/${_name}.d")
+    set(_python Python3::Interpreter)
+    if(UCR_NVRTC_PYTHON)
+        set(_python "${UCR_NVRTC_PYTHON}")
+    endif()
     add_custom_command(
         OUTPUT "${output}"
-        COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/cmake/nvrtc_compile.py" "${UCR_NVRTC_LIBRARY}"
+        COMMAND ${_python} "${PROJECT_SOURCE_DIR}/cmake/nvrtc_compile.py" "${UCR_NVRTC_LIBRARY}"
                 "${source}" "${output}" --depfile "${_depfile}" ${_options}
         DEPENDS "${source}" "${PROJECT_SOURCE_DIR}/cmake/nvrtc_compile.py"
         DEPFILE "${_depfile}"
