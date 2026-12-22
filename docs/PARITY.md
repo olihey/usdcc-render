@@ -45,7 +45,8 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 | `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs | `gpu` |
 
 `ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s `win64` and
-`linux-x64` rows run on GitHub's runners, which build the OptiX kernels but cannot run them. The `gpu` tests, and
+`linux-x64` rows run on GitHub's runners, which build the OptiX kernels but cannot run them, and all
+there is on `linux-arm64`. The `gpu` tests, and
 the Metal ones, run on a developer's machine before a change merges. Every test that asks for a backend
 by name checks that this backend rendered (the render stats' `backend`, or for the `optix_*` tests the
 plugin's warning): one that cannot start falls back, and the test fails rather than compare the CPU
@@ -113,16 +114,26 @@ that are not all 0), halfs where the checks allow for their rounding and floats 
 sample counts, ZIP-compressed, with `ucr:backend` and `ucr:platform` in the header. About 6 MB in
 all; noise does not pack smaller (PIZ was tried).
 
-Across platforms the scene itself can be a rounding apart (OpenUSD tessellates `Sphere` prims with
-the platform's libm), so a few paths go other ways: macOS's CPU had 5.4% of the pixels of
-`m5_products` (16 samples) more than 5% apart from Windows', with the mean 0.03% and the tiles 0.2%
-apart, while Metal and macOS's CPU were 0.01% apart, as OptiX and Windows' CPU are. So `golden_test`
-holds the scenes' colour to the mean (< 1%) and the tiles (< 2%), not to the share of pixels apart.
+What a random number picks must not depend on the platform's standard library: `std::sort` and
+`std::nth_element` leave the order of equal elements to it. The light tree did until Linux was added,
+where two lights at one height changed sides and `m3_lights` had 79% of its pixels apart, with the
+right mean but other noise. Ties are broken by index now (`core/light_tree.cpp`).
 
-What a random number picks must not depend on the platform's standard library either: `std::sort` and
-`std::nth_element` leave the order of equal elements to it. The light tree broke ties that way until
-Linux was added, where two lights at one height changed sides and `m3_lights` had 79% of its pixels
-apart, with the right mean but other noise. Ties are broken by index now (`core/light_tree.cpp`).
+That fix moved the noise of a few scenes on Windows too, and the goldens are from before it. Every
+platform is now the same distance from them, Windows among them (each row of `release.yml` prints its
+own figures):
+
+| case, colour | relMean | tileRelRms | apart |
+|---|---|---|---|
+| `scene_features` | 0.00% | 0.14% | 2.27% |
+| `scene_materials` | 0.00% | 0.02% | 0.45% |
+| `scene_products` | 0.01% | 0.18% | 5.62% |
+| `adaptive` | 0.00% | 0.10% | 0.97% |
+| `scene_guided` (path guiding, another image in every run) | 0.02-0.22% | 0.7-1.1% | 73-94% |
+
+These are win64, linux-x64, linux-arm64 and macos-arm64 alike. Ids are the same in every pixel on
+Linux x64 and arm64. No threshold is wider for any platform. `golden_test` holds the scenes' colour to
+the mean (< 1%) and the tiles (< 2%), not to the share of pixels apart.
 
 They change only when the CPU's images are meant to change. Then, on Windows, with the build the
 others are held to:
