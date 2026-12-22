@@ -15,6 +15,19 @@ textures and the MaterialX standard library (668 of its 678 value nodes), shaded
 OpenPBR BSDF with volumes, thin walls and cut-outs. The CPU backend runs the same code on Embree
 and is the reference for the others.
 
+## Platforms
+
+| Platform | Backends | Compiler | Where the GPU backend was tested |
+|---|---|---|---|
+| macOS arm64 | Metal 4 (macOS 26 and newer), CPU | Apple clang | Apple Silicon Macs |
+| Windows x64 | OptiX, CPU | Visual Studio 2022 | an RTX 4090 |
+| Linux x64 | OptiX, CPU | GCC 13, 14 | an RTX 4090 in WSL2 only, a setup NVIDIA does not support |
+| Linux arm64 | CPU | GCC 14 | |
+| Windows on Arm | CPU; OptiX is built | Visual Studio 2026 | **nowhere**: no such PC with an NVIDIA GPU was at hand |
+
+All five pass the same CPU tests in CI, against the same golden images with the same thresholds
+([docs/PARITY.md](docs/PARITY.md)).
+
 ## Build
 
 Needs Xcode (Metal 4 SDK) with the Metal toolchain, CMake 3.24+, Ninja, and an OpenUSD install
@@ -76,8 +89,9 @@ errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
 
 On Windows on Arm the CPU backend builds the same way with Visual Studio 2026 (MSVC, arm64), against
 usdcc's `win-arm64` OpenUSD and with an arm64 Python 3.13. The OptiX kernels can be built too, with the
-x64 CUDA 12.8 toolkit under emulation and an x64 Python to load its NVRTC: `-DUCR_ENABLE_OPTIX=ON
--DUCR_NVRTC_PYTHON=C:/path/to/x64/python.exe`. No one has run them on an Arm PC with an NVIDIA GPU;
+x64 CUDA 12.8 toolkit under emulation (`CUDAToolkit_ROOT`) and an x64 Python to load its NVRTC:
+`-DUCR_ENABLE_OPTIX=ON -DUCR_NVRTC_PYTHON=C:/path/to/x64/python.exe`. They come out byte for byte as on
+x64. No one has run them on an Arm PC with an NVIDIA GPU;
 where OptiX does not start, the plugin renders on the CPU.
 
 ### Linux
