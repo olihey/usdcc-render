@@ -358,6 +358,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/deps"
           unzip -q "$RUNNER_TEMP/${{ steps.asset.outputs.zip }}" -d "$RUNNER_TEMP/deps/usd"
           rm "$RUNNER_TEMP/${{ steps.asset.outputs.zip }}"
+          # OpenUSD looks for libpython beside itself, then where the Mac that built it had it, which is
+          # GitHub's: on any other Mac, this one's has to be beside it.
+          if [ "$RUNNER_OS" = macOS ]; then ln -sf "$PYTHON_ROOT"/lib/libpython3.*.dylib "$RUNNER_TEMP/deps/usd/lib/"; fi
           echo "USD_INSTALL=$RUNNER_TEMP/deps/usd" >> "$GITHUB_ENV"
 
       - name: Configure and build
