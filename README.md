@@ -399,7 +399,8 @@ Publishing a GitHub Release in this repository runs `.github/workflows/release.y
 
 1. Builds and tests every supported OS variant against `olihey/usdcc`'s currently pinned OpenUSD
    install, and verifies the installed `hdUcr` plugin against `olihey/usdcc`'s `check.usda` scene
-   (`tools/ci/check_plugin.py`): `macos-arm64` on `macos-26`, which also compiles the Metal
+   (`tools/ci/check_plugin.py`): `macos-arm64` on `macos-26` (or, except for pull requests
+   from forks, on the runner the repository variable `MACOS_RUNNER` names), which also compiles the Metal
    kernels, `win64` on `windows-2022` (Visual Studio 2022) and `linux-x64` on `ubuntu-24.04`
    (GCC 14), which build the OptiX kernels with CUDA 12.8.1's NVRTC from NVIDIA's redistributable
    archives and the OptiX 9.1 headers from `NVIDIA/optix-dev`, `linux-arm64` on

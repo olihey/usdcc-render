@@ -126,7 +126,10 @@ jobs:
           - platform: win-arm64
             runner: windows-11-arm
     name: build (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
+    # The repository variable MACOS_RUNNER, while it's set, is the label of the runner macOS uses,
+    # such as a self-hosted Mac's, as in olihey/usdcc (its docs/CI.md §9). Never for a pull request
+    # from a fork.
+    runs-on: ${{ matrix.platform == 'macos-arm64' && !github.event.pull_request.head.repo.fork && vars.MACOS_RUNNER || matrix.runner }}
     timeout-minutes: 90
     defaults:
       run:
