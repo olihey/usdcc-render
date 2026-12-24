@@ -22,8 +22,9 @@ for this plan is in §2.
 - **The camera bit** is bit 0, which every instance has, and hidden ones give up. A bit of its own at the
   top, as planned, does not work: Metal looks only at the lowest 8 bits of an instance's mask (measured on
   an M5 Pro). So there are still 31 link collections, and nothing changes for scenes without hidden prims.
-- **Shadow linking on Metal is therefore wrong after 7 collections**, and was before this: a light whose
-  shadow collection is a later one throws no shadows. Not fixed here.
+- **Shadow linking on Metal** was wrong after 7 collections for the same reason, before this too: a light
+  whose shadow collection was a later one threw no shadows. Fixed since for all 31 (`LinkOrder` in
+  `metal_device.mm`, docs/ARCHITECTURE.md §7.2), also beside prims hidden from the camera.
 - **Predicates** are USD's (`isa`, `kind`, `hasAPI`...), as for OpenUSD's own `prune`. Hydra's
   (`hdType`...) are errors in both.
 

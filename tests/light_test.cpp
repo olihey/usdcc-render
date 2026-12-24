@@ -30,6 +30,7 @@ int failures = 0;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kHeight = 2.0;  // of every light above the plane
 int gFocalLength = 2000;         // of the next render's camera, which sees a square of 0.2 with it
+bool gShutter = false;           // the next render's camera has its shutter open around frame 1
 
 // The scene: a white plane at y = 0 with a Lambertian OpenPBR surface, a camera far above
 // looking down at the origin through a narrow field of view, and the light under test.
@@ -46,6 +47,7 @@ def Xform "World"
     {
         float focalLength = )" + std::to_string(gFocalLength) + R"(
         float2 clippingRange = (1, 100)
+)" + (gShutter ? "        double shutter:open = -0.5\n        double shutter:close = 0.5\n" : "") + R"(
         double3 xformOp:translate = (0, 20, 0)
         float xformOp:rotateX = -90
         uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
@@ -100,6 +102,8 @@ double render(const std::string& light, const std::string& name)
     engine.SetCameraPath(SdfPath("/World/Camera"));
     engine.SetRenderViewport(GfVec4d(0, 0, 32, 32));
     UsdImagingGLRenderParams params;
+    if (gShutter)
+        params.frame = UsdTimeCode(1.0);
     const auto start = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() - start < std::chrono::seconds(60))
     {
@@ -481,6 +485,60 @@ int main()
                point("        uniform bool collection:shadowLink:includeRoot = 0\n"
                      "        rel collection:shadowLink:includes = </World/Blocker>\n") + blocker,
                0.0);
+
+        // More collections than an instance mask of the GPU has bits. Lights in the same place, each
+        // with a collection of its own (Hydra makes one of those that say the same, so each leaves
+        // out another prim that is not there): the blocker is left out of every third, whose light arrives.
+        // With light links too, whose collections come between those of the shadows, all let the
+        // plane be lit but the first two of every six.
+        const auto linked = [&](int count, bool lightLinks) {
+            std::string all;
+            for (int i = 0; i < count; ++i)
+            {
+                const auto without = [i](const std::string& link, bool leaveOut, const std::string& prim) {
+                    return "        rel collection:" + link + ":excludes = [" + (leaveOut ? prim + ", " : "") +
+                           "</World/" + link + std::to_string(i) + ">]\n";
+                };
+                std::string light = point(without("shadowLink", i % 3 == 0, "</World/Blocker>") +
+                                          (lightLinks ? without("lightLink", i % 6 < 2, "</World/Plane>") : ""));
+                const std::string name = "\"Light\"";
+                all += light.replace(light.find(name), name.size(), "\"Light" + std::to_string(i) + "\"") + "\n";
+            }
+            return all;
+        };
+        const double one = H / (d * d * d);
+        expect("shadow linking, 7 collections", linked(7, false) + blocker, 3 * one);
+        expect("shadow linking, 8 collections", linked(8, false) + blocker, 3 * one);
+        expect("shadow linking, 31 collections", linked(31, false) + blocker, 11 * one);
+        expect("shadow and light linking, 7 each", linked(7, true) + blocker, one);
+        expect("shadow and light linking, 15 each", linked(15, true) + blocker, 2 * one);
+        // The other ways a shadow ray is traced: past a cut-out, against curves, and while things move.
+        const std::string half =
+            "\n    def Material \"Half\"\n    {\n"
+            "        token outputs:mtlx:surface.connect = </World/Half/Surface.outputs:out>\n"
+            "        def Shader \"Surface\"\n        {\n"
+            "            uniform token info:id = \"ND_open_pbr_surface_surfaceshader\"\n"
+            "            float inputs:geometry_opacity = 0.5\n            token outputs:out\n        }\n    }";
+        std::string cutout = blocker;
+        cutout.replace(cutout.find("\n    {\n"), 7,
+                       " (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n    )\n    {\n"
+                       "        rel material:binding = </World/Half>\n");
+        expect("shadow linking, 31, cut-out", linked(31, false) + cutout + half, (11 + 0.5 * 20) * one);
+        const std::string curve =
+            "\n    def BasisCurves \"Blocker\"\n    {\n        uniform token type = \"linear\"\n"
+            "        int[] curveVertexCounts = [2]\n        point3f[] points = [(-1, 1, -1), (-1, 1, 1)]\n"
+            "        float[] widths = [0.3] (interpolation = \"constant\")\n    }";
+        expect("shadow linking, 31, curve", linked(31, false) + curve, 11 * one);
+        const auto moved = [](std::string prim) {
+            return prim.insert(prim.rfind("    }"),
+                               "        double3 xformOp:translate.timeSamples = {0: (0, 0, -0.1), 2: (0, 0, 0.1)}\n"
+                               "        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n");
+        };
+        gShutter = true;
+        expect("shadow linking, 7, moving", linked(7, false) + moved(blocker), 3 * one);
+        expect("shadow linking, 31, moving", linked(31, false) + moved(blocker), 11 * one);
+        expect("shadow linking, 31, moving curve", linked(31, false) + moved(curve), 11 * one);
+        gShutter = false;
     }
 
     // Domes. A constant one of radiance 1 gives irradiance pi.

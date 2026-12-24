@@ -12,6 +12,7 @@
 #include <pxr/usd/usdGeom/xformCommonAPI.h>
 #include <pxr/usd/usdLux/distantLight.h>
 #include <pxr/usd/usdLux/domeLight.h>
+#include <pxr/usd/usdLux/lightAPI.h>
 #include <pxr/usd/usdRender/pass.h>
 #include <pxr/usd/usdRender/settings.h>
 #include <pxr/usd/usdShade/material.h>
@@ -209,6 +210,39 @@ void testKinds(const Frame& whole)
     }
 }
 
+// Beside more shadow linking collections than an instance mask of the GPU has bits, what is hidden from
+// the camera still shadows the sun, which has none, and of the other lights those it did. It is left
+// out of the collection of every nth; of all, only its own bit is there for the sun's rays to find.
+void testShadowLinks(int nth)
+{
+    const SdfPath ball("/World/Ball");
+    const auto linked = [&](const std::function<void(const UsdStageRefPtr&)>& edit) {
+        return rendered([&](const UsdStageRefPtr& stage) {
+            for (int i = 0; i < 12; ++i)
+            {
+                const std::string name = std::to_string(i);
+                UsdLuxDistantLight light = UsdLuxDistantLight::Define(stage, SdfPath("/Lights/Linked" + name));
+                light.CreateIntensityAttr().Set(1.0f);
+                light.CreateNormalizeAttr().Set(true);
+                UsdGeomXformCommonAPI(light.GetPrim()).SetRotate(GfVec3f(-55, 30.0f * i, 0));
+                // Each leaves out another prim that is not there, as Hydra makes one of equal collections.
+                SdfPathVector without = {SdfPath("/World/None" + name)};
+                if (i % nth == 0)
+                    without.push_back(ball);
+                UsdLuxLightAPI(light.GetPrim()).GetShadowLinkCollectionAPI().CreateExcludesRel().SetTargets(without);
+            }
+            edit(stage);
+        });
+    };
+    const Frame whole = linked([](const UsdStageRefPtr&) {});
+    const Frame without = linked([&](const UsdStageRefPtr& stage) { stage->GetPrimAtPath(ball).SetActive(false); });
+    const Frame unseen = linked([&](const UsdStageRefPtr& stage) { exclude(stage, "cameraVisibility", {ball}); });
+    const std::string what = "Ball in " + std::string(nth == 1 ? "none" : "some") + " of 12 shadow links";
+    checkNear(unseen.at("depth"), without.at("depth"), what + ", outside cameraVisibility, shows what is behind it");
+    check(apart(unseen, whole).color < kNear, what + ", outside cameraVisibility, shades as before");
+    check(apart(unseen, without).color > 0.01, what + ", outside cameraVisibility, still throws its shadow");
+}
+
 // Many samples: a pixel at an edge is part of both images.
 void testMatteAddsUp()
 {
@@ -395,6 +429,8 @@ int main()
     const Frame whole = render(scene(), false);
     sameImage(rendered([](const UsdStageRefPtr&) {}), whole, "an empty pass is the stage");
     testKinds(whole);
+    testShadowLinks(3);
+    testShadowLinks(1);
     testMatteAddsUp();
     testCollections();
     testLights();

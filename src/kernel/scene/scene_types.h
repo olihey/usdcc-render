@@ -84,8 +84,8 @@ struct UcrInstanceGpu
     // The light tree emitter of its first triangle when its material's emission is sampled
     // (triangle t is emitter emitterOffset + t); UCR_NO_EMITTER otherwise.
     uint32_t emitterOffset;
-    // Bit 0, and a bit for each light or shadow linking category it is in (UCR_LINK_*); also
-    // its instance mask in the acceleration structure.
+    // Bit 0, and a bit for each light or shadow linking category it is in (UCR_LINK_*); its instance
+    // mask in the acceleration structure is made of it.
     uint32_t linkMask;
     // Its transforms over the shutter (UcrSceneView::motion); 1 when it stays where it is.
     uint32_t motionKeys;

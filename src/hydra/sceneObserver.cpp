@@ -2329,7 +2329,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
             }
     _ReadVolumes(renderIndex);
     // What the camera does not see gives up the bit its rays look for. For the other rays it needs
-    // one: the first that no collection has, as Metal only knows the lowest 8.
+    // one: the first that no collection has.
     const uint32_t hiddenBit = 1u << std::min<size_t>(_linkBits.size() + 1, 31);
     for (size_t i = 0; i < _building->instances.size(); ++i)
         if (cameraHidden[i])
