@@ -71,13 +71,16 @@ struct Builder
 {
     const std::vector<LightBounds>& bounds;
     LightTree& tree;
+    uint32_t localLights;
     std::vector<uint32_t> order;    // ascending within every node's range
     std::vector<uint32_t> scratch;
 
-    // Fills node with the emitters order[begin, end), its subtree below it.
-    void build(uint32_t node, uint32_t begin, uint32_t end, uint32_t trail, uint32_t depth)
+    // Fills node with the emitters order[begin, end), its subtree below it. skip is where a walk of
+    // the tree goes on after this subtree. Returns the local lights in it.
+    uint32_t build(uint32_t node, uint32_t begin, uint32_t end, uint32_t trail, uint32_t depth, uint32_t skip)
     {
         UcrLightTreeNodeGpu n{};
+        n.skip = skip;
         float centroidMin[3] = {1e30f, 1e30f, 1e30f}, centroidMax[3] = {-1e30f, -1e30f, -1e30f};
         for (int k = 0; k < 3; ++k)
         {
@@ -111,9 +114,10 @@ struct Builder
         if (end - begin == 1)
         {
             n.child = UCR_TREE_LEAF | order[begin];
+            n.lights = order[begin] < localLights ? 1u : 0u;
             tree.trails[order[begin]] = trail;
             tree.nodes[node] = n;
-            return;
+            return n.lights;
         }
         // Halves by the centroids' median along their widest axis. Past depth 31 the trail
         // cannot say where a leaf is, so a split there would lose emitters; median splits of
@@ -142,14 +146,17 @@ struct Builder
         tree.nodes.emplace_back();
         n.child = left;
         tree.nodes[node] = n;
-        build(left, begin, mid, trail, depth + 1);
-        build(left + 1, mid, end, trail | (1u << depth), depth + 1);
+        // The left subtree first, then the right one, then on.
+        const uint32_t lights = build(left, begin, mid, trail, depth + 1, left + 1) +
+                                build(left + 1, mid, end, trail | (1u << depth), depth + 1, skip);
+        tree.nodes[node].lights = lights;
+        return lights;
     }
 };
 
 }  // namespace
 
-LightTree buildLightTree(const std::vector<LightBounds>& bounds)
+LightTree buildLightTree(const std::vector<LightBounds>& bounds, uint32_t localLights)
 {
     LightTree tree;
     if (bounds.empty())
@@ -157,11 +164,11 @@ LightTree buildLightTree(const std::vector<LightBounds>& bounds)
     tree.trails.assign(bounds.size(), 0u);
     tree.nodes.reserve(2 * bounds.size());
     tree.nodes.emplace_back();
-    Builder builder{bounds, tree, {}, {}};
+    Builder builder{bounds, tree, localLights, {}, {}};
     builder.order.resize(bounds.size());
     for (uint32_t i = 0; i < uint32_t(bounds.size()); ++i)
         builder.order[i] = i;
-    builder.build(0, 0, uint32_t(bounds.size()), 0u, 0u);
+    builder.build(0, 0, uint32_t(bounds.size()), 0u, 0u, UCR_TREE_END);
     return tree;
 }
 

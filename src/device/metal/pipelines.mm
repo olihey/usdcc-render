@@ -23,8 +23,17 @@ NSArray<NSString*>* plainKernels()
     ];
 }
 
+// ucr_ablate_fc of kernel/util/bench.h.
+constexpr NSUInteger kAblateConstant = 32;
+static_assert(UCR_FEATURE_COUNT <= kAblateConstant, "the feature bits are the constants before it");
+
+uint64_t variantKey(uint32_t features, uint32_t ablate)
+{
+    return uint64_t(ablate) << 32 | features;
+}
+
 API_AVAILABLE(macos(26.0))
-MTL4ComputePipelineDescriptor* pathTraceDescriptor(id<MTLLibrary> library, uint32_t features)
+MTL4ComputePipelineDescriptor* pathTraceDescriptor(id<MTLLibrary> library, uint32_t features, uint32_t ablate = 0)
 {
     MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
     function.name = @"ucr_path_trace_kernel";
@@ -35,6 +44,10 @@ MTL4ComputePipelineDescriptor* pathTraceDescriptor(id<MTLLibrary> library, uint3
         const bool on = (features >> bit) & 1u;
         [constants setConstantValue:&on type:MTLDataTypeBool atIndex:bit];
     }
+    // Left undefined otherwise, so that the variants of a render that is no benchmark are the
+    // ones they were (and the archive's).
+    if (ablate != 0u)
+        [constants setConstantValue:&ablate type:MTLDataTypeUInt atIndex:kAblateConstant];
     MTL4SpecializedFunctionDescriptor* specialized = [MTL4SpecializedFunctionDescriptor new];
     specialized.functionDescriptor = function;
     specialized.constantValues = constants;
@@ -65,7 +78,7 @@ struct PipelineCache::State
     };
     std::mutex mutex;
     std::condition_variable changed;
-    std::unordered_map<uint32_t, Entry> pathTrace;
+    std::unordered_map<uint64_t, Entry> pathTrace;  // by variantKey
     std::unordered_map<std::string, Entry> plain;
 };
 
@@ -85,22 +98,23 @@ bool PipelineCache::init(id<MTLDevice>, id<MTL4Compiler> compiler, id<MTLLibrary
     return _compiler && _library;
 }
 
-void PipelineCache::requestPathTrace(uint32_t features)
+void PipelineCache::requestPathTrace(uint32_t features, uint32_t ablate)
 {
+    const uint64_t key = variantKey(features, ablate);
     {
         std::lock_guard<std::mutex> lock(_state->mutex);
-        if (!_state->pathTrace.emplace(features, State::Entry{}).second)
+        if (!_state->pathTrace.emplace(key, State::Entry{}).second)
             return;
     }
     std::shared_ptr<State> state = _state;
-    [_compiler newComputePipelineStateWithDescriptor:pathTraceDescriptor(_library, features)
+    [_compiler newComputePipelineStateWithDescriptor:pathTraceDescriptor(_library, features, ablate)
                                  compilerTaskOptions:_options
                                    completionHandler:^(id<MTLComputePipelineState> pipeline, NSError* error) {
                                        if (!pipeline)
                                            NSLog(@"usdcc-render: path tracer for features 0x%x: %@", features,
                                                  error.localizedDescription);
                                        std::lock_guard<std::mutex> lock(state->mutex);
-                                       state->pathTrace[features] = {true, pipeline};
+                                       state->pathTrace[key] = {true, pipeline};
                                        state->changed.notify_all();
                                    }];
 }
@@ -125,9 +139,20 @@ void PipelineCache::requestPlain(NSString* name)
                                    }];
 }
 
-id<MTLComputePipelineState> PipelineCache::pathTrace(uint32_t features)
+id<MTLComputePipelineState> PipelineCache::pathTrace(uint32_t features, uint32_t ablate, bool exact, uint32_t* used)
 {
     const uint32_t mode = features & kModeFeatures;
+    if (used)
+        *used = features;
+    if (exact || ablate != 0u)
+    {
+        // A benchmark's: the one variant, however long it takes to compile.
+        requestPathTrace(features, ablate);
+        const uint64_t key = variantKey(features, ablate);
+        std::unique_lock<std::mutex> lock(_state->mutex);
+        _state->changed.wait(lock, [&] { return _state->pathTrace[key].done; });
+        return _state->pathTrace[key].pipeline;
+    }
     requestPathTrace(features);
     requestPathTrace(UCR_FEATURE_GENERIC | mode);
     std::unique_lock<std::mutex> lock(_state->mutex);
@@ -136,9 +161,10 @@ id<MTLComputePipelineState> PipelineCache::pathTrace(uint32_t features)
         id<MTLComputePipelineState> best = nil;
         int bestCount = 0;
         bool pending = false;
-        for (const auto& [have, entry] : _state->pathTrace)
+        for (const auto& [key, entry] : _state->pathTrace)
         {
-            if ((have & features) != features || (have & kModeFeatures) != mode)
+            const uint32_t have = uint32_t(key);
+            if (key >> 32 != 0u || (have & features) != features || (have & kModeFeatures) != mode)
                 continue;
             pending = pending || !entry.done;
             const int count = __builtin_popcount(have);
@@ -146,6 +172,8 @@ id<MTLComputePipelineState> PipelineCache::pathTrace(uint32_t features)
             {
                 best = entry.pipeline;
                 bestCount = count;
+                if (used)
+                    *used = have;
             }
         }
         if (best || !pending)

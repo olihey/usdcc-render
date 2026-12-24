@@ -253,6 +253,21 @@ int main()
     expect("point (sphere r 0)", downLight("SphereLight", "        float inputs:radius = 0\n"), 1.0 / (H * H));
     expect("cylinder r 0.1 l 2", downLight("CylinderLight", "        float inputs:radius = 0.1\n        float inputs:length = 2\n"),
            cylinderIrradiance(1.0, 0.1, 2.0, H));
+    // Sixteen rect lights that tile the 1 x 0.5 one: the same irradiance. With this many, BSDF rays
+    // find the lights they hit through the light tree's bounds instead of testing each.
+    {
+        std::string tiles;
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+                tiles += "    def RectLight \"Light" + std::to_string(i * 4 + j) +
+                         "\"\n    {\n        float inputs:width = 0.25\n        float inputs:height = 0.125\n"
+                         "        double3 xformOp:translate = (" + std::to_string(-0.375 + 0.25 * i) + ", " +
+                         std::to_string(kHeight) + ", " + std::to_string(-0.1875 + 0.125 * j) +
+                         ")\n        float xformOp:rotateX = -90\n"
+                         "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }\n";
+        expect("16 rects as one 1 x 0.5", tiles, rectIrradiance(1.0, 1.0, 0.5, H));
+        expectGuided("16 rects as one 1 x 0.5", tiles, rectIrradiance(1.0, 1.0, 0.5, H));
+    }
     // Distant lights: UsdLux's fallback intensity is 50000, so it is set.
     // A distant light 30 degrees off the normal, 5 degrees wide: irradiance cos(30) with
     // normalize on; the cone's spread changes it by under 0.1%.

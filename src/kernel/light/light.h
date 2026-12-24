@@ -22,6 +22,7 @@ constant bool ucr_feature_local_lights_fc [[function_constant(4)]];
 constant bool ucr_feature_dome_texture_fc [[function_constant(5)]];
 constant bool ucr_feature_emitters_fc [[function_constant(6)]];
 constant bool ucr_feature_cutouts_fc [[function_constant(7)]];
+constant bool ucr_feature_light_walk_fc [[function_constant(18)]];
 constant bool ucr_feature_local_lights =
     is_function_constant_defined(ucr_feature_local_lights_fc) ? ucr_feature_local_lights_fc : true;
 constant bool ucr_feature_dome_texture =
@@ -30,11 +31,14 @@ constant bool ucr_feature_emitters =
     is_function_constant_defined(ucr_feature_emitters_fc) ? ucr_feature_emitters_fc : true;
 constant bool ucr_feature_cutouts =
     is_function_constant_defined(ucr_feature_cutouts_fc) ? ucr_feature_cutouts_fc : true;
+constant bool ucr_feature_light_walk =
+    is_function_constant_defined(ucr_feature_light_walk_fc) ? ucr_feature_light_walk_fc : true;
 #else
 #define ucr_feature_local_lights true
 #define ucr_feature_dome_texture true
 #define ucr_feature_emitters true
 #define ucr_feature_cutouts true
+#define ucr_feature_light_walk true
 #endif
 
 // A light sample as next event estimation uses it.

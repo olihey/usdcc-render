@@ -172,6 +172,8 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     stats["denoisedSamples"] = VtValue(int(progress.denoisedSamples));
     if (progress.aovMetadata)
         stats["aovMetadata"] = VtValue(*progress.aovMetadata);
+    if (progress.bench)
+        stats["bench"] = VtValue(*progress.bench);
     if (progress.capture)
     {
         stats["interactiveCapture"] = VtValue(*progress.capture);

@@ -91,7 +91,7 @@
 #define UCR_FEATURE_EMITTERS 0x40u      // emissive triangles that are sampled as lights
 #define UCR_FEATURE_CUTOUTS 0x80u
 // All of the above: the variant that renders any scene.
-#define UCR_FEATURE_GENERIC 0x128ffu
+#define UCR_FEATURE_GENERIC 0x728ffu
 // A frame feature rather than a scene one: the render setting ucr:pathGuiding.
 #define UCR_FEATURE_GUIDING 0x100u
 // And the frames shown while something moves: one sample a pixel at a lower resolution, with
@@ -112,7 +112,15 @@
 #define UCR_FEATURE_CACHE 0x8000u
 // Per-path stochastic RGB wavelengths for dispersion or thin-film iridescence (kernel/closure/wavelength.h).
 #define UCR_FEATURE_WAVELENGTHS 0x10000u
-#define UCR_FEATURE_COUNT 17u
+// Materials with a program (kernel/material/material_eval.h), a scene feature. The interpreter costs a
+// scene that never runs it a fifth to a third of its time on Apple GPUs (docs/BENCHMARKS.md): its
+// registers are an array indexed at run time, which the whole kernel then pays for.
+#define UCR_FEATURE_MATERIAL_CODE 0x20000u
+// More local lights than are tested in turn (UCR_LIGHTS_TESTED_IN_TURN of scene_types.h): BSDF
+// rays find them by walking the light tree, a scene feature. The walk's code alone costs a kernel
+// with material programs 1 to 3%, so scenes with few lights are spared it.
+#define UCR_FEATURE_LIGHT_WALK 0x40000u
+#define UCR_FEATURE_COUNT 19u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 
 // What a volume's program writes instead of a surface's slots (MaterialCompiler::compileVolume).

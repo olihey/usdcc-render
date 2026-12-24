@@ -1,6 +1,7 @@
 // ucr: renders a stage's frames to OpenEXR files with usdcc Render (docs/ARCHITECTURE.md §9).
 // What to render comes from the stage's RenderSettings prim, its products and vars; options
 // say it for stages without one, and change it for those that have one.
+#include "bench.h"
 #include "core/aov.h"
 #include "output/exr_writer.h"
 
@@ -77,6 +78,18 @@ render var. Without one, the image of one camera.
       --list              what the stage asks for, without rendering
   -q, --quiet             no progress
   -h, --help
+
+Benchmarks (docs/BENCHMARKS.md):
+      --bench FILE        times every sample and writes them, with the time of everything
+                          around them, as JSON
+      --profile LEVEL     1 times samples (what --bench does); 2 also each GPU pass of a sample
+      --count-paths       counts rays, shading and path lengths (CPU backend)
+      --ablate LIST       leaves work out of the path tracer (Metal backend), to see what it
+                          costs: primaryOnly, noMaterialCode, noTextures, noNee, noShadowRays,
+                          lambert, separated by commas. The image is wrong
+      --gpu-trace FILE    captures one sample's GPU commands as a .gputrace for Xcode (Metal)
+      --gpu-trace-sample N  which sample (default 8)
+      --no-output         renders without writing files
 )";
 
 struct Options
@@ -89,6 +102,10 @@ struct Options
     std::vector<std::pair<std::string, std::string>> set;
     int refine = 2;
     bool list = false, quiet = false;
+    // Benchmarks.
+    std::string bench, ablate, gpuTrace;
+    int profile = 0, gpuTraceSample = -1;
+    bool countPaths = false, noOutput = false;
 };
 
 // A layer of a file: one AOV, or all of a Cryptomatte layer's.
@@ -180,6 +197,20 @@ Options parse(int argc, char** argv)
         }
         else if (arg == "--list")
             options.list = true;
+        else if (arg == "--bench")
+            options.bench = value();
+        else if (arg == "--profile")
+            options.profile = std::atoi(value().c_str());
+        else if (arg == "--count-paths")
+            options.countPaths = true;
+        else if (arg == "--ablate")
+            options.ablate = value();
+        else if (arg == "--gpu-trace")
+            options.gpuTrace = value();
+        else if (arg == "--gpu-trace-sample")
+            options.gpuTraceSample = std::atoi(value().c_str());
+        else if (arg == "--no-output")
+            options.noOutput = true;
         else if (is("-q", "--quiet"))
             options.quiet = true;
         else if (is("-r", "--resolution"))
@@ -472,8 +503,9 @@ Image readBuffer(HdRenderBuffer* buffer, const std::string& name)
 class Renderer
 {
 public:
-    Renderer(UsdStageRefPtr stage, const Options& options, const SdfPath& settings, TfTokenVector purposes)
-        : _stage(std::move(stage)), _options(options), _purposes(std::move(purposes))
+    Renderer(UsdStageRefPtr stage, const Options& options, const SdfPath& settings, TfTokenVector purposes,
+             bench::Report* report)
+        : _stage(std::move(stage)), _options(options), _purposes(std::move(purposes)), _report(report)
     {
         UsdImagingGLEngine::Parameters parameters;
         parameters.rendererPluginId = TfToken("HdUcrRendererPlugin");
@@ -536,18 +568,67 @@ public:
         params.showRender = _purposes.empty() || shown(UsdGeomTokens->render);
 
         const auto start = std::chrono::steady_clock::now();
+        // For a benchmark: every call of the engine, the first of which also reads the stage into
+        // Hydra, builds the scene and uploads it.
+        std::string calls = "[";
+        double firstCallMs = 0.0, sceneUpdateMs = 0.0, deviceUpdateMs = 0.0;
         do
         {
+            const auto callStart = std::chrono::steady_clock::now();
             _engine->Render(_stage->GetPseudoRoot(), params);
+            if (_report->on())
+            {
+                const double ms = bench::msSince(callStart);
+                const VtDictionary stats = _engine->GetRenderStats();
+                if (calls.size() == 1)
+                {
+                    firstCallMs = ms;
+                    sceneUpdateMs = VtDictionaryGet<double>(stats, "sceneUpdateMs", VtDefault = 0.0);
+                    deviceUpdateMs = VtDictionaryGet<double>(stats, "deviceUpdateMs", VtDefault = 0.0);
+                }
+                calls += TfStringPrintf("%s[%.3f,%d]", calls.size() > 1 ? "," : "", ms,
+                                        VtDictionaryGet<int>(stats, "samples", VtDefault = 0));
+            }
             progress(timed, frame);
         } while (!_engine->IsConverged());
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
+        const auto readStart = std::chrono::steady_clock::now();
         std::map<std::string, Image> images;
         for (const std::string& aov : aovs)
             images[aov] = readBuffer(_engine->GetAovRenderBuffer(TfToken(aov)), aov);
-        for (const Product& product : pass.products)
-            write(pass, product, images, filePath(product.path, frame, several), x0, y0, seconds);
+        const double readbackMs = bench::msSince(readStart);
+        const auto writeStart = std::chrono::steady_clock::now();
+        if (!_options.noOutput)
+            for (const Product& product : pass.products)
+                write(pass, product, images, filePath(product.path, frame, several), x0, y0, seconds);
+        if (!_report->on())
+            return;
+
+        const VtDictionary stats = _engine->GetRenderStats();
+        bench::Object render;
+        render.add("camera", pass.camera.GetString());
+        render.add("frame", frame);
+        render.raw("resolution", TfStringPrintf("[%d,%d]", size[0], size[1]));
+        render.add("backend", VtDictionaryGet<std::string>(stats, "backend", VtDefault = std::string()));
+        render.add("samples", int64_t(VtDictionaryGet<int>(stats, "samples", VtDefault = 0)));
+        render.add("pixels", VtDictionaryGet<int64_t>(stats, "pixels", VtDefault = int64_t(0)));
+        render.add("activePixels", VtDictionaryGet<int64_t>(stats, "activePixels", VtDefault = int64_t(0)));
+        render.add("geometryBytes", VtDictionaryGet<int64_t>(stats, "geometryBytes", VtDefault = int64_t(0)));
+        render.add("aovs", int64_t(aovs.size()));
+        // The first call's share that is not samples: Hydra's sync, then the scene and the device.
+        render.add("firstCallMs", firstCallMs);
+        render.add("sceneUpdateMs", sceneUpdateMs);
+        render.add("deviceUpdateMs", deviceUpdateMs);
+        render.add("renderMs", seconds * 1000.0);
+        render.add("samplingMs", 1000.0 * VtDictionaryGet<double>(stats, "totalClockTime", VtDefault = 0.0));
+        render.add("denoiseMs", VtDictionaryGet<double>(stats, "denoiseMs", VtDefault = 0.0));
+        render.add("readbackMs", readbackMs);
+        render.add("writeMs", bench::msSince(writeStart));
+        render.raw("calls", calls + "]");
+        const auto measured = stats.find("bench");
+        render.raw("bench", measured == stats.end() ? "null" : bench::json(measured->second));
+        _report->renders.push_back(render.done());
     }
 
 private:
@@ -674,16 +755,47 @@ private:
     UsdStageRefPtr _stage;
     const Options& _options;
     TfTokenVector _purposes;
+    bench::Report* _report;
     std::unique_ptr<UsdImagingGLEngine> _engine;
 };
 
 int run(int argc, char** argv)
 {
+    bench::Report report;
     const Options options = parse(argc, argv);
+    // The renderer reads these when it first renders (src/hydra/renderPass.cpp).
+    report.path = options.bench;
+    if (const int profile = std::max(options.profile, report.on() ? 1 : 0))
+        bench::setEnv("UCR_PROFILE", std::to_string(profile));
+    if (!options.ablate.empty())
+        bench::setEnv("UCR_BENCH_ABLATE", std::to_string(bench::parseAblate(options.ablate)));
+    if (options.countPaths)
+        bench::setEnv("UCR_BENCH_COUNT", "1");
+    if (!options.gpuTrace.empty())
+    {
+        bench::setEnv("UCR_GPU_TRACE", options.gpuTrace);
+        bench::setEnv("MTL_CAPTURE_ENABLED", "1");  // Metal looks when its first device is made
+        if (options.gpuTraceSample >= 0)
+            bench::setEnv("UCR_GPU_TRACE_SAMPLE", std::to_string(options.gpuTraceSample));
+    }
+    {
+        bench::Object said;
+        said.add("ablate", options.ablate);
+        said.add("profile", int64_t(std::max(options.profile, report.on() ? 1 : 0)));
+        said.add("countPaths", int64_t(options.countPaths));
+        bench::Object set;
+        for (const auto& [name, text] : options.set)
+            set.add(name, text);
+        said.raw("set", set.done());
+        report.options = said.done();
+        report.stage = options.stage;
+    }
     findPlugin(argv[0]);
+    const auto openStart = std::chrono::steady_clock::now();
     const UsdStageRefPtr stage = UsdStage::Open(options.stage);
     if (!stage)
         fail("cannot open " + options.stage);
+    report.openStageMs = bench::msSince(openStart);
 
     SdfPath settings = options.settings;
     if (!settings.IsEmpty() && !UsdRenderSettings(stage->GetPrimAtPath(settings)))
@@ -693,7 +805,9 @@ int run(int argc, char** argv)
             settings = own.GetPath();
 
     TfTokenVector purposes;
+    const auto passesStart = std::chrono::steady_clock::now();
     const std::vector<Pass> passes = readPasses(stage, options, settings, &purposes);
+    report.readPassesMs = bench::msSince(passesStart);
     if (passes.empty())
         fail("none of the products has an AOV to render");
     if (options.list)
@@ -708,7 +822,9 @@ int run(int argc, char** argv)
         return 0;
     }
 
-    Renderer renderer(stage, options, settings, purposes);
+    const auto engineStart = std::chrono::steady_clock::now();
+    Renderer renderer(stage, options, settings, purposes, &report);
+    report.engineMs = bench::msSince(engineStart);
     std::vector<double> frames = options.frames;
     // Without frames, the stage's first, if it has any; else what it is without time.
     const bool timed = !frames.empty() || stage->HasAuthoredTimeCodeRange();
@@ -717,6 +833,7 @@ int run(int argc, char** argv)
     for (const double frame : frames)
         for (const Pass& pass : passes)
             renderer.render(pass, frame, timed, frames.size() > 1);
+    report.write();
     return 0;
 }
 

@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -242,6 +243,7 @@ public:
     InteractiveCaptureView interactiveCapture() const override;
     int64_t activePixels() const override { return _activePixels; }
     int backgroundWork() const override { return _pipelines.pending() + (_pendingInteractive ? 1 : 0); }
+    const FrameTiming* timing() const override { return _timed ? &_timing : nullptr; }
     size_t geometryBytes() const override
     {
         size_t bytes = 0;
@@ -273,6 +275,8 @@ private:
     // Encodes work with encode, commits it and waits for it.
     bool submit(void (^encode)(id<MTL4ComputeCommandEncoder> encoder));
     bool submitCommands(void (^encode)(id<MTL4CommandBuffer> commands));
+    bool startCapture();
+    void stopCapture();
     // The part of the frame's parameters and bindings every path tracer variant takes.
     UcrFrameParams frameParams(const FrameRequest& request) const
     {
@@ -299,6 +303,18 @@ private:
     id<MTLResidencySet> _residency = nil;
     id<MTLSharedEvent> _done = nil;
     uint64_t _doneValue = 0;
+
+    // Benchmarks (FrameRequest::profile): the last render's times; while _profiling, submitCommands
+    // asks the queue when the GPU started and ended. With profile 2 the passes of a frame write
+    // timestamps into _timestamps around themselves.
+    FrameTiming _timing;
+    bool _timed = false;
+    bool _profiling = false;
+    std::chrono::steady_clock::time_point _committed;
+    double _submitGpuMs = 0.0;
+    id<MTL4CounterHeap> _timestamps = nil;
+    // A .gputrace to capture the next submission into (FrameRequest::gpuTrace); empty for none.
+    std::string _captureTo;
 
     id<MTL4Compiler> _compiler = nil;
     id<MTLLibrary> _library = nil;
@@ -461,7 +477,10 @@ bool MetalDevice::init(const DeviceOptions& options, std::string* reason)
         return false;
     // Pipelines compile from here on, while the scene is being read.
     id<MTL4Archive> archive = nil;
-    if (!options.kernelDirectory.empty())
+    // Not while Metal's capture layer is on (UCR_GPU_TRACE): looking pipelines up in an archive
+    // crashes in the driver then (macOS 26), so they are compiled.
+    const char* capture = std::getenv("MTL_CAPTURE_ENABLED");
+    if (!options.kernelDirectory.empty() && !(capture && capture[0] == '1'))
     {
         const std::string path = options.kernelDirectory + "/" + kPipelineArchiveName;
         NSURL* url = [NSURL fileURLWithPath:@(path.c_str())];
@@ -561,6 +580,7 @@ bool MetalDevice::submit(void (^encode)(id<MTL4ComputeCommandEncoder> encoder))
 
 bool MetalDevice::submitCommands(void (^encode)(id<MTL4CommandBuffer> commands))
 {
+    const bool capturing = !_captureTo.empty() && startCapture();
     // Every submission is waited for, so the allocator's memory is free to reuse.
     [_allocator reset];
     [_commandBuffer beginCommandBufferWithAllocator:_allocator];
@@ -568,9 +588,67 @@ bool MetalDevice::submitCommands(void (^encode)(id<MTL4CommandBuffer> commands))
     [_commandBuffer endCommandBuffer];
 
     id<MTL4CommandBuffer> buffers[] = {_commandBuffer};
-    [_queue commit:buffers count:1];
+    if (!_profiling)
+    {
+        [_queue commit:buffers count:1];
+        [_queue signalEvent:_done value:++_doneValue];
+        const bool ok = [_done waitUntilSignaledValue:_doneValue timeoutMS:kWaitTimeoutMs];
+        if (capturing)
+            stopCapture();
+        return ok;
+    }
+
+    // A benchmark's: the queue says when the GPU started on the commands and when it was done.
+    __block double gpuMs = 0.0;
+    dispatch_semaphore_t reported = dispatch_semaphore_create(0);
+    MTL4CommitOptions* options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        gpuMs = (feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0;
+        dispatch_semaphore_signal(reported);
+    }];
+    _committed = std::chrono::steady_clock::now();
+    [_queue commit:buffers count:1 options:options];
     [_queue signalEvent:_done value:++_doneValue];
-    return [_done waitUntilSignaledValue:_doneValue timeoutMS:kWaitTimeoutMs];
+    const bool ok = [_done waitUntilSignaledValue:_doneValue timeoutMS:kWaitTimeoutMs];
+    const bool told =
+        ok && dispatch_semaphore_wait(reported, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+    _submitGpuMs = told ? gpuMs : 0.0;
+    if (capturing)
+        stopCapture();
+    return ok;
+}
+
+bool MetalDevice::startCapture()
+{
+    // Xcode's GPU debugger opens the file: every command of the submission, to step through and to
+    // profile the kernels by line. The process has to start with MTL_CAPTURE_ENABLED=1.
+    MTLCaptureManager* manager = [MTLCaptureManager sharedCaptureManager];
+    NSString* path = [NSString stringWithUTF8String:_captureTo.c_str()];
+    _captureTo.clear();
+    if (![manager supportsDestination:MTLCaptureDestinationGPUTraceDocument])
+    {
+        NSLog(@"usdcc-render: no GPU trace: start the process with MTL_CAPTURE_ENABLED=1");
+        return false;
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    // The device's commands until stopCapture. (A capture scope of the Metal 4 queue is not one
+    // the capture layer takes, macOS 26.)
+    MTLCaptureDescriptor* descriptor = [MTLCaptureDescriptor new];
+    descriptor.captureObject = _device;
+    descriptor.destination = MTLCaptureDestinationGPUTraceDocument;
+    descriptor.outputURL = [NSURL fileURLWithPath:path];
+    NSError* error = nil;
+    if (![manager startCaptureWithDescriptor:descriptor error:&error])
+    {
+        NSLog(@"usdcc-render: no GPU trace: %@", error.localizedDescription);
+        return false;
+    }
+    return true;
+}
+
+void MetalDevice::stopCapture()
+{
+    [[MTLCaptureManager sharedCaptureManager] stopCapture];
 }
 
 bool MetalDevice::buildTextures(const SceneDesc& scene)
@@ -914,6 +992,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_MATERIAL_ALL;
         if ((m.flags & UCR_MATERIAL_HAS_THIN_FILM) != 0u)
             _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
+        if (m.codeCount > 0u)
+            _sceneFeatures |= UCR_FEATURE_MATERIAL_CODE;
     }
     if ((_sceneFeatures & UCR_FEATURE_DISPERSION) != 0u)
         _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
@@ -940,6 +1020,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
             _sceneFeatures |= UCR_FEATURE_EMITTERS;
             break;
         }
+    if (scene.sampledLightCount - scene.infiniteLightCount > UCR_LIGHTS_TESTED_IN_TURN)
+        _sceneFeatures |= UCR_FEATURE_LIGHT_WALK;
 
     _meshTable =
         makeBuffer(meshTable.data(), meshTable.size() * sizeof(UcrMeshGpu), @"mesh table");
@@ -1516,8 +1598,10 @@ bool MetalDevice::render(const FrameRequest& request)
         !resizeFilm(request.width, request.height))
         return false;
 
+    _timed = false;
     if (request.interactive)
         return renderInteractive(request);
+    const auto renderStart = std::chrono::steady_clock::now();
 
     // An image without AOVs frees the memory of the one before that had some.
     const bool gathering = !request.aovs.empty() || request.cryptoMask != 0u;
@@ -1624,11 +1708,41 @@ bool MetalDevice::render(const FrameRequest& request)
 
     _gathers = gathering;
     _guided = guiding;
+    const uint32_t wanted =
+        _sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) | (gathering ? UCR_FEATURE_AOVS : 0u);
+    uint32_t variant = wanted;
     id<MTLComputePipelineState> pipeline =
-        _pipelines.pathTrace(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) |
-                             (gathering ? UCR_FEATURE_AOVS : 0u));
+        _pipelines.pathTrace(wanted, request.ablate & UCR_ABLATE_ALL, request.exactPipeline, &variant);
     if (!pipeline)
         return false;
+    // A benchmark's timestamps around each pass of the frame, on the GPU's own clock.
+    constexpr NSUInteger kMaxPasses = 5;
+    if (request.profile >= 2 && !_timestamps)
+    {
+        MTL4CounterHeapDescriptor* heap = [MTL4CounterHeapDescriptor new];
+        heap.type = MTL4CounterHeapTypeTimestamp;
+        heap.count = kMaxPasses + 1;
+        NSError* error = nil;
+        _timestamps = [_device newCounterHeapWithDescriptor:heap error:&error];
+        if (!_timestamps)
+            NSLog(@"usdcc-render: no GPU timestamps: %@", error.localizedDescription);
+    }
+    id<MTL4CounterHeap> stamps = request.profile >= 2 ? _timestamps : nil;
+    __block NSUInteger stampCount = 0;
+    const char* passNames[kMaxPasses] = {};
+    const char** passName = passNames;
+    // Before the first pass and after each: pass k is between stamps k and k + 1.
+    void (^stamp)(id<MTL4ComputeCommandEncoder>, const char*) = ^(id<MTL4ComputeCommandEncoder> encoder, const char* name) {
+        if (!stamps || stampCount > kMaxPasses)
+            return;
+        if (stampCount > 0)
+            passName[stampCount - 1] = name;
+        [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:stamps atIndex:stampCount++];
+    };
+    if (stamps)
+        [stamps invalidateCounterRange:NSMakeRange(0, kMaxPasses + 1)];
+    _profiling = request.profile > 0;
+    _captureTo = request.gpuTrace;
     const bool check = checksNoise(params);
     id<MTLComputePipelineState> errorPipeline = check ? _pipelines.plain(@"ucr_adaptive_error_kernel") : nil;
     id<MTLComputePipelineState> stopPipeline = check ? _pipelines.plain(@"ucr_adaptive_stop_kernel") : nil;
@@ -1666,6 +1780,7 @@ bool MetalDevice::render(const FrameRequest& request)
         MTLSizeMake(((NSUInteger(_width) + kGroupWidth - 1) / kGroupWidth) * kGroupWidth,
                     ((NSUInteger(_height) + kGroupHeight - 1) / kGroupHeight) * kGroupHeight, 1);
     const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+        stamp(encoder, "");
         if (guidePipeline)
         {
             [encoder setComputePipelineState:guidePipeline];
@@ -1674,6 +1789,7 @@ bool MetalDevice::render(const FrameRequest& request)
             [encoder barrierAfterEncoderStages:MTLStageDispatch
                            beforeEncoderStages:MTLStageDispatch
                          visibilityOptions:MTL4VisibilityOptionDevice];
+            stamp(encoder, "guide");
         }
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:arguments];
@@ -1683,26 +1799,62 @@ bool MetalDevice::render(const FrameRequest& request)
             [encoder barrierAfterEncoderStages:MTLStageDispatch
                            beforeEncoderStages:MTLStageDispatch
                              visibilityOptions:MTL4VisibilityOptionDevice];
+            stamp(encoder, "pathTrace");
             [encoder setComputePipelineState:blendPipeline ? blendPipeline : reweightPipeline];
             [encoder setArgumentTable:_presentArguments];
             [encoder dispatchThreads:grid threadsPerThreadgroup:group];
             [encoder setArgumentTable:arguments];
         }
+        const char* last = blendPipeline ? "blend" : reweightPipeline ? "reweight" : "pathTrace";
         if (!checking)
+        {
+            stamp(encoder, last);
             return;
+        }
         [encoder barrierAfterEncoderStages:MTLStageDispatch
                        beforeEncoderStages:MTLStageDispatch
                          visibilityOptions:MTL4VisibilityOptionDevice];
+        stamp(encoder, last);
         [encoder setComputePipelineState:errorPipeline];
         [encoder dispatchThreads:grid threadsPerThreadgroup:group];
         [encoder barrierAfterEncoderStages:MTLStageDispatch
                        beforeEncoderStages:MTLStageDispatch
                          visibilityOptions:MTL4VisibilityOptionDevice];
+        stamp(encoder, "adaptiveError");
         [encoder setComputePipelineState:stopPipeline];
         [encoder dispatchThreads:stopGrid threadsPerThreadgroup:group];
+        stamp(encoder, "adaptiveStop");
     });
+    _profiling = false;
+    _captureTo.clear();
     if (!ok)
         return false;
+    if (request.profile > 0)
+    {
+        _timing = FrameTiming{};
+        _timing.wallMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - renderStart).count();
+        // What render() did before the commands went to the GPU, the encoding included.
+        _timing.encodeMs = std::chrono::duration<double, std::milli>(_committed - renderStart).count();
+        _timing.gpuMs = _submitGpuMs;
+        _timing.variant = variant;
+        _timing.exactVariant = variant == wanted;
+        if (stamps && stampCount > 1)
+            if (NSData* data = [stamps resolveCounterRange:NSMakeRange(0, stampCount)])
+            {
+                const NSUInteger entry = [_device sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp];
+                const double msPerTick = 1000.0 / double([_device queryTimestampFrequency]);
+                const auto* bytes = static_cast<const uint8_t*>(data.bytes);
+                for (NSUInteger i = 0; i + 1 < stampCount && (i + 2) * entry <= data.length; ++i)
+                {
+                    MTL4TimestampHeapEntry from, to;
+                    std::memcpy(&from, bytes + i * entry, sizeof(from));
+                    std::memcpy(&to, bytes + (i + 1) * entry, sizeof(to));
+                    _timing.passes.push_back({passNames[i], double(to.timestamp - from.timestamp) * msPerTick});
+                }
+            }
+        _timed = true;
+    }
     if (checking)
     {
         const auto* counters = static_cast<const uint32_t*>(_activeCounter.contents);

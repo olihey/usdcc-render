@@ -25,6 +25,89 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 namespace {
 
+// What a benchmark reads from the render stats ("bench", docs/BENCHMARKS.md).
+template <typename Bench>
+std::shared_ptr<const VtDictionary> _BenchStats(Bench const& bench, ucr::Device* device, const ucr::SceneDesc* scene,
+                                                uint32_t ablate)
+{
+    auto stats = std::make_shared<VtDictionary>();
+    VtDictionary& d = *stats;
+    d["sampleCallMs"] = VtValue(bench.call);
+    d["sampleWallMs"] = VtValue(bench.wall);
+    d["sampleEncodeMs"] = VtValue(bench.encode);
+    d["sampleGpuMs"] = VtValue(bench.gpu);
+    VtDictionary passes;
+    for (const auto& [name, series] : bench.passes)
+    {
+        VtDoubleArray whole = series;
+        whole.resize(bench.call.size());
+        passes[name] = VtValue(whole);
+    }
+    d["passMs"] = VtValue(passes);
+    d["pipelineVariant"] = VtValue(int64_t(bench.variant));
+    d["pipelineExact"] = VtValue(bench.inexactSamples == 0);
+    d["inexactSamples"] = VtValue(bench.inexactSamples);
+    d["ablate"] = VtValue(int64_t(ablate));
+    if (scene)
+    {
+        VtDictionary counts;
+        size_t triangles = 0, curves = 0;
+        for (const auto& mesh : scene->meshes)
+        {
+            triangles += mesh->triangles.size() / 3;
+            curves += mesh->segments.size();
+        }
+        counts["meshes"] = VtValue(int64_t(scene->meshes.size()));
+        counts["meshTriangles"] = VtValue(int64_t(triangles));
+        counts["curveSegments"] = VtValue(int64_t(curves));
+        counts["instances"] = VtValue(int64_t(scene->instances.size()));
+        counts["materials"] = VtValue(int64_t(scene->materials.size()));
+        counts["materialInstructions"] = VtValue(int64_t(scene->materialCode.size()));
+        counts["textures"] = VtValue(int64_t(scene->textures.size()));
+        counts["lights"] = VtValue(int64_t(scene->lights.size()));
+        counts["emitters"] = VtValue(int64_t(scene->emitters.size()));
+        counts["volumes"] = VtValue(int64_t(scene->volumeInstances.size()));
+        counts["movingInstanceFloats"] = VtValue(int64_t(scene->motion.size()));
+        d["scene"] = VtValue(counts);
+    }
+    UcrPathStats paths;
+    if (device->pathStats(&paths))
+    {
+        const auto series = [](const uint64_t* values, size_t count) {
+            VtInt64Array out(count);
+            for (size_t i = 0; i < count; ++i)
+                out[i] = int64_t(values[i]);
+            return VtValue(out);
+        };
+        VtDictionary p;
+        p["paths"] = VtValue(int64_t(paths.paths));
+        p["raysByDepth"] = series(paths.rays, UCR_STAT_DEPTHS);
+        p["passThroughRays"] = VtValue(int64_t(paths.passThroughRays));
+        p["shadowRays"] = VtValue(int64_t(paths.shadowRays));
+        p["shadowNearestRays"] = VtValue(int64_t(paths.shadowNearestRays));
+        p["surfaceHitsByDepth"] = series(paths.surfaceHits, UCR_STAT_DEPTHS);
+        p["materialPrograms"] = VtValue(int64_t(paths.materialPrograms));
+        p["materialInstructions"] = VtValue(int64_t(paths.materialInstructions));
+        p["opacityPrograms"] = VtValue(int64_t(paths.opacityPrograms));
+        p["textureLookups"] = VtValue(int64_t(paths.textureLookups));
+        p["lightSamples"] = VtValue(int64_t(paths.lightSamples));
+        p["bsdfSamples"] = VtValue(int64_t(paths.bsdfSamples));
+        p["hairSamples"] = VtValue(int64_t(paths.hairSamples));
+        p["volumeScatters"] = VtValue(int64_t(paths.volumeScatters));
+        p["subsurfaceScatters"] = VtValue(int64_t(paths.subsurfaceScatters));
+        // miss, depth, roulette, absorbed, other (UCR_STAT_END_*); the paths in none of them ran
+        // out of bounces inside a surface.
+        p["ends"] = series(paths.ends, UCR_STAT_ENDS);
+        p["lengths"] = series(paths.lengths, UCR_STAT_DEPTHS + 1u);
+        d["paths"] = VtValue(p);
+    }
+    return stats;
+}
+
+}  // namespace
+
+namespace {
+
 // Interactive frames after the last change, and the film samples that fade in over them.
 constexpr int kSettleFrames = 8;
 constexpr uint32_t kFadeSamples = 32;
@@ -528,15 +611,57 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _fades = _fadeFromInteractive && !(viewportDenoise && _viewportDenoiser->state() == ucr::ViewportDenoiser::State::Ready);
     request.blendSamples =
         _fades ? std::min({kFadeSamples, maxSamples, noiseThreshold > 0.0f ? minSamples : maxSamples}) : 0u;
+    // Benchmarks, from the environment rather than the settings: no application should offer them.
+    static const int profile = TfGetenvInt("UCR_PROFILE", 0);
+    static const uint32_t ablate = uint32_t(TfGetenvInt("UCR_BENCH_ABLATE", 0));
+    static const bool countPaths = TfGetenvBool("UCR_BENCH_COUNT", false);
+    static const bool exactPipeline = TfGetenvBool("UCR_BENCH_EXACT", profile > 0);
+    static const std::string gpuTrace = TfGetenv("UCR_GPU_TRACE", "");
+    static const int gpuTraceSample = TfGetenvInt("UCR_GPU_TRACE_SAMPLE", 8);
+    request.profile = profile;
+    request.ablate = ablate;
+    request.countPaths = countPaths;
+    request.exactPipeline = exactPipeline;
+    if (profile > 0 && _samples == 0)
+        _bench = _Bench{};
     while (!capture && !interactiveFrame && _samples < maxSamples && !_allStopped && !_denoisedConverged)
     {
         request.sampleIndex = _samples;
         request.samplesPerPixel = 1;
+        // One sample of the image, or its last where it has fewer.
+        request.gpuTrace = !gpuTrace.empty() && int(_samples) == std::min(gpuTraceSample, int(maxSamples) - 1)
+                               ? gpuTrace
+                               : std::string();
+        const auto callStart = std::chrono::steady_clock::now();
         if (!device->render(request))
         {
             TF_WARN("usdcc Render: the %s backend failed to render a frame",
                     ucr::backendName(device->backend()));
             return;
+        }
+        if (profile > 0)
+        {
+            _bench.call.push_back(
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - callStart).count());
+            if (const ucr::FrameTiming* timing = device->timing())
+            {
+                _bench.wall.push_back(timing->wallMs);
+                _bench.encode.push_back(timing->encodeMs);
+                _bench.gpu.push_back(timing->gpuMs);
+                _bench.variant = timing->variant;
+                _bench.exactVariant = timing->exactVariant;
+                _bench.inexactSamples += timing->exactVariant ? 0 : 1;
+                for (const ucr::FrameTiming::Pass& pass : timing->passes)
+                {
+                    auto series = std::find_if(_bench.passes.begin(), _bench.passes.end(),
+                                               [&](const auto& have) { return have.first == pass.name; });
+                    if (series == _bench.passes.end())
+                        series = _bench.passes.emplace(_bench.passes.end(), pass.name, VtDoubleArray());
+                    // A pass that does not run with every sample has zeros for the others.
+                    series->second.resize(_bench.call.size() - 1);
+                    series->second.push_back(pass.ms);
+                }
+            }
         }
         rendered = true;
         _samples += request.samplesPerPixel;
@@ -580,6 +705,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         progress.aovMetadata = _aovMetadata;
         progress.denoiseMs = _viewport && _denoiseMs == 0.0 ? _viewportDenoiser->milliseconds() : _denoiseMs;
         progress.denoisedSamples = !_denoised.empty() ? _samples : _viewport ? _viewportSamples : 0u;
+        if (profile > 0 || countPaths)
+            progress.bench = _BenchStats(_bench, device, scene.get(), ablate);
         if (capture && _interactiveFrames > 0)
         {
             const ucr::InteractiveCaptureView kept = device->interactiveCapture();
