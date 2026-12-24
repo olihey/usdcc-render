@@ -38,16 +38,16 @@ xcodebuild -downloadComponent MetalToolchain
 ```
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUCR_PXR_ROOT=$HOME/deps/usd-onetbb
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUCR_PXR_ROOT=$HOME/deps/usd-26.11
 ```
 
 ```bash
 cmake --build build
 ```
 
-`UCR_PXR_ROOT` is the folder holding `pxrConfig.cmake`; the default is `~/deps/usd-onetbb`.
-For OpenUSD 26.11 use a second build folder, for example
-`-B build-26.11 -DUCR_PXR_ROOT=$HOME/deps/usd-26.11`.
+`UCR_PXR_ROOT` is the folder holding `pxrConfig.cmake`; the default is `~/deps/usd-26.11`.
+We build and test with OpenUSD 26.11. To use your own 26.08 install, point `UCR_PXR_ROOT` at it in
+a build folder of its own.
 The plugin is laid out in `build/plugin/usd` as USD expects, so it runs without installing.
 
 ### Windows
@@ -140,7 +140,7 @@ export PXR_PLUGINPATH_NAME=$PWD/build/plugin/usd
 ```
 
 ```bash
-PYTHONPATH=$HOME/deps/usd-onetbb/lib/python3.13/site-packages $HOME/deps/usd-onetbb/bin/usdrecord -r "usdcc Render" --camera /World/Camera --imageWidth 800 tests/scenes/m1_features.usda out.png
+PYTHONPATH=$HOME/deps/usd-26.11/lib/python3.13/site-packages $HOME/deps/usd-26.11/bin/usdrecord -r "usdcc Render" --camera /World/Camera --imageWidth 800 tests/scenes/m1_features.usda out.png
 ```
 
 ## Final frames
@@ -256,7 +256,7 @@ Kitchen Set (https://openusd.org/files/Kitchen_set.zip, not in the repository) r
 instancing (not for shading: Storm's lighting is not physically based):
 
 ```bash
-for r in "usdcc Render" Storm; do $HOME/deps/usd-onetbb/bin/usdrecord -r "$r" --camera /World/Wide --imageWidth 800 tests/scenes/m1_features.usda "m1_${r// /_}.png"; done
+for r in "usdcc Render" Storm; do $HOME/deps/usd-26.11/bin/usdrecord -r "$r" --camera /World/Wide --imageWidth 800 tests/scenes/m1_features.usda "m1_${r// /_}.png"; done
 ```
 
 ## Checking M2
@@ -278,7 +278,7 @@ written by `tests/scenes/textures/make_textures.py`).
 emission, so they can be compared with Storm, which runs MaterialX's own GLSL:
 
 ```bash
-for r in "usdcc Render" Storm; do $HOME/deps/usd-onetbb/bin/usdrecord -r "$r" --camera /World/Camera --imageWidth 600 tests/scenes/m2_patterns.usda "pat_${r// /_}.png"; done
+for r in "usdcc Render" Storm; do $HOME/deps/usd-26.11/bin/usdrecord -r "$r" --camera /World/Camera --imageWidth 600 tests/scenes/m2_patterns.usda "pat_${r// /_}.png"; done
 ```
 
 ```bash
