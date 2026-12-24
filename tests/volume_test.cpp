@@ -10,8 +10,10 @@
 #include <openvdb/openvdb.h>
 
 #include <pxr/base/tf/diagnosticMgr.h>
+#include <pxr/usd/usd/collectionAPI.h>
 #include <pxr/usd/usdGeom/pointInstancer.h>
 #include <pxr/usd/usdGeom/xformCommonAPI.h>
+#include <pxr/usd/usdRender/pass.h>
 #include <pxr/usd/usdLux/distantLight.h>
 #include <pxr/usd/usdLux/domeLight.h>
 #include <pxr/usd/usdLux/rectLight.h>
@@ -488,6 +490,54 @@ void edits(const std::string& file)
     expect(middle(viewport.at(0).at("color")), GfVec3f(1.0f), 1e-4f, "a missing file is nothing");
 }
 
+// A volume a render pass hides, hides from the camera or holds out (matte), over a floor it shadows.
+void renderPasses(const std::string& file)
+{
+    const SdfPath smoke("/Smoke"), path("/Pass");
+    const auto image = [&](const char* rule) {
+        UsdStageRefPtr stage = lit(0.0f);
+        UsdLuxDistantLight sun = UsdLuxDistantLight::Define(stage, SdfPath("/Sun"));
+        sun.CreateIntensityAttr().Set(3.0f);
+        sun.CreateAngleAttr().Set(1.0f);
+        sun.CreateNormalizeAttr().Set(true);
+        UsdGeomXformCommonAPI(sun.GetPrim()).SetRotate(GfVec3f(-60, 20, 0));
+        quad(stage, "/Floor", {{-4, -1.2f, 4}, {4, -1.2f, 4}, {4, -1.2f, -4}, {-4, -1.2f, -4}}, 0.0f);
+        fill(stage, volume(stage, smoke.GetString(), file), {GfVec3f(0.3f), GfVec3f(0.5f), 0.0f, 0.5f});
+        UsdRenderPass pass = UsdRenderPass::Define(stage, path);
+        const std::string name = rule;
+        if (name == "gone")
+            stage->GetPrimAtPath(smoke).SetActive(false);
+        else if (name == "matte")
+            UsdCollectionAPI(pass.GetPrim(), TfToken(name)).CreateIncludesRel().SetTargets({smoke});
+        else if (!name.empty())
+            UsdCollectionAPI(pass.GetPrim(), TfToken(name)).CreateExcludesRel().SetTargets({smoke});
+        Viewport view(stage, GfVec3d(0, 3, 6), 64, {HdAovTokens->depth});
+        view.pass(path);
+        return view.at(0).at("color");
+    };
+    const Image whole = image(""), gone = image("gone"), hidden = image("renderVisibility"),
+                unseen = image("cameraVisibility"), matte = image("matte");
+    checkSame(hidden, gone, "a volume outside renderVisibility is not there");
+    const GfVec3f in = middle(whole), without = middle(gone), behind = middle(unseen), hole = middle(matte);
+    check((in - without).GetLength() > 0.02f, "the volume is in the image");
+    size_t shadowed = 0, lighter = 0;
+    for (size_t i = 0; i < unseen.size(); i += 4)
+    {
+        shadowed += unseen[i] < gone[i] - 0.1f;
+        lighter += unseen[i + 3] != gone[i + 3];
+    }
+    check(shadowed > 200 && lighter == 0, "one outside cameraVisibility still shadows the floor, and covers nothing");
+    const size_t centre = (kSize / 2 * kSize + kSize / 2) * 4;
+    // exp(-0.8 * the way through it) of the paths get through; what the volume scatters and glows is out.
+    check(matte[centre + 3] > 0.02f && matte[centre + 3] < 0.6f && hole[0] < behind[0] * matte[centre + 3] * 1.5f,
+          "a matte volume holds out what it covers");
+    double beside = 0.0;
+    for (size_t i = 0; i < whole.size(); i += 4 * kSize)  // the image's left edge
+        for (size_t c = 0; c < 4; ++c)
+            beside = std::max(beside, std::abs(double(matte[i + c]) - whole[i + c]));
+    check(beside < kRounding, "and nothing changes beside it");
+}
+
 }  // namespace
 
 int main()
@@ -501,6 +551,7 @@ int main()
     glow(file);
     edits(file);
     partialEdits(file);
+    renderPasses(file);
     for (const char* name : {"cube", "denser", "gaps"})
         std::remove((std::string(name) + "." + std::to_string(ucrProcessId()) + ".vdb").c_str());
     std::printf("%d failures\n", failures);

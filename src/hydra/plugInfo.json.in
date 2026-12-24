@@ -25,6 +25,12 @@
                         "displayName": "Resolves light linking for usdcc Render",
                         "loadWithRenderer": "usdcc Render",
                         "priority": 0
+                    },
+                    "HdUcr_RenderPassSceneIndexPlugin": {
+                        "bases": ["HdSceneIndexPlugin"],
+                        "displayName": "Applies the active render pass for usdcc Render",
+                        "loadWithRenderer": "usdcc Render",
+                        "priority": 0
                     }
                 }
             },

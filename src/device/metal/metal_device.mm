@@ -44,16 +44,23 @@ namespace {
 class LinkOrder
 {
 public:
-    explicit LinkOrder(const std::vector<UcrLightGpu>& lights)
+    explicit LinkOrder(const SceneDesc& scene)
     {
         uint32_t shadows = 0;
-        for (const UcrLightGpu& light : lights)
+        for (const UcrLightGpu& light : scene.lights)
             if (light.shadowLinkMask != UCR_LINK_ALL)
                 shadows |= light.shadowLinkMask & ~UCR_LINK_EVERYONE;
-        _shadows = uint32_t(__builtin_popcount(shadows));
-        uint32_t next = 1, rest = _shadows + 1;
+        // What the camera does not see lacks UCR_LINK_EVERYONE. All other rays find it by the bit it has
+        // instead, the highest, which has to be in the first structure: that is the one they trace.
+        uint32_t hidden = 0;
+        for (const InstanceDesc& inst : scene.instances)
+            if ((inst.linkMask & UCR_LINK_EVERYONE) == 0u && inst.linkMask != 0u)
+                hidden |= 0x80000000u >> __builtin_clz(inst.linkMask);
+        shadows &= ~hidden;
+        _shadows = uint32_t(__builtin_popcount(hidden | shadows));
+        uint32_t first = 1, next = first + uint32_t(__builtin_popcount(hidden)), rest = _shadows + 1;
         for (uint32_t bit = 1; bit < 32; ++bit)
-            _to[bit] = (shadows >> bit) & 1u ? next++ : rest++;
+            _to[bit] = (hidden >> bit) & 1u ? first++ : (shadows >> bit) & 1u ? next++ : rest++;
     }
 
     uint32_t operator()(uint32_t mask) const
@@ -890,7 +897,7 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     std::vector<MTLIndirectAccelerationStructureMotionInstanceDescriptor> movingDescriptors;
     std::vector<float> motion;
     const bool moving = sceneMoves(scene);
-    const LinkOrder links(scene.lights);
+    const LinkOrder links(scene);
     const std::vector<UcrMaterialGpu> materials = materialTable(scene);
     instanceTable.reserve(scene.instances.size());
     (moving ? movingDescriptors.reserve(scene.instances.size()) : descriptors.reserve(scene.instances.size()));

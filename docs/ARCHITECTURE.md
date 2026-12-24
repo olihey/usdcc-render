@@ -592,6 +592,15 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   light's collection (`UCR_FEATURE_SHADOW_GROUPS`, `device/metal/link_masks.h`): memory and build time of
   the instances, not the meshes, grow with it, tracing stays with the hardware's masks. OptiX filters in
   an any-hit program instead (§5.2); Embree compares all 32 bits.
+- **Render passes** (`hydra/renderPassSceneIndexPlugin.cpp`, docs/RENDER_PASS_PLAN.md): the scene index
+  makes prims outside `renderVisibility` invisible, and marks those outside `cameraVisibility` or in
+  `matte`. A prim hidden from the camera gives up `UCR_LINK_EVERYONE` in its `linkMask`, for the first bit
+  no link collection has (on Metal that is numbered before those of shadow links, so that the first
+  acceleration structure, which rays for everything take, has it). Only when there is such a prim do camera rays trace with
+  `UCR_LINK_EVERYONE` as their mask
+  (`UCR_FRAME_CAMERA_MASK`); all others keep `UCR_LINK_ALL`. A path whose first surface or
+  medium is matte (`UCR_INSTANCE_MATTE`) ends there with alpha 0: depth, ids, positions and normals are
+  written, colour, albedo and Cryptomatte are not.
 - **ReSTIR DI, as built** (`kernel/integrator/reuse.h`, `ucr:interactiveReuse`, on): the first surface of
   interactive frames chooses its light sample among 4 new ones from the light tree and what the last
   frame kept for the same point and one near it (16 pixels, similar normal, plane and roughness), in one

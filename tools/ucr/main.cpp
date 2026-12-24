@@ -21,11 +21,14 @@
 #include <pxr/imaging/hdx/tokens.h>
 #include <pxr/usd/sdf/types.h>
 #include <pxr/usd/usd/attribute.h>
+#include <pxr/usd/usd/collectionAPI.h>
 #include <pxr/usd/usd/editContext.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdGeom/camera.h>
 #include <pxr/usd/usdGeom/tokens.h>
+#include <pxr/usd/usdHydra/renderPassAPI.h>
+#include <pxr/usd/usdRender/pass.h>
 #include <pxr/usd/usdRender/product.h>
 #include <pxr/usd/usdRender/settings.h>
 #include <pxr/usd/usdRender/spec.h>
@@ -45,6 +48,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -62,11 +66,15 @@ const char* const kUsage = R"(usage: ucr [options] stage.usd
 Renders the stage's RenderSettings prim: its products, each a file with a part for every
 render var. Without one, the image of one camera.
 
-  -s, --settings PATH     the RenderSettings prim (default: the stage's own)
+  -s, --settings PATH     the RenderSettings prim (default: the render pass's, else the stage's own)
+  -p, --pass PATH         a RenderPass prim to render, once for each: its settings (unless -s names
+                          others) and its collections
+      --all-passes        all of the stage's RenderPass prims, one after the other
   -c, --camera PATH       the camera (default: the settings', else the stage's first)
   -f, --frames SPEC       frames: 1, 1:10, 1:10x2, or several separated by commas
   -o, --output FILE       the file to write; #### is the frame. Products without a name use it
-                          too (default: the stage's name with .exr)
+                          too (default: the stage's name with .exr). "<pass>" (in quotes, for
+                          the shell) is the render pass's name; without it _<pass> goes before the frame
   -r, --resolution WxH    pixels
   -a, --aov NAME          an AOV beside the image, once for each: normal, depth, albedo,
                           lpe:C<RD>.*[LO], primvars:st, cryptoObject, ...
@@ -83,6 +91,8 @@ struct Options
 {
     std::string stage, output;
     SdfPath settings, camera;
+    std::vector<SdfPath> passes;
+    bool allPasses = false;
     std::vector<double> frames;
     GfVec2i resolution{0, 0};
     std::vector<std::string> aovs;
@@ -117,13 +127,23 @@ struct Pass
     GfRange2f dataWindowNDC{GfVec2f(0.0f), GfVec2f(1.0f)};
     bool motionBlur = true;
     bool depthOfField = true;
+    std::map<std::string, VtValue> settings;  // ucr: ones the product has over the settings prim's
     std::vector<Product> products;
     bool sees(const Pass& other) const
     {
         return camera == other.camera && resolution == other.resolution && pixelAspect == other.pixelAspect &&
                policy == other.policy && dataWindowNDC == other.dataWindowNDC && motionBlur == other.motionBlur &&
-               depthOfField == other.depthOfField;
+               depthOfField == other.depthOfField && settings == other.settings;
     }
+};
+
+// A UsdRenderPass prim: what of the stage a render shows, and with which settings.
+struct RenderPass
+{
+    SdfPath path, settings;
+    std::string type, renderer, file;
+    std::vector<std::string> command;
+    SdfPathVector inputs;
 };
 
 [[noreturn]] void fail(const std::string& why) { throw std::runtime_error(why); }
@@ -161,6 +181,14 @@ Options parse(int argc, char** argv)
         }
         else if (is("-s", "--settings"))
             options.settings = path(value());
+        else if (is("-p", "--pass"))
+        {
+            const SdfPath pass = path(value());
+            if (std::find(options.passes.begin(), options.passes.end(), pass) == options.passes.end())
+                options.passes.push_back(pass);
+        }
+        else if (arg == "--all-passes")
+            options.allPasses = true;
         else if (is("-c", "--camera"))
             options.camera = path(value());
         else if (is("-o", "--output"))
@@ -217,6 +245,8 @@ Options parse(int argc, char** argv)
     }
     if (options.stage.empty())
         fail("which stage? (ucr --help)");
+    if (options.allPasses && !options.passes.empty())
+        fail("--pass or --all-passes, not both");
     return options;
 }
 
@@ -339,8 +369,173 @@ std::string filePath(const std::string& pattern, double frame, bool several)
     return path.replace(from, to - from, number);
 }
 
+// The file of a render pass, with its frame still to be put in: <pass> is replaced. Where there is
+// none each pass still gets its own file, as usdcc names them: _<pass> goes before the frame.
+std::string passFile(std::string pattern, const std::string& pass)
+{
+    const std::string token = "<pass>";
+    if (!pass.empty() && pattern.find(token) == std::string::npos)
+    {
+        const size_t slash = pattern.find_last_of("/\\");
+        const size_t name = slash == std::string::npos ? 0 : slash + 1;
+        size_t at = pattern.rfind('#');
+        if (at != std::string::npos && at >= name)
+        {
+            while (at > name && pattern[at - 1] == '#')
+                --at;
+            if (at == name)
+                pattern.insert(at, token + ".");
+            else
+                pattern.insert(std::string("._-").find(pattern[at - 1]) == std::string::npos ? at : at - 1, "_" + token);
+        }
+        else
+        {
+            const size_t dot = pattern.rfind('.');
+            pattern.insert(dot == std::string::npos || dot <= name ? pattern.size() : dot, "_" + token);
+        }
+    }
+    return TfStringReplace(pattern, token, pass);
+}
+
+RenderPass readRenderPass(const UsdPrim& prim)
+{
+    const UsdRenderPass from(prim);
+    RenderPass pass;
+    pass.path = prim.GetPath();
+    TfToken type, renderer;
+    from.GetPassTypeAttr().Get(&type);
+    pass.type = type.GetString();
+    if (prim.HasAPI<UsdHydraRenderPassAPI>())
+        UsdHydraRenderPassAPI(prim).GetHydraRendererNameAttr().Get(&renderer);
+    pass.renderer = renderer.GetString();
+    SdfAssetPath file;
+    from.GetFileNameAttr().Get(&file);
+    pass.file = file.GetAssetPath();
+    VtArray<std::string> command;
+    from.GetCommandAttr().Get(&command);
+    pass.command.assign(command.begin(), command.end());
+    SdfPathVector sources;
+    from.GetRenderSourceRel().GetForwardedTargets(&sources);
+    if (!sources.empty())
+        pass.settings = sources.front();
+    from.GetInputPassesRel().GetForwardedTargets(&pass.inputs);
+    return pass;
+}
+
+// All of the stage's, those that others take in before them.
+std::vector<RenderPass> readRenderPasses(const UsdStageRefPtr& stage)
+{
+    std::vector<RenderPass> found, ordered;
+    for (const UsdPrim& prim : stage->Traverse())
+        if (prim.IsA<UsdRenderPass>())
+            found.push_back(readRenderPass(prim));
+    std::map<SdfPath, int> state;  // 1: its inputs are being looked at, 2: done
+    const std::function<void(const RenderPass&)> visit = [&](const RenderPass& pass) {
+        if (state[pass.path] == 2)
+            return;
+        if (state[pass.path] == 1)
+            fail("the render pass " + pass.path.GetString() + " is among its own inputPasses");
+        state[pass.path] = 1;
+        for (const SdfPath& input : pass.inputs)
+            for (const RenderPass& other : found)
+                if (other.path == input)
+                    visit(other);
+        state[pass.path] = 2;
+        ordered.push_back(pass);
+    };
+    for (const RenderPass& pass : found)
+        visit(pass);
+    return ordered;
+}
+
+bool isOurs(const std::string& renderer)
+{
+    return renderer.empty() || renderer == "HdUcrRendererPlugin" || renderer == "usdcc Render";
+}
+
+// The ones to render; none without the options, for the stage as it is.
+std::vector<RenderPass> chosenPasses(const UsdStageRefPtr& stage, const Options& options)
+{
+    std::vector<RenderPass> passes;
+    for (const SdfPath& path : options.passes)
+    {
+        const UsdPrim prim = stage->GetPrimAtPath(path);
+        if (!prim || !prim.IsA<UsdRenderPass>())
+            fail("there is no RenderPass prim " + path.GetString());
+        if (!prim.IsActive())
+            fail("the render pass " + path.GetString() + " is not active");
+        passes.push_back(readRenderPass(prim));
+        if (!passes.back().file.empty())
+            fail("the render pass " + path.GetString() + " is another program's: it has the fileName " +
+                 passes.back().file);
+    }
+    if (options.allPasses)
+    {
+        for (RenderPass& pass : readRenderPasses(stage))
+            if (!pass.file.empty())
+                std::fprintf(stderr, "ucr: %s is another program's (it has a fileName) and is left out\n",
+                             pass.path.GetText());
+            else if (!isOurs(pass.renderer))
+                std::fprintf(stderr, "ucr: %s is for %s and is left out; --pass renders it\n", pass.path.GetText(),
+                             pass.renderer.c_str());
+            else
+                passes.push_back(std::move(pass));
+        if (passes.empty())
+            fail("--all-passes: the stage has no RenderPass prim to render");
+    }
+    return passes;
+}
+
+// Whether a pass prunes a prim, itself or with something above it.
+bool prunes(const UsdStageRefPtr& stage, const SdfPath& pass, const SdfPath& path)
+{
+    const UsdCollectionAPI prune(stage->GetPrimAtPath(pass), TfToken("prune"));
+    if (!prune)
+        return false;
+    const UsdCollectionMembershipQuery query = prune.ComputeMembershipQuery();
+    for (SdfPath at = path; at.IsPrimPath(); at = at.GetParentPath())
+        if (query.IsPathIncluded(at))
+            return true;
+    return false;
+}
+
+// What UsdRenderComputeSpec makes of the settings for a product that adds nothing. Without settings,
+// their defaults.
+UsdRenderSpec::Product withoutProducts(const UsdRenderSettings& settings)
+{
+    UsdRenderSpec::Product product{};
+    product.resolution = GfVec2i(1920, 1080);
+    product.pixelAspectRatio = 1.0f;
+    product.dataWindowNDC = GfRange2f(GfVec2f(0.0f), GfVec2f(1.0f));
+    if (!settings)
+        return product;
+    SdfPathVector cameras;
+    settings.GetCameraRel().GetForwardedTargets(&cameras);
+    product.cameraPath = cameras.empty() ? SdfPath() : cameras.front();
+    settings.GetResolutionAttr().Get(&product.resolution);
+    settings.GetPixelAspectRatioAttr().Get(&product.pixelAspectRatio);
+    settings.GetAspectRatioConformPolicyAttr().Get(&product.aspectRatioConformPolicy);
+    GfVec4f window(0.0f, 0.0f, 1.0f, 1.0f);
+    settings.GetDataWindowNDCAttr().Get(&window);
+    product.dataWindowNDC = GfRange2f(GfVec2f(window[0], window[1]), GfVec2f(window[2], window[3]));
+    settings.GetDisableMotionBlurAttr().Get(&product.disableMotionBlur);
+    settings.GetDisableDepthOfFieldAttr().Get(&product.disableDepthOfField);
+    // The one policy that is about the pixels; the others are the window's (windowPolicy).
+    GfVec2f aperture(0.0f);
+    if (const UsdGeomCamera camera{settings.GetPrim().GetStage()->GetPrimAtPath(product.cameraPath)})
+    {
+        camera.GetHorizontalApertureAttr().Get(&aperture[0]);
+        camera.GetVerticalApertureAttr().Get(&aperture[1]);
+    }
+    if (product.aspectRatioConformPolicy == UsdRenderTokens->adjustPixelAspectRatio && aperture[0] > 0.0f &&
+        aperture[1] > 0.0f && product.resolution[0] > 0 && product.resolution[1] > 0)
+        product.pixelAspectRatio =
+            aperture[0] / aperture[1] * float(product.resolution[1]) / float(product.resolution[0]);
+    return product;
+}
+
 std::vector<Pass> readPasses(const UsdStageRefPtr& stage, const Options& options, const SdfPath& settingsPath,
-                             TfTokenVector* purposes)
+                             const SdfPath& renderPass, TfTokenVector* purposes)
 {
     std::string output = options.output;
     if (output.empty())
@@ -353,6 +548,8 @@ std::vector<Pass> readPasses(const UsdStageRefPtr& stage, const Options& options
             pass.camera = firstCamera(stage);
         if (!UsdGeomCamera(stage->GetPrimAtPath(pass.camera)))
             fail(pass.camera.IsEmpty() ? "the stage has no camera" : "there is no camera " + pass.camera.GetString());
+        if (!renderPass.IsEmpty() && prunes(stage, renderPass, pass.camera))
+            fail("the render pass " + renderPass.GetString() + " prunes the camera " + pass.camera.GetString());
         if (options.resolution[0] > 0)
             pass.resolution = options.resolution;
         if (pass.resolution[0] < 1 || pass.resolution[1] < 1)
@@ -372,31 +569,15 @@ std::vector<Pass> readPasses(const UsdStageRefPtr& stage, const Options& options
     };
 
     const UsdRenderSettings settings(stage->GetPrimAtPath(settingsPath));
-    if (!settings || UsdRenderComputeSpec(settings, {TfToken("ucr")}).products.empty())
+    UsdRenderSpec spec;
+    if (settings)
     {
-        Pass pass;
-        if (settings)
-        {
-            SdfPathVector cameras;
-            settings.GetCameraRel().GetForwardedTargets(&cameras);
-            pass.camera = cameras.empty() ? SdfPath() : cameras.front();
-            settings.GetResolutionAttr().Get(&pass.resolution);
-            bool still = false;
-            settings.GetDisableMotionBlurAttr().Get(&still);
-            pass.motionBlur = !still;
-            bool pinhole = false;
-            settings.GetDisableDepthOfFieldAttr().Get(&pinhole);
-            pass.depthOfField = !pinhole;
-            settings.GetPixelAspectRatioAttr().Get(&pass.pixelAspect);
-        }
-        Product product{output, {}};
-        addLayer(&product.layers, "color", "color", "");
-        add(std::move(pass), std::move(product));
-        return passes;
+        spec = UsdRenderComputeSpec(settings, {TfToken("ucr")});
+        purposes->assign(spec.includedPurposes.begin(), spec.includedPurposes.end());
     }
-
-    const UsdRenderSpec spec = UsdRenderComputeSpec(settings, {TfToken("ucr")});
-    purposes->assign(spec.includedPurposes.begin(), spec.includedPurposes.end());
+    if (spec.products.empty())
+        // One product, the image, as the settings say.
+        spec.products.push_back(withoutProducts(settings));
     std::set<std::string> files;
     for (const UsdRenderSpec::Product& from : spec.products)
     {
@@ -414,6 +595,14 @@ std::vector<Pass> readPasses(const UsdStageRefPtr& stage, const Options& options
             product.path = output;
         if (std::filesystem::path(product.path).extension() != ".exr")
             product.path += ".exr";
+        product.path = passFile(product.path, renderPass.IsEmpty() ? std::string() : renderPass.GetName());
+        if (from.type == "deepRaster")
+            std::fprintf(stderr, "ucr: %s is a deepRaster product; there are no deep images, it is written flat\n",
+                         from.renderProductPath.GetText());
+        for (const auto& [name, value] : from.namespacedSettings)
+            // The command line's go over these.
+            if (std::none_of(options.set.begin(), options.set.end(), [&](const auto& set) { return set.first == name; }))
+                pass.settings[name] = value;
         if (!files.insert(product.path).second)
             fail("two products write " + product.path);
         for (const size_t index : from.renderVarIndices)
@@ -472,8 +661,9 @@ Image readBuffer(HdRenderBuffer* buffer, const std::string& name)
 class Renderer
 {
 public:
-    Renderer(UsdStageRefPtr stage, const Options& options, const SdfPath& settings, TfTokenVector purposes)
-        : _stage(std::move(stage)), _options(options), _purposes(std::move(purposes))
+    Renderer(UsdStageRefPtr stage, const Options& options, const SdfPath& settings, const SdfPath& renderPass,
+             TfTokenVector purposes)
+        : _stage(std::move(stage)), _options(options), _settings(settings), _purposes(std::move(purposes))
     {
         UsdImagingGLEngine::Parameters parameters;
         parameters.rendererPluginId = TfToken("HdUcrRendererPlugin");
@@ -486,7 +676,34 @@ public:
         _engine->SetRendererSetting(TfToken("ucr:frameBudgetMs"), VtValue(200));
         if (!settings.IsEmpty())
             _engine->SetActiveRenderSettingsPrimPath(settings);
-        applySettings(settings);
+        if (!renderPass.IsEmpty())
+            _engine->SetActiveRenderPassPrimPath(renderPass);
+        // What the products of the last render pass had.
+        _stage->GetSessionLayer()->Clear();
+        applySettings();
+    }
+
+    // Finds the settings that only some products have, for what the others render with.
+    void prepare(const std::vector<Pass>& passes)
+    {
+        const std::map<std::string, VtValue> known = knownSettings();
+        const UsdPrim prim = _settings.IsEmpty() ? UsdPrim() : _stage->GetPrimAtPath(_settings);
+        for (const Pass& pass : passes)
+            for (const auto& [name, value] : pass.settings)
+            {
+                if (_base.count(name))
+                    continue;
+                if (!known.count(name))
+                {
+                    std::fprintf(stderr, "ucr: there is no setting %s; the product's is ignored\n", name.c_str());
+                    continue;
+                }
+                VtValue usual;
+                const UsdAttribute authored = prim ? prim.GetAttribute(TfToken(name)) : UsdAttribute();
+                if (!authored || !authored.Get(&usual))
+                    usual = _engine->GetRendererSetting(TfToken(name));
+                _base[name] = usual.IsEmpty() ? known.at(name) : usual;
+            }
     }
 
     void render(const Pass& pass, double frame, bool timed, bool several)
@@ -499,6 +716,15 @@ public:
         if (x1 <= x0 || y1 <= y0)
             fail("a product's data window is empty");
         const GfVec2i size(x1 - x0, y1 - y0);
+
+        for (const auto& [name, usual] : _base)
+        {
+            const auto own = pass.settings.find(name);
+            const VtValue cast = own == pass.settings.end() ? usual : VtValue::CastToTypeOf(own->second, usual);
+            if (cast.IsEmpty())
+                fail(name + " of a product has the wrong type, " + own->second.GetTypeName());
+            set(name, cast);
+        }
 
         std::vector<std::string> aovs;
         for (const Product& product : pass.products)
@@ -551,13 +777,29 @@ public:
     }
 
 private:
-    // Settings from the command line go over the prim's, on the session layer, as its values
-    // are what the renderer follows; without a prim the renderer takes them itself.
-    void applySettings(const SdfPath& settings)
+    std::map<std::string, VtValue> knownSettings() const
     {
         std::map<std::string, VtValue> known;
         for (const UsdImagingGLRendererSetting& setting : _engine->GetRendererSettingsList())
             known[setting.key.GetString()] = setting.defValue;
+        return known;
+    }
+
+    // Settings from the command line, and products' own, go over the prim's, on the session layer, as its values
+    // are what the renderer follows; without a prim the renderer takes them itself.
+    void set(const std::string& name, const VtValue& value)
+    {
+        _engine->SetRendererSetting(TfToken(name), value);
+        if (const UsdPrim prim = _settings.IsEmpty() ? UsdPrim() : _stage->GetPrimAtPath(_settings))
+        {
+            const UsdEditContext session(_stage, _stage->GetSessionLayer());
+            prim.CreateAttribute(TfToken(name), SdfSchema::GetInstance().FindType(value)).Set(value);
+        }
+    }
+
+    void applySettings()
+    {
+        const std::map<std::string, VtValue> known = knownSettings();
         for (const auto& [name, text] : _options.set)
         {
             const auto found = known.find(name);
@@ -580,12 +822,7 @@ private:
                 value = VtValue(text);
             if (end && (*end != '\0' || end == text.c_str()))
                 fail(name + " is a number, not " + text);
-            _engine->SetRendererSetting(TfToken(name), value);
-            if (const UsdPrim prim = settings.IsEmpty() ? UsdPrim() : _stage->GetPrimAtPath(settings))
-            {
-                const UsdEditContext session(_stage, _stage->GetSessionLayer());
-                prim.CreateAttribute(TfToken(name), SdfSchema::GetInstance().FindType(value)).Set(value);
-            }
+            set(name, value);
         }
     }
 
@@ -673,7 +910,9 @@ private:
 
     UsdStageRefPtr _stage;
     const Options& _options;
+    const SdfPath _settings;
     TfTokenVector _purposes;
+    std::map<std::string, VtValue> _base;
     std::unique_ptr<UsdImagingGLEngine> _engine;
 };
 
@@ -685,38 +924,92 @@ int run(int argc, char** argv)
     if (!stage)
         fail("cannot open " + options.stage);
 
-    SdfPath settings = options.settings;
-    if (!settings.IsEmpty() && !UsdRenderSettings(stage->GetPrimAtPath(settings)))
-        fail("there is no RenderSettings prim " + settings.GetString());
-    if (settings.IsEmpty())
-        if (const UsdRenderSettings own = UsdRenderSettings::GetStageRenderSettings(stage))
-            settings = own.GetPath();
+    if (!options.settings.IsEmpty() && !UsdRenderSettings(stage->GetPrimAtPath(options.settings)))
+        fail("there is no RenderSettings prim " + options.settings.GetString());
+    SdfPath stageSettings;
+    if (const UsdRenderSettings own = UsdRenderSettings::GetStageRenderSettings(stage))
+        stageSettings = own.GetPath();
 
-    TfTokenVector purposes;
-    const std::vector<Pass> passes = readPasses(stage, options, settings, &purposes);
-    if (passes.empty())
-        fail("none of the products has an AOV to render");
+    // One job for each render pass, or one without. All are read before the first is rendered.
+    struct Job
+    {
+        SdfPath renderPass, settings;
+        TfTokenVector purposes;
+        std::vector<Pass> passes;
+    };
+    std::vector<RenderPass> renderPasses = chosenPasses(stage, options);
+    if (renderPasses.empty())
+        renderPasses.emplace_back();
+    std::vector<Job> jobs;
+    std::set<std::string> files;
+    for (const RenderPass& renderPass : renderPasses)
+    {
+        Job job;
+        job.renderPass = renderPass.path;
+        if (!renderPass.settings.IsEmpty() && !UsdRenderSettings(stage->GetPrimAtPath(renderPass.settings)))
+            fail("the renderSource of " + renderPass.path.GetString() + " is not a RenderSettings prim: " +
+                 renderPass.settings.GetString());
+        job.settings = !options.settings.IsEmpty()     ? options.settings
+                       : !renderPass.settings.IsEmpty() ? renderPass.settings
+                                                        : stageSettings;
+        job.passes = readPasses(stage, options, job.settings, job.renderPass, &job.purposes);
+        if (job.passes.empty())
+            fail("none of the products has an AOV to render");
+        for (const Pass& pass : job.passes)
+            for (const Product& product : pass.products)
+                if (!files.insert(product.path).second)
+                    fail("two render passes write " + product.path);
+        jobs.push_back(std::move(job));
+    }
     if (options.list)
     {
-        for (const Pass& pass : passes)
-            for (const Product& product : pass.products)
+        for (const Job& job : jobs)
+        {
+            if (!job.renderPass.IsEmpty())
+                std::printf("pass %s\n", job.renderPass.GetText());
+            for (const Pass& pass : job.passes)
+                for (const Product& product : pass.products)
+                {
+                    std::printf("%s  %s  %dx%d\n", product.path.c_str(), pass.camera.GetText(), pass.resolution[0],
+                                pass.resolution[1]);
+                    for (const Layer& layer : product.layers)
+                        std::printf("  %s: %s\n", layer.name.c_str(), TfStringJoin(layer.aovs, " ").c_str());
+                }
+        }
+        if (options.passes.empty() && !options.allPasses)
+            for (const RenderPass& pass : readRenderPasses(stage))
             {
-                std::printf("%s  %s  %dx%d\n", product.path.c_str(), pass.camera.GetText(), pass.resolution[0], pass.resolution[1]);
-                for (const Layer& layer : product.layers)
-                    std::printf("  %s: %s\n", layer.name.c_str(), TfStringJoin(layer.aovs, " ").c_str());
+                std::printf("pass %s\n", pass.path.GetText());
+                const auto line = [](const char* what, const std::string& value) {
+                    if (!value.empty())
+                        std::printf("  %s: %s\n", what, value.c_str());
+                };
+                std::vector<std::string> inputs;
+                for (const SdfPath& input : pass.inputs)
+                    inputs.push_back(input.GetString());
+                line("type", pass.type);
+                line("settings", pass.settings.GetString());
+                line("renderer", pass.renderer);
+                line("inputs", TfStringJoin(inputs, " "));
+                line("file", pass.file);
+                line("command", TfStringJoin(pass.command, " "));
             }
         return 0;
     }
 
-    Renderer renderer(stage, options, settings, purposes);
     std::vector<double> frames = options.frames;
     // Without frames, the stage's first, if it has any; else what it is without time.
     const bool timed = !frames.empty() || stage->HasAuthoredTimeCodeRange();
     if (frames.empty())
         frames.push_back(timed ? stage->GetStartTimeCode() : 0.0);
-    for (const double frame : frames)
-        for (const Pass& pass : passes)
-            renderer.render(pass, frame, timed, frames.size() > 1);
+    for (const Job& job : jobs)
+    {
+        Renderer renderer(stage, options, job.settings, job.renderPass, job.purposes);
+        renderer.prepare(job.passes);
+        for (const double frame : frames)
+            for (const Pass& pass : job.passes)
+                renderer.render(pass, frame, timed, frames.size() > 1);
+    }
     return 0;
 }
 
