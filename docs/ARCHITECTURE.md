@@ -34,25 +34,23 @@ confirmed.
 - The **Metal toolchain** (27C47) is installed (`xcodebuild -downloadComponent MetalToolchain`,
   a separate download from Xcode). Kernels compile at build time into a metallib; without the
   toolchain the build falls back to compiling them from embedded source at start-up.
-- **Target: OpenUSD 26.11** (26.11.0 released 2026-10-20, 26.11.1 on 2026-10-21). What is
-  installed today is **OpenUSD 26.08** (`HD_API_VERSION 103`) at `~/deps/usd`, the build usdcc
-  uses, so the table below is 26.08's. 26.11 builds against VFX Reference Platform 2025: oneTBB by
-  default, newer OpenColorIO, OpenImageIO, OpenEXR and OpenVDB, OpenSubdiv 3.6 at least, no
-  Python 3.9/3.10. 27.02 deprecates classic TBB. Moving means rebuilding usdcc's deps (§15).
-  Until then the code must build against 26.08 too; the few 26.11-only calls (§4.3) sit behind
-  `PXR_VERSION` checks.
+- **OpenUSD 26.11** (`HD_API_VERSION 107`; 26.11.0 released 2026-10-20, 26.11.1 on 2026-10-21) at
+  `~/deps/usd-26.11` is what we build and test with. It follows VFX Reference Platform 2025: oneTBB
+  by default, OpenSubdiv 3.6 at least, no Python 3.9/3.10. 27.02 deprecates classic TBB.
+  Users may still build against their own **OpenUSD 26.08** (`HD_API_VERSION 103`), so any
+  26.11-only call (§4.3) sits behind a `PXR_VERSION` check. We no longer test 26.08 ourselves.
 
-| Library at `~/deps/usd` | Version | Use |
+| Library at `~/deps/usd-26.11` | Version | Use |
 |---|---|---|
 | MaterialX | 1.39.5 | Document handling, stdlib definitions, reference renders for tests |
 | OpenColorIO | 2.4.2 | Colour conversion. **ACES 2.0 built-in configs need 2.5** (§10) |
-| OpenImageIO | 2.5.16 | Texture loading, tiling, mip maps |
-| OpenEXR | 3.1.11 | Multi-part and deep output, Cryptomatte metadata |
+| OpenImageIO | 3.1.8 | Texture loading, tiling, mip maps |
+| OpenEXR | 3.3.6 | Multi-part and deep output, Cryptomatte metadata |
 | OpenSubdiv | 3.6.1 | Subdivision surfaces |
 | Embree | 4.3.3 | CPU backend traversal |
-| TBB | 2020.3 (classic) | Threading on the host. 26.11 defaults to oneTBB; we write against oneTBB's API, which `~/deps/usd-onetbb` (26.08) already lets us test |
-| `include/openpbr` | OpenPBR 1.1 | Adobe's BSDF: evaluate, sample, pdf; targets C++, MSL, CUDA, GLSL, Slang |
-| `include/oqmc` | OpenQMC | Sobol, PMJ, lattice samplers and their blue-noise variants |
+| oneTBB | 2021.12 | Threading on the host. Our earlier 26.08 checks used oneTBB as well; classic TBB is untested |
+| OpenPBR BSDF (ours, `src/third_party/openpbr`) | OpenPBR 1.1 | Adobe's BSDF: evaluate, sample, pdf; targets C++, MSL, CUDA, GLSL, Slang |
+| OpenQMC (ours, `src/third_party/oqmc`) | | Sobol, PMJ, lattice samplers and their blue-noise variants |
 | OpenVDB, OSL | OpenVDB in the installs used here, without NanoVDB; no OSL | Volumes use our own bricks (§4.7) |
 | OIDN | absent | Must be added (2.5.x or later) |
 
@@ -1131,8 +1129,8 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 
 | # | Content | Done when |
 |---|---|---|
-| M0 | CMake project that builds against OpenUSD 26.08 (`~/deps/usd`, `~/deps/usd-onetbb`) and 26.11, plugin loads in usdview and usdcc, Metal toolchain installed, CI build | Delegate is listed and renders a constant colour |
-| | **State 2026-12-18:** builds against `usd-onetbb` (26.08) and `usd-26.11` with no warnings; listed and rendering through `usdrecord`, Metal and CPU giving identical pixels. Kernels compiled offline into `ucr_kernels.metallib`. `ucr:` settings from the active RenderSettings prim. Open: load in usdcc, CI | |
+| M0 | CMake project that builds against OpenUSD 26.08 and 26.11, plugin loads in usdview and usdcc, Metal toolchain installed, CI build | Delegate is listed and renders a constant colour |
+| | **State 2026-12-18:** builds against 26.08 (with oneTBB) and 26.11 with no warnings; listed and rendering through `usdrecord`, Metal and CPU giving identical pixels. Kernels compiled offline into `ucr_kernels.metallib`. `ucr:` settings from the active RenderSettings prim. Open: load in usdcc, CI | |
 | M1 | Meshes, instancing, camera, dome + distant lights, UsdPreviewSurface constants, `color`/`depth`/`primId` AOVs, GPU render buffer, progressive accumulation. Megakernel and wavefront drivers measured | Kitchen Set renders interactively in usdcc; driver choice made with numbers |
 | | **State 2026-12-18:** path-traced megakernel on Metal hardware ray tracing (one primitive acceleration structure per mesh, kept while the mesh is unchanged; instance acceleration structure rebuilt per scene change). Scene read from the terminal scene index by an observer (`src/hydra/sceneObserver.cpp`): meshes (triangulated, authored vertex/uniform/face-varying normals, smooth normals for subdivision surfaces), implicit surfaces via a scene index plugin, point instancers and native instances including nesting, invisible ids, visibility and guide/proxy purpose. UsdPreviewSurface, `ND_standard_surface` and `ND_open_pbr_surface` constants (a connected input takes its texture's fallback), displayColor otherwise. Dome (constant colour) and distant lights with UsdLux units. `color` (alpha is coverage), `depth`, `primId`, `instanceId`, `elementId`; progressive accumulation within a per-call time budget; `domeLightCameraVisibility`. Matches Storm's geometry, camera and instancing on `tests/scenes/m1_features.usda`; 40 000 instances of an 8 192-triangle mesh at 1920×1401: 3.97 ms per sample at up to 8 bounces on an M5 Pro. Kitchen Set through `usdrecord`: 1788 meshes (1462 unique in `Kitchen_set_instanced.usd`), 1280×934 at 2.2 ms per sample, same pixels on 26.08 and 26.11. Builds against 26.11 with no warnings. `ucr:` settings now come from the active RenderSettings prim via the scene globals (works on both versions; the Bprim alone did not). Open: Kitchen Set interactively in usdcc, GPU render buffer handoff, wavefront driver for the comparison, AOVs other than colour checked only through debug views (usdrecord writes colour alone), CPU backend shows the dome colour only (tracing is M7) | |
 | M2 | Material compiler: IR, bytecode, MSL generation, OpenPBR closure, textures with colour spaces, MaterialX stdlib nodes | MaterialX examples match the reference renders |
@@ -1158,9 +1156,8 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 1. **Minimum hardware.** Apple9+ only (M3 and later), or a Metal 3 path for M1/M2 without
    intersection function buffers and MetalFX denoising?
 2. **Name.** Working names: plugin `HdUcrRendererPlugin`, settings namespace `ucr`.
-3. **Moving usdcc to OpenUSD 26.11**, which brings oneTBB and the VFX Reference Platform 2025
-   libraries; which OpenColorIO version that pins (2.5 is needed for ACES 2.0) is not yet
-   checked. OIDN has to be added either way. usdcc owns the OpenUSD build.
+3. **OpenColorIO 2.5**, which ACES 2.0 needs: the OpenUSD 26.11 install has 2.4.2. OIDN has to be
+   added too. usdcc owns the OpenUSD build.
 4. **Working colour space default** (ACEScg vs lin_rec709), agreed with usdcc.
 5. **Repository**: public like usdcc, or private? Licence?
 
@@ -1207,8 +1204,8 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 - Hydra getting started guide: https://openusd.org/dev/api/_page__hydra__getting__started__guide.html
 - OpenUSD changelog: https://raw.githubusercontent.com/PixarAnimationStudios/OpenUSD/release/CHANGELOG.md
 - hdPrman Riley scene index observer (experimental): https://openusd.org/dev/api/class_hd_prman___riley_conversion_scene_index_plugin.html
-- Local headers: `~/deps/usd/include/pxr/imaging/hd/{renderer,rendererPlugin,renderDelegate,sceneIndexPluginRegistry,aov,renderBuffer,renderSettingsSchema,materialNetworkInterface}.h`, `hdsi/*`, `hdMtlx/hdMtlx.h`, `hdx/colorCorrectionTask.h`, `usd/usd/colorSpaceAPI.h`, `base/gf/colorSpace.h`
+- Local headers: `~/deps/usd-26.11/include/pxr/imaging/hd/{renderer,rendererPlugin,renderDelegate,sceneIndexPluginRegistry,aov,renderBuffer,renderSettingsSchema,materialNetworkInterface}.h`, `hdsi/*`, `hdMtlx/hdMtlx.h`, `hdx/colorCorrectionTask.h`, `usd/usd/colorSpaceAPI.h`, `base/gf/colorSpace.h`
 - UsdPreviewSurface spec: https://openusd.org/release/spec_usdpreviewsurface.html
 - Cryptomatte: https://github.com/Psyop/Cryptomatte ; Cycles accumulation: https://github.com/blender/cycles/blob/main/src/kernel/film/cryptomatte_passes.h
 - OCIO 2.5: https://opencolorio.readthedocs.io/en/latest/releases/ocio_2_5.html
-- Adobe OpenPBR BSDF: `~/deps/usd/include/openpbr/README.md`, https://github.com/adobe/openpbr-bsdf
+- Adobe OpenPBR BSDF: `src/third_party/openpbr/README.md`, https://github.com/adobe/openpbr-bsdf
