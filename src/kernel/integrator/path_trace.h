@@ -938,9 +938,11 @@ ucr_device_fn ucr_float3 ucr_hair_guides(ucr_private const UcrChiangHairPrepared
 }
 
 // The first surface's AOVs (kernel/film/aov_types.h). albedo is the diffuse albedo and what the
-// surface glows with, as the denoisers want it.
+// surface glows with, as the denoisers want it. Of a matte surface they are told nothing, and
+// Cryptomatte leaves it out.
 ucr_device_fn void ucr_write_surface_aovs(UcrSceneView scene, UcrSurface surface, UcrPrimaryAovs aovs,
-                                          ucr_float3 diffuseAlbedo, bool first, ucr_private UcrAovPixel& aov)
+                                          ucr_float3 diffuseAlbedo, bool first, ucr_private UcrAovPixel& aov,
+                                          bool matte = false)
 {
     ucr_constant float* view = aov.frame->worldToView;
     for (uint32_t c = 0; c < aov.frame->channelCount; ++c)
@@ -951,6 +953,8 @@ ucr_device_fn void ucr_write_surface_aovs(UcrSceneView scene, UcrSurface surface
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float w = 1.0f;
         const ucr_float3 n = aovs.normal, p = surface.position;
+        if (matte && type == UCR_AOV_DENOISE_NORMAL)
+            continue;
         if (type == UCR_AOV_NORMAL || type == UCR_AOV_DENOISE_NORMAL)
             ucr_put_float3(n, v);
         else if (type == UCR_AOV_NEYE)
@@ -979,7 +983,7 @@ ucr_device_fn void ucr_write_surface_aovs(UcrSceneView scene, UcrSurface surface
         for (uint32_t k = 0; k < 4u; ++k)
             film[k] += v[k];
     }
-    if (aov.frame->cryptoLayers > 0u)
+    if (aov.frame->cryptoLayers > 0u && !matte)
         aov.addCrypto(surface.instance);
 }
 
@@ -1338,6 +1342,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     bool cached = false;
     ucr_float3 cacheBefore = radiance, cacheScale = radiance;
     bool primary = true;  // nothing scattered the path yet (cut-outs pass it on unchanged)
+    const uint32_t cameraMask = (params.flags & UCR_FRAME_CAMERA_MASK) != 0u ? UCR_LINK_EVERYONE : UCR_LINK_ALL;
     // Where the path was last scattered and the normal lights were picked by there, how far
     // along the ray this segment starts (cut-outs pass the ray on), and the pdf of the BSDF
     // sample for MIS against lights it reaches.
@@ -1394,7 +1399,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         // Fixed per-bounce QMC domain base so neighbouring pixels stay on the same blue-noise
         // and Sobol domains across cutouts, volumes and varying materials.
         const uint32_t bounceBase = 16u + bounce * 16u;
-        const UcrHit hit = tracer.intersect(origin, direction, UCR_RAY_FAR);
+        const uint32_t rayMask = primary ? cameraMask : UCR_LINK_ALL;
+        const UcrHit hit = tracer.intersect(origin, direction, UCR_RAY_FAR, rayMask);
 
         // Volumes before the next surface; not within a surface's own medium.
         UcrVolumeEvent event;
@@ -1407,7 +1413,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             volumeRng.state = uint32_t(seed * 16777216.0f) * 2654435761u + bounce * 977u + passThrough;
             if (!inVolume)
                 event = ucr_volume_track(scene.volumes, params.volumeCount, origin, direction,
-                                         hit.hit ? hit.t : UCR_RAY_FAR, throughput, u, volumeRng);
+                                         hit.hit ? hit.t : UCR_RAY_FAR, throughput, u, rayMask, primary,
+                                         volumeRng);
         }
 
         if (ucr_feature_interactive && !primary && bounce == 1u && aovs.specularHitDistance < 0.0f)
@@ -1436,9 +1443,10 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         {
             const UcrVolumeGpu medium = scene.volumes[event.volume];
             const ucr_float3 at = origin + direction * event.t;
+            const bool matte = primary && (medium.flags & UCR_INSTANCE_MATTE) != 0u;
             if (primary)
             {
-                aovs.alpha = 1.0f;
+                aovs.alpha = matte ? 0.0f : 1.0f;
                 if (writeAovs)
                 {
                     float clipW = 1.0f;
@@ -1450,12 +1458,14 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 {
                     aovs.position = aovs.objectPosition = at;
                     aovs.normal = -direction;
-                    aovs.diffuseAlbedo = throughput;
+                    aovs.diffuseAlbedo = matte ? ucr_make_float3(0.0f, 0.0f, 0.0f) : throughput;
                     aovs.noiseFree = 0.0f;
                 }
-                if (ucr_feature_aovs)
+                if (ucr_feature_aovs && !matte)
                     ucr_write_dome_aovs(throughput, aov);
             }
+            if (matte)
+                break;
             guides.on = false;
             if (ucr_feature_aovs)
                 aov.scatterInVolume();
@@ -1568,7 +1578,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             // Camera rays see the domes as they are (other rays added them above).
             if (primary && (params.flags & UCR_FRAME_DOME_VISIBLE_TO_CAMERA) != 0u)
                 for (uint32_t l = 0; l < params.lightCount; ++l)
-                    if (scene.lights[l].type == UCR_LIGHT_DOME)
+                    if (scene.lights[l].type == UCR_LIGHT_DOME && (scene.lights[l].flags & UCR_LIGHT_CAMERA_HIDDEN) == 0u)
                     {
                         float pdf;
                         const ucr_float3 seen =
@@ -1680,6 +1690,26 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         // steep normal maps) the geometric normal takes over.
         if (dot(n, wo) <= 1e-4f)
             n = surface.geometricNormal;
+
+        // A matte surface is a hole in the image, where it is all the same.
+        if (primary && (scene.instances[surface.instance].flags & UCR_INSTANCE_MATTE) != 0u)
+        {
+            aovs.alpha = 0.0f;
+            if (ucr_feature_interactive || ucr_feature_aovs)
+            {
+                aovs.position = surface.position;
+                aovs.objectPosition = surface.objectPosition;
+                aovs.instance = surface.instance;
+                aovs.normal = n;
+                aovs.diffuseAlbedo = aovs.specularAlbedo = ucr_make_float3(0.0f, 0.0f, 0.0f);
+                aovs.roughness = 1.0f;
+                aovs.noiseFree = 1.0f;
+                if (ucr_feature_aovs)
+                    ucr_write_surface_aovs(scene, surface, aovs, aovs.diffuseAlbedo, writeAovs, aov, true);
+            }
+            break;
+        }
+
         const ucr_float3 t = ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_TANGENT, surface.tangent);
 
         ucr_float3 lightContribution = ucr_make_float3(0.0f, 0.0f, 0.0f);

@@ -90,8 +90,12 @@ struct UcrInstanceGpu
     // Its transforms over the shutter (UcrSceneView::motion); 1 when it stays where it is.
     uint32_t motionKeys;
     uint32_t motionOffset;
-    uint32_t pad2;
+    uint32_t flags;  // UCR_INSTANCE_*
 };
+
+// What it covers of the camera's view is a hole in the image: no colour, alpha 0 (a render pass's
+// matte). All else meets it as it is. Volumes have it too (UcrVolumeGpu::flags).
+#define UCR_INSTANCE_MATTE 0x1u
 
 // Light linking: an instance's linkMask has UCR_LINK_EVERYONE and the bits of its categories;
 // a light reaches it, or it shadows a light, when their masks share a bit.
@@ -112,6 +116,7 @@ struct UcrInstanceGpu
 
 #define UCR_LIGHT_SHAPED 0x1u  // focus, cone or IES shaping applies
 #define UCR_LIGHT_IES 0x2u     // an IES profile in the light data (core/ies.h)
+#define UCR_LIGHT_CAMERA_HIDDEN 0x4u  // a dome camera rays do not see
 
 struct UcrLightGpu
 {
@@ -208,6 +213,8 @@ struct UcrVolumeGpu
     int32_t primId;
     int32_t instanceId;
     uint32_t linkMask;
+    uint32_t flags;  // UCR_INSTANCE_*
+    uint32_t pad0;
 };
 
 // What the colour AOV shows instead of the rendered image, for checking the scene.
@@ -231,6 +238,8 @@ struct UcrVolumeGpu
 #define UCR_FRAME_PIXEL_JITTER 0x10u
 // And its samples are kept for tests too (FrameRequest::interactiveCapture).
 #define UCR_FRAME_CAPTURE 0x20u
+// Something is hidden from the camera: its rays only meet what has UCR_LINK_EVERYONE.
+#define UCR_FRAME_CAMERA_MASK 0x40u
 
 // The path guiding grid (kernel/integrator/guiding.h): cells of the hash table and the
 // direction bins of each (16 x 16 over the sphere).

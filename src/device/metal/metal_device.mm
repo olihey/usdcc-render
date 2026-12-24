@@ -37,6 +37,13 @@
 namespace ucr {
 namespace {
 
+// Metal only looks at the lowest 8 bits of an instance's mask. One with none of them would not be
+// there for any ray.
+uint32_t instanceMask(uint32_t linkMask)
+{
+    return linkMask == 0u || (linkMask & 0xffu) != 0u ? linkMask : linkMask | 0x80u;
+}
+
 // Slots of the argument table; they match [[buffer(n)]] of ucr_path_trace_kernel.
 enum : NSUInteger
 {
@@ -873,7 +880,7 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
             MTLIndirectAccelerationStructureMotionInstanceDescriptor desc{};
             desc.options = MTLAccelerationStructureInstanceOptionOpaque |
                            MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
-            desc.mask = inst.linkMask;
+            desc.mask = instanceMask(inst.linkMask);
             desc.userID = uint32_t(movingDescriptors.size());
             desc.accelerationStructureID = _meshes.at(scene.meshes[inst.mesh].get()).blas.gpuResourceID;
             desc.motionTransformsStartIndex = inst.motionOffset;
@@ -898,7 +905,7 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
                 float(m[col * 4 + 0]), float(m[col * 4 + 1]), float(m[col * 4 + 2]));
         desc.options = MTLAccelerationStructureInstanceOptionOpaque |
                        MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
-        desc.mask = inst.linkMask;  // shadow rays of shadow-linked lights look for their category
+        desc.mask = instanceMask(inst.linkMask);  // shadow rays of shadow-linked lights look for their category
         desc.intersectionFunctionTableOffset = 0;
         desc.userID = uint32_t(descriptors.size());
         desc.accelerationStructureID =
