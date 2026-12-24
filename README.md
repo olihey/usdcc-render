@@ -434,6 +434,7 @@ src/output/    final frames: denoising, Cryptomatte, OpenEXR files
 cmake/         build helpers
 tools/ci/      CI and release helpers (updating the pin in olihey/usdcc, the installed plugin's check)
 tools/ucr/     the command that renders stages to files
+tools/bench/   the benchmark: `python3 tools/bench/bench.py build` (docs/PERFORMANCE_PLAN.md)
 tools/parity_report.py, update_goldens.py   parity between the backends (docs/PARITY.md)
 tests/         tests and benchmarks
 tests/scenes/  test stages
