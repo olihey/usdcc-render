@@ -769,6 +769,13 @@ HdMaterialNetwork2
   Whether any material has a program is such a feature too (`UCR_FEATURE_MATERIAL_CODE`): the
   interpreter's registers are an array indexed at run time, and a kernel that holds it is a fifth
   to a third slower on Apple GPUs even where no path runs a program.
+  On Metal every OpenPBR function is inlined (a pragma around the include): the compiler keeps a
+  function with two call sites out of line, and a call costs an Apple GPU far more than the code
+  it saves. Path guiding, which evaluates the BSDF a second time, was twice as slow in a scene of
+  glass for it. The compiled kernels are two to three times the size. The path tracer calls OpenPBR through
+  `ucr_openpbr_eval`, `_pdf` and `_sample`, which take a surface with neither coat nor fuzz
+  straight to the base lobes: OpenPBR nests fuzz over coat over the base and evaluates each layer
+  whatever its weight.
 - Not done yet: MSL generation per material (the interpreter is fast enough so far), `bump` and
   `heighttonormal` (need derivatives), hex tiling, flakes, hair nodes, texture filtering by ray
   footprint (the finest level is sampled and pixel samples filter it).

@@ -1793,8 +1793,11 @@ bool MetalDevice::render(const FrameRequest& request)
 
     _gathers = gathering;
     _guided = guiding;
-    const uint32_t wanted =
-        _sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) | (gathering ? UCR_FEATURE_AOVS : 0u);
+    uint32_t wanted = _sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) | (gathering ? UCR_FEATURE_AOVS : 0u);
+    // A benchmark's choice of the materials' features. Dispersion needs the wavelengths.
+    wanted = (wanted | (request.featuresOn & UCR_FEATURE_MATERIAL_ALL)) & ~(request.featuresOff & UCR_FEATURE_MATERIAL_ALL);
+    if ((request.featuresOn & UCR_FEATURE_DISPERSION) != 0u)
+        wanted |= UCR_FEATURE_WAVELENGTHS;
     uint32_t variant = wanted;
     id<MTLComputePipelineState> pipeline =
         _pipelines.pathTrace(wanted, request.ablate & UCR_ABLATE_ALL, request.exactPipeline, &variant);

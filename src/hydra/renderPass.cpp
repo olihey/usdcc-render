@@ -614,12 +614,16 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     // Benchmarks, from the environment rather than the settings: no application should offer them.
     static const int profile = TfGetenvInt("UCR_PROFILE", 0);
     static const uint32_t ablate = uint32_t(TfGetenvInt("UCR_BENCH_ABLATE", 0));
+    static const uint32_t featuresOn = uint32_t(TfGetenvInt("UCR_BENCH_FEATURES_ON", 0));
+    static const uint32_t featuresOff = uint32_t(TfGetenvInt("UCR_BENCH_FEATURES_OFF", 0));
     static const bool countPaths = TfGetenvBool("UCR_BENCH_COUNT", false);
     static const bool exactPipeline = TfGetenvBool("UCR_BENCH_EXACT", profile > 0);
     static const std::string gpuTrace = TfGetenv("UCR_GPU_TRACE", "");
     static const int gpuTraceSample = TfGetenvInt("UCR_GPU_TRACE_SAMPLE", 8);
     request.profile = profile;
     request.ablate = ablate;
+    request.featuresOn = featuresOn;
+    request.featuresOff = featuresOff;
     request.countPaths = countPaths;
     request.exactPipeline = exactPipeline;
     if (profile > 0 && _samples == 0)

@@ -2036,9 +2036,29 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 rgbWavelengths = ucr_sample_rgb_wavelengths(wu0, wu1, wu2);
                 hasRgbWavelengths = true;
             }
-            const OpenPBR_PreparedBsdf prepared = openpbr_prepare(
+            OpenPBR_PreparedBsdf prepared = openpbr_prepare(
                 inputs, throughput, ucr_feature_wavelengths ? rgbWavelengths : OpenPBR_BaseRgbWavelengths_nm,
                 OpenPBR_VacuumIor, wo);
+            if (ucr_ablated(UCR_TWICE_PREPARE) && ucr_bench_runs(params))
+            {
+                // Benchmarks only (kernel/util/bench.h). Either result may be the one used, as far
+                // as the compiler knows, so it has to work both out in full.
+                const float one = ucr_bench_one(params);
+                float slotsAgain[UCR_SLOT_STORAGE];
+                for (uint32_t i = 0; i < UCR_SLOT_STORAGE; ++i)
+                    slotsAgain[i] = slots[i] * one;
+                OpenPBR_ResolvedInputs inputsAgain = ucr_resolve_openpbr(slotsAgain);
+                inputsAgain.specular_roughness = inputs.specular_roughness * one;
+                inputsAgain.coat_roughness = inputs.coat_roughness * one;
+                inputsAgain.geometry_basis = inputs.geometry_basis;
+                inputsAgain.geometry_coat_basis = inputs.geometry_coat_basis;
+                const OpenPBR_PreparedBsdf again = openpbr_prepare(
+                    inputsAgain, throughput * one,
+                    ucr_feature_wavelengths ? rgbWavelengths : OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor,
+                    wo * one);
+                if (ucr_bench_always(params))
+                    prepared = again;
+            }
 
             // Guiding where the surface scatters widely (diffuse or rough, not transmissive), from
             // the vertices that still train the grid; it samples once its cell has learnt enough
@@ -2172,7 +2192,13 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 lightDistance = ls.distance;
                 if (ls.pdf > 0.0f && (transmissive || dot(toLight, surface.geometricNormal) > 0.0f))
                 {
-                    OpenPBR_DiffuseSpecular lobes = openpbr_eval(prepared, toLight);
+                    OpenPBR_DiffuseSpecular lobes = ucr_openpbr_eval(prepared, toLight);
+                    if (ucr_ablated(UCR_TWICE_EVAL) && ucr_bench_runs(params))
+                    {
+                        const OpenPBR_DiffuseSpecular again = ucr_openpbr_eval(prepared, toLight * ucr_bench_one(params));
+                        lobes.diffuse = (lobes.diffuse + again.diffuse) * 0.5f;
+                        lobes.specular = (lobes.specular + again.specular) * 0.5f;
+                    }
                     if (ls.diffuse != 1.0f || ls.specular != 1.0f)
                     {
                         lobes.diffuse *= ls.diffuse;
@@ -2186,7 +2212,10 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                         float w = 1.0f;
                         if (!ls.delta && shadowMask == UCR_LINK_ALL)
                         {
-                            float scatterPdfToLight = openpbr_pdf(prepared, toLight);
+                            float scatterPdfToLight = ucr_openpbr_pdf(prepared, toLight);
+                            if (ucr_ablated(UCR_TWICE_PDF) && ucr_bench_runs(params))
+                                scatterPdfToLight =
+                                    (scatterPdfToLight + ucr_openpbr_pdf(prepared, toLight * ucr_bench_one(params))) * 0.5f;
                             if (guideProb > 0.0f)
                                 scatterPdfToLight =
                                     guideProb * ucr_guide_product_pdf(scene.guide, guideCell, n, guideInvZ, toLight) +
@@ -2219,10 +2248,10 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             {
                 float guidePdf = 0.0f;
                 wi = ucr_guide_product_sample(scene.guide, guideCell, n, guideZ, r0, r1, guidePdf);
-                pdf = guideProb * guidePdf + (1.0f - guideProb) * openpbr_pdf(prepared, wi);
+                pdf = guideProb * guidePdf + (1.0f - guideProb) * ucr_openpbr_pdf(prepared, wi);
                 if (pdf > 0.0f)
                 {
-                    scattered = openpbr_eval(prepared, wi);
+                    scattered = ucr_openpbr_eval(prepared, wi);
                     sampleWeight = openpbr_get_sum_of_diffuse_specular(scattered) / pdf;
                 }
                 lobe = OpenPBR_BsdfLobeTypeReflection |
@@ -2230,7 +2259,22 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             }
             else
             {
-                openpbr_sample(prepared, ucr_make_float3(r0, r1, r2), wi, scattered, pdf, lobe);
+                ucr_openpbr_sample(prepared, ucr_make_float3(r0, r1, r2), wi, scattered, pdf, lobe);
+                if (ucr_ablated(UCR_TWICE_SAMPLE) && ucr_bench_runs(params))
+                {
+                    const float one = ucr_bench_one(params);
+                    ucr_float3 wiAgain = wi;
+                    float pdfAgain = 0.0f;
+                    OpenPBR_BsdfLobeType lobeAgain = OpenPBR_BsdfLobeTypeNone;
+                    OpenPBR_DiffuseSpecular again = openpbr_make_zero_diffuse_specular();
+                    ucr_openpbr_sample(prepared, ucr_make_float3(r0 * one, r1 * one, r2 * one), wiAgain, again, pdfAgain,
+                                   lobeAgain);
+                    wi = (wi + wiAgain) * 0.5f;
+                    pdf = (pdf + pdfAgain) * 0.5f;
+                    scattered.diffuse = (scattered.diffuse + again.diffuse) * 0.5f;
+                    scattered.specular = (scattered.specular + again.specular) * 0.5f;
+                    lobe = lobe | lobeAgain;
+                }
                 sampleWeight = openpbr_get_sum_of_diffuse_specular(scattered);
                 if (guideProb > 0.0f && pdf > 0.0f)
                 {

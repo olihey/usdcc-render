@@ -4,6 +4,8 @@
 //      - PDF integrates to 1 over the sphere (for non-delta BSDFs)
 //      - Directional-hemispherical reflectance matches uniform MC integral of openpbr_eval
 //      - Energy conservation (furnace <= 1.0, and == 1.0 for lossless white materials)
+//      - ucr_openpbr_eval, _pdf and _sample, which skip the coat and fuzz layers of a surface that
+//        has neither, give what OpenPBR's own do
 //   2. End-to-end rendered white furnace test via UsdImagingGL / hdUcr across open_pbr_surface,
 //      standard_surface (translated), and UsdPreviewSurface under a uniform white dome.
 //   3. Feature-constant specialization invariance: rendering a simple material with specialized
@@ -186,6 +188,8 @@ void runDirectBsdfTests()
         double worstPdfIntErr = 0.0;
         double worstEvalVsSampleErr = 0.0;
         double worstFurnaceErr = 0.0;
+        double worstShortcutErr = 0.0;
+        bool bare = false;
         double maxReflectance = 0.0;
 
         for (float cosT : cosThetas)
@@ -205,8 +209,42 @@ void runDirectBsdfTests()
                 OpenPBR_DiffuseSpecular w;
                 float pdf = 0.0f;
                 OpenPBR_BsdfLobeType lobe = OpenPBR_BsdfLobeTypeNone;
-                openpbr_sample(prepared, rng.next3(), wi, w, pdf, lobe);
+                const vec3 u = rng.next3();
+                openpbr_sample(prepared, u, wi, w, pdf, lobe);
                 const vec3 totalW = openpbr_get_sum_of_diffuse_specular(w);
+
+                // 0. The kernel's calls, with the same numbers.
+                {
+                    bare = ucr_openpbr_is_bare(prepared);
+                    vec3 wiOurs;
+                    OpenPBR_DiffuseSpecular wOurs;
+                    float pdfOurs = 0.0f;
+                    OpenPBR_BsdfLobeType lobeOurs = OpenPBR_BsdfLobeTypeNone;
+                    ucr_openpbr_sample(prepared, u, wiOurs, wOurs, pdfOurs, lobeOurs);
+                    double err = (pdf > 0.0f) != (pdfOurs > 0.0f) ? 1.0 : 0.0;
+                    if (pdf > 0.0f && pdfOurs > 0.0f)
+                    {
+                        const auto apart = [](vec3 a, vec3 b) {
+                            double worst = 0.0;
+                            for (int c = 0; c < 3; ++c)
+                                worst = std::max(worst, std::fabs(double(a[c]) - double(b[c])) / std::max(1.0, std::fabs(double(a[c]))));
+                            return worst;
+                        };
+                        err = lobe != lobeOurs ? 1.0 : 0.0;
+                        err = std::max(err, apart(wi, wiOurs));
+                        err = std::max(err, apart(totalW, openpbr_get_sum_of_diffuse_specular(wOurs)));
+                        err = std::max(err, std::fabs(double(pdf) - double(pdfOurs)) / std::max(1.0, double(pdf)));
+                        if (!(lobe & OpenPBR_BsdfLobeTypeSpecular))
+                        {
+                            err = std::max(err, apart(openpbr_get_sum_of_diffuse_specular(openpbr_eval(prepared, wi)),
+                                                      openpbr_get_sum_of_diffuse_specular(ucr_openpbr_eval(prepared, wi))));
+                            const double p = openpbr_pdf(prepared, wi);
+                            err = std::max(err, std::fabs(p - double(ucr_openpbr_pdf(prepared, wi))) / std::max(1.0, p));
+                        }
+                    }
+                    worstShortcutErr = std::max(worstShortcutErr, err);
+                }
+
                 if (pdf > 0.0f)
                 {
                     ++validSamples;
@@ -296,6 +334,8 @@ void runDirectBsdfTests()
 
         check(worstWeightErr < 1e-3,
               std::string("bsdf ") + bc.name + " sample == eval/pdf (err=" + std::to_string(worstWeightErr) + ")");
+        check(worstShortcutErr < 1e-4, std::string("bsdf ") + bc.name + " the kernel's calls give OpenPBR's, " +
+                                           (bare ? "without" : "with") + " coat or fuzz (err=" + std::to_string(worstShortcutErr) + ")");
         check(worstPdfIntErr < mcTol,
               std::string("bsdf ") + bc.name + " pdf integrates to pValid (err=" + std::to_string(worstPdfIntErr) + ")");
         check(worstEvalVsSampleErr < mcTol,

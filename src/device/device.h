@@ -106,8 +106,14 @@ struct FrameRequest
     // Renders with the kernel compiled for exactly this scene, and waits for it, where render()
     // otherwise starts on a more general one that is ready (Metal).
     bool exactPipeline = false;
-    // UCR_ABLATE_*: work the path tracer leaves out. Metal only; the image is not the scene's.
+    // UCR_ABLATE_* and UCR_TWICE_*: work the path tracer leaves out, or does twice. Metal only; with
+    // an ablation the image is not the scene's.
     uint32_t ablate = 0;
+    // UCR_FEATURE_* of the materials (UCR_FEATURE_MATERIAL_ALL) the kernel is compiled with or
+    // without, whatever the scene's materials use. Metal only. With one more the image is the
+    // scene's, and the time added is what the code costs a scene that never runs it.
+    uint32_t featuresOn = 0;
+    uint32_t featuresOff = 0;
     // Counts what the paths do (Device::pathStats). The CPU backend only.
     bool countPaths = false;
     // Captures this render's GPU commands into a .gputrace for Xcode. Metal only, and only in a
