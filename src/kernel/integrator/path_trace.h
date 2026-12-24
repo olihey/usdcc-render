@@ -55,7 +55,7 @@ constant bool ucr_feature_curves = is_function_constant_defined(ucr_feature_curv
 constant bool ucr_feature_motion_fc [[function_constant(12)]];
 constant bool ucr_feature_motion = is_function_constant_defined(ucr_feature_motion_fc) ? ucr_feature_motion_fc : false;
 // And the one for scenes whose materials have programs.
-constant bool ucr_feature_material_code_fc [[function_constant(17)]];
+constant bool ucr_feature_material_code_fc [[function_constant(18)]];
 constant bool ucr_feature_material_code =
     is_function_constant_defined(ucr_feature_material_code_fc) ? ucr_feature_material_code_fc : true;
 #else

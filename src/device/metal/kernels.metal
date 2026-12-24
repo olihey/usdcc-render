@@ -3,6 +3,7 @@
 // metal_device.mm.
 #include <metal_raytracing>
 
+#include "device/metal/link_masks.h"
 #include "device/metal/metal_textures.h"
 #include "kernel/compat/compat.h"
 #include "kernel/film/film.h"
@@ -23,6 +24,22 @@ using UcrMovingTriangleIntersector = intersector<triangle_data, instancing, prim
 using UcrMovingCurveIntersector =
     intersector<triangle_data, curve_data, instancing, primitive_motion, instance_motion>;
 constant bool ucr_feature_still = !ucr_feature_motion;
+// And one with more shadow linking collections than an instance mask has bits has several of them.
+struct UcrAccelEntry
+{
+    instance_acceleration_structure accel;
+};
+struct UcrMovingAccelEntry
+{
+    UcrMovingAccel accel;
+};
+constant bool ucr_feature_shadow_groups_fc [[function_constant(17)]];
+constant bool ucr_feature_shadow_groups =
+    is_function_constant_defined(ucr_feature_shadow_groups_fc) ? ucr_feature_shadow_groups_fc : false;
+constant bool ucr_accel_still = ucr_feature_still && !ucr_feature_shadow_groups;
+constant bool ucr_accel_moving = ucr_feature_motion && !ucr_feature_shadow_groups;
+constant bool ucr_accels_still = ucr_feature_still && ucr_feature_shadow_groups;
+constant bool ucr_accels_moving = ucr_feature_motion && ucr_feature_shadow_groups;
 constant bool ucr_feature_film = !ucr_feature_interactive;
 
 template <typename Intersector>
@@ -38,6 +55,9 @@ struct UcrMetalTracer
 {
     instance_acceleration_structure accel;
     UcrMovingAccel movingAccel;
+    // One for each group of shadow linking collections, in place of the above; the first is theirs.
+    device const UcrAccelEntry* accels;
+    device const UcrMovingAccelEntry* movingAccels;
     float time;
     bool empty;
     // The points and curves that are solid (kernel/integrator/solids.h): a sphere around them and
@@ -101,6 +121,20 @@ struct UcrMetalTracer
 private:
     void trace(ray r, uint32_t mask, bool any, thread UcrHit& hit) thread
     {
+        if (ucr_feature_shadow_groups)
+        {
+            // Other than all, a mask is one category's bit.
+            uint32_t group = 0u;
+            if (mask != UCR_LINK_ALL && mask > UCR_LINK_EVERYONE)
+            {
+                group = (ctz(mask) - 1u) / UCR_SHADOW_GROUP_BITS;
+                mask = ucr_shadow_group_mask(mask, group);
+            }
+            if (ucr_feature_motion)
+                movingAccel = movingAccels[group].accel;
+            else
+                accel = accels[group].accel;
+        }
         if (ucr_feature_motion && ucr_feature_curves)
         {
             UcrMovingCurveIntersector isect;
@@ -165,8 +199,10 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const UcrInstanceGpu* instances [[buffer(2)]],
                                   device const UcrMaterialGpu* materials [[buffer(3)]],
                                   device const UcrLightGpu* lights [[buffer(4)]],
-                                  instance_acceleration_structure accel [[buffer(5), function_constant(ucr_feature_still)]],
-                                  UcrMovingAccel movingAccel [[buffer(5), function_constant(ucr_feature_motion)]],
+                                  instance_acceleration_structure accel [[buffer(5), function_constant(ucr_accel_still)]],
+                                  UcrMovingAccel movingAccel [[buffer(5), function_constant(ucr_accel_moving)]],
+                                  device const UcrAccelEntry* accels [[buffer(5), function_constant(ucr_accels_still)]],
+                                  device const UcrMovingAccelEntry* movingAccels [[buffer(5), function_constant(ucr_accels_moving)]],
                                   device float4* accum [[buffer(6)]],
                                   device float4* color [[buffer(7)]],
                                   device float* depth [[buffer(8)]],
@@ -240,7 +276,11 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     textures.count = params.textureCount;
 
     UcrMetalTracer tracer;
-    if (ucr_feature_motion)
+    if (ucr_accels_moving)
+        tracer.movingAccels = movingAccels;
+    else if (ucr_accels_still)
+        tracer.accels = accels;
+    else if (ucr_feature_motion)
         tracer.movingAccel = movingAccel;
     else
         tracer.accel = accel;
