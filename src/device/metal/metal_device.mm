@@ -11,6 +11,7 @@
 
 #include "core/blue_noise.h"
 #include "device/metal/interactive.h"
+#include "device/metal/link_masks.h"
 #include "device/metal/pipelines.h"
 #include "device/scene_tables.h"
 #include "kernel/integrator/cache_types.h"
@@ -36,6 +37,40 @@
 
 namespace ucr {
 namespace {
+
+// The linking categories in another order: those that shadows ask for first, from bit 1 on, as only
+// they are looked for in the acceleration structure (link_masks.h). The kernels only compare the
+// masks of lights with those of what they light, so the order is all the same to them.
+class LinkOrder
+{
+public:
+    explicit LinkOrder(const std::vector<UcrLightGpu>& lights)
+    {
+        uint32_t shadows = 0;
+        for (const UcrLightGpu& light : lights)
+            if (light.shadowLinkMask != UCR_LINK_ALL)
+                shadows |= light.shadowLinkMask & ~UCR_LINK_EVERYONE;
+        _shadows = uint32_t(__builtin_popcount(shadows));
+        uint32_t next = 1, rest = _shadows + 1;
+        for (uint32_t bit = 1; bit < 32; ++bit)
+            _to[bit] = (shadows >> bit) & 1u ? next++ : rest++;
+    }
+
+    uint32_t operator()(uint32_t mask) const
+    {
+        uint32_t out = mask & UCR_LINK_EVERYONE;
+        for (uint32_t rest = mask & ~UCR_LINK_EVERYONE; rest != 0u; rest &= rest - 1u)
+            out |= 1u << _to[__builtin_ctz(rest)];
+        return out;
+    }
+
+    // How many acceleration structures they take.
+    uint32_t groups() const { return std::max((_shadows + UCR_SHADOW_GROUP_BITS - 1u) / UCR_SHADOW_GROUP_BITS, 1u); }
+
+private:
+    uint32_t _to[32] = {};
+    uint32_t _shadows = 0;
+};
 
 // Slots of the argument table; they match [[buffer(n)]] of ucr_path_trace_kernel.
 enum : NSUInteger
@@ -264,7 +299,7 @@ private:
     bool buildBatch(std::vector<MeshBuild>& batch);
     bool buildInstances(const SceneDesc& scene);
     bool buildTextures(const SceneDesc& scene);
-    bool buildVolumes(const SceneDesc& scene);
+    bool buildVolumes(const SceneDesc& scene, const LinkOrder& links);
     bool resizeFilm(int width, int height);
     // The buffers and tables of the frame's AOVs, made again when it asks for others.
     bool prepareAovs(const FrameRequest& request);
@@ -337,7 +372,9 @@ private:
     std::unordered_map<const VolumeDesc*, id<MTLBuffer>> _volumes;
     id<MTLBuffer> _volumeTable = nil;
     uint32_t _volumeCount = 0;
-    id<MTLAccelerationStructure> _tlas = nil;
+    // One, or one for each group of shadow linking collections and a table of them (link_masks.h).
+    std::vector<id<MTLAccelerationStructure>> _tlas;
+    id<MTLBuffer> _tlasTable = nil;
     uint32_t _instanceCount = 0;
 
     // The film. Shared storage: the CPU reads the finished images in place.
@@ -853,6 +890,7 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     std::vector<MTLIndirectAccelerationStructureMotionInstanceDescriptor> movingDescriptors;
     std::vector<float> motion;
     const bool moving = sceneMoves(scene);
+    const LinkOrder links(scene.lights);
     const std::vector<UcrMaterialGpu> materials = materialTable(scene);
     instanceTable.reserve(scene.instances.size());
     (moving ? movingDescriptors.reserve(scene.instances.size()) : descriptors.reserve(scene.instances.size()));
@@ -867,13 +905,13 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
             continue;
         const double* m = inst.objectToWorld;
         instanceTable.push_back(instanceRecord(inst, materials.size()));
+        instanceTable.back().linkMask = links(inst.linkMask);
 
         if (moving)
         {
             MTLIndirectAccelerationStructureMotionInstanceDescriptor desc{};
             desc.options = MTLAccelerationStructureInstanceOptionOpaque |
                            MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
-            desc.mask = inst.linkMask;
             desc.userID = uint32_t(movingDescriptors.size());
             desc.accelerationStructureID = _meshes.at(scene.meshes[inst.mesh].get()).blas.gpuResourceID;
             desc.motionTransformsStartIndex = inst.motionOffset;
@@ -898,7 +936,6 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
                 float(m[col * 4 + 0]), float(m[col * 4 + 1]), float(m[col * 4 + 2]));
         desc.options = MTLAccelerationStructureInstanceOptionOpaque |
                        MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
-        desc.mask = inst.linkMask;  // shadow rays of shadow-linked lights look for their category
         desc.intersectionFunctionTableOffset = 0;
         desc.userID = uint32_t(descriptors.size());
         desc.accelerationStructureID =
@@ -921,6 +958,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         _sceneFeatures |= UCR_FEATURE_CUTOUTS;
     if (moving)
         _sceneFeatures |= UCR_FEATURE_MOTION;
+    if (links.groups() > 1)
+        _sceneFeatures |= UCR_FEATURE_SHADOW_GROUPS;
     if (!scene.volumeInstances.empty())
         _sceneFeatures |= UCR_FEATURE_VOLUMES;
     for (const auto& mesh : scene.meshes)
@@ -952,23 +991,28 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     _materialConstants =
         makeBuffer(scene.materialConstants.data(),
                    scene.materialConstants.size() * sizeof(float), @"material constants");
-    _lightTable =
-        makeBuffer(scene.lights.data(),
-                   scene.lights.size() * sizeof(UcrLightGpu), @"lights");
+    std::vector<UcrLightGpu> lights = scene.lights;
+    for (UcrLightGpu& light : lights)
+    {
+        light.lightLinkMask = links(light.lightLinkMask);
+        light.shadowLinkMask = links(light.shadowLinkMask);
+    }
+    _lightTable = makeBuffer(lights.data(), lights.size() * sizeof(UcrLightGpu), @"lights");
     _lightData = makeBuffer(scene.lightData.data(), scene.lightData.size() * sizeof(float), @"light data");
     _lightTree = makeBuffer(scene.lightTree.data(), scene.lightTree.size() * sizeof(UcrLightTreeNodeGpu),
                             @"light tree");
     _emitters = makeBuffer(scene.emitters.data(), scene.emitters.size() * sizeof(UcrEmitterGpu), @"emitters");
     _instanceCount = uint32_t(instanceTable.size());
     _instanceMotion = makeBuffer(motion.data(), motion.size() * sizeof(float), @"instance motion");
-    if (!buildVolumes(scene))
+    if (!buildVolumes(scene, links))
         return false;
     std::vector<uint32_t> cryptoIds;
     cryptoIds.reserve(scene.instances.size() * UCR_CRYPTO_LAYERS);
     for (const InstanceDesc& inst : scene.instances)
         cryptoIds.insert(cryptoIds.end(), inst.cryptoIds, inst.cryptoIds + UCR_CRYPTO_LAYERS);
     _cryptoIds = makeBuffer(cryptoIds.data(), cryptoIds.size() * sizeof(uint32_t), @"cryptomatte ids");
-    _tlas = nil;
+    _tlas.clear();
+    _tlasTable = nil;
     _instanceDescriptors = nil;
     if (!_meshTable || !_instanceTable || !_materialTable || !_lightTable || !_lightData || !_lightTree || !_emitters ||
         !_cryptoIds || !_instanceMotion ||
@@ -983,13 +1027,23 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
 
     const size_t stride = moving ? sizeof(MTLIndirectAccelerationStructureMotionInstanceDescriptor)
                                  : sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
-    _instanceDescriptors =
-        makeBuffer(moving ? static_cast<const void*>(movingDescriptors.data()) : descriptors.data(),
-                   instanceTable.size() * stride, @"instance descriptors");
+    // The groups' descriptors one after the other, the same but for their masks.
+    const uint32_t groups = links.groups();
+    const size_t groupBytes = instanceTable.size() * stride;
+    _instanceDescriptors = makeBuffer(nullptr, groups * groupBytes, @"instance descriptors");
+    if (!_instanceDescriptors)
+        return false;
+    for (uint32_t g = 0; g < groups; ++g)
+    {
+        for (size_t i = 0; i < instanceTable.size(); ++i)
+            (moving ? movingDescriptors[i].mask : descriptors[i].mask) =
+                ucr_shadow_group_mask(instanceTable[i].linkMask, g);
+        std::memcpy(static_cast<char*>(_instanceDescriptors.contents) + g * groupBytes,
+                    moving ? static_cast<const void*>(movingDescriptors.data()) : descriptors.data(), groupBytes);
+    }
     MTL4InstanceAccelerationStructureDescriptor* descriptor =
         [MTL4InstanceAccelerationStructureDescriptor new];
-    descriptor.instanceDescriptorBuffer =
-        MTL4BufferRangeMake(_instanceDescriptors.gpuAddress, _instanceDescriptors.length);
+    descriptor.instanceDescriptorBuffer = MTL4BufferRangeMake(_instanceDescriptors.gpuAddress, groupBytes);
     descriptor.instanceDescriptorStride = stride;
     descriptor.instanceCount = instanceTable.size();
     descriptor.instanceDescriptorType = moving ? MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion
@@ -1004,23 +1058,42 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
 
     const MTLAccelerationStructureSizes sizes =
         [_device accelerationStructureSizesWithDescriptor:descriptor];
-    _tlas = [_device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
     id<MTLBuffer> scratch =
         [_device newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 16)
                              options:MTLResourceStorageModePrivate];
-    if (!_instanceDescriptors || !_tlas || !scratch)
+    if (!scratch)
+        return false;
+    std::vector<MTLResourceID> ids;
+    for (uint32_t g = 0; g < groups; ++g)
+    {
+        id<MTLAccelerationStructure> tlas =
+            [_device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+        if (!tlas)
+            return false;
+        _tlas.push_back(tlas);
+        ids.push_back(tlas.gpuResourceID);
+    }
+    if (groups > 1 &&
+        !(_tlasTable = makeBuffer(ids.data(), ids.size() * sizeof(MTLResourceID), @"acceleration structures")))
         return false;
 
     updateResidency();
     [_residency addAllocation:scratch];
     [_residency commit];
-    id<MTLAccelerationStructure> tlas = _tlas;
-    const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
-        [encoder buildAccelerationStructure:tlas
-                                 descriptor:descriptor
-                              scratchBuffer:MTL4BufferRangeMake(scratch.gpuAddress,
-                                                                scratch.length)];
-    });
+    // One submission each, so that they can share the scratch memory.
+    bool ok = true;
+    for (uint32_t g = 0; ok && g < groups; ++g)
+    {
+        id<MTLAccelerationStructure> tlas = _tlas[g];
+        descriptor.instanceDescriptorBuffer =
+            MTL4BufferRangeMake(_instanceDescriptors.gpuAddress + g * groupBytes, groupBytes);
+        ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+            [encoder buildAccelerationStructure:tlas
+                                     descriptor:descriptor
+                                  scratchBuffer:MTL4BufferRangeMake(scratch.gpuAddress,
+                                                                    scratch.length)];
+        });
+    }
     [_residency removeAllocation:scratch];
     [_residency commit];
     return ok;
@@ -1129,7 +1202,7 @@ bool MetalDevice::prepareAovs(const FrameRequest& request)
     return true;
 }
 
-bool MetalDevice::buildVolumes(const SceneDesc& scene)
+bool MetalDevice::buildVolumes(const SceneDesc& scene, const LinkOrder& links)
 {
     std::unordered_map<const VolumeDesc*, id<MTLBuffer>> volumes;
     for (const std::shared_ptr<const VolumeDesc>& volume : scene.volumes)
@@ -1159,6 +1232,7 @@ bool MetalDevice::buildVolumes(const SceneDesc& scene)
         UcrVolumeGpu gpu;
         if (!volumeRecord(volume, inst, &gpu))
             continue;
+        gpu.linkMask = links(inst.linkMask);
         gpu.index = reinterpret_cast<const uint32_t*>(at(volume.index));
         gpu.majorants = reinterpret_cast<const float*>(at(volume.majorants));
         gpu.data = reinterpret_cast<const uint16_t*>(at(volume.data));
@@ -1205,7 +1279,9 @@ void MetalDevice::updateResidency()
     add(_volumeTable);
     for (const auto& entry : _volumes)
         add(entry.second);
-    add(_tlas);
+    for (id<MTLAccelerationStructure> tlas : _tlas)
+        add(tlas);
+    add(_tlasTable);
     add(_accum);
     add(_color);
     add(_depth);
@@ -1254,8 +1330,10 @@ void MetalDevice::bindScene()
     [_arguments setAddress:_emitters.gpuAddress atIndex:kSlotEmitters];
     [_arguments setAddress:_instanceMotion.gpuAddress atIndex:kSlotMotion];
     [_arguments setAddress:_volumeTable.gpuAddress atIndex:kSlotVolumes];
-    if (_tlas)
-        [_arguments setResource:_tlas.gpuResourceID atBufferIndex:kSlotAccel];
+    if (_tlasTable)
+        [_arguments setAddress:_tlasTable.gpuAddress atIndex:kSlotAccel];
+    else if (!_tlas.empty())
+        [_arguments setResource:_tlas.front().gpuResourceID atBufferIndex:kSlotAccel];
 }
 bool MetalDevice::prepareInteractive(int width, int height, float scale)
 {

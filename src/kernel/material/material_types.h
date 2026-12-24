@@ -112,7 +112,10 @@
 #define UCR_FEATURE_CACHE 0x8000u
 // Per-path stochastic RGB wavelengths for dispersion or thin-film iridescence (kernel/closure/wavelength.h).
 #define UCR_FEATURE_WAVELENGTHS 0x10000u
-#define UCR_FEATURE_COUNT 17u
+// More shadow linking collections than an instance mask has bits, on Metal (device/metal/link_masks.h).
+// Asked for exactly, as motion is: there are several acceleration structures.
+#define UCR_FEATURE_SHADOW_GROUPS 0x20000u
+#define UCR_FEATURE_COUNT 18u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 
 // What a volume's program writes instead of a surface's slots (MaterialCompiler::compileVolume).

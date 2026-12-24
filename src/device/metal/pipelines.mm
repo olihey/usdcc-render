@@ -12,7 +12,7 @@ namespace {
 // to, not only which scenes it can render.
 constexpr uint32_t kModeFeatures =
     UCR_FEATURE_GUIDING | UCR_FEATURE_INTERACTIVE | UCR_FEATURE_AOVS | UCR_FEATURE_MOTION | UCR_FEATURE_REUSE |
-    UCR_FEATURE_CACHE;
+    UCR_FEATURE_CACHE | UCR_FEATURE_SHADOW_GROUPS;
 
 NSArray<NSString*>* plainKernels()
 {

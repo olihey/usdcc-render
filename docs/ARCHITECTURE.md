@@ -580,11 +580,18 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   Not yet: emissive triangles of textured emission, BVH traversal for BSDF rays (they test
   every local light, fine for tens), several emitters per leaf, automatic on/off.
 - **Light linking** through Hydra's `HdsiLightLinkingSceneIndex` (`hydra/lightLinkingSceneIndexPlugin.cpp`):
-  each light or shadow link collection gets a bit (up to 31); instances carry the bits of
-  their categories, also as their Metal instance mask. A light reaches a surface when the
-  masks share a bit; shadow rays of a shadow-linked light only see its collection, and such a
-  light is left to next event estimation alone (BSDF rays would see other occluders). Emissive
-  triangles are not linked.
+  each light or shadow link collection gets a bit (up to 31, on every backend); instances carry the
+  bits of their categories. A light reaches a surface when the masks share a bit, which the kernel
+  compares; shadow rays of a shadow-linked light only see its collection, and such a light is left to
+  next event estimation alone (BSDF rays would see other occluders). Emissive triangles are not linked.
+  Metal's instance masks have 8 bits, one of them for everyone, and only shadow rays need the others. So
+  the Metal device renumbers the categories with those of shadow links first (`LinkOrder` in
+  `metal_device.mm`). A scene with up to 7 of them has one instance acceleration structure and the kernel
+  it would have without linking. One with more has the structure once for every 7, at most 5, which
+  differ in the instances' masks alone, and a kernel variant whose shadow rays take the one with their
+  light's collection (`UCR_FEATURE_SHADOW_GROUPS`, `device/metal/link_masks.h`): memory and build time of
+  the instances, not the meshes, grow with it, tracing stays with the hardware's masks. OptiX filters in
+  an any-hit program instead (§5.2); Embree compares all 32 bits.
 - **ReSTIR DI, as built** (`kernel/integrator/reuse.h`, `ucr:interactiveReuse`, on): the first surface of
   interactive frames chooses its light sample among 4 new ones from the light tree and what the last
   frame kept for the same point and one near it (16 pixels, similar normal, plane and roughness), in one
