@@ -1,0 +1,164 @@
+# Benchmarks
+
+How to measure where usdcc Render spends its time, and the scenes to measure it on. The tools are
+`ucr --bench` (one render, measured) and `tools/bench/run.py` (the suite: many renders, compared).
+
+```
+python3 tools/bench/run.py                         # every scene, as the renderer is, 5 processes each
+python3 tools/bench/run.py --set attribution       # each part of the path tracer left out in turn
+python3 tools/bench/run.py --set workload          # what the paths do, counted on the CPU backend
+python3 tools/bench/run.py --compare build/bench/results/before.json
+python3 tools/bench/run.py --scale 0.1 --samples 24 --resolution 640x360 --repeats 2   # a check of the tools
+```
+
+Results go to `build/bench/results/LABEL.json` (every run) and `LABEL.md` (the tables).
+
+## What is measured
+
+A final frame on Metal is one compute dispatch for each sample over the whole film, committed and
+waited for (docs/ARCHITECTURE.md §6). So the unit is the **time of one sample**, and a render reports
+it for every sample:
+
+| series (`bench` in the JSON) | what it is |
+|---|---|
+| `sampleGpuMs` | the GPU's own time for the sample's commands, start to end, from the command queue's commit feedback (`MTL4CommitFeedback`). The number to optimise the kernel against |
+| `sampleWallMs` | `Device::render()` on the host, from its start until the sample is there |
+| `sampleEncodeMs` | of that, the part before the commands go to the GPU. For the first sample it holds the wait for the scene's own pipeline to compile |
+| `sampleCallMs` | the same call as the render pass sees it |
+| `passMs` (with `--profile 2`) | GPU time of each pass of a sample (`pathTrace`, `guide`, `blend`, `reweight`, `adaptiveError`, `adaptiveStop`) from timestamps in a counter heap. Precise timestamps may split the encoder, so use level 2 to see the shares and level 1 for the numbers to keep |
+
+`run.py` takes the median of a run's samples after a warm-up (16 by default: the GPU's clock comes up
+with load, and the first sample compiles), then the median of that over the processes, with a 95%
+bootstrap interval and the spread between runs. A comparison counts as a change only beyond the
+larger of 2% and either result's spread.
+
+Around the samples, `ucr --bench` times opening the stage, starting the engine, the scene build
+(`sceneUpdateMs`), the upload and acceleration structures (`deviceUpdateMs`), every call of the
+engine, reading the buffers back and writing files.
+
+**While a benchmark runs the renderer waits for the pipeline compiled for exactly the scene's
+features** (`UCR_BENCH_EXACT`, on with `UCR_PROFILE`). Otherwise the first samples of a process run
+on the generic pipeline while the specialised one compiles, and the time of a short render says
+which of the two it happened to get. `pipelineExact` and `inexactSamples` say what ran.
+
+### What a part costs: ablation
+
+`ucr --ablate LIST` renders with a variant of the kernel that leaves work out. On Metal it is a
+function constant (`ucr_ablate`, `src/kernel/util/bench.h`), so the compiler removes the code as it
+would if it had never been written; renders without it use the pipelines they always did.
+
+| name | leaves out |
+|---|---|
+| `primaryOnly` | everything after the camera ray's traversal: what the film, the dispatch and one ray a pixel cost |
+| `noMaterialCode` | material programs and their textures: materials are their constants |
+| `noTextures` | texture lookups (programs run, lookups give grey) |
+| `noNee` | light sampling, and so shadow rays |
+| `noShadowRays` | shadow rays alone: lights are sampled and count as visible |
+| `lambert` | OpenPBR: a Lambert surface of the base colour in its place |
+
+The suite's `attribution` set adds the bounce limit (1, 2, 4) and half the resolution. The image of
+an ablated render is wrong; only its time means something. The differences do not add up to the
+whole, because leaving a part out changes the rest: paths get shorter or longer, fewer values are
+live across the loop, other code becomes dead. Read each as "this much goes away if that part were
+free", not as a share.
+
+### What the paths do: counts
+
+`ucr --count-paths` with `UCR_BACKEND=cpu` counts, in the same kernel source the GPU runs: rays by
+depth, shadow rays, surfaces shaded, material programs and their instructions, texture lookups,
+light samples, hair and volume events, how paths end and how long they are. The counters are
+compiled into the CPU backend only and cost a null check there when off. They turn a time into a
+workload: a scene that is slow because its paths are long needs something else than one whose
+samples each cost much.
+
+### One sample in Xcode
+
+`ucr --gpu-trace FILE.gputrace` captures the commands of one sample (`--gpu-trace-sample`, default
+the ninth) for Xcode's Metal debugger, which shows the kernel's cost by line and its register use.
+The file holds the scene's buffers (1.2 GB for the Kitchen Set). Under capture the pipelines are
+compiled rather than read from the archive: looking them up in one crashes in the driver
+(macOS 26), as does a capture scope made from a Metal 4 queue.
+
+For the whole process, `xctrace record --template 'Metal System Trace' --launch -- build/bin/ucr ...`.
+
+## The scenes
+
+`tools/bench/suite.json` lists them: a stage, a camera, and what to render with. Cameras are pinned
+because the share of the frame a scene fills decides the time as much as the scene does.
+
+| tier | scenes | where they come from |
+|---|---|---|
+| micro | `lights` (1024 lights), `instances` (250 000 instances), `displaced` (2.9 M displaced triangles), `hair` (150 000 fibres), `motion`, `glass`, `textures` (32 of 2048²), `patterns` (procedural networks) | written by `tools/bench/make_scenes.py`, each loading one part of the renderer |
+| lookdev | `room`, `materials` | `tests/scenes` |
+| production | `kitchen`, `kitchen_lit` | Pixar's Kitchen Set, under the assets folder, through `tools/bench/scenes/*.usda.in` |
+
+Assets that are not in the repository are looked for under `$UCR_BENCH_ASSETS` (default
+`~/deps/scenes`); a scene whose asset is missing is skipped and said so. To add a production scene,
+write an overlay `tools/bench/scenes/NAME.usda.in` that sublayers `{asset}` and defines a camera,
+and add it to `suite.json` with `requires`.
+
+## Before trusting a number
+
+- Nothing else on the machine. Before every run `run.py` looks for a second at what else uses the CPU
+  and the GPU (a virtual machine's graphics show only there, not in the load average) and waits
+  until it is free, up to `--wait-idle` minutes; then it stops, and `--resume` goes on from where it
+  was. The result is saved after every run. `--force` runs regardless and marks the runs. With other
+  work under them times spread by 5 to 30% between runs; on a free machine by under 1%.
+- A screen that stands still. Each time the screen is redrawn the compositor takes the GPU for about
+  a millisecond and a sample waits for it: a progress animation costs 3%, a window someone works in
+  10 to 15%, with next to no CPU or GPU use to show for it. `run.py` therefore also looks at the
+  window server's CPU time, waits while it is above 5% of a core, and marks a run during which it
+  was. Lock the screen or leave the machine alone while a pass runs.
+- Runs are only ever slowed, never sped up, by what disturbs them. A run marked as disturbed, or more
+  than 1.5% above the best run of its scene and configuration, is left out of the figures (the
+  notes say how many), and what then has no two runs that agree is run again, up to three times.
+- Mains power, no low power mode: said as a warning and in the result.
+- Compare results of the same machine, OS and resolution only; the result file records them and the
+  commit.
+- `drift` in a run is the end of its samples against the start; above 1.05 the machine slowed down
+  under it and the table says so.
+- The first process after a build compiles the scene's pipeline (about a second); the system keeps
+  it for later processes. Both show in "first sample", neither in the time of a sample.
+
+## First results (December 2026)
+
+Apple M5 Pro, macOS 27.3, Metal, 1920×1080, GPU ms a sample (median of five runs, which agree to
+about 0.1%). "Before" is the renderer as the suite first measured it; "after" has the two changes
+its attribution pointed to.
+
+| scene | before | after | change |
+|---|---|---|---|
+| lights | 195 | 22.7 | −88% |
+| kitchen | 28.1 | 17.6 | −37% |
+| displaced | 25.7 | 16.6 | −36% |
+| kitchen_lit | 45.4 | 31.4 | −31% |
+| instances | 20.9 | 15.8 | −24% |
+| room | 39.7 | 30.5 | −23% |
+| motion | 30.9 | 26.2 | −15% |
+| hair | 178 | 171 | −4% |
+| textures | 18.6 | 18.5 | −1% |
+| glass | 87.9 | 87.5 | 0% |
+| patterns | 38.0 | 37.8 | 0% |
+| materials | 42.5 | 43.2 | +2% |
+
+- **The material program interpreter cost scenes that never ran it.** With it compiled out, a
+  scene of constant materials took a fifth to a third less time; an interpreter with an empty loop
+  did the same, one that only wrote constants to its registers did not. The registers are an array
+  indexed at run time, which is what a kernel on an Apple GPU pays for whether a path gets there or
+  not. Now a scene feature (`UCR_FEATURE_MATERIAL_CODE`). Scenes with programs still pay it: the
+  remedy for them is shader code generated from the program.
+- **A ray that left a surface tested every local light.** With 1024 lights that was nine tenths
+  of a sample. Such rays now walk the light tree's bounds (ARCHITECTURE.md §7.2). The CPU backend
+  gains the same: 459 to 70 ms at 960×540, its other scenes within 1%.
+
+## Environment
+
+`ucr` sets these from its options; an application can be measured with them too.
+
+| variable | |
+|---|---|
+| `UCR_PROFILE` | 1 times every sample (render stats `bench`); 2 also each GPU pass |
+| `UCR_BENCH_EXACT` | wait for the scene's own pipeline (default on with `UCR_PROFILE`) |
+| `UCR_BENCH_ABLATE` | `UCR_ABLATE_*` bits of `src/kernel/util/bench.h` (Metal) |
+| `UCR_BENCH_COUNT` | count what the paths do (CPU) |
+| `UCR_GPU_TRACE`, `UCR_GPU_TRACE_SAMPLE` | capture one sample; the process needs `MTL_CAPTURE_ENABLED=1` |

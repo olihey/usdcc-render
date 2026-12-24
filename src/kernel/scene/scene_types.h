@@ -163,6 +163,10 @@ struct UcrLightGpu
 // emit in (a cone of normals round axis spread by thetaO, each emitting up to thetaE past its
 // normal; kept as cosines and sines) and their power.
 #define UCR_TREE_LEAF 0x80000000u
+#define UCR_TREE_END 0xffffffffu
+// More local lights than this are found through the light tree's bounds by the rays that pass
+// them; up to it, testing each costs less than the walk.
+#define UCR_LIGHTS_TESTED_IN_TURN 8u
 
 struct UcrLightTreeNodeGpu
 {
@@ -174,8 +178,11 @@ struct UcrLightTreeNodeGpu
     float cosThetaO;
     float sinThetaO;
     float cosThetaE;
-    uint32_t pad0;
-    uint32_t pad1;
+    // For the rays that look for the lights they pass (ucr_lights_along_ray): the node to go on with
+    // when this one's bounds are missed or its subtree is done, UCR_TREE_END after the last; and
+    // how many local lights (not triangles, which are geometry) are below it.
+    uint32_t skip;
+    uint32_t lights;
 };
 
 // What a leaf holds: a light, or a triangle of an emissive mesh with its emitted radiance.

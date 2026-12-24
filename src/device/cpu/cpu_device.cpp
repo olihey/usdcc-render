@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -25,6 +27,7 @@ struct CpuTracer
 {
     const EmbreeScene* scene;
     float time;
+    UcrPathStats* stats = nullptr;  // a benchmark's counts (kernel/util/bench.h)
 
     UcrHit intersect(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask = UCR_LINK_ALL)
     {
@@ -74,6 +77,14 @@ public:
         for (const auto& mesh : _scene->meshes)
             bytes += mesh->blockSize;
         return bytes;
+    }
+    const FrameTiming* timing() const override { return _timed ? &_timing : nullptr; }
+    bool pathStats(UcrPathStats* total) const override
+    {
+        if (!_counted)
+            return false;
+        *total = _stats;
+        return true;
     }
 
 private:
@@ -127,6 +138,13 @@ private:
     std::vector<UcrInteractiveCapture> _capture;
     int _captureWidth = 0;
     int _captureHeight = 0;
+
+    // Benchmarks: the last render's time, and what the image's paths did so far.
+    FrameTiming _timing;
+    bool _timed = false;
+    UcrPathStats _stats{};
+    bool _counted = false;
+    std::mutex _statsMutex;
 };
 
 void CpuDevice::buildTextures()
@@ -385,10 +403,19 @@ bool CpuDevice::render(const FrameRequest& request)
 {
     if (request.width <= 0 || request.height <= 0 || !prepareScene())
         return false;
+    _timed = false;
     if (request.interactive)
         return renderInteractive(request);
+    const auto renderStart = std::chrono::steady_clock::now();
     resizeFilm(request);
     const UcrFrameParams params = frameParams(request, _scene.get(), _counts);
+    if (request.sampleIndex == 0)
+    {
+        _stats = UcrPathStats{};
+        _counted = false;
+    }
+    const bool counting = request.countPaths;
+    _counted = _counted || counting;
 
     UcrAovFrame aovs = aovFrame(request);
     const bool gathering = aovs.channelCount > 0u || aovs.cryptoLayers > 0u;
@@ -451,6 +478,10 @@ bool CpuDevice::render(const FrameRequest& request)
     tbb::parallel_for(tiles, [&](const tbb::blocked_range2d<uint32_t>& tile) {
         CpuTracer tracer{&_rays, params.frameTime};
         CpuTextures textures{_textureTable.data(), uint32_t(_textureTable.size()), _images.data()};
+        // A benchmark's counts: each tile's own, added to the image's when the tile is done.
+        UcrPathStats counts{};
+        if (counting)
+            tracer.stats = textures.stats = &counts;
         for (uint32_t y = tile.rows().begin(); y != tile.rows().end(); ++y)
             for (uint32_t x = tile.cols().begin(); x != tile.cols().end(); ++x)
             {
@@ -459,6 +490,15 @@ bool CpuDevice::render(const FrameRequest& request)
                 aov.pixel = y * params.width + x;
                 ucr_film_pixel(params, scene, tracer, textures, aov, film, x, y);
             }
+        if (counting)
+        {
+            static_assert(sizeof(UcrPathStats) % sizeof(uint64_t) == 0, "the counts are all 64 bit");
+            const std::lock_guard<std::mutex> lock(_statsMutex);
+            const uint64_t* from = reinterpret_cast<const uint64_t*>(&counts);
+            uint64_t* to = reinterpret_cast<uint64_t*>(&_stats);
+            for (size_t i = 0; i < UCR_STAT_COUNTERS; ++i)
+                to[i] += from[i];
+        }
     });
 
     if (request.fireflyReweight && params.debugView != UCR_DEBUG_VIEW_SAMPLE_COUNT)
@@ -493,6 +533,13 @@ bool CpuDevice::render(const FrameRequest& request)
     }
     else if (params.sampleIndex == 0)
         _activePixels = params.noiseThreshold > 0.0f ? int64_t(pixels) : -1;
+    _timed = request.profile > 0;
+    if (_timed)
+    {
+        _timing = FrameTiming{};
+        _timing.wallMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - renderStart).count();
+    }
     return true;
 }
 

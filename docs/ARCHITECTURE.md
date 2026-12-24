@@ -577,8 +577,13 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   tree's root by an importance of their own; the pick pdf is recomputed at BSDF hits for MIS.
   Scenes specialise the path tracer by function constants for the light kinds they have (local
   lights, dome texture, emissive triangles, cut-outs), so scenes without them pay nothing.
-  Not yet: emissive triangles of textured emission, BVH traversal for BSDF rays (they test
-  every local light, fine for tens), several emitters per leaf, automatic on/off.
+  BSDF rays find the local lights they pass through the same tree where a scene has more than
+  eight of them: its nodes' bounds, walked without a stack (each node says where to go on when it
+  is missed or done), passing over subtrees that hold only triangles. Up to eight are tested in
+  turn, which costs less than the walk, and their kernel is built without it
+  (`UCR_FEATURE_LIGHT_WALK`). With 1024 lights the walk took a sample from 195 ms to 23 ms
+  (docs/BENCHMARKS.md).
+  Not yet: emissive triangles of textured emission, several emitters per leaf, automatic on/off.
 - **Light linking** through Hydra's `HdsiLightLinkingSceneIndex` (`hydra/lightLinkingSceneIndexPlugin.cpp`):
   each light or shadow link collection gets a bit (up to 31, on every backend); instances carry the
   bits of their categories. A light reaches a surface when the masks share a bit, which the kernel
@@ -763,6 +768,9 @@ HdMaterialNetwork2
   `src/third_party/openpbr` with MSL shims in `kernel/closure/openpbr.h`. Its four feature
   toggles (coat and fuzz, dispersion, translucency, metallic) are Metal function constants; the
   path-trace pipeline is specialised for the features the scene's materials use and cached.
+  Whether any material has a program is such a feature too (`UCR_FEATURE_MATERIAL_CODE`): the
+  interpreter's registers are an array indexed at run time, and a kernel that holds it is a fifth
+  to a third slower on Apple GPUs even where no path runs a program.
 - Not done yet: MSL generation per material (the interpreter is fast enough so far), `bump` and
   `heighttonormal` (need derivatives), hex tiling, flakes, hair nodes, texture filtering by ray
   footprint (the finest level is sampled and pixel samples filter it).
@@ -1015,7 +1023,9 @@ Each has paid off elsewhere and is to be measured again on Metal:
 
 ## 13. Benchmarks
 
-A harness in `tools/bench` from the start:
+The harness is `tools/bench` with `ucr --bench` (docs/BENCHMARKS.md): the time of every sample on the
+GPU and on the host, what each part of the path tracer costs by leaving it out, and counts of what
+the paths do. What it is to grow into:
 
 - **Scenes**: the Khronos glTF sample models converted to USD, ALab, Kitchen Set, the MaterialX example
   materials, a large instancing scene, a many-lights scene, a volume scene.

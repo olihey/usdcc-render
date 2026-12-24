@@ -1,0 +1,98 @@
+// Hooks for benchmarks (tools/bench, docs/BENCHMARKS.md): work that can be left out of the path
+// tracer to see what it costs, and counts of what a path does. Renders that ask for neither run
+// the code they ran before: an ablation is a compile-time constant of its own pipeline variant,
+// and the counters exist on the CPU backend alone.
+#pragma once
+
+#include "kernel/compat/compat.h"
+
+// What a benchmark may leave out (FrameRequest::ablate, UCR_BENCH_ABLATE). The image is wrong
+// with any of them: only the time means something.
+#define UCR_ABLATE_PRIMARY_ONLY 0x1u      // the camera ray's traversal and the film, nothing else
+#define UCR_ABLATE_NO_MATERIAL_CODE 0x2u  // materials are their constants: no programs, no textures
+#define UCR_ABLATE_NO_TEXTURES 0x4u       // programs run, texture lookups give mid grey
+#define UCR_ABLATE_NO_NEE 0x8u            // no light sampling, so no shadow rays either
+#define UCR_ABLATE_NO_SHADOW_RAYS 0x10u   // lights are sampled, every shadow ray counts as clear
+#define UCR_ABLATE_LAMBERT 0x20u          // a Lambert surface of the base colour in OpenPBR's place
+#define UCR_ABLATE_ALL 0x3fu
+
+#if defined(UCR_TARGET_METAL)
+// Beyond the feature bits (UCR_FEATURE_COUNT of material_types.h), which are constants 0 and up.
+constant uint ucr_ablate_fc [[function_constant(32)]];
+constant uint ucr_ablate = is_function_constant_defined(ucr_ablate_fc) ? ucr_ablate_fc : 0u;
+#else
+#define ucr_ablate 0u
+#endif
+#define ucr_ablated(what) ((ucr_ablate & (what)) != 0u)
+
+// How a path ended.
+#define UCR_STAT_END_MISS 0u      // left the scene
+#define UCR_STAT_END_DEPTH 1u     // reached maxBounces
+#define UCR_STAT_END_ROULETTE 2u  // Russian roulette
+#define UCR_STAT_END_ABSORBED 3u  // no direction to go on in, or no throughput left
+#define UCR_STAT_END_OTHER 4u     // a debug view, the radiance cache, too many cut-outs
+#define UCR_STAT_ENDS 5u
+// Depths counted apart; deeper ones count as the last.
+#define UCR_STAT_DEPTHS 16u
+
+#if defined(UCR_TARGET_CPU)
+// What the paths of a render did, summed over pixels and samples. "By depth" is by the number of
+// scattering events before: index 0 is the camera ray and what it hits.
+struct UcrPathStats
+{
+    uint64_t paths;
+    uint64_t rays[UCR_STAT_DEPTHS];         // nearest-hit rays that continue a path
+    uint64_t passThroughRays;               // of those, the ones that go on through a cut-out or hair
+    uint64_t shadowRays;                    // any-hit rays to a light sample
+    uint64_t shadowNearestRays;             // nearest-hit rays through cut-outs towards a light
+    uint64_t surfaceHits[UCR_STAT_DEPTHS];  // surfaces shaded (their material read)
+    uint64_t materialPrograms;              // of those, the ones whose material has a program
+    uint64_t materialInstructions;          // and the instructions those programs have
+    uint64_t opacityPrograms;               // programs run for a shadow ray's cut-out
+    uint64_t textureLookups;
+    uint64_t lightSamples;                  // next event estimation: lights sampled
+    uint64_t bsdfSamples;                   // OpenPBR surfaces that sampled a direction
+    uint64_t hairSamples;
+    uint64_t volumeScatters;                // scattering in a Volume prim
+    uint64_t subsurfaceScatters;            // scattering inside a surface's own medium
+    uint64_t ends[UCR_STAT_ENDS];
+    uint64_t lengths[UCR_STAT_DEPTHS + 1u]; // paths by the scattering events they had
+};
+#define UCR_STAT_COUNTERS (sizeof(UcrPathStats) / sizeof(uint64_t))
+// The CPU backend's Tracer and Textures each carry a pointer to the counts, null unless a benchmark
+// asked for them; the kernels reach them through whichever of the two they were given.
+#define ucr_stats_of(carrier) ((carrier).stats)
+#define UCR_STAT(stats, field) \
+    do \
+    { \
+        if (stats) \
+            ++(stats)->field; \
+    } while (false)
+#define UCR_STAT_ADD(stats, field, n) \
+    do \
+    { \
+        if (stats) \
+            (stats)->field += (n); \
+    } while (false)
+#define UCR_STAT_AT(stats, field, depth) \
+    do \
+    { \
+        if (stats) \
+            ++(stats)->field[(depth) < UCR_STAT_DEPTHS ? (depth) : UCR_STAT_DEPTHS - 1u]; \
+    } while (false)
+// A path that ends after `events` scattering events.
+#define UCR_STAT_END(stats, how, events) \
+    do \
+    { \
+        if (stats) \
+        { \
+            ++(stats)->ends[how]; \
+            ++(stats)->lengths[(events) < UCR_STAT_DEPTHS ? (events) : UCR_STAT_DEPTHS]; \
+        } \
+    } while (false)
+#else
+#define UCR_STAT(stats, field)
+#define UCR_STAT_ADD(stats, field, n)
+#define UCR_STAT_AT(stats, field, depth)
+#define UCR_STAT_END(stats, how, events)
+#endif

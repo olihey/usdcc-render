@@ -207,7 +207,8 @@ which may show at their edges: render whole frames with it.
 
 `UCR_VERBOSE=1` logs the lights, materials and textures found, a summary of each scene rebuild
 and, once the image has all its samples, the time it took. `UCR_DUMP_MATERIALS=1` prints the
-bytecode of every compiled material.
+bytecode of every compiled material. `ucr --bench` and `tools/bench/run.py` measure where the time
+goes (docs/BENCHMARKS.md).
 
 ## Settings
 

@@ -6,6 +6,7 @@
 #include "core/scene.h"
 #include "kernel/scene/texture_lookup.h"
 #include "kernel/scene/texture_sample.h"
+#include "kernel/util/bench.h"
 
 #include <algorithm>
 #include <array>
@@ -96,6 +97,7 @@ struct CpuTextures
     const UcrTextureGpu* table;
     uint32_t count;
     const CpuTexture* images;
+    UcrPathStats* stats = nullptr;  // a benchmark's counts (kernel/util/bench.h)
 
     static void bilinearLevel(const CpuTexture& image, int level, float u, float v, uint32_t edges, float out[4])
     {
@@ -105,6 +107,7 @@ struct CpuTextures
     bool sample(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV,
                 ucr_float2 dUvDx, ucr_float2 dUvDy, float lodBias, float* out)
     {
+        UCR_STAT(stats, textureLookups);
         return ucr_texture_sample(table, count, images, CpuTexture::srgbTable(), id, u, v, addrU, addrV, dUvDx, dUvDy,
                                   lodBias, out);
     }

@@ -1,0 +1,59 @@
+{
+    "about": "The benchmark suite of usdcc Render (docs/BENCHMARKS.md). A scene is a stage, a camera and what to render it with. 'generated' scenes are written by make_scenes.py; 'template' scenes are tools/bench/scenes/NAME.usda.in over an asset that is not in the repository ('requires', under the assets folder); 'stage' is a file of the repository.",
+    "defaults": {
+        "resolution": "1920x1080",
+        "samples": 128,
+        "warmup": 16,
+        "settings": {"noiseThreshold": "0"}
+    },
+    "scenes": [
+        {"name": "lights", "tier": "micro", "generated": "lights", "camera": "/World/Camera", "samples": 48,
+         "stresses": "light tree, light sampling, shadow rays (1024 lights)"},
+        {"name": "instances", "tier": "micro", "generated": "instances", "camera": "/World/Camera",
+         "stresses": "instance traversal, sub-pixel geometry (250 000 instances)"},
+        {"name": "displaced", "tier": "micro", "generated": "displaced", "camera": "/World/Camera", "refine": 4,
+         "stresses": "dense triangles, incoherent normals (2.9 million triangles)"},
+        {"name": "hair", "tier": "micro", "generated": "hair", "camera": "/World/Camera", "samples": 48,
+         "stresses": "curve intersection, hair BSDF (150 000 fibres)"},
+        {"name": "motion", "tier": "micro", "generated": "motion", "camera": "/World/Camera", "frame": 1,
+         "stresses": "motion blur traversal"},
+        {"name": "glass", "tier": "micro", "generated": "glass", "camera": "/World/Camera", "samples": 64,
+         "stresses": "long paths, transmission, coat"},
+        {"name": "textures", "tier": "micro", "generated": "textures", "camera": "/World/Camera",
+         "stresses": "texture lookups and memory (32 pictures of 2048 x 2048)"},
+        {"name": "patterns", "tier": "micro", "generated": "patterns", "camera": "/World/Camera",
+         "stresses": "material programs (procedural noise networks)"},
+        {"name": "room", "tier": "lookdev", "stage": "tests/scenes/guiding_room.usda", "camera": "/World/Camera",
+         "stresses": "indirect light, long diffuse paths in a closed room"},
+        {"name": "materials", "tier": "lookdev", "stage": "tests/scenes/m2_materials.usda", "camera": "/World/Camera",
+         "stresses": "mixed OpenPBR, standard_surface and UsdPreviewSurface materials"},
+        {"name": "kitchen", "tier": "production", "template": "kitchen_set", "camera": "/BenchCamera",
+         "requires": "kitchen_set_dl/Kitchen_set/Kitchen_set_instanced.usd",
+         "stresses": "production geometry (7 million triangles, 1788 instances), dome light only"},
+        {"name": "kitchen_lit", "tier": "production", "template": "kitchen_set_lit", "camera": "/BenchCamera",
+         "requires": "kitchen_set_dl/Kitchen_set/Kitchen_set_instanced.usd",
+         "stresses": "production geometry with sun, lamp and soft boxes"}
+    ],
+    "configs": {
+        "full": {"about": "the renderer as it is", "args": []},
+        "profile": {"about": "with the GPU time of each pass of a sample", "args": ["--profile", "2"]},
+        "primaryOnly": {"about": "camera rays and the film only", "args": ["--ablate=primaryOnly"]},
+        "noMaterialCode": {"about": "materials are their constants", "args": ["--ablate=noMaterialCode"]},
+        "noTextures": {"about": "texture lookups give grey", "args": ["--ablate=noTextures"]},
+        "noNee": {"about": "no light sampling", "args": ["--ablate=noNee"]},
+        "noShadowRays": {"about": "lights sampled, shadow rays not traced", "args": ["--ablate=noShadowRays"]},
+        "lambert": {"about": "Lambert in OpenPBR's place", "args": ["--ablate=lambert"]},
+        "bounces1": {"about": "direct light only", "args": ["--set", "maxBounces=1"]},
+        "bounces2": {"about": "one indirect bounce", "args": ["--set", "maxBounces=2"]},
+        "bounces4": {"about": "three indirect bounces", "args": ["--set", "maxBounces=4"]},
+        "half": {"about": "half the resolution each way", "args": [], "resolutionScale": 0.5},
+        "cpu": {"about": "the CPU backend, with counts of what the paths do", "args": ["--count-paths"],
+                "env": {"UCR_BACKEND": "cpu"}, "samples": 8, "warmup": 1, "resolutionScale": 0.5}
+    },
+    "sets": {
+        "baseline": ["full"],
+        "attribution": ["full", "primaryOnly", "noMaterialCode", "noTextures", "noNee", "noShadowRays", "lambert",
+                        "bounces1", "bounces2", "bounces4", "half"],
+        "workload": ["cpu"]
+    }
+}

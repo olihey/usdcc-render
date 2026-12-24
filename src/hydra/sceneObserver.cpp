@@ -2880,7 +2880,8 @@ void HdUcrSceneObserver::_BuildLightTree(ucr::SceneDesc* scene)
         }
     }
 
-    const ucr::LightTree tree = ucr::buildLightTree(bounds);
+    // The local lights are the first emitters, in the order of the lights.
+    const ucr::LightTree tree = ucr::buildLightTree(bounds, scene->sampledLightCount - scene->infiniteLightCount);
     scene->lightTree = tree.nodes;
     for (size_t i = 0; i < scene->emitters.size(); ++i)
         scene->emitters[i].trail = tree.trails[i];

@@ -5,6 +5,7 @@
 #include "core/scene.h"
 #include "kernel/film/aov_types.h"
 #include "kernel/integrator/interactive_types.h"
+#include "kernel/util/bench.h"
 
 #include <cstdint>
 #include <memory>
@@ -97,6 +98,40 @@ struct FrameRequest
     // same rays, kept as they were traced (Device::interactiveCapture). Backends without a denoiser
     // render them too, then.
     bool interactiveCapture = false;
+
+    // Benchmarks (tools/bench, docs/BENCHMARKS.md). None of these is a render setting: the delegate
+    // takes them from the environment (UCR_PROFILE, UCR_BENCH_ABLATE, UCR_BENCH_COUNT).
+    // 1 times each render on the device (Device::timing); 2 also each of its passes on the GPU.
+    int profile = 0;
+    // Renders with the kernel compiled for exactly this scene, and waits for it, where render()
+    // otherwise starts on a more general one that is ready (Metal).
+    bool exactPipeline = false;
+    // UCR_ABLATE_*: work the path tracer leaves out. Metal only; the image is not the scene's.
+    uint32_t ablate = 0;
+    // Counts what the paths do (Device::pathStats). The CPU backend only.
+    bool countPaths = false;
+    // Captures this render's GPU commands into a .gputrace for Xcode. Metal only, and only in a
+    // process started with MTL_CAPTURE_ENABLED=1.
+    std::string gpuTrace;
+};
+
+// How long the last render() took, for a request with profile set.
+struct FrameTiming
+{
+    double wallMs = 0.0;    // render(), from its start until the samples were there
+    double encodeMs = 0.0;  // of that, before the commands were handed to the GPU
+    double gpuMs = 0.0;     // what the GPU itself reports, start to end; 0 where it does not
+    // The path tracer's pipeline that ran: its UCR_FEATURE_* bits, and whether it is the one
+    // compiled for just the scene's features rather than a more general stand-in.
+    uint32_t variant = 0;
+    bool exactVariant = true;
+    // With profile 2: the GPU time of each pass of the frame, in the order they ran.
+    struct Pass
+    {
+        const char* name = "";
+        double ms = 0.0;
+    };
+    std::vector<Pass> passes;
 };
 
 // The last interactive frame of FrameRequest::interactiveCapture, at the size it was traced at,
@@ -162,6 +197,11 @@ public:
 
     // Memory the scene's meshes take, with their acceleration structures.
     virtual size_t geometryBytes() const { return 0; }
+
+    // For benchmarks: the last render()'s times when its request had profile set, else null; and
+    // what the paths did since the image started (sampleIndex 0), when requests had countPaths.
+    virtual const FrameTiming* timing() const { return nullptr; }
+    virtual bool pathStats(UcrPathStats* /*total*/) const { return false; }
 };
 
 struct DeviceOptions

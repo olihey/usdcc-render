@@ -95,6 +95,19 @@ private:
     ucr::Denoiser::Care _checkCare = ucr::Denoiser::Care::Quick;
     std::chrono::steady_clock::time_point _submitted;
     double _renderSeconds = 0.0;  // GPU-side time spent on the samples in the film
+
+    // Benchmarks (UCR_PROFILE, docs/BENCHMARKS.md): the time of every sample of the image, in
+    // milliseconds. call is Device::render() as timed here; wall, encode and gpu are the device's own
+    // (ucr::FrameTiming); passes are the GPU's passes of a frame, by name.
+    struct _Bench
+    {
+        VtDoubleArray call, wall, encode, gpu;
+        std::vector<std::pair<std::string, VtDoubleArray>> passes;
+        uint32_t variant = 0;
+        bool exactVariant = true;
+        int inexactSamples = 0;  // samples a stand-in pipeline rendered
+    };
+    _Bench _bench;
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE
