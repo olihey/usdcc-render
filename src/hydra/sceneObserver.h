@@ -98,6 +98,9 @@ private:
         int second = -1;
         SdfPath origin;
         std::string asset;
+        // By the render pass (hydra/renderPassSceneIndexPlugin.h), of the prim or of any instance it is in.
+        bool cameraHidden = false;
+        bool matte = false;
     };
 
     struct InstancerData
@@ -108,6 +111,7 @@ private:
         std::vector<GfMatrix4d> instanceTransforms;     // per instance
         std::vector<bool> mask;                         // per instance; empty shows all
         std::vector<SdfPath> locations;  // the scene index prims native instances were
+        std::vector<bool> cameraHidden, matte;  // per instance; empty for none
         bool visible = true;
     };
 
@@ -159,6 +163,10 @@ private:
     std::mutex _mutex;
     HdSceneIndexBaseRefPtr _sceneIndex;
     bool _dirty = true;  // read everything again
+    // Which of a prim's material bindings count, first come first served: the active RenderSettings
+    // prim's materialBindingPurposes. Empty stands for all purposes.
+    TfTokenVector _materialPurposes;
+    TfTokenVector _ReadMaterialPurposes() const;
     uint64_t _version = 0;
     uint64_t _shadingVersion = 0;
 

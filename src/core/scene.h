@@ -119,6 +119,7 @@ struct InstanceDesc
     int32_t instanceId = -1;
     uint32_t emitterOffset = UCR_NO_EMITTER;  // UcrInstanceGpu::emitterOffset
     uint32_t linkMask = UCR_LINK_EVERYONE;    // UcrInstanceGpu::linkMask
+    bool matte = false;                       // UCR_INSTANCE_MATTE
     // Where it is while the shutter is open, when it moves: that many keys of SceneDesc::motion, at
     // even times, from this one on.
     uint32_t motionKeys = 1;
@@ -166,11 +167,12 @@ struct VolumeInstanceDesc
     int32_t primId = -1;
     int32_t instanceId = -1;
     uint32_t linkMask = UCR_LINK_EVERYONE;
+    bool matte = false;
 
     bool operator==(const VolumeInstanceDesc& o) const
     {
         return volume == o.volume && std::equal(volumeToWorld, volumeToWorld + 16, o.volumeToWorld) &&
-               primId == o.primId && instanceId == o.instanceId && linkMask == o.linkMask;
+               primId == o.primId && instanceId == o.instanceId && linkMask == o.linkMask && matte == o.matte;
     }
 };
 
@@ -298,6 +300,8 @@ struct SceneDesc
     // The dome stands in for the lights of a scene that has none: it lights the scene but is
     // never seen by camera rays, so an application's own background shows through (alpha 0).
     bool domeIsDefault = false;
+    // Something is not seen by camera rays: it lacks UCR_LINK_EVERYONE in its linkMask.
+    bool hidesFromCamera = false;
     // Increases with every change, so a device can tell whether it has this scene already.
     uint64_t version = 0;
     // Increases when materials, lights or anything but the place of instances changed: what an

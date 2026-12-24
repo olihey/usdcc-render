@@ -174,9 +174,10 @@ add_library(hdUcr SHARED
     hydra/volume.cpp
     hydra/implicitSurfaceSceneIndexPlugin.cpp
     hydra/lightLinkingSceneIndexPlugin.cpp
+    hydra/renderPassSceneIndexPlugin.cpp
 )
 target_link_libraries(hdUcr PRIVATE ucr_device ucr_output ucr_material hd hdsi hdMtlx hio hf tf gf vt sdf
-    plug pxOsd work cameraUtil usdLux ar ${UCR_OSD_TARGET})
+    plug pxOsd work cameraUtil usdLux usdImaging ar ${UCR_OSD_TARGET})
 # Installed in an OpenUSD install's plugin/usd, OpenUSD's libraries are in the install's lib. (On
 # macOS usdcc's pack writes the relative path itself.)
 set(_ucr_install_rpath "${UCR_PXR_ROOT}/lib")

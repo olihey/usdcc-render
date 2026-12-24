@@ -584,7 +584,16 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   their categories, also as their Metal instance mask. A light reaches a surface when the
   masks share a bit; shadow rays of a shadow-linked light only see its collection, and such a
   light is left to next event estimation alone (BSDF rays would see other occluders). Emissive
-  triangles are not linked.
+  triangles are not linked. Metal only looks at the lowest 8 bits of an instance's mask, so on it
+  shadow linking is right for the first 7 collections; shadow rays of a light with a later one meet
+  nothing. Which light reaches which surface is worked out in the kernel, and right for all 31.
+- **Render passes** (`hydra/renderPassSceneIndexPlugin.cpp`, docs/RENDER_PASS_PLAN.md): the scene index
+  makes prims outside `renderVisibility` invisible, and marks those outside `cameraVisibility` or in
+  `matte`. A prim hidden from the camera gives up `UCR_LINK_EVERYONE` in its `linkMask`, for the first bit
+  no link collection has. Only when there is such a prim do camera rays trace with that bit as their mask
+  (`UCR_FRAME_CAMERA_MASK`); all others keep `UCR_LINK_ALL`. A path whose first surface or
+  medium is matte (`UCR_INSTANCE_MATTE`) ends there with alpha 0: depth, ids, positions and normals are
+  written, colour, albedo and Cryptomatte are not.
 - **ReSTIR DI, as built** (`kernel/integrator/reuse.h`, `ucr:interactiveReuse`, on): the first surface of
   interactive frames chooses its light sample among 4 new ones from the light tree and what the last
   frame kept for the same point and one near it (16 pixels, similar normal, plane and roughness), in one
