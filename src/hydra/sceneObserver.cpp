@@ -3,6 +3,7 @@
 #include "core/aov.h"
 
 #include "hydra/curves.h"
+#include "hydra/renderPassSceneIndexPlugin.h"
 #include "hydra/textureLoader.h"
 #include "hydra/volume.h"
 #include "core/ies.h"
@@ -1408,15 +1409,44 @@ private:
     std::vector<ucr::TextureDesc>* _textures;
 };
 
-// The material a prim is bound to; empty without.
-SdfPath BoundMaterial(HdContainerDataSourceHandle const& prim)
+// The material a prim is bound to for the first of the purposes it has one for; else any it has.
+// Empty without.
+SdfPath BoundMaterial(HdContainerDataSourceHandle const& prim, TfTokenVector const& purposes)
 {
-    const HdMaterialBindingsSchema bindings = HdMaterialBindingsSchema::GetFromParent(prim);
-    for (const TfToken& purpose : {HdMaterialBindingsSchemaTokens->allPurpose, TfToken("full"), TfToken("preview")})
-        if (HdPathDataSourceHandle bound = HdMaterialBindingsSchema(bindings).GetMaterialBinding(purpose).GetPath())
-            if (const SdfPath path = bound->GetTypedValue(0.0f); !path.IsEmpty())
-                return path;
+    HdMaterialBindingsSchema bindings = HdMaterialBindingsSchema::GetFromParent(prim);
+    const HdContainerDataSourceHandle container = bindings.GetContainer();
+    if (!container)
+        return SdfPath();
+    const auto bound = [&](TfToken const& purpose) {
+        HdMaterialBindingSchema binding(HdContainerDataSource::Cast(container->Get(purpose)));
+        return binding ? TypedValue<SdfPath>(binding.GetPath(), SdfPath()) : SdfPath();
+    };
+    for (const TfToken& purpose : purposes)
+        if (const SdfPath path = bound(purpose); !path.IsEmpty())
+            return path;
+    static const TfTokenVector any = {HdMaterialBindingsSchemaTokens->allPurpose, TfToken("full"), TfToken("preview")};
+    for (const TfToken& purpose : any)
+        if (const SdfPath path = bound(purpose); !path.IsEmpty())
+            return path;
     return SdfPath();
+}
+
+// What the active render pass does to all of a prim.
+bool PassFlag(HdContainerDataSourceHandle const& prim, TfToken const& name)
+{
+    const HdContainerDataSourceHandle pass =
+        prim ? HdContainerDataSource::Cast(prim->Get(HdUcrRenderPassTokens->ucrRenderPass)) : nullptr;
+    return pass && TypedValue<bool>(HdBoolDataSource::Cast(pass->Get(name)), false);
+}
+
+// And to the native instances of an instancer; empty for nothing.
+std::vector<bool> PassInstanceFlags(HdContainerDataSourceHandle const& prim, TfToken const& name)
+{
+    const HdContainerDataSourceHandle pass =
+        prim ? HdContainerDataSource::Cast(prim->Get(HdUcrRenderPassTokens->ucrRenderPass)) : nullptr;
+    const VtArray<bool> flags =
+        pass ? TypedValue<VtArray<bool>>(HdBoolArrayDataSource::Cast(pass->Get(name)), {}) : VtArray<bool>();
+    return std::vector<bool>(flags.begin(), flags.end());
 }
 
 }  // namespace
@@ -1494,10 +1524,10 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
     // Everything else a mesh prim is read for, but its place.
     static const HdDataSourceLocatorSet otherMeshLocators = {
         HdMaterialBindingsSchema::GetDefaultLocator(), HdCategoriesSchema::GetDefaultLocator(),
-        HdInstancedBySchema::GetDefaultLocator()};
+        HdInstancedBySchema::GetDefaultLocator(), HdDataSourceLocator(HdUcrRenderPassTokens->ucrRenderPass)};
     static const HdDataSourceLocatorSet instancerLocators = {
         HdInstancerTopologySchema::GetDefaultLocator(), HdVisibilitySchema::GetDefaultLocator(),
-        HdInstancedBySchema::GetDefaultLocator()};
+        HdInstancedBySchema::GetDefaultLocator(), HdDataSourceLocator(HdUcrRenderPassTokens->ucrRenderPass)};
     static const HdDataSourceLocatorSet xformLocators = {HdXformSchema::GetDefaultLocator()};
 
     std::lock_guard<std::mutex> lock(_mutex);
@@ -1597,6 +1627,24 @@ bool HdUcrSceneObserver::IsDepthOfFieldDisabled()
                                       false);
 }
 
+TfTokenVector HdUcrSceneObserver::_ReadMaterialPurposes() const
+{
+    // UsdRenderSettings' own default.
+    TfTokenVector purposes = {TfToken("full"), HdMaterialBindingsSchemaTokens->allPurpose};
+    if (!_sceneIndex)
+        return purposes;
+    HdPathDataSourceHandle active = HdSceneGlobalsSchema::GetFromSceneIndex(_sceneIndex).GetActiveRenderSettingsPrim();
+    if (!active)
+        return purposes;
+    HdTokenArrayDataSourceHandle authored =
+        HdRenderSettingsSchema::GetFromParent(_sceneIndex->GetPrim(active->GetTypedValue(0.0f)).dataSource)
+            .GetMaterialBindingPurposes();
+    if (!authored)
+        return purposes;
+    const VtArray<TfToken> list = authored->GetTypedValue(0.0f);
+    return list.empty() ? purposes : TfTokenVector(list.begin(), list.end());
+}
+
 float HdUcrSceneObserver::GetCurrentFrame()
 {
     std::lock_guard<std::mutex> lock(_mutex);
@@ -1662,6 +1710,11 @@ std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex
     if (targetCs != _workingColorSpace)
     {
         _workingColorSpace = targetCs;
+        _dirty = true;
+    }
+    if (TfTokenVector purposes = _ReadMaterialPurposes(); purposes != _materialPurposes)
+    {
+        _materialPurposes = std::move(purposes);
         _dirty = true;
     }
     if (_view != view)
@@ -1950,6 +2003,7 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
             return true;
         UcrLightGpu gpu{};
         gpu.type = UCR_LIGHT_DOME;
+        gpu.flags = PassFlag(prim.dataSource, HdUcrRenderPassTokens->cameraHidden) ? UCR_LIGHT_CAMERA_HIDDEN : 0u;
         gpu.texture = UCR_LIGHT_NO_TEXTURE;
         for (int c = 0; c < 3; ++c)
         {
@@ -2035,7 +2089,12 @@ void HdUcrSceneObserver::_FinishLights()
         light.dataOffset = uint32_t(_building->lightData.size());
         _building->lightData.insert(_building->lightData.end(), map.data.begin(), map.data.end());
     }
-    if (_lightPrims.empty())
+    // Lights the render pass hides count as not there, as those it prunes do; hidden in the stage
+    // they leave it dark.
+    const bool unlit = std::all_of(_lightPrims.begin(), _lightPrims.end(), [&](SdfPath const& path) {
+        return PassFlag(_sceneIndex->GetPrim(path).dataSource, HdUcrRenderPassTokens->hidden);
+    });
+    if (unlit)
     {
         // The default lighting: a constant dome, also sampled as a light.
         UcrLightGpu gpu{};
@@ -2053,7 +2112,7 @@ void HdUcrSceneObserver::_FinishLights()
 
     _BuildLightTree(_building.get());
 
-    _building->domeIsDefault = _lightPrims.empty();
+    _building->domeIsDefault = unlit;
     if (_building->domeIsDefault)
         std::fill(_building->domeRadiance, _building->domeRadiance + 3, kDefaultDomeRadiance);
 }
@@ -2086,6 +2145,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
     // Light linking: instances get the bits of their categories once the lights are all read.
     std::vector<VtArray<TfToken>> instanceCategories;  // of each of _building->instances
+    std::vector<bool> cameraHidden;                    // too
 
     // The hashes of the meshes to read, in parallel: reading the arrays is most of the work, and
     // copies of a mesh already read need no more than that.
@@ -2104,7 +2164,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     size_t displaced = 0;
     for (const auto& [path, prim] : prims)
         if (prim.primType == HdPrimTypeTokens->mesh && PrimRenderable(prim.dataSource))
-            if (const SdfPath material = BoundMaterial(prim.dataSource); !material.IsEmpty())
+            if (const SdfPath material = BoundMaterial(prim.dataSource, _materialPurposes); !material.IsEmpty())
             {
                 auto found = _displacements.find(material);
                 if (found == _displacements.end())
@@ -2211,7 +2271,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
             _meshIndices.emplace(mesh.get(), meshIndex);
         }
 
-        const SdfPath materialPath = BoundMaterial(prim.dataSource);
+        const SdfPath materialPath = BoundMaterial(prim.dataSource, _materialPurposes);
         const uint32_t material = _Material(materialPath, prim.dataSource);
 
         int32_t primId = -1;
@@ -2248,7 +2308,10 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
             inst.instanceId = placement.second;
             const double* m = placement.first.data();
             std::copy(m, m + 16, inst.objectToWorld);
+            inst.matte = placement.matte;
             _building->instances.push_back(inst);
+            cameraHidden.push_back(placement.cameraHidden);
+            _building->hidesFromCamera = _building->hidesFromCamera || placement.cameraHidden;
             instanceCategories.push_back(categories);
         }
         _SetMotion(path, meshPrim.firstInstance, meshPrim.instanceCount);
@@ -2265,6 +2328,12 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                     _building->instances[i].linkMask |= found->second;
             }
     _ReadVolumes(renderIndex);
+    // What the camera does not see gives up the bit its rays look for. For the other rays it needs
+    // one: the first that no collection has, as Metal only knows the lowest 8.
+    const uint32_t hiddenBit = 1u << std::min<size_t>(_linkBits.size() + 1, 31);
+    for (size_t i = 0; i < _building->instances.size(); ++i)
+        if (cameraHidden[i])
+            _building->instances[i].linkMask = (_building->instances[i].linkMask & ~UCR_LINK_EVERYONE) | hiddenBit;
 
     _LoadTextures(&_building->textures);
 
@@ -2448,7 +2517,7 @@ void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& 
     // The material's medium; else the density as it is, in the prim's colour.
     ucr::CompiledMaterial program;
     bool compiled = false;
-    const SdfPath materialPath = BoundMaterial(prim.dataSource);
+    const SdfPath materialPath = BoundMaterial(prim.dataSource, _materialPurposes);
     std::vector<ucr::TextureDesc> textures;
     SceneResources resources(&textures);
     if (!materialPath.IsEmpty())
@@ -2554,7 +2623,11 @@ void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& 
         std::copy_n(placement.first.data(), 16, inst.volumeToWorld);
         inst.primId = primId;
         inst.instanceId = placement.second;
-        inst.linkMask = linkMask;
+        // For volumes any bit will do: they are in no acceleration structure, and shadow rays of all
+        // lights meet them.
+        inst.linkMask = placement.cameraHidden ? (linkMask & ~UCR_LINK_EVERYONE) | 0x80000000u : linkMask;
+        inst.matte = placement.matte;
+        _building->hidesFromCamera = _building->hidesFromCamera || placement.cameraHidden;
         _building->volumeInstances.push_back(inst);
     }
 }
@@ -2564,7 +2637,7 @@ HdUcrSceneObserver::Recipe HdUcrSceneObserver::_Recipe(SdfPath const& path, HdSc
     Recipe recipe;
     if (prim.primType != HdPrimTypeTokens->mesh)
         return recipe;
-    if (const SdfPath material = BoundMaterial(prim.dataSource); !material.IsEmpty())
+    if (const SdfPath material = BoundMaterial(prim.dataSource, _materialPurposes); !material.IsEmpty())
     {
         auto found = _displacements.find(material);
         if (found == _displacements.end())
@@ -2895,7 +2968,8 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth, float time)
     if (!instancers.empty())
         _instancedBy[path].assign(instancers.begin(), instancers.end());
     if (instancers.empty())
-        result.push_back({xform, -1, {}, {}});
+        result.push_back({xform, -1, {}, {}, PassFlag(prim.dataSource, HdUcrRenderPassTokens->cameraHidden),
+                          PassFlag(prim.dataSource, HdUcrRenderPassTokens->matte)});
     else if (depth < kMaxInstancingDepth)
     {
         for (size_t k = 0; k < instancers.size(); ++k)
@@ -2932,9 +3006,14 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth, float time)
                     location = instancer.locations[index];
                     instance = _sceneIndex->GetPrim(location).dataSource;
                 }
+                const auto flagged = [index](std::vector<bool> const& flags) {
+                    return size_t(index) < flags.size() && flags[size_t(index)];
+                };
+                const bool cameraHidden = flagged(instancer.cameraHidden), matte = flagged(instancer.matte);
                 for (const Placement& outer : instancer.placements)
                 {
-                    Placement placement{local * outer.first, index, outer.origin, outer.asset};
+                    Placement placement{local * outer.first, index, outer.origin, outer.asset,
+                                        outer.cameraHidden || cameraHidden, outer.matte || matte};
                     if (instance)
                     {
                         placement.origin = _OriginPath(location, instance, outer.origin);
@@ -3062,6 +3141,8 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
         data.mask.assign(mask.begin(), mask.end());
         const VtArray<SdfPath> locations = TypedValue<VtArray<SdfPath>>(topology.GetInstanceLocations(), {});
         data.locations.assign(locations.begin(), locations.end());
+        data.cameraHidden = PassInstanceFlags(prim.dataSource, HdUcrRenderPassTokens->cameraHidden);
+        data.matte = PassInstanceFlags(prim.dataSource, HdUcrRenderPassTokens->matte);
 
         // Instance transforms, in Hydra's order: transform * scale * rotate * translate.
         const VtValue transformsValue =

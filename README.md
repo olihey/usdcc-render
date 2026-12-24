@@ -156,6 +156,23 @@ build/bin/ucr tests/scenes/m5_products.usda
 build/bin/ucr -c /World/Camera -r 1920x1080 -n 1024 -d color -a normal -a "lpe:C<RD>.*[LO]" -a cryptoObject -o frame.####.exr -f 1:10 scene.usda
 ```
 
+Render passes (`UsdRenderPass`) work through Hydra's active pass, so also in `usdrecord -rp` and
+usdcc: `prune` and `renderVisibility` take prims out, those outside `cameraVisibility` are not seen by
+the camera but still throw shadows and show in reflections, and those in `matte` are holes in the image,
+with alpha 0. A pass without lights has the default lighting. `ucr` renders one, several or all:
+
+```bash
+build/bin/ucr --pass /Render/hero --pass /Render/set -f 1:10 tests/scenes/render_passes.usda
+```
+
+Each has its own files: `shot.####.exr` becomes `shot_hero.####.exr`, or `"<pass>"` in a name says where
+the pass goes. `--all-passes` renders those that others have as `inputPasses` first, and leaves out other
+programs' (with a `fileName`) and other renderers'. `--list` shows them all; a pass's `command` is
+printed there and never run.
+
+A product can have `ucr:` settings of its own, over the settings prim's. `--set` goes over both.
+`deepRaster` products are written flat, with a warning.
+
 Subdivision surfaces are refined twice unless `--refine` says otherwise, or by their size on screen
 with `--set edgePixels=2`. Motion blur follows the camera's shutter.
 
@@ -243,6 +260,9 @@ seen by camera rays. Emissive meshes are sampled as lights when their emission i
 one-sided meshes from their front only. Applications such as `usdrecord` add a camera headlight
 of their own (a 0.53° distant light; `--disableCameraLight` turns it off).
 
+Of a prim's materials the active UsdRenderSettings prim's `materialBindingPurposes` chooses: by default
+the one bound for `full`, then the one for all purposes. A `preview` one is used when there is no other.
+
 `ucr:` attributes on the active UsdRenderSettings prim (stage metadata `renderSettingsPrimPath`
 or `usdrecord --renderSettingsPrimPath`) override these. The delegate reads that prim from the
 scene index's globals before each render, on 26.08 and 26.11 alike.
@@ -285,6 +305,9 @@ for r in "usdcc Render" Storm; do $HOME/deps/usd-onetbb/bin/usdrecord -r "$r" --
 ```bash
 python3 tests/scenes/compare_patterns.py pat_usdcc_Render.png pat_Storm.png Noise3d,Fractal3d,Cell,Worley,Noise2d,Rotate
 ```
+
+`render_pass_test` renders the collections of a render pass for every kind of prim against stages without
+the prim, and `exr_test` runs `ucr`'s pass options on `tests/scenes/render_passes.usda`.
 
 ## Checking M3
 

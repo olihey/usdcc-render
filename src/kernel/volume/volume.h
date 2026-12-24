@@ -64,9 +64,11 @@ ucr_device_fn void ucr_volume_slab(float o, float d, float size, ucr_private flo
     t1 = min(t1, max(a, b));
 }
 
-// The volumes between from and tMax, up to where more of them begin than fit.
+// The volumes between from and tMax, up to where more of them begin than fit. Those whose linkMask
+// has nothing of mask are not there.
 ucr_device_fn UcrVolumeWalk ucr_volume_gather(ucr_global const UcrVolumeGpu* volumes, uint32_t volumeCount,
-                                              ucr_float3 origin, ucr_float3 direction, float from, float tMax)
+                                              ucr_float3 origin, ucr_float3 direction, float from, float tMax,
+                                              uint32_t mask)
 {
     UcrVolumeWalk walk;
     walk.count = 0u;
@@ -74,6 +76,8 @@ ucr_device_fn UcrVolumeWalk ucr_volume_gather(ucr_global const UcrVolumeGpu* vol
     for (uint32_t v = 0; v < volumeCount; ++v)
     {
         const UcrVolumeGpu volume = volumes[v];
+        if ((volume.linkMask & mask) == 0u)
+            continue;
         const ucr_private float* m = volume.worldToGrid;
         const ucr_float3 o = ucr_make_float3(m[0] * origin.x + m[1] * origin.y + m[2] * origin.z + m[3],
                                              m[4] * origin.x + m[5] * origin.y + m[6] * origin.z + m[7],
@@ -259,9 +263,11 @@ struct UcrVolumeEvent
 
 // Where between 0 and tMax a ray scatters, if it does. Colours whose extinction differs go along
 // with one of them, picked by their throughput, weighted over all the picks there could have been.
+// Only volumes of mask; those that are matte glow for all rays but the camera's.
 ucr_device_fn UcrVolumeEvent ucr_volume_track(ucr_global const UcrVolumeGpu* volumes, uint32_t volumeCount,
                                               ucr_float3 origin, ucr_float3 direction, float tMax,
-                                              ucr_float3 throughput, float u, ucr_private UcrVolumeRng& rng)
+                                              ucr_float3 throughput, float u, uint32_t mask, bool camera,
+                                              ucr_private UcrVolumeRng& rng)
 {
     UcrVolumeEvent event;
     event.scattered = false;
@@ -280,7 +286,7 @@ ucr_device_fn UcrVolumeEvent ucr_volume_track(ucr_global const UcrVolumeGpu* vol
     uint32_t steps = 0u;
     while (t < tMax)
     {
-        UcrVolumeWalk walk = ucr_volume_gather(volumes, volumeCount, origin, direction, t, tMax);
+        UcrVolumeWalk walk = ucr_volume_gather(volumes, volumeCount, origin, direction, t, tMax, mask);
         if (walk.count == 0u)
             return event;
         while (t < walk.end)
@@ -310,6 +316,7 @@ ucr_device_fn UcrVolumeEvent ucr_volume_track(ucr_global const UcrVolumeGpu* vol
             float all = 0.0f;
             const float which = rng.next();
             uint32_t chosen = walk.id[0];
+            bool inside = false;
             for (uint32_t k = 0; k < walk.count; ++k)
             {
                 if (t < walk.enter[k] || t >= walk.leave[k])
@@ -317,7 +324,11 @@ ucr_device_fn UcrVolumeEvent ucr_volume_track(ucr_global const UcrVolumeGpu* vol
                 const UcrMedium medium = ucr_volume_at(volumes[walk.id[k]], walk.origin[k] + walk.direction[k] * t);
                 sum.extinction += medium.extinction;
                 sum.scattering += medium.scattering;
-                sum.emission += medium.emission;
+                if (!camera || (volumes[walk.id[k]].flags & UCR_INSTANCE_MATTE) == 0u)
+                    sum.emission += medium.emission;
+                if (!inside)
+                    chosen = walk.id[k];
+                inside = true;
                 // Whose phase function scatters it, by what each scatters.
                 const float share = ucr_luminance(medium.scattering);
                 all += share;
@@ -356,7 +367,7 @@ ucr_device_fn ucr_float3 ucr_volume_transmittance(ucr_global const UcrVolumeGpu*
     uint32_t steps = 0u;
     while (t < tMax)
     {
-        UcrVolumeWalk walk = ucr_volume_gather(volumes, volumeCount, origin, direction, t, tMax);
+        UcrVolumeWalk walk = ucr_volume_gather(volumes, volumeCount, origin, direction, t, tMax, UCR_LINK_ALL);
         if (walk.count == 0u)
             return through;
         while (t < walk.end)

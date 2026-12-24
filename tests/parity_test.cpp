@@ -30,6 +30,7 @@
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hio/image.h>
+#include <pxr/usd/usd/collectionAPI.h>
 #include <pxr/usd/usdGeom/basisCurves.h>
 #include <pxr/usd/usdGeom/points.h>
 #include <pxr/usd/usdGeom/xformCommonAPI.h>
@@ -592,6 +593,39 @@ void testAllAovsParity(const std::string& scenes)
     checkStatParity("aovs/lpe_C<RD>L", test["lpe:C<RD>L"], ref["lpe:C<RD>L"], 0.015, 0.04);
     checkStatParity("aovs/lpe_C<RS>L", test["lpe:C<RS>L"], ref["lpe:C<RS>L"], 0.03, 0.08);
     checkCryptoParity("aovs/cryptoObject00", test["cryptoObject00"], ref["cryptoObject00"]);
+}
+
+// A render pass: camera-hidden and matte prims, hidden ones and a predicate, with their AOVs. Not
+// against the goldens, which have no such image.
+void testRenderPassParity(const std::string& scenes)
+{
+    if (fromGoldens())
+        return;
+    const auto makeStage = [&] {
+        UsdStageRefPtr stage = UsdStage::Open(scenes + "/render_passes.usda");
+        stage->SetEditTarget(stage->GetSessionLayer());
+        const UsdPrim pass = stage->GetPrimAtPath(SdfPath("/Render/hero"));
+        UsdCollectionAPI(pass, TfToken("cameraVisibility")).CreateExcludesRel().SetTargets({SdfPath("/World/Set/Block")});
+        return stage;
+    };
+    auto [test, ref] = renderPair("render_pass", makeStage, GfVec3d(1, 2, 5), 32,
+                                  {HdAovTokens->depth, HdAovTokens->primId, TfToken("albedo"), TfToken("cryptoObject00")},
+                                  [](Viewport& v) { v.pass(SdfPath("/Render/hero")); });
+    checkStatParity("render_pass/color", test["color"], ref["color"], 0.01, 0.03);
+    checkDepthParity("render_pass/depth", test["depth"], ref["depth"]);
+    checkIdParity("render_pass/primId", test["primId"], ref["primId"]);
+    checkStatParity("render_pass/normal", test["normal"], ref["normal"], 0.015, 0.03);
+    checkStatParity("render_pass/albedo", test["albedo"], ref["albedo"], 0.01, 0.03);
+    checkCryptoParity("render_pass/cryptoObject00", test["cryptoObject00"], ref["cryptoObject00"]);
+    // The floor is matte: what it covers has no alpha and no entry in Cryptomatte, but a depth.
+    size_t held = 0, wrong = 0;
+    for (size_t i = 0; i < test["color"].size(); i += 4)
+        if (test["color"][i + 3] == 0.0f && test["depth"][i] < 1.0f)
+        {
+            ++held;
+            wrong += test["cryptoObject00"][i + 1] != 0.0f || test["albedo"][i] != 0.0f || test["color"][i] != 0.0f;
+        }
+    check(held > 500 && wrong == 0, "render_pass: matte prims have a depth, and are in no colour or Cryptomatte");
 }
 
 // ================================================================================================
@@ -1466,6 +1500,7 @@ int main(int argc, char** argv)
     }
     testSceneParity(scenes);
     testAllAovsParity(scenes);
+    testRenderPassParity(scenes);
     testCurvesAndPointsParity();
     testMotionBlurParity();
     testDofParity();
