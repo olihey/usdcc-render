@@ -167,6 +167,7 @@ add_library(hdUcr SHARED
     hydra/renderSettings.cpp
     hydra/curves.cpp
     hydra/displacement.cpp
+    hydra/extComputationSceneIndexPlugin.cpp
     hydra/sceneObserver.cpp
     hydra/subdivision.cpp
     hydra/textureLoader.cpp

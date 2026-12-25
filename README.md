@@ -3,7 +3,7 @@
 A Hydra render delegate for OpenUSD: a path tracer with several backends, Metal first.
 The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes,
+**Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes, also those skinned by UsdSkel,
 subdivision surfaces with displacement, curves, points, OpenVDB volumes and
 implicit surfaces, point instancers and native instances, motion blur, depth of field, all UsdLux lights (rect, disk,
 sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes, a light tree,

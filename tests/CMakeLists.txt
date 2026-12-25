@@ -92,7 +92,7 @@ set_target_properties(curves_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # Motion blur against the average of still frames.
 add_executable(motion_test motion_test.cpp)
-target_link_libraries(motion_test PRIVATE usdImagingGL usd usdGeom)
+target_link_libraries(motion_test PRIVATE usdImagingGL usd usdGeom usdSkel)
 add_dependencies(motion_test hdUcr)
 set_target_properties(motion_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
