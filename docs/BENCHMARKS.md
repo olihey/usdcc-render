@@ -6,6 +6,7 @@ How to measure where usdcc Render spends its time, and the scenes to measure it 
 ```
 python3 tools/bench/run.py                         # every scene, as the renderer is, 5 processes each
 python3 tools/bench/run.py --set attribution       # each part of the path tracer left out in turn
+python3 tools/bench/run.py --set openpbr           # OpenPBR: each call twice, each feature on or off
 python3 tools/bench/run.py --set workload          # what the paths do, counted on the CPU backend
 python3 tools/bench/run.py --compare build/bench/results/before.json
 python3 tools/bench/run.py --scale 0.1 --samples 24 --resolution 640x360 --repeats 2   # a check of the tools
@@ -61,6 +62,31 @@ an ablated render is wrong; only its time means something. The differences do no
 whole, because leaving a part out changes the rest: paths get shorter or longer, fewer values are
 live across the loop, other code becomes dead. Read each as "this much goes away if that part were
 free", not as a share.
+
+### What a call costs: twice, and idle
+
+Leaving out one of OpenPBR's four calls at a surface would send the paths elsewhere. `--ablate` can
+have one done twice instead: `twicePrepare`, `twiceEval`, `twicePdf` (the last two towards the
+light sample), `twiceSample`. The second call gets the first's arguments through a factor the
+compiler cannot know is 1, and its result is averaged with the first's, so the image is the
+scene's and the time added is that call's.
+
+That time is of two kinds, and `idle` tells them apart: with it the second call is compiled in and
+never runs (`--ablate=twiceSample,idle`). What `idle` adds is what the second call site costs the
+kernel by being there; the rest is its work. It found that a function with two call sites was no
+longer inlined, and that the call was what cost: up to as much again as the whole sample. With
+OpenPBR inlined (see the results) `idle` adds nothing.
+
+### What a feature's code costs
+
+`ucr --features LIST` compiles the kernel with (`+`) or without (`-`) what materials may use,
+whatever the scene's materials do: `coatFuzz`, `dispersion`, `translucency`, `metallic`. With one
+more, the image is the scene's and the time added is what the feature costs a scene whose
+materials do not use it. That is not only code that sits there: OpenPBR evaluates a layer at
+weight 0 as it does any other. Without one the scene uses, that part of its look is gone, as with
+an ablation.
+
+The suite's `openpbr` set runs all of these.
 
 ### What the paths do: counts
 
@@ -151,6 +177,46 @@ its attribution pointed to.
   of a sample. Such rays now walk the light tree's bounds (ARCHITECTURE.md §7.2). The CPU backend
   gains the same: 459 to 70 ms at 960×540, its other scenes within 1%.
 
+### OpenPBR inlined, and its outer layers skipped
+
+The `openpbr` set (calls done twice, calls compiled in and never run, features added and taken
+out) pointed to two things, both changed in `kernel/closure/openpbr.h`. Same machine and
+resolution, median of three runs, which agree to 0.2%; "guided" is the same kernel with path
+guiding on.
+
+| scene | before | after | change | guided, after |
+|---|---|---|---|---|
+| glass | 85.8 | 73.2 | −15% | 81.9 |
+| materials | 43.2 | 36.9 | −14% | 41.5 |
+| instances | 16.7 | 15.4 | −8% | 20.6 |
+| motion | 26.1 | 24.3 | −7% | 31.6 |
+| room | 32.3 | 30.2 | −6% | 43.5 |
+| lights | 22.5 | 21.1 | −6% | 28.5 |
+| displaced | 16.6 | 15.9 | −4% | 24.8 |
+| kitchen_lit | 32.2 | 31.4 | −2% | 46.3 |
+| kitchen | 17.7 | 17.3 | −2% | 30.5 |
+| patterns | 38.3 | 37.5 | −2% | 43.6 |
+| textures | 18.9 | 18.6 | −2% | 23.2 |
+| hair | 171 | 171 | 0% | 170 |
+
+- **A call costs far more than the code it saves.** The compiler inlines a function with one call
+  site and keeps one with two out of line. A second call of `openpbr_sample` that never ran doubled
+  the time of `glass` and `materials`; with every OpenPBR function kept out of line a sample took
+  6 to 25 times as long. Path guiding has such second call sites, for `openpbr_eval` and
+  `openpbr_pdf`: before the change `glass` took 191 ms a sample with it, `kitchen_lit` 51.5,
+  `materials` 49.2 and `room` 45.4 (single runs, not a clean pass). Every OpenPBR function is
+  inlined now. That is not free: the kernel library is 4.7 MB instead of 1.2, the archive of the
+  generic pipelines 82 MB instead of 38, and a scene with coat waits about 4.5 s for its pipeline
+  the first time instead of 3.
+- **OpenPBR evaluates a layer whatever its weight.** Fuzz lies over coat over the base lobes, and
+  a surface with neither paid for both wherever the scene had one of them somewhere. Such a
+  surface now goes to the base lobes directly, with the same result (`bsdf_test`). The layers'
+  set-up in `openpbr_prepare` still runs; skipping that needs a change in OpenPBR.
+- **What did not help, or misled.** Reading OpenPBR's tables with one fetch a lookup in place of
+  up to eight, as a texture would, gained 0 to 10%. A constant in the tables' place looked like 35
+  to 55%, and was only darker materials and shorter paths: a change that alters what the materials
+  return measures the scene it made, not the code it removed.
+
 ## Environment
 
 `ucr` sets these from its options; an application can be measured with them too.
@@ -159,6 +225,7 @@ its attribution pointed to.
 |---|---|
 | `UCR_PROFILE` | 1 times every sample (render stats `bench`); 2 also each GPU pass |
 | `UCR_BENCH_EXACT` | wait for the scene's own pipeline (default on with `UCR_PROFILE`) |
-| `UCR_BENCH_ABLATE` | `UCR_ABLATE_*` bits of `src/kernel/util/bench.h` (Metal) |
+| `UCR_BENCH_ABLATE` | `UCR_ABLATE_*` and `UCR_TWICE_*` bits of `src/kernel/util/bench.h` (Metal) |
+| `UCR_BENCH_FEATURES_ON`, `UCR_BENCH_FEATURES_OFF` | `UCR_FEATURE_*` bits of the materials to compile with or without (Metal) |
 | `UCR_BENCH_COUNT` | count what the paths do (CPU) |
 | `UCR_GPU_TRACE`, `UCR_GPU_TRACE_SAMPLE` | capture one sample; the process needs `MTL_CAPTURE_ENABLED=1` |

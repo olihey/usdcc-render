@@ -55,4 +55,55 @@ constant bool ucr_feature_metallic =
 #define UCR_OPENPBR_FEATURE_EnableMetallic ucr_feature_metallic
 #define OPENPBR_GET_SPECIALIZATION_CONSTANT(name) UCR_OPENPBR_FEATURE_##name
 
+#if defined(__METAL_VERSION__)
+// Every function of OpenPBR, and ours below, inlined. Left to itself the compiler keeps a function
+// with two call sites out of line, and a call costs an Apple GPU far more than the code it saves:
+// path guiding, which evaluates the BSDF a second time, took 191 ms a sample instead of 96 in a
+// scene of glass (docs/BENCHMARKS.md). The compiled kernels are two to three times the size.
+#pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
+#endif
+
 #include "third_party/openpbr/openpbr.h"
+
+// A surface with neither coat nor fuzz. OpenPBR nests its lobes, fuzz over coat over the base, and
+// evaluates each layer whatever its weight: at weight 0 the two outer ones cost a seventh of a
+// sample and change nothing. Such a surface goes to the base lobes directly; the result is the one
+// of the whole BSDF but for rounding. Only where the scene has coat or fuzz at all: without them
+// OpenPBR leaves the layers out by itself.
+ucr_device_fn bool ucr_openpbr_is_bare(ucr_private const OpenPBR_PreparedBsdf& prepared)
+{
+    return ucr_feature_coat_fuzz && prepared.fuzz_lobe.presence == 0.0f && prepared.fuzz_lobe.coating_lobe.presence == 0.0f;
+}
+
+// openpbr_eval, openpbr_pdf and openpbr_sample, with that shortcut.
+ucr_device_fn OpenPBR_DiffuseSpecular ucr_openpbr_eval(ucr_private const OpenPBR_PreparedBsdf& prepared, const vec3 wi)
+{
+    if (ucr_openpbr_is_bare(prepared))
+        return openpbr_calculate_lobe_value(prepared.fuzz_lobe.coating_lobe.base_lobe, prepared.view_direction, wi);
+    return openpbr_eval(prepared, wi);
+}
+
+ucr_device_fn float ucr_openpbr_pdf(ucr_private const OpenPBR_PreparedBsdf& prepared, const vec3 wi)
+{
+    if (ucr_openpbr_is_bare(prepared))
+        return openpbr_calculate_lobe_pdf(prepared.fuzz_lobe.coating_lobe.base_lobe, prepared.view_direction, wi);
+    return openpbr_pdf(prepared, wi);
+}
+
+ucr_device_fn void ucr_openpbr_sample(ucr_private const OpenPBR_PreparedBsdf& prepared, const vec3 rand, ucr_private vec3& wi,
+                                      ucr_private OpenPBR_DiffuseSpecular& weight, ucr_private float& pdf,
+                                      ucr_private OpenPBR_BsdfLobeType& lobe)
+{
+    if (ucr_openpbr_is_bare(prepared))
+    {
+        // As openpbr_sample has it: no sample is a pdf of 0.
+        if (!openpbr_sample_lobe(prepared.fuzz_lobe.coating_lobe.base_lobe, rand, prepared.view_direction, wi, weight, pdf, lobe))
+            pdf = 0.0f;
+        return;
+    }
+    openpbr_sample(prepared, rand, wi, weight, pdf, lobe);
+}
+
+#if defined(__METAL_VERSION__)
+#pragma clang attribute pop
+#endif

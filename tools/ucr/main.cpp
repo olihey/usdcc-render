@@ -94,7 +94,12 @@ Benchmarks (docs/BENCHMARKS.md):
       --count-paths       counts rays, shading and path lengths (CPU backend)
       --ablate LIST       leaves work out of the path tracer (Metal backend), to see what it
                           costs: primaryOnly, noMaterialCode, noTextures, noNee, noShadowRays,
-                          lambert, separated by commas. The image is wrong
+                          lambert, separated by commas. The image is wrong. Or does it twice,
+                          and the image is right: twicePrepare, twiceEval, twicePdf, twiceSample;
+                          with idle the second call is compiled in and never runs
+      --features LIST     compiles the kernel with (+) or without (-) what materials may use,
+                          whatever the scene's do (Metal backend): coatFuzz, dispersion,
+                          translucency, metallic, as in +coatFuzz,-metallic
       --gpu-trace FILE    captures one sample's GPU commands as a .gputrace for Xcode (Metal)
       --gpu-trace-sample N  which sample (default 8)
       --no-output         renders without writing files
@@ -113,7 +118,7 @@ struct Options
     int refine = 2;
     bool list = false, quiet = false;
     // Benchmarks.
-    std::string bench, ablate, gpuTrace;
+    std::string bench, ablate, features, gpuTrace;
     int profile = 0, gpuTraceSample = -1;
     bool countPaths = false, noOutput = false;
 };
@@ -233,6 +238,8 @@ Options parse(int argc, char** argv)
             options.countPaths = true;
         else if (arg == "--ablate")
             options.ablate = value();
+        else if (arg == "--features")
+            options.features = value();
         else if (arg == "--gpu-trace")
             options.gpuTrace = value();
         else if (arg == "--gpu-trace-sample")
@@ -1008,6 +1015,13 @@ int run(int argc, char** argv)
         bench::setEnv("UCR_PROFILE", std::to_string(profile));
     if (!options.ablate.empty())
         bench::setEnv("UCR_BENCH_ABLATE", std::to_string(bench::parseAblate(options.ablate)));
+    if (!options.features.empty())
+    {
+        uint32_t on = 0, off = 0;
+        bench::parseFeatures(options.features, on, off);
+        bench::setEnv("UCR_BENCH_FEATURES_ON", std::to_string(on));
+        bench::setEnv("UCR_BENCH_FEATURES_OFF", std::to_string(off));
+    }
     if (options.countPaths)
         bench::setEnv("UCR_BENCH_COUNT", "1");
     if (!options.gpuTrace.empty())
@@ -1020,6 +1034,7 @@ int run(int argc, char** argv)
     {
         bench::Object said;
         said.add("ablate", options.ablate);
+        said.add("features", options.features);
         said.add("profile", int64_t(std::max(options.profile, report.on() ? 1 : 0)));
         said.add("countPaths", int64_t(options.countPaths));
         bench::Object set;

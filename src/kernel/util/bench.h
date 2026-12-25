@@ -14,7 +14,18 @@
 #define UCR_ABLATE_NO_NEE 0x8u            // no light sampling, so no shadow rays either
 #define UCR_ABLATE_NO_SHADOW_RAYS 0x10u   // lights are sampled, every shadow ray counts as clear
 #define UCR_ABLATE_LAMBERT 0x20u          // a Lambert surface of the base colour in OpenPBR's place
-#define UCR_ABLATE_ALL 0x3fu
+// What a benchmark may have done twice instead, where leaving it out would send the paths
+// elsewhere: the four calls of OpenPBR at a surface. The second call's result is the first's, so
+// the image stays the scene's and the time added is that call's. Its arguments go through
+// ucr_bench_one, which the compiler cannot know is 1: else it would share the work of the two.
+#define UCR_TWICE_PREPARE 0x100u  // openpbr_prepare, with the inputs resolved again for it
+#define UCR_TWICE_EVAL 0x200u     // openpbr_eval towards the light sample
+#define UCR_TWICE_PDF 0x400u      // openpbr_pdf towards the light sample
+#define UCR_TWICE_SAMPLE 0x800u   // openpbr_sample
+// With it the second calls are compiled in and never run: what their code alone costs a kernel,
+// which on a GPU is not nothing. The rest of what a second call adds is its work.
+#define UCR_TWICE_IDLE 0x1000u
+#define UCR_ABLATE_ALL 0x1f3fu
 
 #if defined(UCR_TARGET_METAL)
 // Beyond the feature bits (UCR_FEATURE_COUNT of material_types.h), which are constants 0 and up.
@@ -24,6 +35,12 @@ constant uint ucr_ablate = is_function_constant_defined(ucr_ablate_fc) ? ucr_abl
 #define ucr_ablate 0u
 #endif
 #define ucr_ablated(what) ((ucr_ablate & (what)) != 0u)
+// 1 and true in every render, from frame parameters the compiler cannot see: two of them, so that
+// one says nothing about the other.
+#define ucr_bench_one(params) ((params).height != 0u ? 1.0f : 0.0f)
+#define ucr_bench_always(params) ((params).width != 0u)
+// Whether a second call runs: always, or with UCR_TWICE_IDLE never, which again the compiler cannot know.
+#define ucr_bench_runs(params) (!ucr_ablated(UCR_TWICE_IDLE) || (params).samplesPerPixel == 0u)
 
 // How a path ended.
 #define UCR_STAT_END_MISS 0u      // left the scene

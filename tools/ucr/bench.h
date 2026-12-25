@@ -3,6 +3,7 @@
 // by src/hydra/renderPass.cpp); this adds what happens around them.
 #pragma once
 
+#include "kernel/material/material_types.h"
 #include "kernel/util/bench.h"
 
 #include <pxr/base/tf/stringUtils.h>
@@ -40,7 +41,35 @@ inline const AblateName kAblations[] = {
     {"primaryOnly", UCR_ABLATE_PRIMARY_ONLY},       {"noMaterialCode", UCR_ABLATE_NO_MATERIAL_CODE},
     {"noTextures", UCR_ABLATE_NO_TEXTURES},         {"noNee", UCR_ABLATE_NO_NEE},
     {"noShadowRays", UCR_ABLATE_NO_SHADOW_RAYS},    {"lambert", UCR_ABLATE_LAMBERT},
+    {"twicePrepare", UCR_TWICE_PREPARE},            {"twiceEval", UCR_TWICE_EVAL},
+    {"twicePdf", UCR_TWICE_PDF},                    {"twiceSample", UCR_TWICE_SAMPLE},
+    {"idle", UCR_TWICE_IDLE},
 };
+inline const AblateName kMaterialFeatures[] = {
+    {"coatFuzz", UCR_FEATURE_COAT_FUZZ},
+    {"dispersion", UCR_FEATURE_DISPERSION},
+    {"translucency", UCR_FEATURE_TRANSLUCENCY},
+    {"metallic", UCR_FEATURE_METALLIC},
+};
+
+// "+coatFuzz,-metallic" as the UCR_FEATURE_* bits to compile the kernel with (on) and without (off).
+inline void parseFeatures(const std::string& names, uint32_t& on, uint32_t& off)
+{
+    on = off = 0;
+    for (const std::string& name : TfStringSplit(names, ","))
+    {
+        bool found = false;
+        for (const AblateName& known : kMaterialFeatures)
+            if (name.size() > 1 && (name[0] == '+' || name[0] == '-') && name.substr(1) == known.name)
+            {
+                (name[0] == '+' ? on : off) |= known.bit;
+                found = true;
+            }
+        if (!found)
+            throw std::runtime_error("--features takes coatFuzz, dispersion, translucency, metallic, each after + or -; not " +
+                                     name);
+    }
+}
 
 // "noNee,lambert" as UCR_ABLATE_* bits.
 inline uint32_t parseAblate(const std::string& names)
