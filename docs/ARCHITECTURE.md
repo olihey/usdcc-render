@@ -661,7 +661,8 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
 ### 7.3 Sampling
 
 - OpenQMC Owen-scrambled Sobol per pixel (`kernel/util/random.h`, the sampler's headers
-  vendored in `third_party/oqmc` with the changes MSL needs). Each draw takes a new domain;
+  vendored in `third_party/oqmc` with the changes MSL needs; the sequence itself is computed by our own
+  code with the same numbers, which `random_test` checks). Each draw takes a new domain;
   the parts of one decision (pixel position, light pick and position, BSDF sample) come from
   one draw, so they are stratified together. Against PCG on `m2_materials` it lowers RMSE by
   14% at 1024 spp (as many samples again would take 35% more), 25% at 16 spp. The

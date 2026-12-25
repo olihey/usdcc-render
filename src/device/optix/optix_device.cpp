@@ -736,7 +736,16 @@ bool OptixDevice::buildScene(std::string* why)
             _sceneFeatures |= UCR_FEATURE_LOCAL_LIGHTS;
         if (l.type == UCR_LIGHT_DOME && l.texture != UCR_LIGHT_NO_TEXTURE)
             _sceneFeatures |= UCR_FEATURE_DOME_TEXTURE;
+        _sceneFeatures |= UCR_FEATURE_LIGHT_TYPE(l.type);
+        if ((l.flags & UCR_LIGHT_SHAPED) != 0u)
+            _sceneFeatures |= UCR_FEATURE_LIGHT_SHAPING;
+        if (l.lightLinkMask != UCR_LINK_ALL || l.shadowLinkMask != UCR_LINK_ALL)
+            _sceneFeatures |= UCR_FEATURE_LIGHT_LINKS;
+        if (l.diffuse != 1.0f || l.specular != 1.0f)
+            _sceneFeatures |= UCR_FEATURE_LIGHT_RESPONSE;
     }
+    if (_counts.solids.reach > 0.0f)
+        _sceneFeatures |= UCR_FEATURE_SOLIDS;
     for (const UcrEmitterGpu& e : scene.emitters)
         if (e.light == UCR_NO_EMITTER)
         {

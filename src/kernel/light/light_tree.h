@@ -6,6 +6,7 @@
 #pragma once
 
 #include "kernel/compat/compat.h"
+#include "kernel/light/light.h"
 #include "kernel/scene/scene_types.h"
 #include "kernel/util/math.h"
 #include "kernel/volume/volume.h"
@@ -76,7 +77,7 @@ ucr_device_fn float ucr_node_importance(UcrLightTreeNodeGpu node, ucr_float3 p, 
 // How much an infinite light (distant or textured dome) may light the point.
 ucr_device_fn float ucr_infinite_importance(UcrLightGpu light, ucr_float3 n, bool twoSided)
 {
-    if (light.type != UCR_LIGHT_DISTANT)
+    if (!ucr_light_is(light, UCR_LIGHT_DISTANT))
         return light.power;  // a dome: its mean irradiance
     float cosI = dot(n, ucr_make_float3(light.normal[0], light.normal[1], light.normal[2]));
     if (twoSided)

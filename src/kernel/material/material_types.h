@@ -120,6 +120,15 @@
 // has no thin-wall lobes.
 #define UCR_FEATURE_FAST_BSDF 0x80000000u
 #define UCR_FEATURE_THIN_WALLED 0x40000000u
+// The same, of the scene's lights: which types there are (a bit for each UCR_LIGHT_*), and whether
+// some light is shaped, some light or shadow is linked, and some light has a diffuse or specular
+// multiplier that is not 1. And whether there are points or curves a ray can start inside
+// (kernel/integrator/solids.h).
+#define UCR_FEATURE_LIGHT_TYPE(type) (0x20000u << (type))
+#define UCR_FEATURE_LIGHT_SHAPING 0x800000u
+#define UCR_FEATURE_LIGHT_LINKS 0x1000000u
+#define UCR_FEATURE_LIGHT_RESPONSE 0x2000000u
+#define UCR_FEATURE_SOLIDS 0x4000000u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 
 // What a volume's program writes instead of a surface's slots (MaterialCompiler::compileVolume).

@@ -686,7 +686,9 @@ ucr_device_fn UcrLightPicker ucr_light_picker(ucr_constant UcrFrameParams& param
     picker.lights = scene.lights;
     picker.nodes = scene.lightTree;
     picker.emitters = scene.emitters;
-    picker.infiniteCount = params.infiniteLightCount;
+    // Distant lights and textured domes.
+    picker.infiniteCount =
+        ucr_feature_light_type(UCR_LIGHT_DISTANT) || ucr_feature_dome_texture ? params.infiniteLightCount : 0u;
     // The tree holds local lights and emissive triangles.
     picker.emitterCount = ucr_feature_local_lights || ucr_feature_emitters ? params.emitterCount : 0u;
     return picker;
@@ -772,7 +774,7 @@ ucr_device_fn ucr_float3 ucr_clamp_indirect(ucr_float3 c, float limit)
 // What a light is at the end of a light path (UCR_LPE_END_*).
 ucr_device_fn uint32_t ucr_light_end(UcrLightGpu light)
 {
-    return light.type == UCR_LIGHT_DOME ? UCR_LPE_END_DOME(light.group) : UCR_LPE_END_LIGHT(light.group);
+    return ucr_light_is(light, UCR_LIGHT_DOME) ? UCR_LPE_END_DOME(light.group) : UCR_LPE_END_LIGHT(light.group);
 }
 
 // What scattered a path last, for the lights' diffuse and specular multipliers (UsdLux): the lobes of
@@ -792,7 +794,7 @@ struct UcrLightResponse
 ucr_device_fn ucr_float3 ucr_light_response(UcrLightResponse r, uint32_t lobes, float diffuse, float specular)
 {
     const ucr_float3 one = ucr_make_float3(1.0f, 1.0f, 1.0f);
-    if (r.kind == UCR_RESPONSE_VOLUME || (diffuse == 1.0f && specular == 1.0f))
+    if (!ucr_feature_light_response || r.kind == UCR_RESPONSE_VOLUME || (diffuse == 1.0f && specular == 1.0f))
         return one;
     if (r.kind == UCR_RESPONSE_SUBSURFACE || lobes == UCR_LPE_LOBES_DIFFUSE)
         return one * diffuse;
@@ -832,14 +834,15 @@ ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& param
         const UcrLightGpu light = scene.lights[l];
         // Light linking; a shadow-linked light is left to next event estimation, whose shadow
         // rays see only the instances that shadow it, unless that cannot sample the direction.
-        if ((light.lightLinkMask & receiverMask) == 0u || (bsdfPdf > 0.0f && light.shadowLinkMask != UCR_LINK_ALL))
+        if (ucr_feature_light_links &&
+            ((light.lightLinkMask & receiverMask) == 0u || (bsdfPdf > 0.0f && light.shadowLinkMask != UCR_LINK_ALL)))
             continue;
         float t = 0.0f, pdf = 0.0f;
         ucr_float3 L;
         bool hit;
-        if (light.type == UCR_LIGHT_DISTANT)
+        if (ucr_light_is(light, UCR_LIGHT_DISTANT))
             hit = escaped && ucr_distant_light_hit(light, direction, L, pdf);
-        else if (light.type == UCR_LIGHT_DOME)
+        else if (ucr_light_is(light, UCR_LIGHT_DOME))
         {
             hit = escaped;
             if (hit)
@@ -853,7 +856,7 @@ ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& param
                             ? ucr_power_heuristic(bsdfPdf, ucr_light_pick_pdf(picker, l, light, p, n, twoSided) * pdf)
                             : 1.0f;
         if (ucr_feature_volumes && params.volumeCount > 0u)
-            L *= light.type == UCR_LIGHT_DISTANT || light.type == UCR_LIGHT_DOME
+            L *= ucr_light_is(light, UCR_LIGHT_DISTANT) || ucr_light_is(light, UCR_LIGHT_DOME)
                      ? far
                      : ucr_volume_transmittance(scene.volumes, params.volumeCount, origin, direction, t - tStart, rng);
         sum += L * w * ucr_light_response(response, UCR_LPE_LOBES_ALL, light.diffuse, light.specular);
@@ -1153,15 +1156,15 @@ ucr_device_fn UcrLightSample ucr_sample_light(UcrSceneView scene, ucr_private Te
         return ls;
     }
     const UcrLightGpu light = scene.lights[l];
-    if ((light.lightLinkMask & receiverMask) == 0u)
+    if (ucr_feature_light_links && (light.lightLinkMask & receiverMask) == 0u)
         ls.pdf = 0.0f;  // not linked to this surface
-    else if (light.type == UCR_LIGHT_DOME)
+    else if (ucr_light_is(light, UCR_LIGHT_DOME))
         ls = ucr_dome_sample(light, scene.lightData, textures, u0, u1);
     else
         ls = ucr_light_sample(light, scene.lightData, p, u0, u1);
-    ls.diffuse = light.diffuse;
-    ls.specular = light.specular;
-    shadowMask = light.shadowLinkMask;
+    ls.diffuse = ucr_feature_light_response ? light.diffuse : 1.0f;
+    ls.specular = ucr_feature_light_response ? light.specular : 1.0f;
+    shadowMask = ucr_feature_light_links ? light.shadowLinkMask : UCR_LINK_ALL;
     lightEnd = ucr_light_end(light);
     return ls;
 }

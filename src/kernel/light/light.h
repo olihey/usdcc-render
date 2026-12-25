@@ -44,6 +44,16 @@ constant bool ucr_feature_cutouts =
 #define ucr_feature_cutouts true
 #endif
 #endif
+// What the kernels OptiX compiles for a scene leave out besides (UCR_FEATURE_LIGHT_*).
+#ifndef ucr_feature_light_type
+#define ucr_feature_light_type(type) true
+#define ucr_feature_light_shaping true
+#define ucr_feature_light_links true
+#define ucr_feature_light_response true
+#endif
+
+// Whether a light is of a type (UCR_LIGHT_*): false without looking when the scene has none.
+#define ucr_light_is(light, of) (ucr_feature_light_type(of) && (light).type == (of))
 
 // A light sample as next event estimation uses it.
 struct UcrLightSample
@@ -67,7 +77,7 @@ struct UcrLightSample
 ucr_device_fn ucr_float3 ucr_light_shaping(UcrLightGpu light, ucr_global const float* data, ucr_float3 leaving)
 {
     ucr_float3 scale = ucr_make_float3(1.0f, 1.0f, 1.0f);
-    if ((light.flags & UCR_LIGHT_SHAPED) == 0u)
+    if (!ucr_feature_light_shaping || (light.flags & UCR_LIGHT_SHAPED) == 0u)
         return scale;
     const float cosTheta = clamp(dot(leaving, ucr_light_vec(light.normal)), -1.0f, 1.0f);
     if (light.focus > 0.0f)
@@ -198,7 +208,7 @@ ucr_device_fn UcrLightSample ucr_light_sample(UcrLightGpu light, ucr_global cons
     s.radiance = ucr_light_vec(light.radiance);
     const ucr_float3 axis = ucr_light_vec(light.normal);
 
-    if (light.type == UCR_LIGHT_DISTANT)
+    if (ucr_light_is(light, UCR_LIGHT_DISTANT))
     {
         // A cone of directions round the light's direction (normal holds the direction
         // towards the light); a delta direction when its angle is zero.
@@ -221,7 +231,7 @@ ucr_device_fn UcrLightSample ucr_light_sample(UcrLightGpu light, ucr_global cons
     if (!ucr_feature_local_lights)
         return s;
     const ucr_float3 c = ucr_light_vec(light.position);
-    if (light.type == UCR_LIGHT_SPHERE)
+    if (ucr_light_is(light, UCR_LIGHT_SPHERE))
     {
         const ucr_float3 toC = c - p;
         const float d2 = dot(toC, toC);
@@ -257,7 +267,7 @@ ucr_device_fn UcrLightSample ucr_light_sample(UcrLightGpu light, ucr_global cons
         return s;
     }
 
-    if (light.type == UCR_LIGHT_RECT)
+    if (ucr_light_is(light, UCR_LIGHT_RECT))
     {
         // Only the -Z face emits.
         if (dot(p - c, axis) <= 0.0f)
@@ -274,10 +284,12 @@ ucr_device_fn UcrLightSample ucr_light_sample(UcrLightGpu light, ucr_global cons
         return s;
     }
 
+    if (!ucr_feature_light_type(UCR_LIGHT_DISK) && !ucr_feature_light_type(UCR_LIGHT_CYLINDER))
+        return s;
     // Disk and cylinder: uniform over the emitting area, converted to solid angle.
     ucr_float3 x;
     ucr_float3 n;
-    if (light.type == UCR_LIGHT_DISK)
+    if (ucr_light_is(light, UCR_LIGHT_DISK))
     {
         if (dot(p - c, axis) <= 0.0f)
             return s;
@@ -336,7 +348,7 @@ ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data
     const ucr_float3 c = ucr_light_vec(light.position);
     const ucr_float3 axis = ucr_light_vec(light.normal);
     radiance = ucr_light_vec(light.radiance);
-    if (light.type == UCR_LIGHT_RECT || light.type == UCR_LIGHT_DISK)
+    if (ucr_light_is(light, UCR_LIGHT_RECT) || ucr_light_is(light, UCR_LIGHT_DISK))
     {
         const float denom = dot(d, axis);
         if (denom >= 0.0f)  // travelling with the emission: sees the back
@@ -347,9 +359,9 @@ ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data
         const ucr_float3 x = p + d * t - c;
         const float a = dot(x, ucr_light_vec(light.axisU)) / light.halfU;
         const float b = dot(x, ucr_light_vec(light.axisV)) / light.halfV;
-        if (light.type == UCR_LIGHT_RECT ? (fabs(a) > 1.0f || fabs(b) > 1.0f) : (a * a + b * b > 1.0f))
+        if (ucr_light_is(light, UCR_LIGHT_RECT) ? (fabs(a) > 1.0f || fabs(b) > 1.0f) : (a * a + b * b > 1.0f))
             return false;
-        if (light.type == UCR_LIGHT_RECT)
+        if (ucr_light_is(light, UCR_LIGHT_RECT))
         {
             const UcrSphericalRect r = ucr_spherical_rect(light, p);
             pdf = r.solidAngle > 1e-7f ? 1.0f / r.solidAngle : 0.0f;
@@ -359,7 +371,7 @@ ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data
         radiance = radiance * ucr_light_shaping(light, data, -d);
         return true;
     }
-    if (light.type == UCR_LIGHT_SPHERE)
+    if (ucr_light_is(light, UCR_LIGHT_SPHERE))
     {
         const float r = light.halfU;
         if (r <= 0.0f)
@@ -380,7 +392,7 @@ ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data
         radiance = radiance * ucr_light_shaping(light, data, -d);
         return true;
     }
-    if (light.type == UCR_LIGHT_CYLINDER)
+    if (ucr_light_is(light, UCR_LIGHT_CYLINDER))
     {
         // The side of a cylinder along axisU, radius halfV, length 2 halfU.
         const ucr_float3 ax = ucr_light_vec(light.axisU);
@@ -416,7 +428,7 @@ ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data
 ucr_device_fn bool ucr_distant_light_hit(UcrLightGpu light, ucr_float3 d, ucr_private ucr_float3& radiance,
                                          ucr_private float& pdf)
 {
-    if (light.type != UCR_LIGHT_DISTANT || light.cosHalfAngle >= 1.0f)
+    if (!ucr_light_is(light, UCR_LIGHT_DISTANT) || light.cosHalfAngle >= 1.0f)
         return false;
     if (dot(d, ucr_light_vec(light.normal)) < light.cosHalfAngle)
         return false;

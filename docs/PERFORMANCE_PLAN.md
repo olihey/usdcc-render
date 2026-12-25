@@ -5,8 +5,9 @@ are built; of phase 1 a thread of those kernels carries under 1 KB where materia
 the device times a scene's kernels with and without reordering and keeps the faster (up to 1.76
 times); of phase 3 a fast BSDF is built beside the reference one on OptiX and the CPU, with the
 reference's numbers exactly and 1.01 to 1.45 times as fast on OptiX, 1.08 to 1.16 times on the CPU,
-and is the default; the rest is a proposal. Numbers marked *measured* are from
-this renderer on an RTX 4090 (driver 621.47) and a Ryzen 9 9950X3D (16 cores, 32 threads); the others
+and is the default; of phase 5 light sampling costs less, with the same image (1.04 to 1.21 times as
+fast on OptiX, 1.05 to 1.08 times on the CPU); the rest is a proposal. Numbers marked *measured* are
+from this renderer on an RTX 4090 (driver 621.47) and a Ryzen 9 9950X3D (16 cores, 32 threads); the others
 are the sources' own. Targets are goals, not predictions.
 
 ## 1. In short
@@ -551,11 +552,60 @@ now rests on:
 - Use texture objects on OptiX behind `texture_sample.h`. Filtering then differs slightly from the CPU;
   the parity bar is statistical and has to hold.
 
-### Phase 5: what every bounce pays
+### Phase 5: what every bounce pays (light sampling built on OptiX, the sequence everywhere)
 
-- OpenQMC for the first dimensions and depths, a cheap generator after.
-- Skip the analytic light loop and the light tree walk, by feature bit, in scenes that do not need them.
-- An alias table for the dome in place of the binary search.
+Without light sampling (the choice of a light, a point on it, the BSDF towards it and the shadow ray) a
+sample took about half the time or less on scenes with plain materials. Two changes, neither of which changes the image:
+
+- **The kernels compiled for a scene leave out the light code it has no use for** (`UCR_FEATURE_LIGHT_*`,
+  `UCR_FEATURE_SOLIDS`): light types it lacks, shaping, light linking, diffuse and specular multipliers,
+  and the second trace that finds the inside of points and curves, which followed every ray, shadow rays
+  too. A thread carries 64 bytes less across a trace.
+- **The Sobol sequence in straight code** (`kernel/util/random.h`): the same numbers as OpenQMC's, whose
+  loop over a table in local arrays costs more on OptiX and the CPU. `random_test` compares the two: every
+  index of the four dimensions, and four million draws.
+
+*Measured* on OptiX without reordering, each before and after in one sitting, ms per sample:
+
+| Stage | Before | After | Faster |
+|---|---|---|---|
+| `m1_features` | 4.72 | 4.28 | 1.10 |
+| `m2_materials` | 17.01 | 16.41 | 1.04 |
+| `m2_patterns` | 1.05 | 0.88 | 1.19 |
+| `m3_lights` | 8.38 | 7.59 | 1.10 |
+| `guiding_room` | 7.82 | 6.48 | 1.21 |
+| `dispersion` | 37.30 | 35.40 | 1.05 |
+| `denoise_hard` | 2.32 | 2.12 | 1.09 |
+| `chess_plain` | 4.24 | 3.58 | 1.18 |
+| `chess_glass_metal` | 25.79 | 24.43 | 1.06 |
+| `chess_textured` | 23.05 | 21.91 | 1.05 |
+| `chess_textured_sss` | 27.68 | 26.36 | 1.05 |
+
+All 11 stages render byte-identical images at 32 samples. Some stages vary by a few percent between
+runs: one of three had `chess_textured` 1.5% slower, and a first run had `m2_materials` 1.17 times as fast. On the CPU, where only the sequence changed, `m1_features`,
+`chess_plain`, `m3_lights` and `chess_textured` are 1.05 to 1.08 times as fast. Metal has the new sequence
+too, not built or measured there.
+
+What was tried and not kept, on the same stages:
+
+| Tried | Result |
+|---|---|
+| A cheap generator (a hash) in place of the sequence, at every depth | 2-3% less time, and white noise. Not worth it |
+| The sequence as a function that is called, not inlined | 4-5% slower |
+| Lights and tree nodes by reference, to load only what is read | 1-7% slower |
+| The light loop split: first find the light a ray meets, then shade it | no difference |
+| An index over the dome's table, so that a search takes a few steps in place of 19 | 1% at most on OptiX and the CPU |
+
+The index stands in for the alias table planned here, which would also lose the stratification that the
+table's order along a Hilbert curve keeps. Since a search that is all but free gains 1%, neither is needed.
+
+A trap for later probes: a generator that gives neighbouring pixels the same numbers makes their rays run
+alike, and halved the time of `m1_features`. With numbers of its own for each pixel the same generator
+gained 2-3%.
+
+To do:
+
+- The walk down the light tree and the probability of the pick for rays that meet a light.
 - Cut-outs in an any-hit program on flagged geometry only.
 - If noise per sample allows more: MIS-compensated environment sampling, bounded visible-normal sampling.
 

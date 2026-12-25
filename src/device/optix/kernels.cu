@@ -33,6 +33,11 @@ static __forceinline__ __device__ unsigned int ucr_optix_features();  // of ucr_
 #define ucr_feature_curves UCR_OPTIX_HAS(UCR_FEATURE_CURVES)
 #define ucr_feature_motion UCR_OPTIX_HAS(UCR_FEATURE_MOTION)
 #define ucr_feature_volumes UCR_OPTIX_HAS(UCR_FEATURE_VOLUMES)
+#define ucr_feature_light_type(type) UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_TYPE(type))
+#define ucr_feature_light_shaping UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_SHAPING)
+#define ucr_feature_light_links UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_LINKS)
+#define ucr_feature_light_response UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_RESPONSE)
+#define ucr_feature_solids UCR_OPTIX_HAS(UCR_FEATURE_SOLIDS)
 #define ucr_feature_aovs (UCR_OPTIX_HAS(UCR_FEATURE_AOVS) && aov.frame != nullptr)
 #define ucr_feature_guiding (UCR_OPTIX_HAS(UCR_FEATURE_GUIDING) && scene.guide.keys != nullptr)
 #define ucr_feature_reuse (UCR_OPTIX_HAS(UCR_FEATURE_REUSE) && scene.reuse.now != nullptr)
@@ -48,6 +53,9 @@ static __forceinline__ __device__ unsigned int ucr_optix_features();  // of ucr_
 #define ucr_feature_thin_walled UCR_OPTIX_HAS(UCR_FEATURE_THIN_WALLED)
 #else
 #define UCR_BSDF_ONE 0
+#endif
+#ifndef ucr_feature_solids
+#define ucr_feature_solids true
 #endif
 
 #include "device/optix/launch.h"
@@ -126,7 +134,7 @@ struct OptixTracer
         // OptiX's points and curves report no hit to a ray that starts inside one, Embree's do: the
         // wall it leaves through, which a ray coming the other way enters (solids.h). The search
         // is of the solids alone, so it cannot find the surface it starts on again.
-        const float far = solids ? searchFrom(origin, direction, hit.hit ? hit.t : tMax) : 0.0f;
+        const float far = ucr_feature_solids && solids ? searchFrom(origin, direction, hit.hit ? hit.t : tMax) : 0.0f;
         if (far > 0.0f)
         {
             traverse(solids, origin + direction * far, -direction, far, mask, 0u);
@@ -148,7 +156,7 @@ struct OptixTracer
         traverse(scene, origin, direction, tMax, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
         if (optixHitObjectIsHit())
             return true;
-        const float far = solids ? searchFrom(origin, direction, tMax) : 0.0f;
+        const float far = ucr_feature_solids && solids ? searchFrom(origin, direction, tMax) : 0.0f;
         if (!(far > 0.0f))
             return false;
         traverse(solids, origin + direction * far, -direction, far, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);

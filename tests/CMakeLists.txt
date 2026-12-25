@@ -149,6 +149,11 @@ target_link_libraries(lookdev_test PRIVATE usdImagingGL usd usdGeom usdLux usdSh
 add_dependencies(lookdev_test hdUcr)
 set_target_properties(lookdev_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# The kernels' Sobol sequence against OpenQMC's; it needs no device.
+add_executable(random_test random_test.cpp)
+target_link_libraries(random_test PRIVATE ucr_kernel)
+add_test(NAME random_test COMMAND random_test)
+
 # The files of the command line renderer.
 add_executable(exr_test exr_test.cpp)
 target_link_libraries(exr_test PRIVATE OpenEXR::OpenEXR)
