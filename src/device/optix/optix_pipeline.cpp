@@ -5,6 +5,9 @@
 
 #include <optix_stack_size.h>
 
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace ucr::optix {
@@ -40,12 +43,24 @@ Pipeline::~Pipeline()
 }
 
 bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, bool interactive,
-                      std::string* why)
+                      std::string* why, const uint32_t* features)
 {
     OptixModuleCompileOptions moduleOptions{};
     moduleOptions.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
     moduleOptions.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
     moduleOptions.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_DEFAULT;
+    // The built-in modules read no launch parameters: theirs are compiled without the bound value.
+    const OptixModuleCompileOptions builtinOptions = moduleOptions;
+    OptixModuleCompileBoundValueEntry bound{};
+    if (features)
+    {
+        bound.pipelineParamOffsetInBytes = offsetof(UcrOptixLaunch, features);
+        bound.sizeInBytes = sizeof(uint32_t);
+        bound.boundValuePtr = features;
+        bound.annotation = "the features of the scene and the frame";
+        moduleOptions.boundValues = &bound;
+        moduleOptions.numBoundValues = 1;
+    }
 
     OptixPipelineCompileOptions pipelineOptions{};
     pipelineOptions.usesMotionBlur = moving ? 1 : 0;
@@ -78,9 +93,9 @@ bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kerne
     spheres.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_SPHERE;
     spheres.usesMotionBlur = moving ? 1 : 0;
     spheres.buildFlags = kGeometryBuildFlags;
-    if (!optixOk(optixBuiltinISModuleGet(context, &moduleOptions, &pipelineOptions, &curves, &_curves),
+    if (!optixOk(optixBuiltinISModuleGet(context, &builtinOptions, &pipelineOptions, &curves, &_curves),
                  "optixBuiltinISModuleGet", why) ||
-        !optixOk(optixBuiltinISModuleGet(context, &moduleOptions, &pipelineOptions, &spheres, &_spheres),
+        !optixOk(optixBuiltinISModuleGet(context, &builtinOptions, &pipelineOptions, &spheres, &_spheres),
                  "optixBuiltinISModuleGet", why))
         return false;
 
@@ -137,6 +152,9 @@ bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kerne
     for (OptixProgramGroup group : _groups)
         if (!optixOk(optixUtilAccumulateStackSizes(group, &sizes, _pipeline), "optixUtilAccumulateStackSizes", why))
             return false;
+    // What a thread carries across each trace (docs/PERFORMANCE_PLAN.md, phase 1).
+    if (const char* verbose = std::getenv("UCR_VERBOSE"); verbose && *verbose && std::strcmp(verbose, "0") != 0)
+        std::fprintf(stderr, "usdcc-render: OptiX ray generation carries %u bytes across a trace\n", sizes.cssRG);
     unsigned int fromTraversal = 0, fromState = 0, continuation = 0;
     if (!optixOk(optixUtilComputeStackSizes(&sizes, 1, 0, 0, &fromTraversal, &fromState, &continuation),
                  "optixUtilComputeStackSizes", why) ||

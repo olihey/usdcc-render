@@ -87,6 +87,35 @@ the second in the background, the viewport showing the film until it is there) a
 result in its disk cache, so later starts take a fraction of a second. `UCR_OPTIX_LOG=1` to `4` sets how much OptiX logs (warnings with `UCR_VERBOSE`, else
 errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
 
+Those kernels are for every scene. The film is rendered with them until a pipeline for what the
+scene and the frame use alone is there, which the device makes in the background, as the Metal
+backend does, in one of two ways:
+
+- Where the machine has the headers of OptiX, NVRTC compiles the kernels' sources, which are beside
+  the PTX in `kernels/`, for the scene's features (`src/device/optix/kernel_compiler.h`). An
+  installed plugin needs `OPTIX_ROOT` (or `UCR_OPTIX_ROOT`) set to the folder that holds
+  `include/optix.h`, of the OptiX it was built with, and nothing else: the headers are not installed
+  with it, since OptiX's licence allows them in a package in binary form only, but NVRTC is, in
+  `nvrtc/` with the CUDA toolkit's licence (`UCR_INSTALL_NVRTC=OFF` leaves its 93 MB out, and it is
+  then looked for in `UCR_NVRTC_LIBRARY` and `CUDA_PATH`), and the kernels include no header of the
+  toolkit (`src/kernel/compat/cuda_std` stands in for the two they would). The build writes where it
+  found OptiX and NVRTC to `kernels/nvrtc_local.txt`. The PTX is kept in `UCR_KERNEL_CACHE`, by default
+  `usdcc-render/kernels` in the user's cache folder (`LOCALAPPDATA`, `XDG_CACHE_HOME` or `~/.cache`).
+- Elsewhere the features are a bound value of the kernels for every scene, which OptiX compiles
+  again for them: of `ucr_kernels.optixir`, the film's kernels as OptiX-IR, from which OptiX takes
+  what the scene does not use before it compiles the rest.
+
+`UCR_OPTIX_SPECIALISE=0` renders with the kernels for every scene only, `=wait` with nothing before
+the scene's own are there (the same image every time; for final frames and timings), and
+`UCR_OPTIX_COMPILER=0` binds the features where there is a compiler too, `UCR_OPTIX_IR=0` in the PTX
+kernels and not the OptiX-IR ones.
+
+Where there is a compiler the device has a second set of kernels for a scene, which reorder threads
+after each ray of a path but the first: up to 1.7 times as fast on some scenes and half as fast on
+others. It times both on the film's first samples, which are the same from either, and renders the
+rest with the faster (`UCR_VERBOSE=1` says which). `UCR_OPTIX_REORDER=0` leaves reordering and its
+kernels out, `=1` renders with them without timing (`docs/PERFORMANCE_PLAN.md`, phase 1).
+
 On Windows on Arm the CPU backend builds the same way with Visual Studio 2026 (MSVC, arm64), against
 usdcc's `win-arm64` OpenUSD and with an arm64 Python 3.13. The OptiX kernels can be built too, with the
 x64 CUDA 12.8 toolkit under emulation (`CUDAToolkit_ROOT`) and an x64 Python to load its NVRTC:
@@ -205,6 +234,7 @@ bytecode of every compiled material.
 | `ucr:fireflyReweight` | off | Asymptotically unbiased firefly re-weighting (Zirr et al. 2018): 5 logarithmic high-energy cascades corroborated over a 5×5 neighbourhood. Pair with `clampIndirect=0` to suppress fireflies without permanent clamp darkening (~3–4% cost) |
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
 | `ucr:pathGuiding` | off | Cosine-product vMF path guiding with indirect-only training, per-cell adaptive guiding probability, and adjoint-driven Russian roulette (ADRRS). ~30–35% faster to equal noise in rooms/slits and ~11% faster on `m3_lights`; off by default to preserve bit-identical determinism (design doc, §13.2) |
+| `ucr:bsdf` | `fast` | `fast`: Adobe's OpenPBR lobes and formulas without the lobes a material lacks, held to the reference's numbers by `bsdf_test`; the same image for less time. `reference`: Adobe's OpenPBR BSDF as it comes, which `fast` is checked against. On OptiX `fast` is in the kernels compiled for a scene, on Metal there is none yet and it renders as `reference`. `UCR_BSDF` sets the default (`docs/PERFORMANCE_PLAN.md`, phase 3) |
 | `ucr:motionBlur` | on | Motion blur while the camera's shutter is open (`shutter:open`, `shutter:close`) |
 | `ucr:depthOfField` | on | Depth of field from the camera's `fStop` and `focusDistance` (none while either is 0). Frames while navigating stay sharp. Applications that pass a view as matrices only give no lens |
 | `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |
@@ -298,6 +328,13 @@ mirror surfaces. For the comparison with Cycles see the design doc, §13.1, and
 ```bash
 usdrecord --colorCorrectionMode disabled --disableCameraLight -r "usdcc Render" --camera /World/Camera --imageWidth 640 tests/scenes/m3_lights.usda m3.exr
 ```
+
+`bsdf_test` holds the fast BSDF (`ucr:bsdf`) to the reference one: what it prepares, its values,
+pdfs and samples are the reference's over some thousand materials, and so are images of nine
+materials on the CPU and, as `optix_bsdf_sync_test`, on OptiX. The fast one is the default, so
+every other test renders with it; `reference_bsdf_golden_test` and
+`optix_reference_bsdf_parity_test` are the golden and the OptiX parity stages with the reference
+one, and `optix_fast_bsdf_parity_test` the parity stages with the fast one from the first sample.
 
 Path guiding is checked in `light_test` too (the same irradiances with `ucr:pathGuiding` on).
 `tests/scenes/guiding_room.usda` is a room lit by the sun and sky through a window, the

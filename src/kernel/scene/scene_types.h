@@ -231,6 +231,9 @@ struct UcrVolumeGpu
 #define UCR_FRAME_PIXEL_JITTER 0x10u
 // And its samples are kept for tests too (FrameRequest::interactiveCapture).
 #define UCR_FRAME_CAPTURE 0x20u
+// Surfaces are shaded by the fast BSDF, not the reference one (kernel/closure/bsdf.h): the render
+// setting ucr:bsdf. For kernels that have both.
+#define UCR_FRAME_FAST_BSDF 0x40u
 
 // The path guiding grid (kernel/integrator/guiding.h): cells of the hash table and the
 // direction bins of each (16 x 16 over the sphere).

@@ -62,6 +62,7 @@
 #define UCR_MATERIAL_VARYING_EMISSION 0x4u  // the program writes emission
 #define UCR_MATERIAL_HAIR 0x8u              // Chiang hair BSDF (slots[0..19] hold UCR_HAIR_SLOT_*)
 #define UCR_MATERIAL_HAS_THIN_FILM 0x10u    // thin_film_weight may be above 0 somewhere
+#define UCR_MATERIAL_THIN_WALLED 0x20u      // geometry_thin_walled may be set somewhere
 
 // Chiang hair BSDF slots (aliasing OpenPBR slots[0..19] when UCR_MATERIAL_HAIR is set).
 // Emission, opacity, normal, and curve_direction (tangent) reuse the standard UCR_SLOT_* offsets.
@@ -113,6 +114,12 @@
 // Per-path stochastic RGB wavelengths for dispersion or thin-film iridescence (kernel/closure/wavelength.h).
 #define UCR_FEATURE_WAVELENGTHS 0x10000u
 #define UCR_FEATURE_COUNT 17u
+// Not of those, and no function constants of Metal's: the kernels the OptiX device compiles for a
+// scene shade with the fast BSDF (kernel/closure/bsdf.h), the render setting ucr:bsdf; and some
+// material of the scene is thin-walled (UCR_MATERIAL_THIN_WALLED), without which the fast BSDF
+// has no thin-wall lobes.
+#define UCR_FEATURE_FAST_BSDF 0x80000000u
+#define UCR_FEATURE_THIN_WALLED 0x40000000u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 
 // What a volume's program writes instead of a surface's slots (MaterialCompiler::compileVolume).

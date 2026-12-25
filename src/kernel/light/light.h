@@ -31,10 +31,18 @@ constant bool ucr_feature_emitters =
 constant bool ucr_feature_cutouts =
     is_function_constant_defined(ucr_feature_cutouts_fc) ? ucr_feature_cutouts_fc : true;
 #else
+#ifndef ucr_feature_local_lights
 #define ucr_feature_local_lights true
+#endif
+#ifndef ucr_feature_dome_texture
 #define ucr_feature_dome_texture true
+#endif
+#ifndef ucr_feature_emitters
 #define ucr_feature_emitters true
+#endif
+#ifndef ucr_feature_cutouts
 #define ucr_feature_cutouts true
+#endif
 #endif
 
 // A light sample as next event estimation uses it.

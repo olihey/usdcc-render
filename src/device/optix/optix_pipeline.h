@@ -40,8 +40,11 @@ public:
 
     // For scenes that move while the shutter is open, or for those that do not; with the programs
     // of interactive frames (ucr_interactive.ptx) or those of the film (ucr_kernels.ptx).
+    // With features, the module is compiled for that value of UcrOptixLaunch::features alone (a bound
+    // value), which every launch of the pipeline then has to have: what kernels built to read the
+    // features (UCR_OPTIX_BOUND_FEATURES) do for the others is left out.
     bool create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, bool interactive,
-                std::string* why);
+                std::string* why, const uint32_t* features = nullptr);
     bool ready() const { return _pipeline != nullptr; }
     // Runs program over width x height threads, reading the launch parameters at params.
     bool launch(Program program, CUdeviceptr params, size_t bytes, unsigned width, unsigned height,

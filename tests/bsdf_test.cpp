@@ -8,6 +8,7 @@
 //      standard_surface (translated), and UsdPreviewSurface under a uniform white dome.
 //   3. Feature-constant specialization invariance: rendering a simple material with specialized
 //      UCR_FEATURE_* constants vs. all OpenPBR features active must produce identical pixels.
+#include "kernel/closure/bsdf.h"
 #include "kernel/closure/chiang_hair.h"
 #include "kernel/closure/openpbr.h"
 #include "kernel/closure/wavelength.h"
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -116,7 +118,7 @@ OpenPBR_ResolvedInputs baseWhite()
     return in;
 }
 
-void runDirectBsdfTests()
+std::vector<BsdfCase> directCases()
 {
     std::vector<BsdfCase> cases;
 
@@ -176,6 +178,16 @@ void runDirectBsdfTests()
         cases.push_back({"solid_glass_r025", in, true, false});
     }
 
+    return cases;
+}
+
+// A BSDF by itself: that its samples, values and pdfs agree and that it keeps energy. For the
+// reference BSDF and for the fast one, through what the path tracer calls (kernel/closure/bsdf.h).
+void runDirectBsdfTests(bool fast)
+{
+    const std::vector<BsdfCase> cases = directCases();
+    const std::string which = fast ? "fast bsdf " : "bsdf ";
+
     const float cosThetas[] = {0.95f, 0.5f, 0.2f};
     const int kSamples = 16384;
     const int kUniformSamples = 65536;
@@ -192,8 +204,8 @@ void runDirectBsdfTests()
         {
             const float sinT = std::sqrt(std::max(0.0f, 1.0f - cosT * cosT));
             const vec3 wo = vec3(sinT, 0.0f, cosT);
-            const OpenPBR_PreparedBsdf prepared = openpbr_prepare(
-                bc.inputs, vec3(1.0f), OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
+            const UcrBsdf prepared =
+                ucr_bsdf_prepare(fast, bc.inputs, vec3(1.0f), OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
 
             // 1. Sample consistency & directional hemispherical reflectance via importance sampling.
             Rng rng;
@@ -205,7 +217,7 @@ void runDirectBsdfTests()
                 OpenPBR_DiffuseSpecular w;
                 float pdf = 0.0f;
                 OpenPBR_BsdfLobeType lobe = OpenPBR_BsdfLobeTypeNone;
-                openpbr_sample(prepared, rng.next3(), wi, w, pdf, lobe);
+                ucr_bsdf_sample(prepared, rng.next3(), wi, w, pdf, lobe);
                 const vec3 totalW = openpbr_get_sum_of_diffuse_specular(w);
                 if (pdf > 0.0f)
                 {
@@ -216,9 +228,9 @@ void runDirectBsdfTests()
 
                     if (!(lobe & OpenPBR_BsdfLobeTypeSpecular))
                     {
-                        const OpenPBR_DiffuseSpecular ev = openpbr_eval(prepared, wi);
+                        const OpenPBR_DiffuseSpecular ev = ucr_bsdf_eval(prepared, wi);
                         const vec3 f = openpbr_get_sum_of_diffuse_specular(ev);
-                        const float p = openpbr_pdf(prepared, wi);
+                        const float p = ucr_bsdf_pdf(prepared, wi);
                         if (p > 1e-6f)
                         {
                             const vec3 ratio = f / p;
@@ -281,8 +293,8 @@ void runDirectBsdfTests()
                                      double(wCore * pdfPowerCos(wi, reflDir, powerCore)) +
                                      double(wTail * pdfPowerCos(wi, reflDir, powerTail)) +
                                      double(wRefr * pdfPowerCos(wi, refrDir, powerCore));
-                    sumPdf += double(openpbr_pdf(prepared, wi)) / q;
-                    const vec3 ev = openpbr_get_sum_of_diffuse_specular(openpbr_eval(prepared, wi));
+                    sumPdf += double(ucr_bsdf_pdf(prepared, wi)) / q;
+                    const vec3 ev = openpbr_get_sum_of_diffuse_specular(ucr_bsdf_eval(prepared, wi));
                     sumEval += ((double(ev.x) + double(ev.y) + double(ev.z)) / 3.0) / q;
                 }
                 const double pdfInt = sumPdf / double(kUniformSamples);
@@ -295,17 +307,168 @@ void runDirectBsdfTests()
         const double mcTol = 0.025;
 
         check(worstWeightErr < 1e-3,
-              std::string("bsdf ") + bc.name + " sample == eval/pdf (err=" + std::to_string(worstWeightErr) + ")");
+              which + bc.name + " sample == eval/pdf (err=" + std::to_string(worstWeightErr) + ")");
         check(worstPdfIntErr < mcTol,
-              std::string("bsdf ") + bc.name + " pdf integrates to pValid (err=" + std::to_string(worstPdfIntErr) + ")");
+              which + bc.name + " pdf integrates to pValid (err=" + std::to_string(worstPdfIntErr) + ")");
         check(worstEvalVsSampleErr < mcTol,
-              std::string("bsdf ") + bc.name + " eval matches sample (err=" + std::to_string(worstEvalVsSampleErr) + ")");
+              which + bc.name + " eval matches sample (err=" + std::to_string(worstEvalVsSampleErr) + ")");
         check(maxReflectance <= 1.03,
-              std::string("bsdf ") + bc.name + " energy conserving (max rho=" + std::to_string(maxReflectance) + ")");
+              which + bc.name + " energy conserving (max rho=" + std::to_string(maxReflectance) + ")");
         if (bc.expectUnitFurnace)
             check(worstFurnaceErr < 0.03,
-                  std::string("bsdf ") + bc.name + " direct white furnace == 1 (err=" + std::to_string(worstFurnaceErr) + ")");
+                  which + bc.name + " direct white furnace == 1 (err=" + std::to_string(worstFurnaceErr) + ")");
     }
+}
+
+// The fast BSDF against the reference one, number for number: the fast one is the reference's
+// formulas without the lobes a material lacks, and those add nothing. So what it prepares, values,
+// pdfs and samples are to be the reference's exactly, and where they are not, it has gone its own
+// way: after a change to it, or after an update of the reference that it has not followed.
+bool sameFloat(float a, float b)
+{
+    return a == b || (a != a && b != b);
+}
+
+bool sameVec(const vec3& a, const vec3& b)
+{
+    return sameFloat(a.x, b.x) && sameFloat(a.y, b.y) && sameFloat(a.z, b.z);
+}
+
+// A material with every part there, gone or between, a third of the time each.
+OpenPBR_ResolvedInputs randomInputs(Rng& rng)
+{
+    auto weight = [&rng] {
+        const float pick = rng.next(), value = rng.next();
+        return pick < 0.34f ? 0.0f : (pick < 0.67f ? 1.0f : value);
+    };
+    auto colour = [&rng] {
+        const float pick = rng.next();
+        const vec3 value = rng.next3();
+        return pick < 0.1f ? vec3(0.0f) : (pick < 0.3f ? vec3(1.0f) : value);
+    };
+    auto sometimes = [&rng](float most) {
+        const float pick = rng.next(), value = rng.next();
+        return pick < 0.5f ? 0.0f : value * most;
+    };
+    OpenPBR_ResolvedInputs in = openpbr_make_default_resolved_inputs();
+    in.base_weight = weight();
+    in.base_color = colour();
+    in.base_diffuse_roughness = rng.next();
+    in.base_metalness = weight();
+    in.subsurface_weight = weight();
+    in.subsurface_color = colour();
+    in.subsurface_radius = 0.05f + rng.next();
+    in.subsurface_scatter_anisotropy = rng.next() * 1.6f - 0.8f;
+    in.specular_weight = weight();
+    in.specular_color = colour();
+    in.specular_roughness = rng.next();
+    in.specular_roughness_anisotropy = sometimes(1.0f);
+    in.specular_ior = 1.05f + 1.5f * rng.next();
+    in.coat_weight = weight();
+    in.coat_color = colour();
+    in.coat_roughness = rng.next();
+    in.coat_roughness_anisotropy = sometimes(1.0f);
+    in.coat_ior = 1.2f + rng.next();
+    in.coat_darkening = rng.next();
+    in.fuzz_weight = weight();
+    in.fuzz_color = colour();
+    in.fuzz_roughness = rng.next();
+    in.transmission_weight = weight();
+    in.transmission_color = colour();
+    in.transmission_depth = sometimes(2.0f);
+    const float scatters = rng.next();
+    const vec3 scatter = rng.next3();
+    in.transmission_scatter = scatters < 0.5f ? vec3(0.0f) : scatter;
+    in.transmission_scatter_anisotropy = rng.next() * 1.6f - 0.8f;
+    in.transmission_dispersion_scale = sometimes(1.0f);
+    in.transmission_dispersion_abbe_number = 10.0f + 50.0f * rng.next();
+    in.thin_film_weight = weight();
+    in.thin_film_thickness = rng.next();
+    in.thin_film_ior = 1.2f + rng.next();
+    in.emission_luminance = sometimes(5.0f);
+    in.emission_color = colour();
+    in.geometry_opacity = 1.0f;
+    in.geometry_thin_walled = rng.next() < 0.3f;
+    in.geometry_basis = openpbr_make_basis(vec3(0, 0, 1), vec3(1, 0, 0), 1.0f);
+    in.geometry_coat_basis = in.geometry_basis;
+    return in;
+}
+
+void runFastAgainstReferenceTests()
+{
+    std::vector<OpenPBR_ResolvedInputs> materials;
+    for (const BsdfCase& bc : directCases())
+        materials.push_back(bc.inputs);
+    Rng rng;
+    for (int i = 0; i < 3000; ++i)
+        materials.push_back(randomInputs(rng));
+
+    const int kViews = 4, kDirections = 24;
+    size_t compared = 0, different = 0;
+    std::string first;
+    auto differs = [&](size_t material, const char* what) {
+        if (different++ == 0)
+            first = std::string(what) + " of material " + std::to_string(material);
+    };
+    for (size_t m = 0; m < materials.size(); ++m)
+    {
+        for (int v = 0; v < kViews; ++v)
+        {
+            // From anywhere, the back too, with the throughput and the wavelengths of some path.
+            const float v0 = rng.next(), v1 = rng.next();
+            const vec3 wo = uniformSphere(v0, v1);
+            const vec3 throughput = v == 0 ? vec3(1.0f) : rng.next3();
+            const vec3 shift = rng.next3();
+            const vec3 wavelengths =
+                v < 2 ? OpenPBR_BaseRgbWavelengths_nm : OpenPBR_BaseRgbWavelengths_nm + (shift - vec3(0.5f)) * 60.0f;
+            const ucr_reference::OpenPBR_PreparedBsdf reference =
+                ucr_reference::openpbr_prepare(materials[m], throughput, wavelengths, OpenPBR_VacuumIor, wo);
+            const ucr_fast::OpenPBR_PreparedBsdf fast =
+                ucr_fast::openpbr_prepare(materials[m], throughput, wavelengths, OpenPBR_VacuumIor, wo);
+
+            ++compared;
+            if (!sameVec(reference.emission, fast.emission))
+                differs(m, "emission");
+            if (!sameVec(reference.volume.extinction_coefficient, fast.volume.extinction_coefficient) ||
+                !sameVec(reference.volume.albedo, fast.volume.albedo) ||
+                !sameFloat(reference.volume.anisotropy, fast.volume.anisotropy))
+                differs(m, "volume");
+
+            for (int d = 0; d < kDirections; ++d)
+            {
+                // A sample of each, from the same numbers, then the value and the pdf there and in
+                // a direction neither chose.
+                const vec3 u = rng.next3();
+                vec3 wiR(0.0f), wiF(0.0f);
+                OpenPBR_DiffuseSpecular weightR = openpbr_make_zero_diffuse_specular(), weightF = weightR;
+                float pdfR = 0.0f, pdfF = 0.0f;
+                OpenPBR_BsdfLobeType lobeR = OpenPBR_BsdfLobeTypeNone, lobeF = OpenPBR_BsdfLobeTypeNone;
+                ucr_reference::openpbr_sample(reference, u, wiR, weightR, pdfR, lobeR);
+                ucr_fast::openpbr_sample(fast, u, wiF, weightF, pdfF, lobeF);
+                ++compared;
+                if (!sameFloat(pdfR, pdfF) || lobeR != lobeF || (pdfR > 0.0f && !sameVec(wiR, wiF)) ||
+                    (pdfR > 0.0f && (!sameVec(weightR.diffuse, weightF.diffuse) || !sameVec(weightR.specular, weightF.specular))))
+                    differs(m, "sample");
+
+                const float d0 = rng.next(), d1 = rng.next();
+                const vec3 other = uniformSphere(d0, d1);
+                for (const vec3& wi : {pdfR > 0.0f ? wiR : other, other})
+                {
+                    const OpenPBR_DiffuseSpecular valueR = ucr_reference::openpbr_eval(reference, wi);
+                    const OpenPBR_DiffuseSpecular valueF = ucr_fast::openpbr_eval(fast, wi);
+                    ++compared;
+                    if (!sameVec(valueR.diffuse, valueF.diffuse) || !sameVec(valueR.specular, valueF.specular))
+                        differs(m, "value");
+                    ++compared;
+                    if (!sameFloat(ucr_reference::openpbr_pdf(reference, wi), ucr_fast::openpbr_pdf(fast, wi)))
+                        differs(m, "pdf");
+                }
+            }
+        }
+    }
+    check(different == 0, "fast bsdf is the reference bsdf in " + std::to_string(compared) + " comparisons over " +
+                              std::to_string(materials.size()) + " materials (" + std::to_string(different) +
+                              " differ" + (first.empty() ? "" : ", first the " + first) + ")");
 }
 
 UsdStageRefPtr makeFurnaceStage(const std::string& shaderId,
@@ -366,9 +529,12 @@ UsdStageRefPtr makeFurnaceStage(const std::string& shaderId,
     return stage;
 }
 
-double renderSphereMean(UsdStageRefPtr stage, int samples, Image* outColor = nullptr)
+double renderSphereMean(UsdStageRefPtr stage, int samples, Image* outColor = nullptr, const char* bsdf = nullptr,
+                        std::string* renderedBy = nullptr)
 {
     Viewport vp(stage, GfVec3d(0, 0, 4), samples, {});
+    if (bsdf)
+        vp.set("ucr:bsdf", VtValue(std::string(bsdf)));
     vp.set("ucr:clampIndirect", VtValue(0.0f));
     vp.set("ucr:glossyFilter", VtValue(0.0f));
     vp.set("ucr:maxBounces", VtValue(16));
@@ -376,6 +542,8 @@ double renderSphereMean(UsdStageRefPtr stage, int samples, Image* outColor = nul
     const Image& color = frame.at("color");
     if (outColor)
         *outColor = color;
+    if (renderedBy)
+        *renderedBy = vp.backend();
     // Sample central 32x32 disk inside the sphere silhouette (away from edges).
     double sum = 0.0;
     size_t count = 0;
@@ -773,15 +941,85 @@ void runRenderedChiangHairFurnaceTest()
           "furnace chiang_hair_curve: mean=" + std::to_string(mean) + " (expected 1.0 +/- 0.03)");
 }
 
+// And in images: the render setting ucr:bsdf chooses between the two, and an image is the same
+// with either. Value for value, so only where a render gives the same image every time: on the
+// CPU, and on a GPU that renders with the kernels for the scene from the first sample
+// (always: the test was started with --sync for that, as optix_bsdf_sync_test is with
+// UCR_OPTIX_SPECIALISE=wait). A GPU that starts with the kernels for every scene and goes on with
+// the scene's own when they are compiled gives images that differ in a few paths from run to run,
+// whichever BSDF, and on OptiX the fast BSDF is in the scene's kernels alone.
+void runRenderedFastAgainstReferenceTest(bool always)
+{
+    struct RenderedCase
+    {
+        const char* name;
+        std::vector<std::pair<std::string, VtValue>> params;
+        bool everyFeature;
+    };
+    const GfVec3f white(1.0f, 1.0f, 1.0f), albedo(0.65f, 0.35f, 0.25f), tint(0.4f, 0.7f, 0.9f);
+    const std::vector<RenderedCase> cases = {
+        {"plastic", {{"base_color", VtValue(albedo)}, {"specular_roughness", VtValue(0.35f)}}, false},
+        {"metal", {{"base_color", VtValue(albedo)}, {"base_metalness", VtValue(1.0f)}, {"specular_roughness", VtValue(0.3f)}}, false},
+        {"half_metal_coat_fuzz",
+         {{"base_color", VtValue(albedo)}, {"base_metalness", VtValue(0.5f)}, {"coat_weight", VtValue(0.7f)},
+          {"coat_color", VtValue(tint)}, {"fuzz_weight", VtValue(0.5f)}, {"fuzz_color", VtValue(white)}}, false},
+        {"solid_glass",
+         {{"transmission_weight", VtValue(1.0f)}, {"transmission_color", VtValue(tint)}, {"specular_roughness", VtValue(0.15f)}}, false},
+        {"dispersive_glass",
+         {{"transmission_weight", VtValue(1.0f)}, {"specular_roughness", VtValue(0.05f)}, {"specular_ior", VtValue(1.65f)},
+          {"transmission_dispersion_scale", VtValue(1.0f)}, {"transmission_dispersion_abbe_number", VtValue(15.0f)}}, false},
+        {"subsurface", {{"subsurface_weight", VtValue(1.0f)}, {"subsurface_color", VtValue(albedo)}}, false},
+        {"thin_glass",
+         {{"transmission_weight", VtValue(1.0f)}, {"transmission_color", VtValue(tint)}, {"specular_roughness", VtValue(0.2f)},
+          {"geometry_thin_walled", VtValue(true)}}, false},
+        {"thin_subsurface",
+         {{"subsurface_weight", VtValue(0.8f)}, {"subsurface_color", VtValue(albedo)}, {"base_color", VtValue(tint)},
+          {"geometry_thin_walled", VtValue(true)}}, false},
+        {"plastic_among_every_feature", {{"base_color", VtValue(albedo)}, {"specular_roughness", VtValue(0.35f)}}, true},
+    };
+    for (const RenderedCase& rc : cases)
+    {
+        Image reference, fast;
+        std::string backend;
+        renderSphereMean(makeFurnaceStage("ND_open_pbr_surface_surfaceshader", rc.params, rc.everyFeature), 16, &reference,
+                         "reference", &backend);
+        if (!always && backend != "cpu")
+        {
+            std::printf("images with ucr:bsdf=fast are not compared on the %s backend without --sync\n", backend.c_str());
+            return;
+        }
+        renderSphereMean(makeFurnaceStage("ND_open_pbr_surface_surfaceshader", rc.params, rc.everyFeature), 16, &fast,
+                         "fast");
+        size_t different = 0;
+        double lit = 0.0;
+        for (size_t i = 0; i < reference.size() && i < fast.size(); ++i)
+        {
+            different += sameFloat(reference[i], fast[i]) ? 0 : 1;
+            lit += double(reference[i]);
+        }
+        check(reference.size() == fast.size() && !reference.empty() && lit > 0.0 && different == 0,
+              std::string("image with ucr:bsdf=fast is the one with reference: ") + rc.name + " (" +
+                  std::to_string(different) + " of " + std::to_string(reference.size()) + " values differ)");
+    }
+}
+
 }  // namespace
 
-int main()
+// bsdf_test [--sync]: everything, or what holds the fast BSDF to the reference one alone.
+int main(int argc, char** argv)
 {
-    runDirectBsdfTests();
-    runWavelengthTests();
-    runDirectChiangHairTests();
-    runRenderedFurnaceTests();
-    runRenderedChiangHairFurnaceTest();
-    runSpecializationInvarianceTest();
+    const bool syncOnly = argc > 1 && std::strcmp(argv[1], "--sync") == 0;
+    runFastAgainstReferenceTests();
+    runRenderedFastAgainstReferenceTest(syncOnly);
+    if (!syncOnly)
+    {
+        runDirectBsdfTests(false);
+        runDirectBsdfTests(true);
+        runWavelengthTests();
+        runDirectChiangHairTests();
+        runRenderedFurnaceTests();
+        runRenderedChiangHairFurnaceTest();
+        runSpecializationInvarianceTest();
+    }
     return failures == 0 ? 0 : 1;
 }

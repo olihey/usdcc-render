@@ -12,6 +12,7 @@
 #define UCR_TARGET_CPU 1
 
 #define ucr_device_fn inline
+#define ucr_device_call_fn inline  // a function of its own where that pays (compat/cuda.h)
 #define ucr_global
 #define ucr_constant const
 #define ucr_private

@@ -53,6 +53,10 @@ struct FrameRequest
     bool pathGuiding = false;
     // Unbiased cascade firefly re-weighting (kernel/film/film.h, Zirr et al. 2018).
     bool fireflyReweight = false;
+    // Surfaces are shaded by the fast BSDF, which gives the reference's numbers for less
+    // (kernel/closure/bsdf.h), and not by the reference one. A backend that has only the reference
+    // renders with that.
+    bool fastBsdf = true;
     // Motion blur: when the frame itself is, from 0 where the shutter opens to 1 where it closes, and
     // clipToWorld at even times of the shutter, 16 floats each (up to UCR_MAX_CAMERA_KEYS); empty
     // when the camera stands still. The scene's meshes and instances have their own keys.

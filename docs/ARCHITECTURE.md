@@ -380,9 +380,16 @@ backend starts (`device/optix/cuda_api.h`), so one build runs on machines with a
   adaptive error and stop). The launch parameters (`launch.h`) carry the same frame parameters, scene
   view, film and AOV frame as the other backends. NVRTC compiles them rather than `nvcc`, for its
   `--device-as-default-execution-space`: the kernels and the vendored OpenPBR and OpenQMC have no
-  `__device__` on their functions, and so stay unchanged. They are PTX, not OptiX-IR: OptiX 9.1 makes
-  modules of NVRTC's OptiX-IR but links no pipeline of them. Two PTX files, each with one copy of the
+  `__device__` on their functions, and so stay unchanged. Two PTX files, each with one copy of the
   path tracer: the film's programs and those of interactive frames (`UCR_OPTIX_INTERACTIVE_PROGRAMS`).
+  The film's are there a third time as OptiX-IR, `ucr_kernels.optixir`, for a scene's features to be
+  bound in. OptiX 9.1 links a pipeline of NVRTC's OptiX-IR only with every function inline
+  (`UCR_CUDA_FORCE_INLINE`): where NVRTC leaves a function as one and a struct of more than 128 bytes
+  is copied in it or passed on by value, as the scene view is to the light sampling, a small module
+  does not compile or crashes the driver, and the kernels make a module of which no pipeline links
+  ("COMPILE ERROR: failed to create pipeline" is all OptiX says). As PTX the same functions are fine.
+  All inline, the OptiX-IR takes OptiX 171 s with every feature bound, so the pipelines for every
+  scene stay PTX; for one scene's features it takes 15 to 30 s.
   OptiX compiles each on first use (32-36 s) and keeps it in its disk cache; together
   they took 66 s, which a first image would have waited for. The interactive one compiles on a thread
   of its own when frames are first wanted, and until it is there changes go to the film. No fused multiply-adds, no fast math (`UCR_CUDA_FMAD`,
@@ -428,9 +435,25 @@ curves), except under path guiding, whose atomic training sums arrive in another
 other ways (the mean is 0.0–0.3% apart). Converged, with different seeds, OptiX is as far from the
 CPU as the CPU is from itself (`optix_converged_test`). [PARITY.md](PARITY.md) has the method and
 figures.
-`m1_features` at 1280×720 takes 21.9 ms per sample on an RTX 4090, against 182 ms on the CPU with
-32 threads; nothing is tuned yet (no shader execution reordering, no specialisation, software texture
-filtering).
+`m1_features` at 1280×720 takes 21.9 ms per sample on an RTX 4090 with the kernels for every scene,
+against 182 ms on the CPU with 32 threads, and 5.8 ms with kernels compiled for what the scene uses
+(`src/device/optix/kernel_compiler.h`): NVRTC compiles the sources for the scene's features in the
+background, with every function inlined, and the film moves to their pipeline when it is there, as on
+Metal. Over the test scenes that is 1.4 to 6 times as fast (m2_materials, which uses nearly every
+feature, gains least). It takes the headers of OptiX on the machine (`OPTIX_ROOT`), which its licence
+keeps out of a package; NVRTC is installed with the plugin, and `kernel/compat/cuda_std` stands in for
+the CUDA toolkit's `vector_types.h` and `cuda_fp16.h`, which OpenPBR's interop and OptiX's headers
+include (NVRTC has the vector types itself; the PTX is the same byte for byte). Without the headers
+the features are a bound value of the kernels for every scene, which OptiX then compiles for
+them: 1.4 to 2.2 times as fast from the OptiX-IR kernels (m1_features 11.3 ms), of which OptiX takes
+more than from the PTX ones (1.3 to 1.7 times, 13.8 ms; `UCR_OPTIX_IR=0`), but not what NVRTC takes
+when it is told the features as it compiles. What it takes for OptiX-IR to link is in
+`cmake/UcrCuda.cmake`.
+Shader execution reordering after each traversal, by hit and material, was 16 to 140% slower in the
+kernels for every scene, which have none. Of the kernels compiled for a scene there are two sets, one
+that reorders threads by hit or miss after each ray of a path but the first: the device times both on
+the film's own samples and keeps the faster (`OptixDevice::timedPipeline`). Textures are filtered in
+software.
 
 Interactive frames at 1280×720 (`latency_test`, RTX 4090 shared with another program): 16–19 ms while
 the camera moves, 16–18 ms while a prim moves or a colour changes; they have 16–21 dB less error than
@@ -747,6 +770,16 @@ HdMaterialNetwork2
   `src/third_party/openpbr` with MSL shims in `kernel/closure/openpbr.h`. Its four feature
   toggles (coat and fuzz, dispersion, translucency, metallic) are Metal function constants; the
   path-trace pipeline is specialised for the features the scene's materials use and cached.
+- **Two BSDFs** behind the render setting `ucr:bsdf`, which the path tracer reaches through
+  `kernel/closure/bsdf.h`. `reference` is Adobe's code as it comes and what is correct. `fast`,
+  the default, is the reference's layers from the prepared BSDF up (prepare, coat, fuzz), compiled
+  a second time in a namespace of their own around `kernel/closure/openpbr_fast_aggregate.h`: the reference's six
+  base lobes, of which a hit sets up and walks only those its material has, and a kernel that
+  knows its scene has no thin-walled material has no thin-wall lobes at all. A lobe that is left
+  out adds nothing in the reference, so `fast` gives its numbers exactly; `bsdf_test` compares the
+  two value for value and image for image. The OptiX kernels compiled for a scene hold the one
+  that was asked for, the CPU's hold both and branch per hit, and Metal's and the OptiX kernels
+  for every scene hold the reference alone (`docs/PERFORMANCE_PLAN.md`, phase 3).
 - Not done yet: MSL generation per material (the interpreter is fast enough so far), `bump` and
   `heighttonormal` (need derivatives), hex tiling, flakes, hair nodes, texture filtering by ray
   footprint (the finest level is sampled and pixel samples filter it).

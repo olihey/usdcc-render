@@ -32,6 +32,7 @@ class HdCamera;
     ((fireflyReweight, "ucr:fireflyReweight")) \
     ((glossyFilter, "ucr:glossyFilter"))  \
     ((pathGuiding, "ucr:pathGuiding"))    \
+    ((bsdf, "ucr:bsdf"))                  \
     ((seed, "ucr:seed"))                  \
     ((motionBlur, "ucr:motionBlur"))      \
     ((depthOfField, "ucr:depthOfField"))  \

@@ -369,7 +369,8 @@ UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, 
     params.volumeCount = counts.volumes;
     params.debugView = request.debugView;
     const bool domeSeen = request.domeVisibleToCamera && !(scene && scene->domeIsDefault);
-    params.flags = (domeSeen ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u) | (counts.cutouts ? UCR_FRAME_HAS_CUTOUTS : 0u);
+    params.flags = (domeSeen ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u) | (counts.cutouts ? UCR_FRAME_HAS_CUTOUTS : 0u) |
+                   (request.fastBsdf ? UCR_FRAME_FAST_BSDF : 0u);
     params.textureCount = counts.textures;
     params.noiseThreshold = std::max(request.noiseThreshold, 0.0f);
     params.minSamples = std::max<uint32_t>(request.minSamples, 2);

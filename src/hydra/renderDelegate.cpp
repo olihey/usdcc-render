@@ -103,6 +103,8 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
     // UCR_BACKEND sets the default backend, for tests and machines without a usable GPU, and
     // UCR_VIEWPORT_DENOISE=0 leaves viewports as rendered, for tests that compare pixels.
     const std::string backend = TfGetenv("UCR_BACKEND", "auto");
+    // UCR_BSDF sets the default of ucr:bsdf, for tests that render everything with either.
+    const std::string bsdf = TfGetenv("UCR_BSDF", "fast");
     return {
         {"Backend (auto, metal, optix, cpu)", HdUcrSettingsTokens->backend, VtValue(backend)},
         {"Samples per pixel", HdUcrSettingsTokens->maxSamples, VtValue(256)},
@@ -113,6 +115,7 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Firefly re-weighting (asymptotically unbiased)", HdUcrSettingsTokens->fireflyReweight, VtValue(false)},
         {"Glossy filter (0 = off)", HdUcrSettingsTokens->glossyFilter, VtValue(1.0f)},
         {"Path guiding", HdUcrSettingsTokens->pathGuiding, VtValue(false)},
+        {"BSDF (reference, fast)", HdUcrSettingsTokens->bsdf, VtValue(bsdf)},
         {"Motion blur (as the camera's shutter)", HdUcrSettingsTokens->motionBlur, VtValue(true)},
         {"Depth of field (as the camera's f-stop and focus distance)", HdUcrSettingsTokens->depthOfField, VtValue(true)},
         {"Edge length of refined surfaces in pixels (0 = as the complexity)", HdUcrSettingsTokens->edgePixels,

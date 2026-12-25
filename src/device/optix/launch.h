@@ -57,5 +57,11 @@ struct UcrOptixLaunch
     // an any-hit program, which compares the instance's whole linkMask.
     uint32_t linkAnyHit;
     uint8_t linkVisibility[32];
+    // The features (UCR_FEATURE_*) the pipeline launched is for: every one, or those of a scene and a
+    // frame alone. The film's kernels for every scene read them here (UCR_OPTIX_BOUND_FEATURES in
+    // kernels.cu), and a pipeline of theirs can have the value bound, a constant its module is
+    // compiled for; kernels compiled for a scene (kernel_compiler.h) have it from the compiler
+    // and read nothing.
+    uint32_t features;
     UcrOptixInteractive interactive;
 };

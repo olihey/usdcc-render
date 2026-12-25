@@ -266,6 +266,11 @@ if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
     add_test(NAME golden_test
              COMMAND parity_test --test golden --goldens "${CMAKE_CURRENT_SOURCE_DIR}/golden" "${_scenes}")
     ucr_test_env(golden_test ENV UCR_VIEWPORT_DENOISE=0)
+    # That is with the fast BSDF, the default of ucr:bsdf, against images the reference BSDF
+    # rendered. And with the reference one (UCR_BSDF sets the default).
+    add_test(NAME reference_bsdf_golden_test
+             COMMAND parity_test --test golden --goldens "${CMAKE_CURRENT_SOURCE_DIR}/golden" "${_scenes}")
+    ucr_test_env(reference_bsdf_golden_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BSDF=reference)
 endif()
 
 # Open Image Denoise for the denoised viewport, where the build knows of one: named by
@@ -349,6 +354,13 @@ if(UCR_ENABLE_OPTIX)
         add_test(NAME optix_converged_test COMMAND parity_test --test optix --converged "${_scenes}")
         ucr_test_env(optix_parity_test optix_converged_test ENV UCR_VIEWPORT_DENOISE=0)
         set_tests_properties(optix_parity_test optix_converged_test PROPERTIES LABELS gpu)
+        # The same stages with the fast BSDF (the default of ucr:bsdf) in the kernels that have it on
+        # OptiX from the first sample, and with the reference BSDF on both.
+        add_test(NAME optix_fast_bsdf_parity_test COMMAND parity_test --test optix "${_scenes}")
+        ucr_test_env(optix_fast_bsdf_parity_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BSDF=fast UCR_OPTIX_SPECIALISE=wait)
+        add_test(NAME optix_reference_bsdf_parity_test COMMAND parity_test --test optix "${_scenes}")
+        ucr_test_env(optix_reference_bsdf_parity_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BSDF=reference)
+        set_tests_properties(optix_fast_bsdf_parity_test optix_reference_bsdf_parity_test PROPERTIES LABELS gpu)
     endif()
     add_test(NAME optix_curves_test COMMAND curves_test)
     add_test(NAME optix_motion_test COMMAND motion_test)
@@ -371,6 +383,13 @@ if(UCR_ENABLE_OPTIX)
     endif()
     ucr_test_env(${_optix_tests} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
     set_tests_properties(${_optix_tests} PROPERTIES LABELS gpu)
+    # The fast BSDF against the reference one (ucr:bsdf) in the kernels that have it on OptiX: those
+    # compiled for a scene, which UCR_OPTIX_SPECIALISE=wait renders with from the first sample.
+    # Without the kernels that reorder threads, which would be compiled for every material too.
+    add_test(NAME optix_bsdf_sync_test COMMAND bsdf_test --sync)
+    ucr_test_env(optix_bsdf_sync_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix UCR_OPTIX_SPECIALISE=wait
+                 UCR_OPTIX_REORDER=0)
+    set_tests_properties(optix_bsdf_sync_test PROPERTIES LABELS gpu)
 
     # Frames while navigating, with OptiX's temporal denoiser in MetalFX's place, under the same
     # budgets as on Metal but the first image's: CUDA and OptiX take 0.2-0.3 s to start, and that

@@ -10,7 +10,28 @@
 
 #define UCR_TARGET_CUDA 1
 
+// UCR_CUDA_FORCE_INLINE: every function of the kernels goes into its caller, whatever NVRTC makes of
+// its size. A call that stays costs more on a GPU than on a processor. For kernels compiled for
+// one scene's features (device/optix/kernel_compiler.h), which are small enough: those for every
+// scene take six times as long to compile with it, and gain a tenth.
+#ifdef UCR_CUDA_FORCE_INLINE
+#define ucr_device_fn __forceinline__
+#else
 #define ucr_device_fn inline
+#endif
+// UCR_CUDA_CALLS: the few functions marked ucr_device_call_fn stay functions that are called. OptiX
+// keeps a thread's stack across each trace, and moves it when threads are reordered; what a
+// called function has on it is not part of that (the material interpreter's registers, 1.5 KB).
+// An argument larger than a vector is on the caller's stack, though: UCR_DEVICE_CALLS says to
+// pass such a function what it can make its own of (kernel/integrator/path_trace.h).
+// For the kernels compiled for one scene: of OptiX-IR no pipeline links with such a function
+// (cmake/UcrCuda.cmake).
+#ifdef UCR_CUDA_CALLS
+#define ucr_device_call_fn __attribute__((noinline))
+#define UCR_DEVICE_CALLS 1
+#else
+#define ucr_device_call_fn ucr_device_fn
+#endif
 #define ucr_global
 #define ucr_constant const
 #define ucr_private

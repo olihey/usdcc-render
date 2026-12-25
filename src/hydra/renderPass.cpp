@@ -450,6 +450,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.fireflyReweight =
         _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->fireflyReweight, false);
     request.pathGuiding = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->pathGuiding, false);
+    request.fastBsdf = _renderDelegate->GetRenderSetting<std::string>(
+                           HdUcrSettingsTokens->bsdf, TfGetenv("UCR_BSDF", "fast")) == "fast";
     request.seed = uint32_t(std::max(0, _renderDelegate->GetRenderSetting<int>(HdUcrSettingsTokens->seed, 0)));
     request.glossyFilter = std::clamp(
         _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->glossyFilter, 1.0f), 0.0f, 1.0f);

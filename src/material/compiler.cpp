@@ -3130,6 +3130,8 @@ bool Compilation::run()
             features |= UCR_FEATURE_METALLIC;
         if (used(UCR_SLOT_THIN_FILM_WEIGHT))
             _result->flags |= UCR_MATERIAL_HAS_THIN_FILM;
+        if (used(UCR_SLOT_GEOMETRY_THIN_WALLED))
+            _result->flags |= UCR_MATERIAL_THIN_WALLED;
     }
     _result->flags |= features << UCR_MATERIAL_FEATURE_SHIFT;
     return known;

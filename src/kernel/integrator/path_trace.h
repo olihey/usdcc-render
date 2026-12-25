@@ -10,6 +10,7 @@
 //                        float out[4])
 #pragma once
 
+#include "kernel/closure/bsdf.h"
 #include "kernel/closure/chiang_hair.h"
 #include "kernel/closure/openpbr.h"
 #include "kernel/closure/wavelength.h"
@@ -54,9 +55,15 @@ constant bool ucr_feature_curves = is_function_constant_defined(ucr_feature_curv
 constant bool ucr_feature_motion_fc [[function_constant(12)]];
 constant bool ucr_feature_motion = is_function_constant_defined(ucr_feature_motion_fc) ? ucr_feature_motion_fc : false;
 #else
+#ifndef ucr_feature_interactive
 #define ucr_feature_interactive ((params.flags & UCR_FRAME_INTERACTIVE) != 0u)
+#endif
+#ifndef ucr_feature_curves
 #define ucr_feature_curves true
+#endif
+#ifndef ucr_feature_motion
 #define ucr_feature_motion true
+#endif
 #endif
 
 // What the first hit of a pixel's sample writes besides colour.
@@ -1027,6 +1034,55 @@ ucr_device_fn void ucr_write_dome_aovs(ucr_float3 c, ucr_private UcrAovPixel& ao
         }
 }
 
+// What a called function (ucr_device_call_fn) is given of the scene and of a surface. An argument
+// the size of either would be on the caller's stack, which the call is there to keep small. So a
+// device whose calls are calls (UCR_DEVICE_CALLS) passes the scene as what the function makes it
+// from again, UcrSceneKey with ucr_scene_key and ucr_scene_of, which the device has
+// (device/optix/kernels.cu), and the hit, of which the function finds the surface a second time.
+#ifdef UCR_DEVICE_CALLS
+#define UCR_SURFACE_PARAMETER UcrHit hit, ucr_float3 origin
+#define UCR_SURFACE_ARGUMENT(surface, hit, origin) hit, origin
+#else
+typedef UcrSceneView UcrSceneKey;
+ucr_device_fn UcrSceneKey ucr_scene_key(UcrSceneView scene)
+{
+    return scene;
+}
+ucr_device_fn UcrSceneView ucr_scene_of(UcrSceneKey key)
+{
+    return key;
+}
+#define UCR_SURFACE_PARAMETER UcrSurface surface
+#define UCR_SURFACE_ARGUMENT(surface, hit, origin) surface
+#endif
+
+// Runs a material's program at a surface, into slots, which have its constants. With footprint, textures
+// are filtered over what the ray's differentials or its cone cover there. Called, not inlined, where
+// that keeps the interpreter's registers out of what a thread carries (compat/cuda.h).
+template <typename Textures>
+ucr_device_call_fn void ucr_material_inputs(UcrSceneKey sceneKey, ucr_private Textures& textures, float timeCode,
+                                            UCR_SURFACE_PARAMETER, float t, ucr_float3 direction, bool footprint,
+                                            ucr_private const UcrRayDiff& rayDiff, float coneRadius,
+                                            uint32_t codeOffset, uint32_t codeCount, uint32_t constOffset,
+                                            ucr_private float* slots)
+{
+    const UcrSceneView scene = ucr_scene_of(sceneKey);
+#ifdef UCR_DEVICE_CALLS
+    const UcrSurface surface = ucr_surface_at(scene, hit, origin, direction);
+#endif
+    UcrShadingEnv<Textures> env;
+    env.mesh = scene.meshes[surface.mesh];
+    env.instance = scene.instances[surface.instance];
+    if (ucr_feature_motion && env.instance.motionKeys > 1u)
+        ucr_move_instance(scene, env.instance);
+    env.surface = surface;
+    if (footprint)
+        ucr_surface_uv_diffs(scene, env.instance, env.mesh, t, direction, rayDiff, coneRadius, env.surface);
+    env.textures = &textures;
+    env.timeCode = timeCode;
+    ucr_material_run(scene.materialCode + codeOffset, codeCount, scene.materialConstants + constOffset, slots, env);
+}
+
 // The fraction of light a shadow ray carries over tMax: 0 behind an opaque surface, else the
 // product of the transparencies of the cut-outs it passes.
 template <typename Tracer, typename Textures>
@@ -1055,16 +1111,10 @@ ucr_device_fn float ucr_shadow_transmittance(ucr_constant UcrFrameParams& params
             float slots[UCR_SLOT_STORAGE];
             for (int k = 0; k < UCR_SLOT_STORAGE; ++k)
                 slots[k] = material.slots[k];
-            UcrShadingEnv<Textures> env;
-            env.mesh = scene.meshes[surface.mesh];
-            env.instance = scene.instances[surface.instance];
-            if (ucr_feature_motion && env.instance.motionKeys > 1u)
-                ucr_move_instance(scene, env.instance);
-            env.surface = surface;
-            env.textures = &textures;
-            env.timeCode = params.frame;
-            ucr_material_run(scene.materialCode + material.codeOffset, material.codeCount,
-                             scene.materialConstants + material.constOffset, slots, env);
+            const UcrRayDiff none = ucr_make_empty_ray_diff();
+            ucr_material_inputs(ucr_scene_key(scene), textures, params.frame, UCR_SURFACE_ARGUMENT(surface, hit, origin),
+                                hit.t, direction, false, none, 0.0f, material.codeOffset, material.codeCount,
+                                material.constOffset, slots);
             opacity = slots[UCR_SLOT_GEOMETRY_OPACITY];
         }
         transmittance *= 1.0f - clamp(opacity, 0.0f, 1.0f);
@@ -1610,19 +1660,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         for (int i = 0; i < UCR_SLOT_STORAGE; ++i)
             slots[i] = material.slots[i];
         if (material.codeCount > 0u)
-        {
-            UcrShadingEnv<Textures> env;
-            env.mesh = scene.meshes[surface.mesh];
-            env.instance = scene.instances[surface.instance];
-            if (ucr_feature_motion && env.instance.motionKeys > 1u)
-                ucr_move_instance(scene, env.instance);
-            env.surface = surface;
-            ucr_surface_uv_diffs(scene, env.instance, env.mesh, hit.t, direction, rayDiff, hitConeRadius, env.surface);
-            env.textures = &textures;
-            env.timeCode = params.frame;
-            ucr_material_run(scene.materialCode + material.codeOffset, material.codeCount,
-                             scene.materialConstants + material.constOffset, slots, env);
-        }
+            ucr_material_inputs(ucr_scene_key(scene), textures, params.frame, UCR_SURFACE_ARGUMENT(surface, hit, origin),
+                                hit.t, direction, true, rayDiff, hitConeRadius, material.codeOffset, material.codeCount,
+                                material.constOffset, slots);
 
         // Cut-outs: the path passes through with the probability of transparency.
         if ((material.flags & UCR_MATERIAL_HAS_OPACITY) != 0u)
@@ -1829,9 +1869,10 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 rgbWavelengths = ucr_sample_rgb_wavelengths(wu0, wu1, wu2);
                 hasRgbWavelengths = true;
             }
-            const OpenPBR_PreparedBsdf prepared = openpbr_prepare(
-                inputs, throughput, ucr_feature_wavelengths ? rgbWavelengths : OpenPBR_BaseRgbWavelengths_nm,
-                OpenPBR_VacuumIor, wo);
+            // The reference BSDF or the fast one (kernel/closure/bsdf.h).
+            const UcrBsdf prepared = ucr_bsdf_prepare(
+                ucr_feature_fast_bsdf, inputs, throughput,
+                ucr_feature_wavelengths ? rgbWavelengths : OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
 
             // Guiding where the surface scatters widely (diffuse or rough, not transmissive), from
             // the vertices that still train the grid; it samples once its cell has learnt enough
@@ -1859,7 +1900,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
 
             // Emission, weighted against next event estimation when it samples this triangle.
             float emissionWeight = 1.0f;
-            if (ucr_feature_emitters && !primary && scatterPdf > 0.0f && ucr_luminance(prepared.emission) > 0.0f)
+            if (ucr_feature_emitters && !primary && scatterPdf > 0.0f && ucr_luminance(ucr_bsdf_emission(prepared)) > 0.0f)
             {
                 const uint32_t offset = scene.instances[surface.instance].emitterOffset;
                 if (offset != UCR_NO_EMITTER)
@@ -1871,7 +1912,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                     emissionWeight = ucr_power_heuristic(scatterPdf, pick * lightPdf);
                 }
             }
-            const ucr_float3 emitted = ucr_clamp_indirect(throughput * prepared.emission * emissionWeight, clampHere);
+            const ucr_float3 emitted = ucr_clamp_indirect(throughput * ucr_bsdf_emission(prepared) * emissionWeight, clampHere);
             radiance += emitted;
             if (ucr_feature_aovs)
                 aov.add(emitted, UCR_LPE_END_EMISSION);
@@ -1961,7 +2002,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 lightDistance = ls.distance;
                 if (ls.pdf > 0.0f && (transmissive || dot(toLight, surface.geometricNormal) > 0.0f))
                 {
-                    OpenPBR_DiffuseSpecular lobes = openpbr_eval(prepared, toLight);
+                    OpenPBR_DiffuseSpecular lobes = ucr_bsdf_eval(prepared, toLight);
                     if (ls.diffuse != 1.0f || ls.specular != 1.0f)
                     {
                         lobes.diffuse *= ls.diffuse;
@@ -1975,7 +2016,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                         float w = 1.0f;
                         if (!ls.delta && shadowMask == UCR_LINK_ALL)
                         {
-                            float scatterPdfToLight = openpbr_pdf(prepared, toLight);
+                            float scatterPdfToLight = ucr_bsdf_pdf(prepared, toLight);
                             if (guideProb > 0.0f)
                                 scatterPdfToLight =
                                     guideProb * ucr_guide_product_pdf(scene.guide, guideCell, n, guideInvZ, toLight) +
@@ -2007,10 +2048,10 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             {
                 float guidePdf = 0.0f;
                 wi = ucr_guide_product_sample(scene.guide, guideCell, n, guideZ, r0, r1, guidePdf);
-                pdf = guideProb * guidePdf + (1.0f - guideProb) * openpbr_pdf(prepared, wi);
+                pdf = guideProb * guidePdf + (1.0f - guideProb) * ucr_bsdf_pdf(prepared, wi);
                 if (pdf > 0.0f)
                 {
-                    scattered = openpbr_eval(prepared, wi);
+                    scattered = ucr_bsdf_eval(prepared, wi);
                     sampleWeight = openpbr_get_sum_of_diffuse_specular(scattered) / pdf;
                 }
                 lobe = OpenPBR_BsdfLobeTypeReflection |
@@ -2018,7 +2059,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             }
             else
             {
-                openpbr_sample(prepared, ucr_make_float3(r0, r1, r2), wi, scattered, pdf, lobe);
+                ucr_bsdf_sample(prepared, ucr_make_float3(r0, r1, r2), wi, scattered, pdf, lobe);
                 sampleWeight = openpbr_get_sum_of_diffuse_specular(scattered);
                 if (guideProb > 0.0f && pdf > 0.0f)
                 {
@@ -2036,7 +2077,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             }
             enteredVolume = volumetric && pdf > 0.0f;
             if (enteredVolume)
-                nextVolume = prepared.volume;
+                nextVolume = ucr_bsdf_volume(prepared);
             bounceRoughness = (lobe & (OpenPBR_BsdfLobeTypeDiffuse | OpenPBR_BsdfLobeTypeVolume)) != 0u ? 1.0f
                               : (lobe & OpenPBR_BsdfLobeTypeSpecular) != 0u ? 0.0f
                                                                              : inputs.specular_roughness;

@@ -62,6 +62,9 @@ def environment(build, entries):
     """What ctest gives the tests: the build's plugin, and OpenUSD's libraries (and CUDA's) to load."""
     env = dict(os.environ)
     env.setdefault("PXR_PLUGINPATH_NAME", os.path.join(build, "plugin", "usd"))
+    # The film's kernels for the scene's features from the first sample on, not the ones for every
+    # scene while those compile: one kind of kernel for a timing.
+    env.setdefault("UCR_OPTIX_SPECIALISE", "wait")
     usd = entries.get("UCR_PXR_ROOT", "")
     if platform.system() == "Windows":
         paths = [os.path.join(usd, "bin"), os.path.join(usd, "lib"), entries.get("CUDAToolkit_BIN_DIR", "")]

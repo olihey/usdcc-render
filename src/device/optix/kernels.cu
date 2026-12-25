@@ -5,14 +5,83 @@
 // generation programs too, launched on their own.
 #include <optix.h>
 
+#include "kernel/material/material_types.h"
+
+// What a scene and a frame use (UCR_FEATURE_*), which Metal's kernels have as function constants.
+// UCR_OPTIX_FEATURES=<bits>: the kernels are compiled for those alone, by NVRTC where the image is
+// rendered (kernel_compiler.h). UCR_OPTIX_BOUND_FEATURES: they are for every scene and read the
+// bits from the launch parameters, which a pipeline can bind to one value (optix_pipeline.h): the
+// film's kernels that come with the plugin. With neither, every feature is there.
+// Ahead of every header of the kernels, the launch parameters' among them: each has its own switch
+// where none is defined yet.
+#if defined(UCR_OPTIX_FEATURES) || defined(UCR_OPTIX_BOUND_FEATURES)
+#ifdef UCR_OPTIX_FEATURES
+#define UCR_OPTIX_HAS(bit) (((UCR_OPTIX_FEATURES) & (bit)) != 0u)
+#else
+static __forceinline__ __device__ unsigned int ucr_optix_features();  // of ucr_launch, below
+#define UCR_OPTIX_HAS(bit) ((ucr_optix_features() & (bit)) != 0u)
+#endif
+#define ucr_feature_coat_fuzz UCR_OPTIX_HAS(UCR_FEATURE_COAT_FUZZ)
+#define ucr_feature_dispersion UCR_OPTIX_HAS(UCR_FEATURE_DISPERSION)
+#define ucr_feature_translucency UCR_OPTIX_HAS(UCR_FEATURE_TRANSLUCENCY)
+#define ucr_feature_metallic UCR_OPTIX_HAS(UCR_FEATURE_METALLIC)
+#define ucr_feature_wavelengths UCR_OPTIX_HAS(UCR_FEATURE_WAVELENGTHS)
+#define ucr_feature_local_lights UCR_OPTIX_HAS(UCR_FEATURE_LOCAL_LIGHTS)
+#define ucr_feature_dome_texture UCR_OPTIX_HAS(UCR_FEATURE_DOME_TEXTURE)
+#define ucr_feature_emitters UCR_OPTIX_HAS(UCR_FEATURE_EMITTERS)
+#define ucr_feature_cutouts UCR_OPTIX_HAS(UCR_FEATURE_CUTOUTS)
+#define ucr_feature_curves UCR_OPTIX_HAS(UCR_FEATURE_CURVES)
+#define ucr_feature_motion UCR_OPTIX_HAS(UCR_FEATURE_MOTION)
+#define ucr_feature_volumes UCR_OPTIX_HAS(UCR_FEATURE_VOLUMES)
+#define ucr_feature_aovs (UCR_OPTIX_HAS(UCR_FEATURE_AOVS) && aov.frame != nullptr)
+#define ucr_feature_guiding (UCR_OPTIX_HAS(UCR_FEATURE_GUIDING) && scene.guide.keys != nullptr)
+#define ucr_feature_reuse (UCR_OPTIX_HAS(UCR_FEATURE_REUSE) && scene.reuse.now != nullptr)
+#define ucr_feature_cache (UCR_OPTIX_HAS(UCR_FEATURE_CACHE) && scene.cache.parameters != nullptr)
+#define ucr_feature_interactive \
+    (UCR_OPTIX_HAS(UCR_FEATURE_INTERACTIVE) && (params.flags & UCR_FRAME_INTERACTIVE) != 0u)
+#endif
+// The fast BSDF or the reference one (kernel/closure/bsdf.h): the kernels compiled for a scene hold
+// the one that was asked for. Those for every scene hold the reference, which renders the same
+// while a scene's own are compiled.
+#if defined(UCR_OPTIX_FEATURES) && ((UCR_OPTIX_FEATURES) & UCR_FEATURE_FAST_BSDF) != 0u
+#define UCR_BSDF_ONE 1
+#define ucr_feature_thin_walled UCR_OPTIX_HAS(UCR_FEATURE_THIN_WALLED)
+#else
+#define UCR_BSDF_ONE 0
+#endif
+
 #include "device/optix/launch.h"
-#include "kernel/film/film.h"
-#include "kernel/integrator/interactive.h"
-#include "kernel/integrator/solids.h"
 
 extern "C" {
 __constant__ UcrOptixLaunch ucr_launch;
 }
+
+#ifdef UCR_OPTIX_BOUND_FEATURES
+static __forceinline__ __device__ unsigned int ucr_optix_features()
+{
+    return ucr_launch.features;
+}
+#endif
+
+#ifdef UCR_DEVICE_CALLS
+// What a called function is given for the scene (kernel/integrator/path_trace.h): the time, which
+// the film sets for each sample. Everything else of it is in the launch parameters.
+typedef float UcrSceneKey;
+static __forceinline__ __device__ UcrSceneKey ucr_scene_key(const UcrSceneView& scene)
+{
+    return scene.time;
+}
+static __forceinline__ __device__ UcrSceneView ucr_scene_of(UcrSceneKey key)
+{
+    UcrSceneView scene = ucr_launch.scene;
+    scene.time = key;
+    return scene;
+}
+#endif
+
+#include "kernel/film/film.h"
+#include "kernel/integrator/interactive.h"
+#include "kernel/integrator/solids.h"
 
 // OptiX 9.1 reads these two from a hit object with an asm statement that is not volatile and has
 // no inputs, which lets the compiler take one value for every traversal of a path or move the read
@@ -37,10 +106,22 @@ struct OptixTracer
     OptixTraversableHandle scene;
     OptixTraversableHandle solids;  // the points and curves a ray can start inside (optix_accel.h)
     float time;
+#ifdef UCR_OPTIX_REORDER
+    uint32_t traces = 0u;  // rays intersected so far
+#endif
 
     UcrHit intersect(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask = UCR_LINK_ALL)
     {
         traverse(scene, origin, direction, tMax, mask, 0u);
+#ifdef UCR_OPTIX_REORDER
+        // Threads whose rays hit something are brought together, and so are those that are done.
+        // Not after a path's first ray, whose threads are neighbours still. Compiled in, not
+        // switched by a launch parameter: kernels that have the call and do not make it are half
+        // as fast. What it costs goes with what a thread carries, and it pays where shading costs
+        // most (docs/PERFORMANCE_PLAN.md, phase 1).
+        if (traces++ != 0u)
+            optixReorder(optixHitObjectIsHit() ? 1u : 0u, 1u);
+#endif
         UcrHit hit = read();
         // OptiX's points and curves report no hit to a ray that starts inside one, Embree's do: the
         // wall it leaves through, which a ray coming the other way enters (solids.h). The search
