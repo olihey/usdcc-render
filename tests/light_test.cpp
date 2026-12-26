@@ -253,6 +253,32 @@ int main()
     expect("point (sphere r 0)", downLight("SphereLight", "        float inputs:radius = 0\n"), 1.0 / (H * H));
     expect("cylinder r 0.1 l 2", downLight("CylinderLight", "        float inputs:radius = 0.1\n        float inputs:length = 2\n"),
            cylinderIrradiance(1.0, 0.1, 2.0, H));
+    // Lights of a few seconds of arc to a few minutes: their solid angle is a small difference, or the
+    // sum of one. With normalize on what they cast does not go by their size.
+    const auto tiny = [](const char* format, double size) {
+        char text[128];
+        std::snprintf(text, sizeof(text), format, size);
+        return std::string(text);
+    };
+    for (const double radius : {5e-3, 1e-3, 5e-4, 1e-4})
+        expect(tiny("sphere, radius %g", radius),
+               downLight("SphereLight", tiny("        float inputs:radius = %g\n", radius) +
+                                            "        float inputs:intensity = 16\n        bool inputs:normalize = 1\n"),
+               16.0 / (4.0 * H * H));
+    for (const double side : {1e-2, 3e-3, 1e-3, 2e-4})
+        expect(tiny("rect, side %g", side),
+               downLight("RectLight", tiny("        float inputs:width = %g\n", side) +
+                                          tiny("        float inputs:height = %g\n", side) +
+                                          "        float inputs:intensity = 4\n        bool inputs:normalize = 1\n"),
+               4.0 / (H * H));
+    for (const double angle : {0.53, 0.1, 0.03, 0.01})
+        expect(tiny("distant, %g degrees", angle),
+               "    def DistantLight \"Light\"\n    {\n" + tiny("        float inputs:angle = %g\n", angle) +
+                   tiny("        float inputs:intensity = %.9g\n",
+                        1.0 / (kPi * std::pow(std::sin(0.5 * angle * kPi / 180.0), 2.0))) +
+                   "        float xformOp:rotateX = -90\n"
+                   "        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
+               1.0);
     // Distant lights: UsdLux's fallback intensity is 50000, so it is set.
     // A distant light 30 degrees off the normal, 5 degrees wide: irradiance cos(30) with
     // normalize on; the cone's spread changes it by under 0.1%.

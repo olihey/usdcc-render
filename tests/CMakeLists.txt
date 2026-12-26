@@ -153,6 +153,9 @@ set_target_properties(lookdev_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 add_executable(random_test random_test.cpp)
 target_link_libraries(random_test PRIVATE ucr_kernel)
 add_test(NAME random_test COMMAND random_test)
+add_executable(light_sampling_test light_sampling_test.cpp)
+target_link_libraries(light_sampling_test PRIVATE ucr_kernel)
+add_test(NAME light_sampling_test COMMAND light_sampling_test)
 
 # The files of the command line renderer.
 add_executable(exr_test exr_test.cpp)

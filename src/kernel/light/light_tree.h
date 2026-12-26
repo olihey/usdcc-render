@@ -84,8 +84,9 @@ ucr_device_fn float ucr_infinite_importance(UcrLightGpu light, ucr_float3 n, boo
         cosI = fabs(cosI);
     if (ucr_is_volume_normal(n))
         cosI = 1.0f;
-    const float sinA = sqrt(max(0.0f, 1.0f - light.cosHalfAngle * light.cosHalfAngle));
-    const float c = ucr_cos_sub_clamped(cosI, sqrt(max(0.0f, 1.0f - cosI * cosI)), light.cosHalfAngle, sinA);
+    const float v = light.oneMinusCosHalfAngle;
+    const float sinA = sqrt(max(0.0f, v * (2.0f - v)));
+    const float c = ucr_cos_sub_clamped(cosI, sqrt(max(0.0f, 1.0f - cosI * cosI)), 1.0f - v, sinA);
     return light.power * max(c, 0.0f);
 }
 

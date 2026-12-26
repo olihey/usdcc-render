@@ -579,7 +579,7 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   (`UsdLuxBlackbodyTemperatureAsRgb`), over the surface's area with `normalize`; a distant
   light's intensity is the radiance of its disc (with `normalize` over UsdLux's size factor,
   π sin² of the half angle up to a hemisphere and π (2 − sin²) past it; a delta direction at angle 0; Hydra's fallback intensity for it is 50000). Sampling: rects by
-  solid angle (Ureña et al. 2013), spheres by the cone they subtend, disks and cylinders by
+  solid angle (Ureña et al. 2013), over their area below 1e-4 sr, spheres by the cone they subtend, disks and cylinders by
   area, distant lights in their cone. Shaping: focus, a cone (UsdLux's fallback of 90°
   included, which halves a sphere light that has `ShapingAPI`) and IES profiles (LM-63 type C, resampled to a θ×φ grid in the light
   data, `angleScale` as UsdLux defines it; `normalize` divides by the mean intensity over the

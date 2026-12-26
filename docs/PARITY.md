@@ -173,7 +173,7 @@ stay off.
 
 Approximate division and square roots are on, for their speed (`docs/PERFORMANCE_PLAN.md`, phase 5).
 Images stay within every check, and the mean of a long render is the same to 0.01%. Of single
-evaluations 1.5% of OpenPBR's and 1.0% of the light samples are more than 1e-4 from the CPU's. Nearly
+evaluations 1.5% of OpenPBR's and 0.13% of the light samples are more than 1e-4 from the CPU's. Nearly
 all of OpenPBR's are ill-conditioned: of 929 in 60000, the CPU's own result moves at least half as far in
 919 when what goes in changes by a last bit or two. The mean weight over mirrors and smooth glass is the
 CPU's to 2e-6. The 5 weights more than 1% off are all of dispersive glass: at worst 0.65 for 0.46, where
@@ -181,8 +181,12 @@ such a change takes the CPU's anywhere from 0.12 to 0.95.
 
 So `cuda_parity_test` compiles the functions with exact division, which tests that both sides have the
 same mathematics, and `cuda_parity_approximate_test` as they are rendered with. The second leaves out up
-to 2% of the evaluations as ill-conditioned, by the test above, and holds the rest to the same limits
-but one: the largest difference of a light sample is 10%, not 2%.
+to 2% of the evaluations as ill-conditioned, by the test above, and holds the rest to the same limits.
+
+Comparing backends does not see an error they share. `light_sampling_test` compares the solid angles of
+lights, from 1 sr to 1e-9 sr, with double precision, and `light_test` rendered irradiance with sums done by
+hand, down to a sphere of 0.1 mm radius at 2 m: until 2026-12-26 lights below about 1e-4 sr were too bright
+or too dark on every backend.
 
 Metal is held to the CPU by the statistical checks; its pixels are not expected to match bit for bit.
 

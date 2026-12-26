@@ -523,7 +523,7 @@ void testLights(Gpu& gpu)
             light.coneAngle = random.chance(0.3f) ? pi : random.in(0.3f, 1.5f);
             light.coneSmoothStart = light.coneAngle * random.unit();
         }
-        light.cosHalfAngle = random.chance(0.3f) ? 1.0f : std::cos(random.in(0.002f, 0.2f));
+        light.oneMinusCosHalfAngle = random.chance(0.3f) ? 0.0f : 1.0f - std::cos(random.in(0.002f, 0.2f));
         light.power = 1.0f;
         light.texture = UCR_LIGHT_NO_TEXTURE;
         light.emitter = UCR_NO_EMITTER;
@@ -550,10 +550,7 @@ void testLights(Gpu& gpu)
     gpu.launch("parity_light_kernel", count, {&dJobs, &dOut, &count});
     const std::vector<ParityLightResult> fromGpu = gpu.download<ParityLightResult>(dOut, jobs.size());
 
-    // The solid angle of a rectangle is what is left of a sum of angles near pi, so of one that is a
-    // sliver from the point no more than a few digits are right on the CPU either: at 1e-4 to 1e-5 sr
-    // both are 2% from the angle in double precision (root mean square), each its own way.
-    Tally tally{"lights", 1e-4, 3e-3, gApproximate ? 1e-1 : 2e-2};
+    Tally tally{"lights", 1e-4, 3e-3, 2e-2};
     for (size_t i = 0; i < jobs.size(); ++i)
     {
         const ParityLightResult cpu = parity_light(jobs[i]), &g = fromGpu[i];

@@ -131,7 +131,7 @@ struct UcrLightGpu
     float focus;         // 0 is off
     float coneAngle;        // radians
     float coneSmoothStart;  // where the cone starts to fade; pi or more: there is no cone
-    float cosHalfAngle;  // distant lights: 1 is a delta direction
+    float oneMinusCosHalfAngle;  // distant lights: 0 is a delta direction
     float power;         // a measure of the light's power for picking among lights
     // Domes: the lat-long texture and its importance map in the light data buffer, at
     // dataOffset: the CDF along a Hilbert curve (count + 1), each texel's probability in
