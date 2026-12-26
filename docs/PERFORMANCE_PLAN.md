@@ -12,10 +12,10 @@ to 5 times on two with programs on plain materials); of phase 5 light sampling c
 image (1.04 to 1.21 times as fast on OptiX, 1.05 to 1.08 times on the CPU), and picking a light too (up
 to 1.20 times on OptiX), and approximate division and square roots are the default on OptiX (1.05 to 1.71
 times); of phase 6 the launches of a call are waited for once and the film is copied only when it is read
-(1.02 to 1.25 times); the CPU's compiler settings are chosen (up to 1.02 times, 1.03 to 1.07 with AVX2,
-an option); the rest is a proposal. Numbers marked *measured* are from this renderer on an RTX 4090
-(driver 621.47) and a Ryzen 9 9950X3D (16 cores, 32 threads); the others are the sources' own. Targets
-are goals, not predictions.
+(1.02 to 1.25 times); the CPU's kernels are compiled for AVX2 with more inlining (1.03 to 1.07 times);
+the rest is a proposal. Numbers marked *measured* are from this renderer on an RTX 4090 (driver 621.47)
+and a Ryzen 9 9950X3D (16 cores, 32 threads); the others are the sources' own. Targets are goals, not
+predictions.
 
 ## 1. In short
 
@@ -913,8 +913,8 @@ What was tried and not kept:
 
 - **`cpu_device.cpp` is compiled with `/Ob3`** where the compiler is MSVC (gcc and clang inline as much in
   a release build by themselves).
-- **`UCR_CPU_AVX2=ON` compiles it for AVX2,** off by default because the plugin then needs a CPU that has
-  it. Images are the same to the bit either way, but for path guiding, which differs between any two runs.
+- **On x64 it is compiled for AVX2,** which the plugin then needs; `UCR_CPU_AVX2=OFF` builds without.
+  Images are the same to the bit either way, but for path guiding, which differs between any two runs.
 
 *Measured* on 16 cores at 1280×720, ms per sample, the faster of two runs, which mostly differ by less
 than 1%:

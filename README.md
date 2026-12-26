@@ -71,8 +71,9 @@ Build `Release` or `RelWithDebInfo`: OpenUSD's libraries are release builds, and
 would use another C runtime. The tests find OpenUSD's DLLs by themselves; to run `build\bin\ucr.exe`
 or `usdrecord`, put the install's `lib` and `bin` folders on `PATH`.
 
-`-DUCR_CPU_AVX2=ON` (Linux on x64 too) makes CPU renders another 3 to 5% faster, with the same images
-to the bit. The plugin then needs a CPU with AVX2, and says so where there is none.
+On x64, Linux too, the plugin needs a CPU with AVX2 (Intel's since 2013 and AMD's since 2015, but for some
+low-end ones), and says so where there is none. `-DUCR_CPU_AVX2=OFF` builds it for every x64 CPU: CPU renders
+take 3 to 5% longer, with the same images to the bit.
 
 With the CUDA toolkit (12.x, for its NVRTC) and the OptiX 9.1 headers,
 `-DUCR_OPTIX_ROOT=C:/path/to/optix` (the folder that holds `include/optix.h`; the `OPTIX_ROOT`
