@@ -1,6 +1,6 @@
 # Faster samples on OptiX and the CPU: measurements and plan
 
-State 2026-12-26: phase 0 (`tools/bench`) and phase 2 (kernels for a scene's features, 1.4 to 5.6 times)
+State 2026-12-27: phase 0 (`tools/bench`) and phase 2 (kernels for a scene's features, 1.4 to 5.6 times)
 are built; of phase 1 a thread of those kernels carries 256 to 512 bytes, all that a hit works out being
 in one function that is called where materials are dear (up to 1.48 times), and the device times a
 scene's kernels with and without reordering and keeps the faster (up to 1.76 times); of phase 3 a fast
@@ -12,7 +12,8 @@ to 5 times on two with programs on plain materials); of phase 5 light sampling c
 image (1.04 to 1.21 times as fast on OptiX, 1.05 to 1.08 times on the CPU), and picking a light too (up
 to 1.20 times on OptiX), and approximate division and square roots are the default on OptiX (1.05 to 1.71
 times); of phase 6 the launches of a call are waited for once and the film is copied only when it is read
-(1.02 to 1.25 times); the rest is a proposal. Numbers marked *measured* are from this renderer on an RTX 4090
+(1.02 to 1.25 times); the CPU's compiler settings are chosen (up to 1.02 times, 1.03 to 1.07 with AVX2,
+an option); the rest is a proposal. Numbers marked *measured* are from this renderer on an RTX 4090
 (driver 621.47) and a Ryzen 9 9950X3D (16 cores, 32 threads); the others are the sources' own. Targets
 are goals, not predictions.
 
@@ -32,7 +33,8 @@ are goals, not predictions.
    smaller costs every bounce pays: sampler dimensions, the analytic light loop, the light tree walk, the
    dome search.
 4. **Reordering and launch batching come last.** They only pay once a sample is cheap.
-5. **The CPU has cheap compiler and Embree settings to try,** independent of all the above.
+5. **The CPU's compiler and Embree settings give little:** 1.03 to 1.07 times together. Its time is in the
+   kernels.
 6. **Not a wavefront rewrite.** Published measurements show megakernels 2-7.7 times faster than
    wavefront on RTX hardware (§3).
 
@@ -145,8 +147,9 @@ Read from the code, not timed one by one:
 - **Host (before phase 6):** one sample per launch, with a synchronise after each; the whole film is
   downloaded on every `Render()` (about 41 MB at 1080p); every mesh is its own acceleration structure
   under an instance; curve and sphere primitives are always declared.
-- **CPU:** MSVC `/O2 /Ob2` without AVX2 or link-time optimisation; Embree in robust mode at medium build
-  quality, one ray at a time; every mesh behind an instance.
+- **CPU (before the settings under "Alongside"):** MSVC `/O2 /Ob2` without AVX2 or link-time
+  optimisation; Embree in robust mode at medium build quality, one ray at a time; every mesh behind an
+  instance.
 
 ## 3. What the sources say
 
@@ -906,16 +909,48 @@ What was tried and not kept:
 | Several samples in one launch | Without reordering, 16 samples took 0.45 times the speed on `denoise_hard` and 0.78 on `m2_materials`, and up to 1.5 times on others: neighbouring threads are at different samples. With reordering, which most of those others use, 0.93 to 1.13 times. One sample a launch is never slower than before |
 | One acceleration structure for all static meshes, transformed as it is built, with no instances | 0.89 times the speed on `chess_plain` and `m1_features`, 0.94 on `chess_glass_metal` |
 
-### Alongside: the CPU
+### Alongside: the CPU (compiler and Embree settings measured)
 
-Independent of the phases above, and cheap. Profile first, since §2.4's CPU points are read from the code.
+- **`cpu_device.cpp` is compiled with `/Ob3`** where the compiler is MSVC (gcc and clang inline as much in
+  a release build by themselves).
+- **`UCR_CPU_AVX2=ON` compiles it for AVX2,** off by default because the plugin then needs a CPU that has
+  it. Images are the same to the bit either way, but for path guiding, which differs between any two runs.
 
-- AVX2, link-time optimisation, and forced inlining as on the GPU.
-- Embree without robust mode and at high build quality, each measured and checked for leaks at edges.
-- No instance level for meshes used once.
-- Phase 3 may be the largest CPU gain, since OpenPBR calls are about half of a CPU sample. Its first
-  step gives 1.08 to 1.16 times there; leaving out coat, fuzz and translucency by material is the next
-  (phase 3, to do).
+*Measured* on 16 cores at 1280×720, ms per sample, the faster of two runs, which mostly differ by less
+than 1%:
+
+| Stage | Before | `/Ob3` | `/Ob3` and AVX2 | Faster with both |
+|---|---|---|---|---|
+| `m1_features` | 69.2 | 67.8 | 65.1 | 1.06 |
+| `m2_materials` | 65.2 | 63.9 | 61.2 | 1.07 |
+| `m2_patterns` | 19.5 | 19.1 | 18.4 | 1.06 |
+| `m3_lights` | 79.5 | 78.2 | 74.4 | 1.07 |
+| `guiding_room` | 134.1 | 131.2 | 126.2 | 1.06 |
+| `dispersion` | 131.5 | 129.8 | 125.1 | 1.05 |
+| `denoise_hard` | 52.7 | 51.9 | 50.4 | 1.04 |
+| `chess_plain` | 99.0 | 98.0 | 94.6 | 1.05 |
+| `chess_glass_metal` | 127.2 | 127.2 | 121.5 | 1.05 |
+| `chess_textured` | 135.6 | 135.9 | 130.9 | 1.04 |
+| `chess_textured_sss` | 141.8 | 143.1 | 137.3 | 1.03 |
+
+Embree takes 8 to 19% of the threads' time, the kernels the rest, so Embree's settings can give little.
+What was tried and not kept, with `/Ob3` and AVX2 as the base:
+
+| Tried | Result |
+|---|---|
+| Link-time optimisation | No gain: the kernels are one file already |
+| Profile-guided optimisation | 1.01 to 1.06 times on four stages, for a training run with every build |
+| No stack checks (`/GS-`) | 1.01 to 1.02 times; not worth the protection |
+| Every kernel function forced inline | Not measured: the file had not compiled after 110 s |
+| Embree at high build quality | No gain on two stages |
+| Embree without robust mode | 1.01 to 1.02 times (`m2_patterns` 0.97); rays may slip between triangles, so not checked further |
+
+Not built, and the largest of these: **no instance level for meshes used once.** 1.06 to 1.07 times on
+the chess stages and 1.02 on `guiding_room`, but 0.97 to 1.00 on the other six. Moving one object would
+build the tree over all such meshes again, and the hits, on corners transformed beforehand, would no
+longer be those the kernels compute. It would need a rule for when it pays, and a check of the offsets of
+secondary rays.
+
 - Phase 3 is the largest CPU gain so far: 1.08 to 1.16 times for its first step and 1.25 to 1.60 more for
   a BSDF by kind of material.
 

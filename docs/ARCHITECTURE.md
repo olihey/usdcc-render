@@ -359,6 +359,8 @@ that (tables of meshes, instances, volumes and textures, a frame's parameters) i
 vector types, so that neither our kernels nor OpenPBR's need GLM, which not every OpenUSD install has.
 Rays go through the Embree of the OpenUSD install (`device/cpu/embree_scene.cpp`): a scene for each mesh,
 kept while it is in use. Round Bezier curves are open at their ends in Embree, so discs close them.
+Embree's part of a sample is 8 to 19%, the kernels' the rest, so how `cpu_device.cpp` is compiled matters
+more than Embree's settings: MSVC is told to inline more (`/Ob3`), and `UCR_CPU_AVX2` compiles it for AVX2.
 
 With the same random numbers the test scenes differ from Metal in at most 0.13% of the pixels
 (`metal_parity_test`; how parity is checked is in [PARITY.md](PARITY.md)). In Kitchen Set rounding sends more paths another way (18% of the pixels are over 5% apart at

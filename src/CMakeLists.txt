@@ -32,6 +32,27 @@ else()
     message(STATUS "usdcc-render: no Embree beside OpenUSD: the CPU backend shows domes only")
 endif()
 
+# The kernels as C++, where a CPU render spends most of its time: MSVC inlines too little of them by
+# itself (its warning D9025 is that /Ob3 replaces the build type's /Ob2 or /Ob1). AVX2 leaves the images
+# the same to the bit, as no multiply and add are fused. A CPU without it cannot use the plugin at all,
+# not only this backend: the linker may give other files this one's copy of an inline function.
+option(UCR_CPU_AVX2 "Compile the CPU backend for AVX2: the plugin then needs a CPU that has it" OFF)
+set(_cpu_options "")
+if(MSVC)
+    list(APPEND _cpu_options $<$<NOT:$<CONFIG:Debug>>:/Ob3>)
+endif()
+if(UCR_CPU_AVX2)
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64")
+        message(FATAL_ERROR "UCR_CPU_AVX2 is for x64 alone, not ${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    if(MSVC)
+        list(APPEND _cpu_options /arch:AVX2)
+    else()
+        list(APPEND _cpu_options -mavx2)
+    endif()
+endif()
+set_source_files_properties(device/cpu/cpu_device.cpp PROPERTIES COMPILE_OPTIONS "${_cpu_options}")
+
 if(UCR_ENABLE_METAL)
     option(UCR_BUILD_PIPELINE_ARCHIVE
            "Precompile generic Metal pipelines for this machine's GPU" ON)
@@ -263,7 +284,7 @@ else()
 endif()
 # USD's plugin registration (TF_REGISTRY_FUNCTION) needs the module name.
 target_compile_definitions(hdUcr PRIVATE MFB_PACKAGE_NAME=hdUcr MFB_ALT_PACKAGE_NAME=hdUcr
-    MFB_PACKAGE_MODULE=HdUcr)
+    MFB_PACKAGE_MODULE=HdUcr $<$<BOOL:${UCR_CPU_AVX2}>:UCR_CPU_AVX2=1>)
 
 # Relative to the plugin root, which is the resources folder's parent.
 set(PLUG_INFO_LIBRARY_PATH "../hdUcr${CMAKE_SHARED_LIBRARY_SUFFIX}")
