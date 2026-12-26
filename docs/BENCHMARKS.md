@@ -86,6 +86,29 @@ through indices the compiler cannot know are the same. With `lambert,noNee` besi
 suite's `bare`) they split what is left of a sample into traversal and what is done with a hit.
 The suite's `hit` set runs them, each with `idle` too.
 
+### A sample in several dispatches
+
+`ucr --ablate gatherSurvivors` leaves nothing out and does nothing twice: it runs a sample as two
+dispatches (`kernel/integrator/survivors.h`). The first takes every path as far as its third
+bounce ray, and puts the ones still alive there in a list instead of tracing it; the second has
+one thread for each entry of the list and finishes that path, then writes the pixel. Both are the
+path tracer's own kernel, as two pipeline variants. The image is the same to the bit. It is for
+plain colour renders of one sample a dispatch: with AOVs, path guiding or a debug view the sample
+stays one dispatch, and a path inside a medium or with wavelengths of its own is not listed and
+ends in the dispatch it is in.
+
+A later dispatch can list what it has left in turn. The environment says how (Metal, only with
+`gatherSurvivors`):
+
+| variable | |
+|---|---|
+| `UCR_SURVIVOR_DISPATCHES` | dispatches after the first, 1 to 4 (default 1) |
+| `UCR_SURVIVOR_FIRST` | the bounce the first stops before, 1 to 6 (default 3) |
+| `UCR_SURVIVOR_SPAN` | bounces each later one but the last takes, 1 to 3 (default 2) |
+| `UCR_LOG_SURVIVORS` | 1 logs how many paths were listed |
+
+The suite's `survivors` set runs six such layouts beside `full` and `bounces2`.
+
 ### What a feature's code costs
 
 `ucr --features LIST` compiles the kernel with (`+`) or without (`-`) what materials may use,
@@ -252,6 +275,38 @@ dome and with sun, lamp and soft boxes.
   (`samplesPerPixel` 2 to 16, tried and taken out again) a sample took 4 to 7% longer in both
   scenes, at 8 bounces and at 2: paths that start again at different times are at different
   places in the loop.
+
+### The paths left after two bounces, in dispatches of their own
+
+GPU ms per sample, 1280×720, median of three runs on a quiet machine.
+
+| configuration | gathered before bounce | kitchen | kitchen_lit |
+|---|---|---|---|
+| full | | 7.98 | 14.28 |
+| gatherSurvivors | 3 | 6.86 (−14%) | 11.31 (−21%) |
+| gatherTwice | 3, 5 | 6.74 (−16%) | 11.02 (−23%) |
+| gatherThrice | 3, 4, 5 | 6.61 (−17%) | 10.96 (−23%) |
+| gatherEach | 3, 4, 5, 6 | 6.61 (−17%) | 10.87 (−24%) |
+| bounces2 | | 4.73 | 7.64 |
+
+- **It is faster, and the image is the same.** 0 pixels differ from the one-dispatch kernel in
+  either scene for six layouts (640×360, 32 samples).
+- **The first gathering does most of it.** Two more take another 3 to 4%, a fourth 1% at most.
+  Of 230,400 paths 26,612 (11.5%) reach bounce 3, 5,809 bounce 5 and 2,933 bounce 6.
+- **It takes back 40 to 50% of what the deep bounces cost.** Bounces 3 and deeper are 3.3 ms of
+  the dome-lit sample and 6.6 ms of the lit one (`full` against `bounces2`); gathered three times
+  they are 1.9 and 3.3 ms.
+- **Before bounce 2 is too early.** Most paths are still alive, and the sample took longer than
+  in one dispatch (+12% and +5%); gathered before bounces 2 and 4, −1% and −11%. (Measured before
+  the change in the next point, which gave the other layouts 2 to 4%: not enough to matter here.)
+- **The first dispatch must not be able to go on past the gathering.** With one list that could
+  be full, a path had to go on where it was when there was no room. That never happened, and the
+  code for it alone cost 2% (lit) to 7% (dome). Two lists of an entry a pixel, read and filled in
+  turn, are never full. They are 256 bytes a pixel: 236 MB at 1280×720, 2.1 GB at 3840×2160.
+- **The gain is in the tail, not at the bounce where the paths are gathered.** With the bounce
+  limit at 3, 4 and 8 (gathered once, a busy machine, so only the differences mean something): one
+  dispatch 5.9, 6.7 and 9.3 ms, two dispatches 6.0, 6.4 and 7.4 ms in the dome-lit kitchen. What
+  one dispatch loses is in the bounces after, where its paths end one by one.
 
 ## Environment
 

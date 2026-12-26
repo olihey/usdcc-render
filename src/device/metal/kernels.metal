@@ -245,7 +245,14 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   uint2 tid [[thread_position_in_threadgroup]])
 {
     uint2 gid = threadPos;
-    if (ucr_feature_film && (params.flags & UCR_FRAME_COMPACT_TILES) != 0u)
+    if (ucr_ablated(UCR_SURVIVORS_REST))
+    {
+        // One thread for each path the dispatch before listed (kernel/integrator/survivors.h).
+        const uint32_t list = ucr_ablated(UCR_SURVIVORS_ODD) ? 0u : params.width * params.height;
+        const uint32_t at = aovFrame.survivors[list + threadPos.x].pixel;
+        gid = uint2(at % params.width, at / params.width);
+    }
+    else if (ucr_feature_film && (params.flags & UCR_FRAME_COMPACT_TILES) != 0u)
     {
         const uint32_t packed = activeTiles[tgid.x];
         gid = uint2((packed & 0xffffu) * 8u + tid.x, (packed >> 16u) * 8u + tid.y);
@@ -287,6 +294,14 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     scene.motion = motionKeys;
     scene.volumes = volumes;
     scene.blueNoise = ucr_feature_film ? blueNoise : nullptr;
+    if (ucr_ablated(UCR_BENCH_SURVIVORS))
+    {
+        const uint32_t pixels = params.width * params.height;
+        scene.survivors.from = aovFrame.survivors + (ucr_ablated(UCR_SURVIVORS_ODD) ? 0u : pixels) + threadPos.x;
+        scene.survivors.to = aovFrame.survivors + (ucr_ablated(UCR_SURVIVORS_ODD) ? pixels : 0u);
+        scene.survivors.numbers = aovFrame.survivorNumbers;
+        scene.survivors.pixel = pixel;
+    }
     scene.time = tracer.time = params.frameTime;
     tracer.empty = params.instanceCount == 0;
     tracer.solidCentre = float3(params.solidBounds[0], params.solidBounds[1], params.solidBounds[2]);
@@ -364,6 +379,23 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     film.pixelCount = pixelCount;
     film.cascades = aovFrame.cascades;
     ucr_film_pixel(params, scene, tracer, textures, aov, film, gid.x, gid.y);
+}
+
+// Between two dispatches of a sample (kernel/integrator/survivors.h): the grid of the next, one
+// thread for each path the one before listed. The numbers are UCR_SURVIVOR_*, after the two that
+// adaptive sampling counts in.
+kernel void ucr_survivor_grid_kernel(device uint32_t* counters [[buffer(18)]])
+{
+    device uint32_t* numbers = counters + 2;
+    const uint32_t listed = numbers[UCR_SURVIVOR_LISTED];
+    numbers[UCR_SURVIVOR_LISTED] = 0u;
+    numbers[UCR_SURVIVOR_TOTAL] += listed;
+    numbers[UCR_SURVIVOR_GRID + 0u] = listed;
+    numbers[UCR_SURVIVOR_GRID + 1u] = 1u;
+    numbers[UCR_SURVIVOR_GRID + 2u] = 1u;
+    numbers[UCR_SURVIVOR_GRID + 3u] = 64u;
+    numbers[UCR_SURVIVOR_GRID + 4u] = 1u;
+    numbers[UCR_SURVIVOR_GRID + 5u] = 1u;
 }
 
 // Path guiding (kernel/integrator/guiding.h): the grid emptied when the image starts again,

@@ -7,6 +7,7 @@
 #include "kernel/integrator/cache.h"
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/reuse.h"
+#include "kernel/integrator/survivors.h"
 #include "kernel/material/material_types.h"
 #include "kernel/scene/scene_types.h"
 
@@ -32,4 +33,5 @@ struct UcrSceneView
     float time;
     ucr_global const UcrVolumeGpu* volumes;  // UcrFrameParams::volumeCount of them
     ucr_global const uint32_t* blueNoise;    // 256x256 SobolBn keys + ranks (nullptr for interactive)
+    UcrSurvivorView survivors;               // with UCR_BENCH_SURVIVORS alone
 };

@@ -16,6 +16,7 @@
 #include "device/scene_tables.h"
 #include "kernel/integrator/cache_types.h"
 #include "kernel/integrator/reuse_types.h"
+#include "kernel/integrator/survivors.h"
 
 #include "kernel/scene/scene_types.h"
 
@@ -27,6 +28,7 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -414,7 +416,10 @@ private:
     id<MTLBuffer> _accumHalf = nil;
     id<MTLBuffer> _pixelCount = nil;
     id<MTLBuffer> _belowThreshold = nil;
-    id<MTLBuffer> _activeCounter = nil;  // [0]: active pixels, [1]: active 8x8 tiles
+    // [0]: active pixels, [1]: active 8x8 tiles; from [2] the UCR_SURVIVOR_* numbers of
+    // kernel/integrator/survivors.h
+    id<MTLBuffer> _activeCounter = nil;
+    id<MTLBuffer> _survivors = nil;      // a UcrSurvivor a pixel (kernel/integrator/survivors.h), when asked for
     id<MTLBuffer> _activeTiles = nil;    // packed (tileX | (tileY << 16)) of active 8x8 tiles
     id<MTLBuffer> _cascades = nil;       // optional firefly re-weighting cascades (film.h)
     int64_t _activePixels = -1;
@@ -1220,7 +1225,7 @@ bool MetalDevice::resizeFilm(int width, int height)
     const uint32_t totalTiles = std::max(1u, tilesX * tilesY);
     id<MTLBuffer> activeTiles = makeBuffer(nullptr, size_t(totalTiles) * sizeof(uint32_t), @"film active tiles");
     if (!_activeCounter)
-        _activeCounter = makeBuffer(nullptr, 2 * sizeof(uint32_t), @"film active counters");
+        _activeCounter = makeBuffer(nullptr, 16 * sizeof(uint32_t), @"film active counters");
     if (!accum || !color || !depth || !primId || !instanceId || !elementId || !accumHalf ||
         !pixelCount || !below || !activeTiles || !_activeCounter)
         return false;
@@ -1229,6 +1234,7 @@ bool MetalDevice::resizeFilm(int width, int height)
     _belowThreshold = below;
     _activeTiles = activeTiles;
     _cascades = nil;
+    _survivors = nil;
     _totalTileCount = totalTiles;
     _activeTileCount = totalTiles;
     _accum = accum;
@@ -1383,6 +1389,7 @@ void MetalDevice::updateResidency()
     add(_activeCounter);
     add(_activeTiles);
     add(_cascades);
+    add(_survivors);
     add(_aovFrame);
     add(_aovFilm);
     add(_aovCrypto);
@@ -1799,12 +1806,78 @@ bool MetalDevice::render(const FrameRequest& request)
     if ((request.featuresOn & UCR_FEATURE_DISPERSION) != 0u)
         wanted |= UCR_FEATURE_WAVELENGTHS;
     uint32_t variant = wanted;
-    id<MTLComputePipelineState> pipeline =
-        _pipelines.pathTrace(wanted, request.ablate & UCR_ABLATE_ALL, request.exactPipeline, &variant);
+    // A sample in several dispatches (kernel/integrator/survivors.h), for a benchmark that asks:
+    // plain colour, one sample of a pixel at a time. How many dispatches after the first, the
+    // bounce the first stops before and the bounces each later one takes are the environment's,
+    // for whoever tries them.
+    auto fromEnvironment = [](const char* name, uint32_t otherwise, uint32_t least, uint32_t most) {
+        const char* value = getenv(name);
+        return value ? std::clamp(uint32_t(std::atoi(value)), least, most) : otherwise;
+    };
+    // A bounce has four bits in the pipeline's constant: at most 6 + 3 * 3.
+    const uint32_t laterDispatches = fromEnvironment("UCR_SURVIVOR_DISPATCHES", 1u, 1u, 4u);
+    const uint32_t survivorsFirst = fromEnvironment("UCR_SURVIVOR_FIRST", 3u, 1u, 6u);
+    const uint32_t survivorsSpan = fromEnvironment("UCR_SURVIVOR_SPAN", 2u, 1u, 3u);
+    uint32_t ablate = request.ablate & UCR_ABLATE_ALL;
+    bool survivors = (ablate & UCR_BENCH_SURVIVORS) != 0u && params.samplesPerPixel == 1u && !guiding && !gathering &&
+                     params.debugView == UCR_DEBUG_VIEW_NONE;
+    // Two lists of a path a pixel, for the dispatches to read and fill in turn; one will do when
+    // there is only one dispatch to go on with it.
+    const size_t survivorCapacity = size_t(_width) * size_t(_height) * (laterDispatches > 1u ? 2u : 1u);
+    if (survivors && (!_survivors || _survivors.length < survivorCapacity * sizeof(UcrSurvivor)))
+    {
+        _survivors = makeBuffer(nullptr, survivorCapacity * sizeof(UcrSurvivor), @"surviving paths");
+        if (_survivors)
+        {
+            updateResidency();
+            [_residency commit];
+        }
+        else
+            survivors = false;
+    }
+    if (!survivors)
+        ablate &= ~UCR_BENCH_SURVIVORS;
+    uint32_t* survivorNumbers = static_cast<uint32_t*>(_activeCounter.contents) + 2;
+    {
+        const uint64_t list = survivors ? _survivors.gpuAddress : 0ull;
+        const uint64_t numbers = survivors ? _activeCounter.gpuAddress + 2 * sizeof(uint32_t) : 0ull;
+        auto* frame = static_cast<UcrAovFrame*>(_aovFrame.contents);
+        std::memcpy(&frame->survivors, &list, sizeof(uint64_t));
+        std::memcpy(&frame->survivorNumbers, &numbers, sizeof(uint64_t));
+        survivorNumbers[UCR_SURVIVOR_LISTED] = 0u;
+        survivorNumbers[UCR_SURVIVOR_TOTAL] = 0u;
+    }
+    // The bounces of a dispatch are constants of its pipeline, so each has its own.
+    auto survivorPipeline = [&](uint32_t dispatch) {
+        const uint32_t start = dispatch == 0u ? 0u : survivorsFirst + (dispatch - 1u) * survivorsSpan;
+        const uint32_t stop = survivorsFirst + dispatch * survivorsSpan;
+        uint32_t what = ablate | start << UCR_SURVIVORS_START_SHIFT;
+        if (dispatch > 0u)
+            what |= UCR_SURVIVORS_REST;
+        if (dispatch % 2u == 1u)
+            what |= UCR_SURVIVORS_ODD;
+        if (dispatch < laterDispatches)
+            what |= UCR_SURVIVORS_HAND_ON | stop << UCR_SURVIVORS_STOP_SHIFT;
+        return what;
+    };
+    id<MTLComputePipelineState> pipeline = _pipelines.pathTrace(wanted, survivors ? survivorPipeline(0u) : ablate,
+                                                                request.exactPipeline, &variant);
     if (!pipeline)
         return false;
+    // The dispatches after the first: all but the last list what they have left in turn.
+    std::array<id<MTLComputePipelineState>, 4> laterPipelines = {};
+    for (uint32_t later = 0; survivors && later < laterDispatches; ++later)
+    {
+        laterPipelines[later] = _pipelines.pathTrace(wanted, survivorPipeline(later + 1u), true, nullptr);
+        if (!laterPipelines[later])
+            return false;
+    }
+    id<MTLComputePipelineState> gridPipeline = survivors ? _pipelines.plain(@"ucr_survivor_grid_kernel") : nil;
+    if (survivors && !gridPipeline)
+        return false;
+    const MTLGPUAddress survivorGrid = _activeCounter.gpuAddress + (2 + UCR_SURVIVOR_GRID) * sizeof(uint32_t);
     // A benchmark's timestamps around each pass of the frame, on the GPU's own clock.
-    constexpr NSUInteger kMaxPasses = 5;
+    constexpr NSUInteger kMaxPasses = 13;
     if (request.profile >= 2 && !_timestamps)
     {
         MTL4CounterHeapDescriptor* heap = [MTL4CounterHeapDescriptor new];
@@ -1882,6 +1955,21 @@ bool MetalDevice::render(const FrameRequest& request)
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:arguments];
         [encoder dispatchThreads:traceGrid threadsPerThreadgroup:group];
+        for (uint32_t later = 0; survivors && later < laterDispatches; ++later)
+        {
+            [encoder barrierAfterEncoderStages:MTLStageDispatch
+                           beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+            stamp(encoder, later == 0u ? "pathTraceFirst" : "pathTraceOn");
+            [encoder setComputePipelineState:gridPipeline];
+            [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [encoder barrierAfterEncoderStages:MTLStageDispatch
+                           beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+            stamp(encoder, "survivorGrid");
+            [encoder setComputePipelineState:laterPipelines[later]];
+            [encoder dispatchThreadsWithIndirectBuffer:survivorGrid];
+        }
         if (blendPipeline || reweightPipeline)
         {
             [encoder barrierAfterEncoderStages:MTLStageDispatch
@@ -1951,6 +2039,11 @@ bool MetalDevice::render(const FrameRequest& request)
     }
     else if (params.sampleIndex == 0)
         _activePixels = params.noiseThreshold > 0.0f ? int64_t(_width) * _height : -1;
+    // For whoever tries a sample in several dispatches: how many paths they had.
+    if (survivors && params.sampleIndex == 16u && getenv("UCR_LOG_SURVIVORS"))
+        NSLog(@"usdcc-render: %d paths, %u listed over %u later dispatches (the last had %u)",
+              _width * _height, survivorNumbers[UCR_SURVIVOR_TOTAL], laterDispatches,
+              survivorNumbers[UCR_SURVIVOR_GRID]);
     return true;
 }
 

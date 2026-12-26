@@ -64,7 +64,10 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
     // Depth and ids are those of the pixel's centre, through the lens's. With an open lens a path is
     // traced for them alone: in the image it would be a sharp copy over the blurred one.
     const bool lens = ucr_has_lens(params);
-    bool guided = false;
+    // The second of a sample's two dispatches (kernel/integrator/survivors.h) goes on with the path
+    // of the sample itself: the one for depth and ids was the first's.
+    const bool rest = ucr_ablated(UCR_SURVIVORS_REST);
+    bool guided = rest && lens;
     for (uint32_t s = 0; s < params.samplesPerPixel;)
     {
         const uint32_t sample = params.sampleIndex + s;
@@ -99,9 +102,11 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         aovs.primId = -1;
         aovs.instanceId = -1;
         aovs.elementId = -1;
+        aovs.mayGather = !(first && lens);
+        aovs.gathered = false;
         ucr_float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs, aov,
                                       pixelEstimate, rayDiff);
-        if (first)
+        if (first && !rest)
         {
             film.depth[pixel] = aovs.depth;
             film.primId[pixel] = aovs.primId;
@@ -115,6 +120,9 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
             guided = true;
             continue;
         }
+        // Left for the second dispatch, which writes the pixel when the path has ended.
+        if (ucr_ablated(UCR_BENCH_SURVIVORS) && aovs.gathered)
+            return;
         // A sample that is not finite would ruin the pixel for good.
         if (!ucr_is_finite(l))
             l = ucr_make_float3(0.0f, 0.0f, 0.0f);

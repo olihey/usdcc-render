@@ -45,7 +45,7 @@ inline const AblateName kAblations[] = {
     {"twicePrepare", UCR_TWICE_PREPARE},            {"twiceEval", UCR_TWICE_EVAL},
     {"twicePdf", UCR_TWICE_PDF},                    {"twiceSample", UCR_TWICE_SAMPLE},
     {"twiceTrace", UCR_TWICE_TRACE},                {"twiceSurface", UCR_TWICE_SURFACE},
-    {"idle", UCR_TWICE_IDLE},
+    {"idle", UCR_TWICE_IDLE},                       {"gatherSurvivors", UCR_BENCH_SURVIVORS},
 };
 inline const AblateName kMaterialFeatures[] = {
     {"coatFuzz", UCR_FEATURE_COAT_FUZZ},
