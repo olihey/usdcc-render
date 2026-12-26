@@ -41,8 +41,10 @@ inline const AblateName kAblations[] = {
     {"primaryOnly", UCR_ABLATE_PRIMARY_ONLY},       {"noMaterialCode", UCR_ABLATE_NO_MATERIAL_CODE},
     {"noTextures", UCR_ABLATE_NO_TEXTURES},         {"noNee", UCR_ABLATE_NO_NEE},
     {"noShadowRays", UCR_ABLATE_NO_SHADOW_RAYS},    {"lambert", UCR_ABLATE_LAMBERT},
+    {"hashSampler", UCR_ABLATE_HASH_SAMPLER},
     {"twicePrepare", UCR_TWICE_PREPARE},            {"twiceEval", UCR_TWICE_EVAL},
     {"twicePdf", UCR_TWICE_PDF},                    {"twiceSample", UCR_TWICE_SAMPLE},
+    {"twiceTrace", UCR_TWICE_TRACE},                {"twiceSurface", UCR_TWICE_SURFACE},
     {"idle", UCR_TWICE_IDLE},
 };
 inline const AblateName kMaterialFeatures[] = {

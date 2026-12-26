@@ -52,6 +52,12 @@
         "twicePdf": {"about": "OpenPBR's pdf towards the light sample twice", "args": ["--ablate=twicePdf"]},
         "twiceEvalPdf": {"about": "both of those", "args": ["--ablate=twiceEval,twicePdf"]},
         "twiceSample": {"about": "OpenPBR sampled twice at each surface", "args": ["--ablate=twiceSample"]},
+        "twiceTrace": {"about": "every camera and bounce ray traced twice", "args": ["--ablate=twiceTrace"]},
+        "twiceSurface": {"about": "the triangle read and the shading frame made twice at each hit", "args": ["--ablate=twiceSurface"]},
+        "idleTrace": {"about": "a second trace compiled in and never run", "args": ["--ablate=twiceTrace,idle"]},
+        "idleSurface": {"about": "a second surface set-up compiled in and never run", "args": ["--ablate=twiceSurface,idle"]},
+        "hashSampler": {"about": "a hash in the Sobol sequence's place", "args": ["--ablate=hashSampler"]},
+        "bare": {"about": "Lambert, no light sampling: rays, hits and the sampler alone", "args": ["--ablate=lambert,noNee"]},
         "idlePrepare": {"about": "a second prepare compiled in and never run", "args": ["--ablate=twicePrepare,idle"]},
         "idleEval": {"about": "a second evaluation compiled in and never run", "args": ["--ablate=twiceEval,idle"]},
         "idlePdf": {"about": "a second pdf compiled in and never run", "args": ["--ablate=twicePdf,idle"]},
@@ -77,6 +83,7 @@
                     "idlePrepare", "idleEval", "idlePdf", "idleSample",
                     "withCoatFuzz", "withDispersion", "withTranslucency", "withMetallic", "withAll",
                     "withoutCoatFuzz", "withoutTranslucency", "withoutMetallic"],
+        "hit": ["full", "primaryOnly", "bare", "twiceTrace", "idleTrace", "twiceSurface", "idleSurface", "hashSampler"],
         "guiding": ["full", "guided"],
         "workload": ["cpu"]
     }

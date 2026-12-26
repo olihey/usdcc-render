@@ -14,6 +14,10 @@
 #define UCR_ABLATE_NO_NEE 0x8u            // no light sampling, so no shadow rays either
 #define UCR_ABLATE_NO_SHADOW_RAYS 0x10u   // lights are sampled, every shadow ray counts as clear
 #define UCR_ABLATE_LAMBERT 0x20u          // a Lambert surface of the base colour in OpenPBR's place
+// A hash of the pixel, sample and domain in the Owen-scrambled Sobol sequence's place. The image is
+// the scene's with more noise, and the paths go where they went on average: the time that goes
+// is the sequence's.
+#define UCR_ABLATE_HASH_SAMPLER 0x40u
 // What a benchmark may have done twice instead, where leaving it out would send the paths
 // elsewhere: the four calls of OpenPBR at a surface. The second call's result is the first's, so
 // the image stays the scene's and the time added is that call's. Its arguments go through
@@ -22,10 +26,15 @@
 #define UCR_TWICE_EVAL 0x200u     // openpbr_eval towards the light sample
 #define UCR_TWICE_PDF 0x400u      // openpbr_pdf towards the light sample
 #define UCR_TWICE_SAMPLE 0x800u   // openpbr_sample
+// And the two things every hit has before its material: the nearest-hit ray that found it (camera
+// rays and bounce rays, not shadow rays) and ucr_surface_at, which reads the triangle and makes the
+// shading frame. Together they tell traversal from what is done with a hit.
+#define UCR_TWICE_TRACE 0x2000u
+#define UCR_TWICE_SURFACE 0x4000u
 // With it the second calls are compiled in and never run: what their code alone costs a kernel,
 // which on a GPU is not nothing. The rest of what a second call adds is its work.
 #define UCR_TWICE_IDLE 0x1000u
-#define UCR_ABLATE_ALL 0x1f3fu
+#define UCR_ABLATE_ALL 0x7f7fu
 
 #if defined(UCR_TARGET_METAL)
 // Beyond the feature bits (UCR_FEATURE_COUNT of material_types.h), which are constants 0 and up.
@@ -39,6 +48,8 @@ constant uint ucr_ablate = is_function_constant_defined(ucr_ablate_fc) ? ucr_abl
 // one says nothing about the other.
 #define ucr_bench_one(params) ((params).height != 0u ? 1.0f : 0.0f)
 #define ucr_bench_always(params) ((params).width != 0u)
+// 0 as an index's offset, likewise: what is read at index + 0 has to be read again.
+#define ucr_bench_zero(params) ((params).height != 0u ? 0u : 1u)
 // Whether a second call runs: always, or with UCR_TWICE_IDLE never, which again the compiler cannot know.
 #define ucr_bench_runs(params) (!ucr_ablated(UCR_TWICE_IDLE) || (params).samplesPerPixel == 0u)
 
