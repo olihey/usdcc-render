@@ -1,6 +1,6 @@
 // The files ucr writes for tests/scenes/m5_products.usda, read back with OpenEXR: parts,
 // channels, windows, Cryptomatte's attributes, and that the crop shows what the whole image
-// has there. Then its render passes, with tests/scenes/render_passes.usda.
+// has there. Then a dome seen and hidden, and its render passes, with tests/scenes/render_passes.usda.
 #include <OpenEXR/ImfChannelList.h>
 #include <OpenEXR/ImfFrameBuffer.h>
 #include <OpenEXR/ImfHeader.h>
@@ -104,6 +104,31 @@ double difference(const File& a, const File& b)
         for (size_t i = 0; most < 1.0 && i < a.pixels.at(channel).size(); ++i)
             most = std::max(most, std::abs(double(a.pixels.at(channel)[i]) - b.pixels.at(channel)[i]));
     return most;
+}
+
+// A dome behind the scene is in the image and its alpha, unless --hide-dome takes it out.
+void testHideDome(const std::string& ucr)
+{
+    std::ofstream stage("domed.usda");
+    stage << "#usda 1.0\n"
+             "def Camera \"Camera\"\n{\n    double3 xformOp:translate = (0, 0, 10)\n"
+             "    uniform token[] xformOpOrder = [\"xformOp:translate\"]\n}\n"
+             "def Cube \"Cube\"\n{\n}\n"
+             "def DomeLight \"Dome\"\n{\n    color3f inputs:color = (0.2, 0.4, 0.6)\n}\n";
+    stage.close();
+    for (const char* name : {"dome_seen.exr", "dome_hidden.exr"})
+        std::remove(name);
+    const std::string usual = "-q -r 64x48 -n 4 -a depth ";
+    check(run(ucr, usual + "-o dome_seen.exr", "domed.usda").first &&
+              run(ucr, usual + "--hide-dome -o dome_hidden.exr", "domed.usda").first,
+          "ucr renders a dome, seen and hidden");
+    const File seen = read("dome_seen.exr"), hidden = read("dome_hidden.exr");
+    // A corner, and the middle of the cube.
+    check(seen.at("A", 0, 0) == 1.0f && std::abs(seen.at("B", 0, 0) - 0.6f) < 1e-3f, "a dome is seen with alpha 1");
+    check(hidden.at("A", 0, 0) == 0.0f && hidden.at("B", 0, 0) == 0.0f, "--hide-dome leaves alpha 0 there");
+    check(hidden.at("A", 32, 24) == 1.0f && hidden.at("B", 32, 24) > 0.05f &&
+              hidden.at("B", 32, 24) == seen.at("B", 32, 24),
+          "and the light as it was");
 }
 
 void testRenderPasses(const std::string& ucr, const std::string& stage)
@@ -259,6 +284,7 @@ int main(int argc, char** argv)
     }
     try
     {
+        testHideDome(ucr);
         if (argc > 3)
         {
             testRenderPasses(ucr, argv[3]);

@@ -279,7 +279,8 @@ int main(int argc, char** argv)
     UsdModelAPI model(features->GetPrimAtPath(SdfPath("/World/Pillar2")));
     model.SetKind(KindTokens->component);
     model.SetAssetName("pillar");
-    const Frame frame = render(features, aovs, 64);
+    // Without the dome behind the scene, where the alpha is the dome's.
+    const Frame frame = render(features, aovs, 64, {{"domeLightCameraVisibility", VtValue(false)}});
     const size_t width = 320, centre = 120 * width + 160;
     size_t wrongNormal = 0, wrongDepth = 0, wrongCoverage = 0, unknown = 0, surfaces = 0;
     std::set<std::string> seen[3];
