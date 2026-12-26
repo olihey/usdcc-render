@@ -21,6 +21,12 @@ std::vector<UcrMaterialGpu> materialTable(const SceneDesc& scene);
 // Whether anything is somewhere else, or of another shape, while the shutter is open.
 bool sceneMoves(const SceneDesc& scene);
 bool sceneHasCutouts(const std::vector<UcrMaterialGpu>& materials);
+// The kinds of materials there are, for a fast BSDF compiled for each (kernel/closure/bsdf_kind.h): a
+// byte for each from the lowest on, 0x80 and its UCR_PART_*. A kind with less comes before one with
+// more, and every material's parts are in some kind. At most 8: beyond that, like ones become one.
+uint64_t bsdfKinds(const std::vector<UcrMaterialGpu>& materials);
+// Whether kernels with some kinds do for materials of others.
+bool bsdfKindsCover(uint64_t kinds, uint64_t wanted);
 
 // The table of a scene's textures: first as its programs number them, then the tiles of UDIM sets.
 // images has the image of each entry that is loaded, null for the others; a backend sets handles.

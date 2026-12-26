@@ -3,9 +3,11 @@
 #include "kernel/integrator/cache_types.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <random>
 #include <unordered_map>
+#include <utility>
 
 namespace ucr {
 
@@ -297,6 +299,100 @@ bool sceneHasCutouts(const std::vector<UcrMaterialGpu>& materials)
 {
     return std::any_of(materials.begin(), materials.end(),
                        [](const UcrMaterialGpu& m) { return (m.flags & UCR_MATERIAL_HAS_OPACITY) != 0u; });
+}
+
+namespace {
+
+// The parts of OpenPBR a material may have somewhere.
+uint32_t materialParts(const UcrMaterialGpu& m)
+{
+    const uint32_t features = m.flags >> UCR_MATERIAL_FEATURE_SHIFT;
+    return ((m.flags & UCR_MATERIAL_HAS_COAT) != 0u ? UCR_PART_COAT : 0u) |
+           ((m.flags & UCR_MATERIAL_HAS_FUZZ) != 0u ? UCR_PART_FUZZ : 0u) |
+           ((m.flags & UCR_MATERIAL_HAS_THIN_FILM) != 0u ? UCR_PART_THIN_FILM : 0u) |
+           ((m.flags & UCR_MATERIAL_THIN_WALLED) != 0u ? UCR_PART_THIN_WALLED : 0u) |
+           ((features & UCR_FEATURE_DISPERSION) != 0u ? UCR_PART_DISPERSION : 0u) |
+           ((features & UCR_FEATURE_TRANSLUCENCY) != 0u ? UCR_PART_TRANSLUCENCY : 0u) |
+           ((features & UCR_FEATURE_METALLIC) != 0u ? UCR_PART_METAL : 0u);
+}
+
+// About what the parts cost: the layers hold all that is below them several times over.
+int partsCost(uint32_t parts)
+{
+    int cost = 0;
+    for (const auto& [part, share] : {std::pair<uint32_t, int>{UCR_PART_FUZZ, 8}, {UCR_PART_COAT, 6},
+                                      {UCR_PART_DISPERSION, 4}, {UCR_PART_TRANSLUCENCY, 3}, {UCR_PART_THIN_FILM, 3},
+                                      {UCR_PART_METAL, 1}, {UCR_PART_THIN_WALLED, 1}})
+        cost += (parts & part) != 0u ? share : 0;
+    return cost;
+}
+
+}  // namespace
+
+uint64_t bsdfKinds(const std::vector<UcrMaterialGpu>& materials)
+{
+    std::vector<uint32_t> kinds;
+    uint32_t plain = 0u;  // the parts of all the plain ones, which are one kind
+    bool hasPlain = false;
+    for (const UcrMaterialGpu& m : materials)
+    {
+        if ((m.flags & UCR_MATERIAL_HAIR) != 0u)
+            continue;
+        const uint32_t parts = materialParts(m);
+        if ((parts & UCR_PARTS_CALLED) == 0u)
+        {
+            plain |= parts;
+            hasPlain = true;
+        }
+        else if (std::find(kinds.begin(), kinds.end(), parts) == kinds.end())
+            kinds.push_back(parts);
+    }
+    if (hasPlain || kinds.empty())
+        kinds.push_back(plain);
+    while (kinds.size() > 8)
+    {
+        // The two whose hits lose least by sharing their code.
+        size_t a = 0, b = 1;
+        int least = INT_MAX;
+        for (size_t i = 0; i < kinds.size(); ++i)
+            for (size_t k = i + 1; k < kinds.size(); ++k)
+            {
+                const int loss = 2 * partsCost(kinds[i] | kinds[k]) - partsCost(kinds[i]) - partsCost(kinds[k]);
+                if (loss < least)
+                {
+                    least = loss;
+                    a = i;
+                    b = k;
+                }
+            }
+        const uint32_t both = kinds[a] | kinds[b];
+        kinds.erase(kinds.begin() + long(b));
+        kinds.erase(kinds.begin() + long(a));
+        if (std::find(kinds.begin(), kinds.end(), both) == kinds.end())
+            kinds.push_back(both);
+    }
+    std::sort(kinds.begin(), kinds.end(), [](uint32_t a, uint32_t b) {
+        const int costA = partsCost(a), costB = partsCost(b);
+        return costA != costB ? costA < costB : a < b;
+    });
+    uint64_t packed = 0;
+    for (size_t i = 0; i < kinds.size(); ++i)
+        packed |= uint64_t(0x80u | kinds[i]) << (8 * i);
+    return packed;
+}
+
+bool bsdfKindsCover(uint64_t kinds, uint64_t wanted)
+{
+    for (; wanted != 0; wanted >>= 8)
+    {
+        const uint64_t parts = wanted & 0xffu;
+        bool found = false;
+        for (uint64_t k = kinds; k != 0 && !found; k >>= 8)
+            found = (k & parts) == parts;
+        if (!found)
+            return false;
+    }
+    return true;
 }
 
 std::vector<UcrTextureGpu> textureTable(const SceneDesc& scene, std::vector<const TextureImage*>* images)

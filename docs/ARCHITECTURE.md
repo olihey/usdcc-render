@@ -409,8 +409,15 @@ backend starts (`device/optix/cuda_api.h`), so one build runs on machines with a
 - **Light linking.** OptiX instance masks have 8 bits. When the scene's link categories fit, shadow rays
   select instances by mask; otherwise masked shadow rays run one any-hit program that reads the
   instance's link mask, and every other ray turns any-hit off.
-- **Film.** Device buffers; `film()` copies colour, depth, ids, sample counts and AOVs to host mirrors
-  when Hydra asks, because its buffers keep host pointers.
+- **Film.** Device buffers; `film(parts)` copies the parts asked for (colour, depth and ids, AOVs,
+  Cryptomatte) to host mirrors when they have changed. The render pass leaves that to the render buffers,
+  which ask when they are mapped or resolved, so the frames on the way to a finished image that nobody
+  reads are not copied. Interactive frames are copied at once.
+- **Samples.** The render pass asks for as many samples a call as the rest of `ucr:frameBudgetMs` has room
+  for, going by the last ones (`Device::samplesAtOnce`). Each is a launch of its own. The launches of a call
+  are handed over together, with their parameters and a counter for each look through the film for noise,
+  and waited for once. The image and the samples taken are to the bit what one call a sample gives (`tests/batch_test.cpp`). Metal and the CPU take one a call.
+- **Primitive types.** The pipelines for a scene without points and curves declare triangles alone.
 
 - **Points and curves from inside.** Embree's spheres and tubes are solid: a ray that starts inside
   one hits its wall on the way out. OptiX's built-in ones report no hit from inside, so the points and
@@ -453,8 +460,15 @@ when it is told the features as it compiles. What it takes for OptiX-IR to link 
 Shader execution reordering after each traversal, by hit and material, was 16 to 140% slower in the
 kernels for every scene, which have none. Of the kernels compiled for a scene there are two sets, one
 that reorders threads by hit or miss after each ray of a path but the first: the device times both on
-the film's own samples and keeps the faster (`OptixDevice::timedPipeline`). Textures are filtered in
-software.
+the film's own samples and keeps the faster (`OptixDevice::timedPipeline`). Reordering moves all that a
+thread has in memory, so little may be there while a ray is traced: the path between two hits is one
+struct (`UcrPath`), and all that a hit works out, from its surface to its closure, is in one function
+(`ucr_shade_hit`, `kernel/integrator/path_trace.h`). Where a scene's materials have a coat, fuzz or
+transmission that function is called and its memory is gone when it returns; elsewhere, and on the other
+backends, it is inline. Those kernels also have a function for each material program of the scene, made of the
+interpreter's own steps (`src/device/optix/material_programs.h`, §8.1; `UCR_OPTIX_MATERIALS=0` interprets).
+Textures are filtered by the GPU's texture units (`src/device/optix/texture_objects.h`), in steps of 1/256
+where the CPU blends exactly.
 
 Interactive frames at 1280×720 (`latency_test`, RTX 4090 shared with another program): 16–19 ms while
 the camera moves, 16–18 ms while a prim moves or a colour changes; they have 16–21 dB less error than
@@ -775,13 +789,18 @@ HdMaterialNetwork2
 - **Two BSDFs** behind the render setting `ucr:bsdf`, which the path tracer reaches through
   `kernel/closure/bsdf.h`. `reference` is Adobe's code as it comes and what is correct. `fast`,
   the default, is the reference's layers from the prepared BSDF up (prepare, coat, fuzz), compiled
-  a second time in a namespace of their own around `kernel/closure/openpbr_fast_aggregate.h`: the reference's six
-  base lobes, of which a hit sets up and walks only those its material has, and a kernel that
-  knows its scene has no thin-walled material has no thin-wall lobes at all. A lobe that is left
-  out adds nothing in the reference, so `fast` gives its numbers exactly; `bsdf_test` compares the
-  two value for value and image for image. The OptiX kernels compiled for a scene hold the one
-  that was asked for, the CPU's hold both and branch per hit, and Metal's and the OptiX kernels
-  for every scene hold the reference alone (`docs/PERFORMANCE_PLAN.md`, phase 3).
+  again around `kernel/closure/openpbr_fast_aggregate.h`: the reference's six base lobes, of which a hit
+  sets up and walks only those its material has. That is done for each kind of material, a set of parts
+  (`UCR_PART_*`: coat, metal, transmission, ...), in a namespace of its own and without code for the
+  other parts (`kernel/closure/bsdf_kind.h`); a hit goes to the first kind that has every part it needs. What
+  is left out adds nothing in the reference, so `fast` gives its numbers but for rounding; `bsdf_test`
+  and `bsdf_kinds_test` compare the two value for value and image for image. The OptiX kernels
+  compiled for a scene hold the one that was asked for, `fast` for the kinds of the scene's materials;
+  the CPU's hold both, with seven fixed kinds, and branch per hit; Metal's and the OptiX kernels for every
+  scene hold the reference alone (`docs/PERFORMANCE_PLAN.md`, phase 3).
+- On OptiX a scene's own kernels have a function for each program, which calls the interpreter's step
+  (`ucr_material_step`) with each instruction known when it is compiled. Programs that differ only in
+  constants, textures and primvars share one, so a changed value needs no new kernel.
 - Not done yet: MSL generation per material (the interpreter is fast enough so far), `bump` and
   `heighttonormal` (need derivatives), hex tiling, flakes, hair nodes, texture filtering by ray
   footprint (the finest level is sampled and pixel samples filter it).

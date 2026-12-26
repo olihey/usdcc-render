@@ -233,7 +233,8 @@ struct ParityTextureResult
     uint32_t found;
 };
 
-ucr_device_fn ParityTextureResult parity_texture(ParityTextureJob job, UcrBufferTextures textures)
+template <typename Textures>
+ucr_device_fn ParityTextureResult parity_texture(ParityTextureJob job, Textures textures)
 {
     ParityTextureResult r;
     r.rgba[0] = r.rgba[1] = r.rgba[2] = r.rgba[3] = 0.0f;

@@ -22,15 +22,24 @@
     X(cuDeviceGetName)            \
     X(cuDevicePrimaryCtxRelease)  \
     X(cuDevicePrimaryCtxRetain)   \
+    X(cuCtxGetDevice)             \
     X(cuCtxSetCurrent)            \
     X(cuCtxSynchronize)           \
     X(cuMemAlloc)                 \
     X(cuMemFree)                  \
+    X(cuMemAllocHost)             \
+    X(cuMemFreeHost)              \
+    X(cuMemcpy2D)                 \
     X(cuMemcpyDtoD)               \
     X(cuMemcpyDtoH)               \
     X(cuMemcpyHtoD)               \
     X(cuMemsetD8)                 \
     X(cuMemsetD32)                \
+    X(cuMipmappedArrayCreate)     \
+    X(cuMipmappedArrayDestroy)    \
+    X(cuMipmappedArrayGetLevel)   \
+    X(cuTexObjectCreate)          \
+    X(cuTexObjectDestroy)         \
     X(cuModuleLoadData)           \
     X(cuModuleGetFunction)        \
     X(cuModuleUnload)             \

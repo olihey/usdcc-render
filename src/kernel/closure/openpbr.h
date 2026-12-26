@@ -57,17 +57,17 @@ constant bool ucr_feature_metallic =
 #ifndef ucr_feature_metallic
 #define ucr_feature_metallic true
 #endif
-// Whether some material is thin-walled: for the fast BSDF, which has its thin-wall lobes by it.
-// The reference has them always.
-#ifndef ucr_feature_thin_walled
-#define ucr_feature_thin_walled true
-#endif
 #endif
 
 #define UCR_OPENPBR_FEATURE_EnableSheenAndCoat ucr_feature_coat_fuzz
 #define UCR_OPENPBR_FEATURE_EnableDispersion ucr_feature_dispersion
 #define UCR_OPENPBR_FEATURE_EnableTranslucency ucr_feature_translucency
 #define UCR_OPENPBR_FEATURE_EnableMetallic ucr_feature_metallic
+// Parts OpenPBR has no switch for: they are left out by their inputs (kernel/closure/closure_call.h).
+#define UCR_OPENPBR_FEATURE_Coat ucr_feature_coat_fuzz
+#define UCR_OPENPBR_FEATURE_Fuzz ucr_feature_coat_fuzz
+#define UCR_OPENPBR_FEATURE_ThinFilm ucr_feature_wavelengths
+#define UCR_OPENPBR_FEATURE_ThinWalled true
 #define OPENPBR_GET_SPECIALIZATION_CONSTANT(name) UCR_OPENPBR_FEATURE_##name
 
 #if defined(__METAL_VERSION__)
@@ -76,12 +76,11 @@ constant bool ucr_feature_metallic =
 #else
 // What third_party/openpbr/openpbr.h includes, in its order, but for the layers from the prepared
 // BSDF up (openpbr_api.h, impl/openpbr_bsdf.h, the fuzz and the coat), which hold the lobes below
-// them by type. Those are compiled twice, each time in a namespace of its own:
+// them by type. Those are compiled more than once, each time in a namespace of its own, since a call
+// of one copy would else find another's function too, by its arguments' types:
 //   ucr_reference  over the reference's lobes (impl/openpbr_aggregate_lobe.h): the reference, and
 //                  what the names without a namespace mean everywhere else;
-//   ucr_fast       over openpbr_fast_aggregate.h, which leaves out the lobes a material lacks.
-// Everything below those layers is there once. In a namespace both, since a call of one copy
-// would else find the other's function too, by its arguments' types.
+//   ucr_kind_0...  the fast BSDF, for each kind of material (kernel/closure/bsdf_kind.h).
 #include "third_party/openpbr/openpbr_settings.h"
 
 #include "third_party/openpbr/openpbr_data_constants.h"
@@ -126,14 +125,4 @@ namespace ucr_reference {
 #include "third_party/openpbr/openpbr_api.h"
 }  // namespace ucr_reference
 using namespace ucr_reference;
-
-namespace ucr_fast {
-#include "kernel/closure/openpbr_fast_aggregate.h"
-// The same four files again, over the aggregate above.
-#undef OPENPBR_API_H
-#undef OPENPBR_BSDF_H
-#undef OPENPBR_FUZZ_LOBE_H
-#undef OPENPBR_COATING_LOBE_H
-#include "third_party/openpbr/openpbr_api.h"
-}  // namespace ucr_fast
 #endif

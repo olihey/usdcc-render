@@ -480,6 +480,21 @@ Val Compilation::emit(uint32_t op, int width, std::initializer_list<Val> args, u
         if ((op == UCR_OP_MUL && allEqual(a, width, 1.0f)) || (op == UCR_OP_ADD && allEqual(a, width, 0.0f)))
             if (!b.isConst && b.width == width)
                 return b;
+        // x * 0: what a layer without weight does to everything in it.
+        const float zeros[4] = {};
+        if (op == UCR_OP_MUL && (allEqual(a, width, 0.0f) || allEqual(b, width, 0.0f)))
+            return Val::constant(width, zeros);
+    }
+    // A mix of two constants that are the same, whatever it goes by: a part neither side has.
+    if (op == UCR_OP_MIX && args.size() == 3 && args.begin()[0].isConst && args.begin()[1].isConst)
+    {
+        const Val& a = args.begin()[0];
+        const Val& b = args.begin()[1];
+        bool same = a.valid && b.valid && a.width == width && b.width == width;
+        for (int k = 0; same && k < width; ++k)
+            same = a.c[k] == b.c[k];
+        if (same)
+            return a;
     }
 
     VInstr in;
@@ -3124,7 +3139,7 @@ bool Compilation::run()
             features |= UCR_FEATURE_COAT_FUZZ;
         if (used(UCR_SLOT_TRANSMISSION_WEIGHT) || used(UCR_SLOT_SUBSURFACE_WEIGHT))
             features |= UCR_FEATURE_TRANSLUCENCY;
-        if ((features & UCR_FEATURE_TRANSLUCENCY) && used(UCR_SLOT_TRANSMISSION_DISPERSION_SCALE))
+        if (used(UCR_SLOT_TRANSMISSION_DISPERSION_SCALE))  // also of what an opaque surface reflects
             features |= UCR_FEATURE_DISPERSION;
         if (used(UCR_SLOT_BASE_METALNESS))
             features |= UCR_FEATURE_METALLIC;
@@ -3132,6 +3147,10 @@ bool Compilation::run()
             _result->flags |= UCR_MATERIAL_HAS_THIN_FILM;
         if (used(UCR_SLOT_GEOMETRY_THIN_WALLED))
             _result->flags |= UCR_MATERIAL_THIN_WALLED;
+        if (used(UCR_SLOT_COAT_WEIGHT))
+            _result->flags |= UCR_MATERIAL_HAS_COAT;
+        if (used(UCR_SLOT_FUZZ_WEIGHT))
+            _result->flags |= UCR_MATERIAL_HAS_FUZZ;
     }
     _result->flags |= features << UCR_MATERIAL_FEATURE_SHIFT;
     return known;

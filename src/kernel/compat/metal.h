@@ -8,6 +8,7 @@ using namespace metal;
 #define UCR_TARGET_METAL 1
 
 #define ucr_device_fn inline
+#define ucr_device_inline_fn inline
 #define ucr_device_call_fn inline  // a function of its own where that pays (compat/cuda.h)
 // As kernel/compat/cuda.h has them.
 #define ucr_fast_sqrt(x) sqrt(x)

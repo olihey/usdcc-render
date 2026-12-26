@@ -23,10 +23,11 @@
 // Such a lobe weighs nothing, is never sampled and adds zero to a value and to a pdf, so the
 // numbers are the reference's: tests/bsdf_test.cpp holds them to that.
 //
-// Included by kernel/closure/openpbr.h inside namespace ucr_fast, in the place of the reference's
-// aggregate, with the reference's layers above it (coat, fuzz, prepare) compiled around it a second
-// time, unchanged. The names are the ones those layers call. When the reference's aggregate changes
-// upstream, this follows it: the order of the lobes and of the sums is the same on purpose.
+// Included by kernel/closure/bsdf_kind.h inside the namespace of a kind of material, in the place of
+// the reference's aggregate, with the reference's layers above it (coat, fuzz, prepare) and its
+// specular lobe compiled around it once more, unchanged. The names are the ones those layers call.
+// When the reference's aggregate changes upstream, this follows it: the order of the lobes and of
+// the sums is the same on purpose.
 
 // A lobe of the reference's and whether the material has it.
 struct UcrFastDielectricMmsLobe
@@ -105,7 +106,7 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastThinWallSpecularTransLobe& lob
                                            const OpenPBR_AnisotropicGGXSmithVNDFMicrofacetDistribution microfacet_distr,
                                            const vec3 trans_color)
 {
-    lobe.present = ucr_feature_thin_walled && ucr_fast_has_colour(trans_color);
+    lobe.present = UCR_OPENPBR_FEATURE_ThinWalled && ucr_fast_has_colour(trans_color);
     if (lobe.present)
         openpbr_initialize_lobe(lobe.lobe, normal_ff, microfacet_distr, trans_color);
 }
@@ -115,17 +116,16 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastThinWallDiffuseTransLobe& lobe
                                            const float diffuse_roughness, const float specular_alpha,
                                            const float specular_eta_t_over_eta_i)
 {
-    lobe.present = ucr_feature_thin_walled && ucr_fast_has_colour(diffuse_albedo);
+    lobe.present = UCR_OPENPBR_FEATURE_ThinWalled && ucr_fast_has_colour(diffuse_albedo);
     if (lobe.present)
         openpbr_initialize_lobe(lobe.lobe, normal_ff, view_direction, diffuse_albedo, diffuse_roughness, specular_alpha,
                                 specular_eta_t_over_eta_i);
 }
 
-// The specular lobe is always there. The two that the reference has by feature are there by
-// feature and by material, and so are the two of a thin wall: a kernel that knows its scene has
-// no thin-walled material (ucr_feature_thin_walled) has no code for them, which is worth more on
-// a GPU than not running it.
-#define UCR_FAST_THIN_WALL(member) (ucr_feature_thin_walled && (member).present)
+// The specular lobe is always there. The others are there by the parts the kind of material has
+// (UCR_OPENPBR_FEATURE_*) and by the material: without the part there is no code for them, which is
+// worth more on a GPU than not running it.
+#define UCR_FAST_THIN_WALL(member) (UCR_OPENPBR_FEATURE_ThinWalled && (member).present)
 #define UCR_FAST_DIELECTRIC_MMS(aggregate) \
     (OPENPBR_GET_SPECIALIZATION_CONSTANT(EnableTranslucency) && (aggregate).dielectric_mms_lobe.present)
 #define UCR_FAST_METAL_MMS(aggregate) (OPENPBR_GET_SPECIALIZATION_CONSTANT(EnableMetallic) && (aggregate).metal_mms_lobe.present)

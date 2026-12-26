@@ -34,6 +34,8 @@ namespace fs = std::filesystem;
 constexpr const char* kSource = "device/optix/kernels.cu";
 constexpr const char* kOptionsFile = "nvrtc_options.txt";
 constexpr const char* kLocalFile = "nvrtc_local.txt";
+// What kernels.cu includes for a scene's materials (material_programs.h): given to NVRTC, no file.
+constexpr const char* kPrograms = "device/optix/scene_programs.h";
 constexpr const char* kNvrtcFolder = "nvrtc";  // beside kernels/, where an install has NVRTC
 // As many compiled kernels are kept, the ones last used.
 constexpr size_t kKept = 64;
@@ -275,7 +277,8 @@ bool KernelCompiler::find(const std::string& kernelDirectory, std::string* why)
     return true;
 }
 
-bool KernelCompiler::compile(uint32_t features, bool reorder, std::vector<char>* ptx, bool* cached, std::string* why)
+bool KernelCompiler::compile(uint32_t features, uint64_t kinds, const std::string& programs, bool reorder,
+                             std::vector<char>* ptx, bool* cached, std::string* why)
 {
     const fs::path sources(_sources);
     std::error_code error;
@@ -302,8 +305,13 @@ bool KernelCompiler::compile(uint32_t features, bool reorder, std::vector<char>*
         std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(h));
         _key = key;
     }
-    char name[48];
-    std::snprintf(name, sizeof(name), "%s_%08x%s.ptx", _key.c_str(), features, reorder ? "_reorder" : "");
+    char name[96];
+    char materials[24] = "";
+    if (!programs.empty())
+        std::snprintf(materials, sizeof(materials), "_%016llx",
+                      static_cast<unsigned long long>(hash(0xcbf29ce484222325ull, programs)));
+    std::snprintf(name, sizeof(name), "%s_%08x_%llx%s%s.ptx", _key.c_str(), features,
+                  static_cast<unsigned long long>(kinds), materials, reorder ? "_reorder" : "");
     const fs::path kept = _cache.empty() ? fs::path() : fs::path(_cache) / name;
     if (!kept.empty() && readFile(kept, ptx) && !ptx->empty())
     {
@@ -327,6 +335,16 @@ bool KernelCompiler::compile(uint32_t features, bool reorder, std::vector<char>*
     char define[48];
     std::snprintf(define, sizeof(define), "-DUCR_OPTIX_FEATURES=0x%xu", features);
     options.push_back(define);
+    int count = 0;
+    for (uint64_t k = kinds; k != 0; k >>= 8)
+    {
+        std::snprintf(define, sizeof(define), "-DUCR_BSDF_KIND_%d=0x%xu", count++, uint32_t(k) & 0x7fu);
+        options.push_back(define);
+    }
+    if (count > 0)
+        options.push_back("-DUCR_BSDF_KINDS=" + std::to_string(count));
+    if (!programs.empty())
+        options.push_back("-DUCR_SCENE_PROGRAMS");  // the materials' own code (material_programs.h)
     options.push_back("-DUCR_CUDA_FORCE_INLINE");
     options.push_back("-DUCR_CUDA_CALLS");  // but the functions that are better called (kernel/compat/cuda.h)
     if (reorder)
@@ -340,7 +358,10 @@ bool KernelCompiler::compile(uint32_t features, bool reorder, std::vector<char>*
         arguments.push_back(option.c_str());
 
     nvrtcProgram program = nullptr;
-    nvrtcResult result = api->createProgram(&program, text.data(), kSource, 0, nullptr, nullptr);
+    const char* const header = programs.c_str();
+    const char* const headerName = kPrograms;
+    nvrtcResult result = programs.empty() ? api->createProgram(&program, text.data(), kSource, 0, nullptr, nullptr)
+                                          : api->createProgram(&program, text.data(), kSource, 1, &header, &headerName);
     if (result != NVRTC_SUCCESS)
     {
         *why = std::string("nvrtcCreateProgram: ") + api->getErrorString(result);

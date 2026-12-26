@@ -16,8 +16,11 @@
 #include "cuda_parity_jobs.h"
 #include "device/cpu/cpu_textures.h"
 #include "device/optix/cuda_api.h"
+#include "device/optix/texture_array.h"
 
 #include <MaterialXFormat/Util.h>
+
+#include <optix_function_table_definition.h>
 
 #include <algorithm>
 #include <cmath>
@@ -813,6 +816,148 @@ void testTextures(Gpu& gpu)
         std::printf("          %zu of %zu lookups found texels\n", found, jobs.size());
 }
 
+// The same in the GPU's texture hardware (texture_objects.h), which OptiX renders with, on the arrays and
+// samplers the device makes of an image. It blends texels and levels in steps of 1/256, so what a lookup
+// may be off by is a share of what the texels differ by. At the centre of a texel there is nothing to blend,
+// but it decodes sRGB with fewer bits than the CPU: off by less than half of what a byte's last step is, and
+// to neither side on average.
+void testTextureHardware(Gpu& gpu)
+{
+    Random random(6);
+    struct Shape
+    {
+        int width, height;
+    };
+    const Shape shapes[] = {{37, 23}, {64, 64}, {16, 8}, {1, 1}, {5, 131}};
+    const ucr::TextureImage::Format formats[] = {
+        ucr::TextureImage::Format::R8,          ucr::TextureImage::Format::R8Srgb,
+        ucr::TextureImage::Format::Rg8,         ucr::TextureImage::Format::Rgba8,
+        ucr::TextureImage::Format::Rgba8Srgb,   ucr::TextureImage::Format::R16Float,
+        ucr::TextureImage::Format::Rg16Float,   ucr::TextureImage::Format::Rgba16Float,
+        ucr::TextureImage::Format::Rgba32Float,
+    };
+
+    std::vector<ucr::CpuTexture> cpuImages;
+    std::vector<std::unique_ptr<ucr::optix::TextureArray>> arrays;
+    std::vector<UcrTextureGpu> hostTable;
+    std::vector<UcrTextureOptix> table;
+    std::vector<double> range;  // of an image's values
+    for (const ucr::TextureImage::Format format : formats)
+        for (const Shape& shape : shapes)
+        {
+            ucr::TextureImage image;
+            image.width = shape.width;
+            image.height = shape.height;
+            image.format = format;
+            const auto texels =
+                std::make_shared<const std::vector<uint8_t>>(randomTexels(random, format, shape.width, shape.height));
+            image.reload = [texels] { return *texels; };
+            cpuImages.push_back({texels, shape.width, shape.height, format, ucr::buildTextureMipChain(image)});
+            arrays.push_back(std::make_unique<ucr::optix::TextureArray>());
+            std::string why;
+            if (!arrays.back()->create(image, *texels, &why))
+            {
+                std::fprintf(stderr, "%s\n", why.c_str());
+                ++gFailures;
+                return;
+            }
+            UcrTextureGpu host = {};
+            host.handle = hostTable.size();
+            host.flags = UCR_TEXTURE_LOADED;
+            hostTable.push_back(host);
+            UcrTextureOptix entry = {};
+            entry.flags = host.flags;
+            arrays.back()->describe(&entry);
+            table.push_back(entry);
+            range.push_back(format == ucr::TextureImage::Format::Rgba32Float ? 52.0
+                            : format >= ucr::TextureImage::Format::R16Float  ? 4.0
+                                                                             : 1.0);
+        }
+    const uint32_t udimId = uint32_t(table.size());
+    {
+        UcrTextureGpu host = {};
+        host.flags = UCR_TEXTURE_UDIM;
+        host.udimCount = 12;
+        hostTable.push_back(host);
+        UcrTextureOptix entry = {};
+        entry.flags = host.flags;
+        entry.udimCount = host.udimCount;
+        table.push_back(entry);
+        range.push_back(1.0);
+    }
+
+    std::vector<ParityTextureJob> jobs(60000);
+    for (size_t i = 0; i < jobs.size(); ++i)
+    {
+        ParityTextureJob& job = jobs[i];
+        std::memset(&job, 0, sizeof(job));
+        job.id = random.chance(0.1f) ? udimId : random.bits() % udimId;
+        job.addrU = random.bits() % 4u;
+        job.addrV = random.chance(0.5f) ? job.addrU : random.bits() % 4u;
+        if (i % 2 == 0 && job.id != udimId)
+        {
+            // The centre of a texel, in some repeat of the image.
+            const ucr::CpuTexture& image = cpuImages[job.id];
+            const uint32_t x = random.bits() % uint32_t(image.width), y = random.bits() % uint32_t(image.height);
+            job.u = (float(x) + 0.5f) / float(image.width) + float(int(random.bits() % 5u) - 2);
+            job.v = (float(y) + 0.5f) / float(image.height) + float(int(random.bits() % 5u) - 2);
+            continue;
+        }
+        job.u = job.id == udimId ? random.in(-0.5f, 10.5f) : random.in(-2.5f, 3.5f);
+        job.v = job.id == udimId ? random.in(-0.5f, 2.5f) : random.in(-2.5f, 3.5f);
+        if (random.chance(0.7f))
+        {
+            const float size = std::pow(10.0f, random.in(-3.0f, 0.5f));
+            job.dUvDx[0] = random.in(-1.0f, 1.0f) * size;
+            job.dUvDx[1] = random.in(-1.0f, 1.0f) * size;
+            job.dUvDy[0] = random.in(-1.0f, 1.0f) * size;
+            job.dUvDy[1] = random.in(-1.0f, 1.0f) * size;
+            job.lodBias = random.chance(0.5f) ? 0.0f : random.in(-1.5f, 1.5f);
+        }
+    }
+    jobs[1].u = NAN;
+    jobs[3].v = INFINITY;
+
+    UcrOptixTextures deviceTextures = {};
+    deviceTextures.table = reinterpret_cast<const UcrTextureOptix*>(uintptr_t(gpu.upload(table)));
+    deviceTextures.count = uint32_t(table.size());
+    uint32_t count = uint32_t(jobs.size());
+    CUdeviceptr dJobs = gpu.upload(jobs), dTextures = gpu.upload(&deviceTextures, sizeof(deviceTextures));
+    CUdeviceptr dOut = gpu.allocate(jobs.size() * sizeof(ParityTextureResult));
+    gpu.launch("parity_texture_hardware_kernel", count, {&dJobs, &dOut, &count, &dTextures});
+    const std::vector<ParityTextureResult> fromGpu = gpu.download<ParityTextureResult>(dOut, jobs.size());
+
+    ucr::CpuTextures production{hostTable.data(), uint32_t(hostTable.size()), cpuImages.data()};
+    Tally centres{"texels", 1e-4, 0.0, 0.0}, srgb{"srgb", 0.5 * 2.28 / 255.0, 0.0, 0.0},
+        blends{"blends", 1.0 / 100.0, 0.0, 0.0};
+    double bias = 0.0;
+    for (size_t i = 0; i < jobs.size(); ++i)
+    {
+        const ParityTextureJob& job = jobs[i];
+        float out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const bool has = production.sample(job.id, job.u, job.v, job.addrU, job.addrV,
+                                           ucr_make_float2(job.dUvDx[0], job.dUvDx[1]),
+                                           ucr_make_float2(job.dUvDy[0], job.dUvDy[1]), job.lodBias, out);
+        const ParityTextureResult& g = fromGpu[i];
+        double worst = has != (g.found != 0u) ? kOtherOutcome : 0.0;
+        for (int c = 0; c < 4; ++c)
+            worst = std::max(worst, std::abs(double(out[c]) - double(g.rgba[c])) / range[job.id]);
+        const bool centre = i % 2 == 0 && job.id != udimId;
+        const bool decoded = centre && (cpuImages[job.id].format == ucr::TextureImage::Format::R8Srgb ||
+                                        cpuImages[job.id].format == ucr::TextureImage::Format::Rgba8Srgb);
+        if (decoded)
+            bias += double(g.rgba[0]) - double(out[0]);
+        (decoded ? srgb : centre ? centres : blends).add(i, worst, has && std::memcmp(out, g.rgba, sizeof(out)) == 0);
+    }
+    centres.report();
+    srgb.report();
+    blends.report();
+    bias /= double(std::max<size_t>(srgb.jobs, 1));
+    if (std::abs(bias) > 2e-4)
+        ++gFailures;
+    std::printf("          sRGB decoded in hardware is off by %.1e on average (allowed 2e-04)\n", bias);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Material programs: every MaterialX nodedef with numeric outputs that the oracle tests, its
 // inputs fed through primvars so nothing folds away.
@@ -955,6 +1100,7 @@ int main(int argc, char** argv)
     testHair(gpu);
     testLights(gpu);
     testTextures(gpu);
+    testTextureHardware(gpu);
     const int materials = testMaterials(gpu, argv[1]);
     if (materials != 0)
         return materials;

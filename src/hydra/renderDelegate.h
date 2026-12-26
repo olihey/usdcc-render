@@ -108,7 +108,8 @@ public:
 
     // The device for the current ucr:backend setting, created or recreated on first use after
     // the setting changes. Called from the render pass.
-    ucr::Device* AcquireDevice();
+    // Shared with the render buffers that are to be written from its film once they are read.
+    std::shared_ptr<ucr::Device> AcquireDevice();
 
     // Applies the ucr: settings of the scene's active RenderSettings prim, read from the scene
     // index's globals. Called before each render, so the prim works however the application
@@ -170,7 +171,7 @@ private:
     HdUcrSceneObserver _sceneObserver;
 
     std::mutex _deviceMutex;
-    std::unique_ptr<ucr::Device> _device;
+    std::shared_ptr<ucr::Device> _device;
     ucr::Backend _deviceBackend = ucr::Backend::Auto;
     unsigned int _deviceSettingsVersion = ~0u;
 

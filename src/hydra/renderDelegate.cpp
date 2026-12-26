@@ -403,18 +403,18 @@ ucr::Denoiser* HdUcrRenderDelegate::AcquireDenoiser()
     return _denoiser.get();
 }
 
-ucr::Device* HdUcrRenderDelegate::AcquireDevice()
+std::shared_ptr<ucr::Device> HdUcrRenderDelegate::AcquireDevice()
 {
     std::lock_guard<std::mutex> lock(_deviceMutex);
     const unsigned int version = GetRenderSettingsVersion();
     if (_device && version == _deviceSettingsVersion)
-        return _device.get();
+        return _device;
     _deviceSettingsVersion = version;
 
     const ucr::Backend wanted =
         ucr::parseBackend(GetRenderSetting<std::string>(HdUcrSettingsTokens->backend, "auto"));
     if (_device && wanted == _deviceBackend)
-        return _device.get();
+        return _device;
 
     std::string log;
     ucr::DeviceOptions options;
@@ -429,7 +429,7 @@ ucr::Device* HdUcrRenderDelegate::AcquireDevice()
     if (!log.empty())
         TF_WARN("usdcc Render: %s", log.c_str());
     TF_STATUS("usdcc Render: %s", _device->description().c_str());
-    return _device.get();
+    return _device;
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE

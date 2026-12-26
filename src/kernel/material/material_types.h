@@ -63,6 +63,8 @@
 #define UCR_MATERIAL_HAIR 0x8u              // Chiang hair BSDF (slots[0..19] hold UCR_HAIR_SLOT_*)
 #define UCR_MATERIAL_HAS_THIN_FILM 0x10u    // thin_film_weight may be above 0 somewhere
 #define UCR_MATERIAL_THIN_WALLED 0x20u      // geometry_thin_walled may be set somewhere
+#define UCR_MATERIAL_HAS_COAT 0x40u         // coat_weight may be above 0 somewhere
+#define UCR_MATERIAL_HAS_FUZZ 0x80u         // fuzz_weight may be above 0 somewhere
 
 // Chiang hair BSDF slots (aliasing OpenPBR slots[0..19] when UCR_MATERIAL_HAIR is set).
 // Emission, opacity, normal, and curve_direction (tangent) reuse the standard UCR_SLOT_* offsets.
@@ -115,11 +117,8 @@
 #define UCR_FEATURE_WAVELENGTHS 0x10000u
 #define UCR_FEATURE_COUNT 17u
 // Not of those, and no function constants of Metal's: the kernels the OptiX device compiles for a
-// scene shade with the fast BSDF (kernel/closure/bsdf.h), the render setting ucr:bsdf; and some
-// material of the scene is thin-walled (UCR_MATERIAL_THIN_WALLED), without which the fast BSDF
-// has no thin-wall lobes.
+// scene shade with the fast BSDF (kernel/closure/bsdf.h), the render setting ucr:bsdf.
 #define UCR_FEATURE_FAST_BSDF 0x80000000u
-#define UCR_FEATURE_THIN_WALLED 0x40000000u
 // The same, of the scene's lights: which types there are (a bit for each UCR_LIGHT_*), and whether
 // some light is shaped, some light or shadow is linked, and some light has a diffuse or specular
 // multiplier that is not 1. And whether there are points or curves a ray can start inside
@@ -129,7 +128,28 @@
 #define UCR_FEATURE_LIGHT_LINKS 0x1000000u
 #define UCR_FEATURE_LIGHT_RESPONSE 0x2000000u
 #define UCR_FEATURE_SOLIDS 0x4000000u
+// And of its materials: some are hair (UCR_MATERIAL_HAIR), and some have a program (codeCount), whose
+// slots are in memory for the call.
+#define UCR_FEATURE_HAIR 0x8000000u
+#define UCR_FEATURE_PROGRAMS 0x10000000u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
+// From this bit on: which of the functions of kernels compiled for the scene is the material's program,
+// counted from 1 (device/optix/material_programs.h); 0 for none, and in every other kernel.
+#define UCR_MATERIAL_PROGRAM_SHIFT 16u
+
+// The parts of OpenPBR a kind of material has in the fast BSDF, which is compiled for each kind by
+// itself (kernel/closure/bsdf.h). Finer than the features above, which are of all a scene's materials.
+#define UCR_PART_COAT 0x1u
+#define UCR_PART_DISPERSION 0x2u
+#define UCR_PART_TRANSLUCENCY 0x4u  // transmission or subsurface
+#define UCR_PART_METAL 0x8u
+#define UCR_PART_FUZZ 0x10u
+#define UCR_PART_THIN_FILM 0x20u
+#define UCR_PART_THIN_WALLED 0x40u
+#define UCR_PART_ALL 0x7fu
+// A kind with one of these is a function that is called (kernel/closure/bsdf_kind.h). Those without are
+// compiled into the path tracer, where every copy costs the others: a scene has one kind for them all.
+#define UCR_PARTS_CALLED (UCR_PART_COAT | UCR_PART_FUZZ | UCR_PART_TRANSLUCENCY)
 
 // What a volume's program writes instead of a surface's slots (MaterialCompiler::compileVolume).
 #define UCR_VOLUME_SLOT_ABSORPTION 0

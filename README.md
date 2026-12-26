@@ -108,7 +108,8 @@ backend does, in one of two ways:
 `UCR_OPTIX_SPECIALISE=0` renders with the kernels for every scene only, `=wait` with nothing before
 the scene's own are there (the same image every time; for final frames and timings), and
 `UCR_OPTIX_COMPILER=0` binds the features where there is a compiler too, `UCR_OPTIX_IR=0` in the PTX
-kernels and not the OptiX-IR ones.
+kernels and not the OptiX-IR ones. The scene's own kernels have code for each of its materials'
+programs; with `UCR_OPTIX_MATERIALS=0` they interpret them, as the kernels for every scene do.
 
 Where there is a compiler the device has a second set of kernels for a scene, which reorder threads
 after each ray of a path but the first: up to 1.7 times as fast on some scenes and half as fast on
@@ -234,12 +235,12 @@ bytecode of every compiled material.
 | `ucr:fireflyReweight` | off | Asymptotically unbiased firefly re-weighting (Zirr et al. 2018): 5 logarithmic high-energy cascades corroborated over a 5×5 neighbourhood. Pair with `clampIndirect=0` to suppress fireflies without permanent clamp darkening (~3–4% cost) |
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
 | `ucr:pathGuiding` | off | Cosine-product vMF path guiding with indirect-only training, per-cell adaptive guiding probability, and adjoint-driven Russian roulette (ADRRS). ~30–35% faster to equal noise in rooms/slits and ~11% faster on `m3_lights`; off by default to preserve bit-identical determinism (design doc, §13.2) |
-| `ucr:bsdf` | `fast` | `fast`: Adobe's OpenPBR lobes and formulas without the lobes a material lacks, held to the reference's numbers by `bsdf_test`; the same image for less time. `reference`: Adobe's OpenPBR BSDF as it comes, which `fast` is checked against. On OptiX `fast` is in the kernels compiled for a scene, on Metal there is none yet and it renders as `reference`. `UCR_BSDF` sets the default (`docs/PERFORMANCE_PLAN.md`, phase 3) |
+| `ucr:bsdf` | `fast` | `fast`: Adobe's OpenPBR lobes and formulas without the parts and lobes a material lacks, held to the reference's numbers by `bsdf_test`; the same image but for rounding, for less time. `reference`: Adobe's OpenPBR BSDF as it comes, which `fast` is checked against. On OptiX `fast` is in the kernels compiled for a scene, on Metal there is none yet and it renders as `reference`. `UCR_BSDF` sets the default (`docs/PERFORMANCE_PLAN.md`, phase 3) |
 | `ucr:motionBlur` | on | Motion blur while the camera's shutter is open (`shutter:open`, `shutter:close`) |
 | `ucr:depthOfField` | on | Depth of field from the camera's `fStop` and `focusDistance` (none while either is 0). Frames while navigating stay sharp. Applications that pass a view as matrices only give no lens |
 | `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |
 | `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
-| `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
+| `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call; OptiX takes as many at once as fit |
 | `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX (Metal) or OptiX's temporal denoiser (OptiX); the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Not on the CPU |
 | `ucr:interactiveScale` | 0.5 | Resolution of those frames, 0.5 to 1. 0.67 is sharper and costs about 45% more per frame |
 | `ucr:interactiveReuse` | on | Those frames choose their light samples among the last frame's too (ReSTIR): 26-67% less error where lights are sampled, for about 1 ms |
@@ -329,9 +330,10 @@ mirror surfaces. For the comparison with Cycles see the design doc, §13.1, and
 usdrecord --colorCorrectionMode disabled --disableCameraLight -r "usdcc Render" --camera /World/Camera --imageWidth 640 tests/scenes/m3_lights.usda m3.exr
 ```
 
-`bsdf_test` holds the fast BSDF (`ucr:bsdf`) to the reference one: what it prepares, its values,
-pdfs and samples are the reference's over some thousand materials, and so are images of nine
-materials on the CPU and, as `optix_bsdf_sync_test`, on OptiX. The fast one is the default, so
+`bsdf_test` holds the fast BSDF (`ucr:bsdf`) to the reference one: its values, pdfs and samples are
+the reference's but for rounding over some thousand materials, and so are images of nine materials on
+the CPU and, as `optix_bsdf_sync_test`, on OptiX. `bsdf_kinds_test` does the same for more of the kinds
+of material it is compiled for. The fast one is the default, so
 every other test renders with it; `reference_bsdf_golden_test` and
 `optix_reference_bsdf_parity_test` are the golden and the OptiX parity stages with the reference
 one, and `optix_fast_bsdf_parity_test` the parity stages with the fast one from the first sample.

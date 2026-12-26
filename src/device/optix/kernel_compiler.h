@@ -1,6 +1,7 @@
 // The film's kernels compiled for the features of one scene and frame (UCR_FEATURE_*), where the
 // image is rendered: NVRTC compiles the sources that come with the plugin (resources/kernels) with
-// UCR_OPTIX_FEATURES set, and every function inlined (UCR_CUDA_FORCE_INLINE) but the few that are
+// UCR_OPTIX_FEATURES set, the fast BSDF for the kinds of the scene's materials (UCR_BSDF_KINDS of
+// kernel/closure/bsdf.h), and every function inlined (UCR_CUDA_FORCE_INLINE) but the few that are
 // better called (UCR_CUDA_CALLS, kernel/compat/cuda.h). Asked to, the kernels also reorder threads
 // after a trace (UCR_OPTIX_REORDER, kernels.cu): kernels of their own, kept beside the others.
 // What a scene lacks is then gone before the compiler decides what a path carries; binding
@@ -32,7 +33,9 @@ public:
     bool find(const std::string& kernelDirectory, std::string* why);
     // The kernels for features as PTX, from the cache or compiled now; cached says which. reorder:
     // the ones that reorder threads after a trace. One call at a time, from any thread.
-    bool compile(uint32_t features, bool reorder, std::vector<char>* ptx, bool* cached, std::string* why);
+    // kinds: of the materials, for the fast BSDF (bsdfKinds of device/scene_tables.h; 0 without it).
+    bool compile(uint32_t features, uint64_t kinds, const std::string& programs, bool reorder, std::vector<char>* ptx,
+                 bool* cached, std::string* why);
 
 private:
     std::string _sources;               // the folder with device/, kernel/ and third_party/

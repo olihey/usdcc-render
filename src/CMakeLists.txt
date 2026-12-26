@@ -138,7 +138,8 @@ if(UCR_ENABLE_OPTIX)
          "${CMAKE_CURRENT_SOURCE_DIR}/kernel/*" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openpbr/*"
          "${CMAKE_CURRENT_SOURCE_DIR}/third_party/oqmc/*")
     list(APPEND _kernel_sources "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu"
-         "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/launch.h")
+         "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/launch.h"
+         "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/texture_objects.h")
     set(_kernel_stamp "${CMAKE_CURRENT_BINARY_DIR}/ucr_kernel_sources.stamp")
     add_custom_command(
         OUTPUT "${_kernel_stamp}"
@@ -151,7 +152,8 @@ if(UCR_ENABLE_OPTIX)
                 "${UCR_OPTIX_SOURCES}/third_party/oqmc"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${UCR_OPTIX_SOURCES}/device/optix"
         COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu"
-                "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/launch.h" "${UCR_OPTIX_SOURCES}/device/optix"
+                "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/launch.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/texture_objects.h" "${UCR_OPTIX_SOURCES}/device/optix"
         COMMAND ${CMAKE_COMMAND} -E touch "${_kernel_stamp}"
         DEPENDS ${_kernel_sources}
         COMMENT "Copying the kernels' sources"
@@ -165,7 +167,8 @@ if(UCR_ENABLE_OPTIX)
     add_dependencies(ucr_device ucr_optix_kernels)
 
     target_sources(ucr_device PRIVATE device/optix/cuda_api.cpp device/optix/optix_device.cpp
-        device/optix/optix_accel.cpp device/optix/kernel_compiler.cpp
+        device/optix/optix_accel.cpp device/optix/kernel_compiler.cpp device/optix/material_programs.cpp
+        device/optix/texture_array.cpp
         device/optix/optix_pipeline.cpp device/optix/optix_common.cpp device/optix/optix_interactive.cpp)
     target_compile_definitions(ucr_device PUBLIC UCR_HAS_OPTIX=1)
     target_include_directories(ucr_device SYSTEM PRIVATE "${UCR_OPTIX_INCLUDE}" ${CUDAToolkit_INCLUDE_DIRS})

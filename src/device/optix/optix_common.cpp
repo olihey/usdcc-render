@@ -1,5 +1,7 @@
 #include "device/optix/optix_common.h"
 
+#include <new>
+
 namespace ucr::optix {
 
 bool cudaOk(CUresult result, const char* what, std::string* why)
@@ -57,6 +59,32 @@ void Buffer::release()
         cuMemFree(_ptr);
     _ptr = 0;
     _bytes = 0;
+}
+
+void HostMemory::resize(size_t bytes)
+{
+    // Pinned memory is taken from everything else on the machine.
+    constexpr size_t kMostPinned = size_t(256) << 20;
+    if (bytes == _bytes)
+        return;
+    release();
+    if (bytes == 0)
+        return;
+    _pinned = bytes <= kMostPinned && cuMemAllocHost(&_data, bytes) == CUDA_SUCCESS;
+    if (!_pinned)
+        _data = ::operator new(bytes);
+    _bytes = bytes;
+}
+
+void HostMemory::release()
+{
+    if (_data && _pinned)
+        cuMemFreeHost(_data);
+    else if (_data)
+        ::operator delete(_data);
+    _data = nullptr;
+    _bytes = 0;
+    _pinned = false;
 }
 
 }  // namespace ucr::optix

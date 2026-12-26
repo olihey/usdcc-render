@@ -19,6 +19,7 @@
 #else
 #define ucr_device_fn inline
 #endif
+#define ucr_device_inline_fn ucr_device_fn
 // UCR_CUDA_CALLS: the few functions marked ucr_device_call_fn stay functions that are called. OptiX
 // keeps a thread's stack across each trace, and moves it when threads are reordered; what a
 // called function has on it is not part of that (the material interpreter's registers, 1.5 KB).

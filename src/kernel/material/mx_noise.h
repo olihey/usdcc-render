@@ -27,6 +27,12 @@
 
 #include "kernel/compat/compat.h"
 
+// The functions here that are long enough to be called, where a kernel has many uses of them
+// (device/optix/material_programs.h).
+#ifndef ucr_device_noise_fn
+#define ucr_device_noise_fn ucr_device_fn
+#endif
+
 ucr_device_fn int32_t ucr_mx_floor(float x)
 {
     return int32_t(floor(x));
@@ -164,7 +170,7 @@ ucr_device_fn float ucr_mx_perlin(int dims, ucr_private const float* p, int chan
 
 // The noise2d / noise3d nodes before amplitude and pivot: width 1 the float noise; 2 and 3 the
 // vector noise; 4 the vector noise and a float noise at an offset.
-ucr_device_fn void ucr_mx_noise(int dims, int width, ucr_private const float* p, ucr_private float* out)
+ucr_device_noise_fn void ucr_mx_noise(int dims, int width, ucr_private const float* p, ucr_private float* out)
 {
     if (width == 1)
     {
@@ -199,7 +205,7 @@ ucr_device_fn float ucr_mx_fractal_channel(int dims, ucr_private const float* p0
     return result;
 }
 
-ucr_device_fn void ucr_mx_fractal(int dims, int width, ucr_private const float* p, int octaves, float lacunarity,
+ucr_device_noise_fn void ucr_mx_fractal(int dims, int width, ucr_private const float* p, int octaves, float lacunarity,
                                   float diminish, ucr_private float* out)
 {
     // Octaves are a uniform integer; a runaway value would stall the GPU.
@@ -251,7 +257,7 @@ ucr_device_fn void ucr_mx_cell_noise_vec3(int dims, ucr_private const float* p, 
 
 // Worley noise: distances to the nearest 1-3 jittered feature points (style 0) or the cell
 // noise of the nearest one (style 1), Euclidean metric as the nodes use.
-ucr_device_fn void ucr_mx_worley(int dims, int width, ucr_private const float* p, float jitter, int style,
+ucr_device_noise_fn void ucr_mx_worley(int dims, int width, ucr_private const float* p, float jitter, int style,
                                  ucr_private float* out)
 {
     int32_t X, Y, Z = 0;
@@ -363,7 +369,7 @@ ucr_device_fn float ucr_mx_flake_density_to_probability(float x)
 
 // mode 0: (float(id), rand, presence, 0.0f)
 // mode 1: local tangent-space normal (cos(phi)*sin_theta, sin(phi)*sin_theta, cos_theta, presence)
-ucr_device_fn void ucr_mx_flake(ucr_private const float* position, float size, float roughness, float coverage,
+ucr_device_noise_fn void ucr_mx_flake(ucr_private const float* position, float size, float roughness, float coverage,
                                 int mode, ucr_private float* out)
 {
     const float probability = ucr_mx_flake_density_to_probability(clamp(coverage, 0.0f, 1.0f));

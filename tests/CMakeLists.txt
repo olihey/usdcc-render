@@ -143,6 +143,18 @@ target_link_libraries(shading_env_test PRIVATE usdImagingGL usd usdGeom usdLux u
 add_dependencies(shading_env_test hdUcr)
 set_target_properties(shading_env_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# Materials that are edited while they render, and more of them than are compiled, against the CPU.
+add_executable(material_edit_test material_edit_test.cpp)
+target_link_libraries(material_edit_test PRIVATE usdImagingGL usd usdGeom)
+add_dependencies(material_edit_test hdUcr)
+set_target_properties(material_edit_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# Samples taken many at a time against one a call, and images read late or never.
+add_executable(batch_test batch_test.cpp)
+target_link_libraries(batch_test PRIVATE usdImagingGL usd usdGeom)
+add_dependencies(batch_test hdUcr)
+set_target_properties(batch_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # Phase 4 path-traced lookdev: cross-surface translations, Beer-Lambert glass, thin-film, anisotropy, coat.
 add_executable(lookdev_test lookdev_test.cpp)
 target_link_libraries(lookdev_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade)
@@ -153,6 +165,15 @@ set_target_properties(lookdev_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 add_executable(random_test random_test.cpp)
 target_link_libraries(random_test PRIVATE ucr_kernel)
 add_test(NAME random_test COMMAND random_test)
+add_executable(bsdf_kinds_test bsdf_kinds_test.cpp
+    "${PROJECT_SOURCE_DIR}/src/device/scene_tables.cpp" "${PROJECT_SOURCE_DIR}/src/core/scene.cpp")
+target_link_libraries(bsdf_kinds_test PRIVATE ucr_kernel)
+add_test(NAME bsdf_kinds_test COMMAND bsdf_kinds_test)
+# The code OptiX compiles for a scene's materials: which it has, and which material gets which.
+add_executable(material_programs_test material_programs_test.cpp
+    "${PROJECT_SOURCE_DIR}/src/device/optix/material_programs.cpp")
+target_link_libraries(material_programs_test PRIVATE ucr_kernel)
+add_test(NAME material_programs_test COMMAND material_programs_test)
 add_executable(light_sampling_test light_sampling_test.cpp)
 target_link_libraries(light_sampling_test PRIVATE ucr_kernel)
 add_test(NAME light_sampling_test COMMAND light_sampling_test)
@@ -302,10 +323,11 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
     add_test(NAME cpu_dof_test COMMAND dof_test)
     add_test(NAME cpu_light_test COMMAND light_test)
     add_test(NAME cpu_aov_test COMMAND aov_test "${_scenes}")
+    add_test(NAME cpu_batch_test COMMAND batch_test "${_scenes}")
     add_test(NAME cpu_bsdf_test COMMAND bsdf_test)
     add_test(NAME cpu_shading_env_test COMMAND shading_env_test)
     add_test(NAME cpu_lookdev_test COMMAND lookdev_test)
-    set(_cpu_tests cpu_curves_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test)
+    set(_cpu_tests cpu_curves_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test)
     if(TARGET volume_test)
         add_test(NAME cpu_volume_test COMMAND volume_test)
         list(APPEND _cpu_tests cpu_volume_test)
@@ -349,9 +371,11 @@ if(UCR_ENABLE_OPTIX)
     ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/cuda_parity_kernels.cu" "${_approximate_ptx}"
                      INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}")
     add_custom_target(cuda_parity_kernels DEPENDS "${_parity_ptx}" "${_approximate_ptx}")
-    add_executable(cuda_parity_test cuda_parity_test.cpp "${PROJECT_SOURCE_DIR}/src/device/optix/cuda_api.cpp")
+    add_executable(cuda_parity_test cuda_parity_test.cpp
+        "${PROJECT_SOURCE_DIR}/src/device/optix/cuda_api.cpp" "${PROJECT_SOURCE_DIR}/src/device/optix/optix_common.cpp"
+        "${PROJECT_SOURCE_DIR}/src/device/optix/texture_array.cpp" "${PROJECT_SOURCE_DIR}/src/core/scene.cpp")
     target_include_directories(cuda_parity_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
-    target_include_directories(cuda_parity_test SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    target_include_directories(cuda_parity_test SYSTEM PRIVATE "${UCR_OPTIX_INCLUDE}" ${CUDAToolkit_INCLUDE_DIRS})
     target_link_libraries(cuda_parity_test PRIVATE ucr_material ${CMAKE_DL_LIBS})
     add_dependencies(cuda_parity_test cuda_parity_kernels)
     add_test(NAME cuda_parity_test
@@ -404,6 +428,22 @@ if(UCR_ENABLE_OPTIX)
     ucr_test_env(optix_bsdf_sync_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix UCR_OPTIX_SPECIALISE=wait
                  UCR_OPTIX_REORDER=0)
     set_tests_properties(optix_bsdf_sync_test PROPERTIES LABELS gpu)
+
+    # In the kernels compiled for each edit, and in those of the scene before it and for every scene, which
+    # render until then. Kernels that could not be compiled would leave their work to the last.
+    add_test(NAME optix_material_edit_test COMMAND material_edit_test "${_scenes}/textures")
+    ucr_test_env(optix_material_edit_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix UCR_OPTIX_SPECIALISE=wait
+                 UCR_OPTIX_REORDER=0)
+    add_test(NAME optix_material_edit_waiting_test COMMAND material_edit_test "${_scenes}/textures")
+    ucr_test_env(optix_material_edit_waiting_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
+    set_tests_properties(optix_material_edit_test optix_material_edit_waiting_test PROPERTIES LABELS gpu
+                         FAIL_REGULAR_EXPRESSION "OptiX backend unavailable;no kernels for the scene")
+
+    # The bits are to be the same, so nothing may choose its kernels as it goes.
+    add_test(NAME optix_batch_test COMMAND batch_test "${_scenes}")
+    ucr_test_env(optix_batch_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix UCR_OPTIX_SPECIALISE=wait
+                 UCR_OPTIX_REORDER=0)
+    set_tests_properties(optix_batch_test PROPERTIES LABELS gpu FAIL_REGULAR_EXPRESSION "OptiX backend unavailable")
 
     # Frames while navigating, with OptiX's temporal denoiser in MetalFX's place, under the same
     # budgets as on Metal but the first image's: CUDA and OptiX take 0.2-0.3 s to start, and that

@@ -62,7 +62,7 @@ public:
     }
     bool prepareScene() override;
     bool render(const FrameRequest& request) override;
-    FilmView film() const override;
+    FilmView film(uint32_t parts) const override;
     int64_t activePixels() const override { return _activePixels; }
     InteractiveCaptureView interactiveCapture() const override
     {
@@ -496,7 +496,7 @@ bool CpuDevice::render(const FrameRequest& request)
     return true;
 }
 
-FilmView CpuDevice::film() const
+FilmView CpuDevice::film(uint32_t /*parts*/) const
 {
     static_assert(sizeof(ucr_float4) == 4 * sizeof(float), "colours are four floats");
     FilmView view;

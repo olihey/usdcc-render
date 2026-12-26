@@ -1,6 +1,7 @@
 // The GPU side of cuda_parity_test: one CUDA kernel for each family of cuda_parity_jobs.h, a
 // thread for each job.
 #include "cuda_parity_jobs.h"
+#include "device/optix/texture_objects.h"
 
 static uint32_t parity_index()
 {
@@ -38,6 +39,14 @@ extern "C" __global__ void parity_light_kernel(const ParityLightJob* jobs, Parit
 
 extern "C" __global__ void parity_texture_kernel(const ParityTextureJob* jobs, ParityTextureResult* results,
                                                  uint32_t count, const UcrBufferTextures* textures)
+{
+    const uint32_t i = parity_index();
+    if (i < count)
+        results[i] = parity_texture(jobs[i], *textures);
+}
+
+extern "C" __global__ void parity_texture_hardware_kernel(const ParityTextureJob* jobs, ParityTextureResult* results,
+                                                          uint32_t count, const UcrOptixTextures* textures)
 {
     const uint32_t i = parity_index();
     if (i < count)

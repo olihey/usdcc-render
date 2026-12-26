@@ -42,8 +42,8 @@ Pipeline::~Pipeline()
             optixModuleDestroy(module);
 }
 
-bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, bool interactive,
-                      std::string* why, const uint32_t* features)
+bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, bool curves,
+                      bool interactive, std::string* why, const uint32_t* features)
 {
     OptixModuleCompileOptions moduleOptions{};
     moduleOptions.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
@@ -72,9 +72,10 @@ bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kerne
     pipelineOptions.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
     pipelineOptions.pipelineLaunchParamsVariableName = "ucr_launch";
     pipelineOptions.pipelineLaunchParamsSizeInBytes = sizeof(UcrOptixLaunch);
-    pipelineOptions.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE |
-                                             OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BEZIER |
-                                             OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE;
+    pipelineOptions.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+    if (curves)
+        pipelineOptions.usesPrimitiveTypeFlags |=
+            OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BEZIER | OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE;
 
     char log[4096];
     size_t logSize = sizeof(log);
@@ -84,19 +85,19 @@ bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kerne
                  log, logSize, why))
         return false;
 
-    OptixBuiltinISOptions curves{};
-    curves.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BEZIER;
-    curves.usesMotionBlur = moving ? 1 : 0;
-    curves.buildFlags = kGeometryBuildFlags;
-    curves.curveEndcapFlags = OPTIX_CURVE_ENDCAP_ON;
+    OptixBuiltinISOptions beziers{};
+    beziers.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BEZIER;
+    beziers.usesMotionBlur = moving ? 1 : 0;
+    beziers.buildFlags = kGeometryBuildFlags;
+    beziers.curveEndcapFlags = OPTIX_CURVE_ENDCAP_ON;
     OptixBuiltinISOptions spheres{};
     spheres.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_SPHERE;
     spheres.usesMotionBlur = moving ? 1 : 0;
     spheres.buildFlags = kGeometryBuildFlags;
-    if (!optixOk(optixBuiltinISModuleGet(context, &builtinOptions, &pipelineOptions, &curves, &_curves),
-                 "optixBuiltinISModuleGet", why) ||
-        !optixOk(optixBuiltinISModuleGet(context, &builtinOptions, &pipelineOptions, &spheres, &_spheres),
-                 "optixBuiltinISModuleGet", why))
+    if (curves && (!optixOk(optixBuiltinISModuleGet(context, &builtinOptions, &pipelineOptions, &beziers, &_curves),
+                            "optixBuiltinISModuleGet", why) ||
+                   !optixOk(optixBuiltinISModuleGet(context, &builtinOptions, &pipelineOptions, &spheres, &_spheres),
+                            "optixBuiltinISModuleGet", why)))
         return false;
 
     // Ray generation programs, the miss program, then the hit groups in HitGroup's order.
@@ -120,13 +121,14 @@ bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kerne
         desc.miss.entryFunctionName = "__miss__ucr_none";
         descs.push_back(desc);
     }
-    for (OptixModule intersection : {OptixModule(nullptr), _curves, _spheres})
+    const uint32_t hitGroups = curves ? uint32_t(kHitGroupCount) : 1u;
+    for (uint32_t group = 0; group < hitGroups; ++group)
     {
         OptixProgramGroupDesc desc{};
         desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
         desc.hitgroup.moduleAH = _module;
         desc.hitgroup.entryFunctionNameAH = "__anyhit__ucr_link";
-        desc.hitgroup.moduleIS = intersection;
+        desc.hitgroup.moduleIS = group == kHitCurves ? _curves : group == kHitSpheres ? _spheres : nullptr;
         descs.push_back(desc);
     }
     static_assert(kHitTriangles == 0 && kHitCurves == 1 && kHitSpheres == 2, "hit groups as made above");
@@ -183,7 +185,7 @@ bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kerne
         sbt.missRecordCount = 1;
         sbt.hitgroupRecordBase = base + (raygens + 1) * kRecord;
         sbt.hitgroupRecordStrideInBytes = unsigned(kRecord);
-        sbt.hitgroupRecordCount = kHitGroupCount;
+        sbt.hitgroupRecordCount = hitGroups;
     }
     return true;
 }

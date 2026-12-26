@@ -173,7 +173,176 @@ ucr_device_fn float ucr_mat_binary(uint32_t op, float a, float b)
     }
 }
 
-// Runs code[0 .. count) and writes into slots. constants is the material's own block.
+// One instruction, on the registers r: opcode op on w floats, from the registers a, b, c and e to d.
+// constants is the material's own block. Kernels compiled for a scene call it with instructions that are
+// known then (device/optix/material_programs.h), which leaves of it what each one does. Its parts are
+// arguments of their own for that: a compiler drops the other cases before it copies them.
+template <typename Env>
+ucr_device_inline_fn void ucr_material_step(uint32_t op, uint32_t w, uint32_t d, uint32_t a, uint32_t b, uint32_t c,
+                                            uint32_t e, uint32_t imm, float lodBias,
+                                            ucr_global const float* constants, ucr_private float (*r)[4],
+                                            ucr_private float* slots, ucr_private Env& env)
+{
+    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    switch (op)
+    {
+    case UCR_OP_CONST:
+        for (uint32_t k = 0; k < w; ++k)
+            t[k] = constants[imm + k];
+        break;
+    case UCR_OP_STORE:
+        for (uint32_t k = 0; k < w; ++k)
+            slots[imm + k] = r[a][k];
+        return;
+    case UCR_OP_SPLAT:
+        t[0] = t[1] = t[2] = t[3] = r[a][0];
+        break;
+    case UCR_OP_EXTRACT:
+        t[0] = r[a][imm & 3u];
+        break;
+    case UCR_OP_COMBINE:
+        t[0] = r[a][0];
+        if (w > 1) t[1] = r[b][0];
+        if (w > 2) t[2] = r[c][0];
+        if (w > 3) t[3] = r[e][0];
+        break;
+    case UCR_OP_MOVE:
+        for (uint32_t k = 0; k < 4; ++k)
+            t[k] = k < w ? r[a][k] : 0.0f;
+        if (imm == 2u && w < 4)
+            t[3] = 1.0f;
+        break;
+    case UCR_OP_ADD: case UCR_OP_SUB: case UCR_OP_MUL: case UCR_OP_DIV: case UCR_OP_MOD:
+    case UCR_OP_POW: case UCR_OP_MIN: case UCR_OP_MAX: case UCR_OP_ATAN2:
+    case UCR_OP_AND: case UCR_OP_OR: case UCR_OP_XOR:
+        for (uint32_t k = 0; k < w; ++k)
+            t[k] = ucr_mat_binary(op, r[a][k], r[b][k]);
+        break;
+    case UCR_OP_ABS: case UCR_OP_SIGN: case UCR_OP_FLOOR: case UCR_OP_CEIL:
+    case UCR_OP_ROUND: case UCR_OP_FRACT: case UCR_OP_SQRT: case UCR_OP_EXP: case UCR_OP_LN:
+    case UCR_OP_SIN: case UCR_OP_COS: case UCR_OP_TAN: case UCR_OP_ASIN: case UCR_OP_ACOS:
+    case UCR_OP_NOT:
+        for (uint32_t k = 0; k < w; ++k)
+            t[k] = ucr_mat_unary(op, r[a][k]);
+        break;
+    case UCR_OP_CLAMP:
+        for (uint32_t k = 0; k < w; ++k)
+            t[k] = min(max(r[a][k], r[b][k]), r[c][k]);
+        break;
+    case UCR_OP_MIX:
+        for (uint32_t k = 0; k < w; ++k)
+            t[k] = r[a][k] + (r[b][k] - r[a][k]) * r[c][k];
+        break;
+    case UCR_OP_SMOOTHSTEP:
+        for (uint32_t k = 0; k < w; ++k)
+            t[k] = ucr_mat_smoothstep(r[b][k], r[c][k], r[a][k]);
+        break;
+    case UCR_OP_SELECT_GT: case UCR_OP_SELECT_GE: case UCR_OP_SELECT_EQ:
+    {
+        const float x = r[a][0], y = r[b][0];
+        const bool take = op == UCR_OP_SELECT_GT ? x > y : (op == UCR_OP_SELECT_GE ? x >= y : x == y);
+        const uint32_t s = take ? c : e;
+        for (uint32_t k = 0; k < 4; ++k)
+            t[k] = r[s][k];
+        break;
+    }
+    case UCR_OP_DOT:
+        for (uint32_t k = 0; k < w; ++k)
+            t[0] += r[a][k] * r[b][k];
+        break;
+    case UCR_OP_CROSS:
+        t[0] = r[a][1] * r[b][2] - r[a][2] * r[b][1];
+        t[1] = r[a][2] * r[b][0] - r[a][0] * r[b][2];
+        t[2] = r[a][0] * r[b][1] - r[a][1] * r[b][0];
+        break;
+    case UCR_OP_LENGTH:
+        for (uint32_t k = 0; k < w; ++k)
+            t[0] += r[a][k] * r[a][k];
+        t[0] = sqrt(t[0]);
+        break;
+    case UCR_OP_NORMALIZE:
+    {
+        float l = 0.0f;
+        for (uint32_t k = 0; k < w; ++k)
+            l += r[a][k] * r[a][k];
+        l = l > 0.0f ? 1.0f / sqrt(l) : 0.0f;
+        for (uint32_t k = 0; k < w; ++k)
+            t[k] = r[a][k] * l;
+        break;
+    }
+    case UCR_OP_LUMINANCE:
+    {
+        const float y = r[a][0] * r[b][0] + r[a][1] * r[b][1] + r[a][2] * r[b][2];
+        t[0] = t[1] = t[2] = y;
+        t[3] = r[a][3];
+        break;
+    }
+    case UCR_OP_RGB_TO_HSV:
+    case UCR_OP_HSV_TO_RGB:
+        for (uint32_t k = 0; k < 4; ++k)
+            t[k] = r[a][k];
+        if (op == UCR_OP_RGB_TO_HSV)
+            ucr_mat_rgb_to_hsv(t);
+        else
+            ucr_mat_hsv_to_rgb(t);
+        break;
+    case UCR_OP_POSITION:
+        env.position(imm, t);
+        break;
+    case UCR_OP_NORMAL:
+        env.normal(imm, t);
+        break;
+    case UCR_OP_TANGENT:
+        env.tangent(imm, t);
+        break;
+    case UCR_OP_BITANGENT:
+        env.bitangent(imm, t);
+        break;
+    case UCR_OP_PRIMVAR:
+        if (!env.primvar(imm, t))
+            for (uint32_t k = 0; k < 4; ++k)
+                t[k] = r[a][k];
+        break;
+    case UCR_OP_TIME:
+        t[0] = env.time();
+        break;
+    case UCR_OP_TRANSFORM:
+        for (uint32_t k = 0; k < 4; ++k)
+            t[k] = r[a][k];
+        env.transform(imm & 0xfu, (imm >> 4) & 0xfu, (imm >> 8) & 0xfu, t);
+        break;
+    case UCR_OP_NOISE:
+        ucr_mx_noise(int(imm), int(w), r[a], t);
+        break;
+    case UCR_OP_FRACTAL:
+        ucr_mx_fractal(int(imm), int(w), r[a], int(r[b][0]), r[c][0], r[e][0], t);
+        break;
+    case UCR_OP_CELLNOISE:
+        t[0] = ucr_mx_cell_noise(int(imm), r[a]);
+        break;
+    case UCR_OP_WORLEY:
+        ucr_mx_worley(int(imm), int(w), r[a], r[b][0], int(r[c][0]), t);
+        break;
+    case UCR_OP_BLACKBODY:
+        ucr_mat_blackbody(r[a][0], t);
+        break;
+    case UCR_OP_FLAKE:
+        ucr_mx_flake(r[a], r[b][0], r[b][1], r[b][2], int(imm), t);
+        break;
+    case UCR_OP_IMAGE:
+        if (!env.texture(imm, r[a][0], r[a][1], c, e, t, lodBias))
+            for (uint32_t k = 0; k < 4; ++k)
+                t[k] = r[b][k];
+        break;
+    default:
+        break;
+    }
+    for (uint32_t k = 0; k < 4; ++k)
+        r[d][k] = t[k];
+}
+
+// Runs code[0 .. count) and writes into slots.
 template <typename Env>
 ucr_device_fn void ucr_material_run(ucr_global const UcrInstr* code,
                                     uint32_t count,
@@ -185,169 +354,8 @@ ucr_device_fn void ucr_material_run(ucr_global const UcrInstr* code,
     for (uint32_t pc = 0; pc < count; ++pc)
     {
         const UcrInstr in = code[pc];
-        const uint32_t op = ucr_instr_opcode(in);
-        const uint32_t w = ucr_instr_width(in);
-        const uint32_t d = in.dst;
-        const uint32_t a = ucr_instr_arg(in, 0);
-        const uint32_t b = ucr_instr_arg(in, 1);
-        const uint32_t c = ucr_instr_arg(in, 2);
-        const uint32_t e = ucr_instr_arg(in, 3);
-        float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-        switch (op)
-        {
-        case UCR_OP_CONST:
-            for (uint32_t k = 0; k < w; ++k)
-                t[k] = constants[in.imm + k];
-            break;
-        case UCR_OP_STORE:
-            for (uint32_t k = 0; k < w; ++k)
-                slots[in.imm + k] = r[a][k];
-            continue;
-        case UCR_OP_SPLAT:
-            t[0] = t[1] = t[2] = t[3] = r[a][0];
-            break;
-        case UCR_OP_EXTRACT:
-            t[0] = r[a][in.imm & 3u];
-            break;
-        case UCR_OP_COMBINE:
-            t[0] = r[a][0];
-            if (w > 1) t[1] = r[b][0];
-            if (w > 2) t[2] = r[c][0];
-            if (w > 3) t[3] = r[e][0];
-            break;
-        case UCR_OP_MOVE:
-            for (uint32_t k = 0; k < 4; ++k)
-                t[k] = k < w ? r[a][k] : 0.0f;
-            if (in.imm == 2u && w < 4)
-                t[3] = 1.0f;
-            break;
-        case UCR_OP_ADD: case UCR_OP_SUB: case UCR_OP_MUL: case UCR_OP_DIV: case UCR_OP_MOD:
-        case UCR_OP_POW: case UCR_OP_MIN: case UCR_OP_MAX: case UCR_OP_ATAN2:
-        case UCR_OP_AND: case UCR_OP_OR: case UCR_OP_XOR:
-            for (uint32_t k = 0; k < w; ++k)
-                t[k] = ucr_mat_binary(op, r[a][k], r[b][k]);
-            break;
-        case UCR_OP_ABS: case UCR_OP_SIGN: case UCR_OP_FLOOR: case UCR_OP_CEIL:
-        case UCR_OP_ROUND: case UCR_OP_FRACT: case UCR_OP_SQRT: case UCR_OP_EXP: case UCR_OP_LN:
-        case UCR_OP_SIN: case UCR_OP_COS: case UCR_OP_TAN: case UCR_OP_ASIN: case UCR_OP_ACOS:
-        case UCR_OP_NOT:
-            for (uint32_t k = 0; k < w; ++k)
-                t[k] = ucr_mat_unary(op, r[a][k]);
-            break;
-        case UCR_OP_CLAMP:
-            for (uint32_t k = 0; k < w; ++k)
-                t[k] = min(max(r[a][k], r[b][k]), r[c][k]);
-            break;
-        case UCR_OP_MIX:
-            for (uint32_t k = 0; k < w; ++k)
-                t[k] = r[a][k] + (r[b][k] - r[a][k]) * r[c][k];
-            break;
-        case UCR_OP_SMOOTHSTEP:
-            for (uint32_t k = 0; k < w; ++k)
-                t[k] = ucr_mat_smoothstep(r[b][k], r[c][k], r[a][k]);
-            break;
-        case UCR_OP_SELECT_GT: case UCR_OP_SELECT_GE: case UCR_OP_SELECT_EQ:
-        {
-            const float x = r[a][0], y = r[b][0];
-            const bool take = op == UCR_OP_SELECT_GT ? x > y : (op == UCR_OP_SELECT_GE ? x >= y : x == y);
-            const uint32_t s = take ? c : e;
-            for (uint32_t k = 0; k < 4; ++k)
-                t[k] = r[s][k];
-            break;
-        }
-        case UCR_OP_DOT:
-            for (uint32_t k = 0; k < w; ++k)
-                t[0] += r[a][k] * r[b][k];
-            break;
-        case UCR_OP_CROSS:
-            t[0] = r[a][1] * r[b][2] - r[a][2] * r[b][1];
-            t[1] = r[a][2] * r[b][0] - r[a][0] * r[b][2];
-            t[2] = r[a][0] * r[b][1] - r[a][1] * r[b][0];
-            break;
-        case UCR_OP_LENGTH:
-            for (uint32_t k = 0; k < w; ++k)
-                t[0] += r[a][k] * r[a][k];
-            t[0] = sqrt(t[0]);
-            break;
-        case UCR_OP_NORMALIZE:
-        {
-            float l = 0.0f;
-            for (uint32_t k = 0; k < w; ++k)
-                l += r[a][k] * r[a][k];
-            l = l > 0.0f ? 1.0f / sqrt(l) : 0.0f;
-            for (uint32_t k = 0; k < w; ++k)
-                t[k] = r[a][k] * l;
-            break;
-        }
-        case UCR_OP_LUMINANCE:
-        {
-            const float y = r[a][0] * r[b][0] + r[a][1] * r[b][1] + r[a][2] * r[b][2];
-            t[0] = t[1] = t[2] = y;
-            t[3] = r[a][3];
-            break;
-        }
-        case UCR_OP_RGB_TO_HSV:
-        case UCR_OP_HSV_TO_RGB:
-            for (uint32_t k = 0; k < 4; ++k)
-                t[k] = r[a][k];
-            if (op == UCR_OP_RGB_TO_HSV)
-                ucr_mat_rgb_to_hsv(t);
-            else
-                ucr_mat_hsv_to_rgb(t);
-            break;
-        case UCR_OP_POSITION:
-            env.position(in.imm, t);
-            break;
-        case UCR_OP_NORMAL:
-            env.normal(in.imm, t);
-            break;
-        case UCR_OP_TANGENT:
-            env.tangent(in.imm, t);
-            break;
-        case UCR_OP_BITANGENT:
-            env.bitangent(in.imm, t);
-            break;
-        case UCR_OP_PRIMVAR:
-            if (!env.primvar(in.imm, t))
-                for (uint32_t k = 0; k < 4; ++k)
-                    t[k] = r[a][k];
-            break;
-        case UCR_OP_TIME:
-            t[0] = env.time();
-            break;
-        case UCR_OP_TRANSFORM:
-            for (uint32_t k = 0; k < 4; ++k)
-                t[k] = r[a][k];
-            env.transform(in.imm & 0xfu, (in.imm >> 4) & 0xfu, (in.imm >> 8) & 0xfu, t);
-            break;
-        case UCR_OP_NOISE:
-            ucr_mx_noise(int(in.imm), int(w), r[a], t);
-            break;
-        case UCR_OP_FRACTAL:
-            ucr_mx_fractal(int(in.imm), int(w), r[a], int(r[b][0]), r[c][0], r[e][0], t);
-            break;
-        case UCR_OP_CELLNOISE:
-            t[0] = ucr_mx_cell_noise(int(in.imm), r[a]);
-            break;
-        case UCR_OP_WORLEY:
-            ucr_mx_worley(int(in.imm), int(w), r[a], r[b][0], int(r[c][0]), t);
-            break;
-        case UCR_OP_BLACKBODY:
-            ucr_mat_blackbody(r[a][0], t);
-            break;
-        case UCR_OP_FLAKE:
-            ucr_mx_flake(r[a], r[b][0], r[b][1], r[b][2], int(in.imm), t);
-            break;
-        case UCR_OP_IMAGE:
-            if (!env.texture(in.imm, r[a][0], r[a][1], c, e, t, ucr_instr_lod_bias(in)))
-                for (uint32_t k = 0; k < 4; ++k)
-                    t[k] = r[b][k];
-            break;
-        default:
-            break;
-        }
-        for (uint32_t k = 0; k < 4; ++k)
-            r[d][k] = t[k];
+        ucr_material_step(ucr_instr_opcode(in), ucr_instr_width(in), in.dst, ucr_instr_arg(in, 0),
+                          ucr_instr_arg(in, 1), ucr_instr_arg(in, 2), ucr_instr_arg(in, 3), in.imm,
+                          ucr_instr_lod_bias(in), constants, r, slots, env);
     }
 }
