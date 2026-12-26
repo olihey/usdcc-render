@@ -68,9 +68,10 @@ constant bool ucr_feature_material_code =
 // What the first hit of a pixel's sample writes besides colour.
 struct UcrPrimaryAovs
 {
-    float alpha;  // 1 where the camera ray hit geometry
-    // Where the deep bounces have a dispatch of their own (survivors.h): whether the path may be left for the second dispatch, and whether
-    // it was, in which case what ucr_path_trace returns is not the sample.
+    float alpha;  // 1 where the camera ray hit geometry or sees a dome
+    // Where the deep bounces have a dispatch of their own (survivors.h): whether the path may be
+    // left for the second dispatch, and whether it was, in which case what ucr_path_trace returns
+    // is not the sample.
     bool mayGather;
     bool gathered;
     float depth;  // clip-space depth mapped to [0, 1]; 1 where nothing is hit
@@ -1761,7 +1762,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 seen.specularAlbedo = seen.normal = ucr_make_float3(0.0f, 0.0f, 0.0f);
                 ucr_follow_guides(guides, seen, false, aov);
             }
-            // Camera rays see the domes as they are (other rays added them above).
+            // Camera rays see the domes as they are (other rays added them above). A dome covers what is
+            // behind the image: with alpha 0 an application would add it to that.
             if (primary && (params.flags & UCR_FRAME_DOME_VISIBLE_TO_CAMERA) != 0u)
                 for (uint32_t l = 0; l < params.lightCount; ++l)
                     if (scene.lights[l].type == UCR_LIGHT_DOME && (scene.lights[l].flags & UCR_LIGHT_CAMERA_HIDDEN) == 0u)
@@ -1770,6 +1772,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                         const ucr_float3 seen =
                             throughput * ucr_dome_eval(scene.lights[l], scene.lightData, textures, direction, pdf);
                         radiance += seen;
+                        aovs.alpha = 1.0f;
                         if (ucr_feature_aovs)
                         {
                             aov.add(seen, ucr_light_end(scene.lights[l]));

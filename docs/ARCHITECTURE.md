@@ -585,7 +585,11 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   sampled through a map of at most 1024×512 texels of luminance × cos(latitude) laid out along
   a generalised Hilbert curve, so one random number walks it in order and the next jitters in
   the texel. Constant domes are left to BSDF sampling. HDR values above the half-float range
-  keep 32-bit textures (a sun in an HDRI otherwise becomes infinite).
+  keep 32-bit textures (a sun in an HDRI otherwise becomes infinite). Where a camera ray sees a dome,
+  alpha is 1, as Storm, PrismRT, Cycles and Arnold have it: with 0, blending the premultiplied image
+  would add the dome to the background. Domes the camera does not see (`domeLightCameraVisibility`, a
+  render pass's `cameraVisibility`, the default dome) leave 0. So alpha is Cryptomatte's coverage only
+  where no dome is seen.
 - **Light tree** (`core/light_tree.cpp`, `kernel/light/light_tree.h`): one emitter per leaf —
   each local light, each triangle of a constant-emission material (emissive triangles of
   one-sided meshes emit from their front only; two-sided meshes from both) — split at the

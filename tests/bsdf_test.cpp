@@ -792,6 +792,8 @@ void runRenderedChiangHairFurnaceTest()
     vp.set("ucr:clampIndirect", VtValue(0.0f));
     vp.set("ucr:glossyFilter", VtValue(0.0f));
     vp.set("ucr:maxBounces", VtValue(12));
+    // The dome is as bright as the hair should be: seen beside it, it would count as hair.
+    vp.set("domeLightCameraVisibility", VtValue(false));
     auto frame = vp.at(2);
     const Image& color = frame.at("color");
     double sum = 0.0;
