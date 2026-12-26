@@ -174,14 +174,15 @@ A product can have `ucr:` settings of its own, over the settings prim's. `--set`
 `deepRaster` products are written flat, with a warning.
 
 Subdivision surfaces are refined twice unless `--refine` says otherwise, or by their size on screen
-with `--set edgePixels=2`. Motion blur follows the camera's shutter.
+with `--set edgePixels=2`. Motion blur follows the camera's shutter. `--hide-dome` keeps dome lights out
+of the background, with alpha 0 there, but not out of the lighting and reflections.
 
 It finds the plugin beside itself (`build/plugin/usd`) unless `PXR_PLUGINPATH_NAME` names one.
 Applications get the same AOVs through Hydra:
 
 | AOV | |
 |---|---|
-| `color` | The image, premultiplied, alpha is coverage |
+| `color` | The image, premultiplied. Alpha is coverage: of the geometry, and of a dome light the camera sees |
 | `depth`, `cameraDepth` | Hydra's 0 to 1 depth, and the distance along the view axis |
 | `normal`, `Neye`, `albedo`, `primvars:<name>` | Of the first surface seen |
 | `primId`, `instanceId`, `elementId` | Hydra's ids |
@@ -245,7 +246,9 @@ that renders (`metal`, `optix` or `cpu`), which is the CPU's when the one asked 
 
 The environment variables `UCR_BACKEND` and `UCR_DEBUG_VIEW` set the defaults of `ucr:backend`
 and `ucr:debugView`. Hydra's `domeLightCameraVisibility` decides whether camera rays that miss
-show the dome (`usdrecord --enableDomeLightVisibility`). A scene without lights is lit by a white
+show the dome (`usdrecord --enableDomeLightVisibility`). Where they do, alpha is 1, so the image goes
+over a background as it looks; for an alpha that cuts out the objects, turn it off (`ucr --hide-dome`) or
+leave the dome out of a render pass's `cameraVisibility`. A scene without lights is lit by a white
 dome of radiance 1, as Storm lights it, but camera rays do not see that dome: they leave alpha 0,
 so the application's background shows through.
 
@@ -358,9 +361,9 @@ upscalers still being made) for both.
 
 In `ctest`: `lpe_test` compiles light path expressions and steps them along paths;
 `aov_test` renders AOVs and checks that light passes add up to the image, that Cryptomatte's
-coverage is the alpha and its manifest has every name, that tiles are parts of the whole image,
-and what denoising gains (when Open Image Denoise is found); `exr_test` runs `ucr` on
-`tests/scenes/m5_products.usda` and reads its files back.
+coverage is the alpha (with the dome hidden) and its manifest has every name, that tiles are parts of
+the whole image, and what denoising gains (when Open Image Denoise is found); `exr_test` runs `ucr` on
+`tests/scenes/m5_products.usda` and reads its files back, and those of a dome seen and hidden.
 
 ## Checking the denoised viewport
 

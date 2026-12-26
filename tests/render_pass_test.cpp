@@ -325,15 +325,34 @@ void testLights()
         domed(stage);
         exclude(stage, "cameraVisibility", {SdfPath("/Lights/Dome")});
     });
-    size_t behind = 0, wrong = 0;
+    const Frame matte = rendered([&](const UsdStageRefPtr& stage) {
+        domed(stage);
+        include(stage, "matte", {SdfPath("/World")});
+    });
+    const auto withSetting = [&](bool visible) {
+        UsdStageRefPtr stage = scene();
+        domed(stage);
+        Viewport view(stage, GfVec3d(1.5, 2.5, 4), 1, kAovs);
+        view.set("domeLightCameraVisibility", VtValue(visible));
+        return view.at(0);
+    };
+    sameImage(withSetting(true), seen, "domeLightCameraVisibility on is the default");
+    sameImage(withSetting(false), unseen, "and off is a dome hidden from the camera");
+    size_t behind = 0, wrong = 0, wrongAlpha = 0;
     for (size_t i = 0; i < seen.at("color").size(); i += 4)
     {
         const bool sky = seen.at("depth")[i] == 1.0f;
         behind += sky;
+        // A dome the camera sees covers what an application has behind the image; one it does not see, and
+        // the default lighting, leave that as it is.
+        wrongAlpha += seen.at("color")[i + 3] != 1.0f || unseen.at("color")[i + 3] != (sky ? 0.0f : 1.0f) ||
+                      none.at("color")[i + 3] != (sky ? 0.0f : 1.0f) || matte.at("color")[i + 3] != (sky ? 1.0f : 0.0f);
         for (size_t c = 0; c < 3; ++c)
             wrong += std::abs(unseen.at("color")[i + c] - (sky ? 0.0f : seen.at("color")[i + c])) > kNear;
     }
     check(behind > 1000 && wrong == 0, "a dome hidden from the camera is black there and lights as before");
+    check(wrongAlpha == 0, "alpha is 1 where the camera sees a dome, 0 where it is hidden, the default one or behind "
+                           "a matte prim (" + std::to_string(wrongAlpha) + " pixels are not)");
 
     // As an application adds one: with no prim of the stage behind it, so no collection is about it.
     const auto withAppDome = [&](const std::function<void(const UsdStageRefPtr&)>& edit) {
