@@ -58,6 +58,7 @@
         "idleSurface": {"about": "a second surface set-up compiled in and never run", "args": ["--ablate=twiceSurface,idle"]},
         "hashSampler": {"about": "a hash in the Sobol sequence's place", "args": ["--ablate=hashSampler"]},
         "bare": {"about": "Lambert, no light sampling: rays, hits and the sampler alone", "args": ["--ablate=lambert,noNee"]},
+        "oneDispatch": {"about": "the deep bounces in the same dispatch as the others", "args": ["--set", "deepPass=0"]},
         "idlePrepare": {"about": "a second prepare compiled in and never run", "args": ["--ablate=twicePrepare,idle"]},
         "idleEval": {"about": "a second evaluation compiled in and never run", "args": ["--ablate=twiceEval,idle"]},
         "idlePdf": {"about": "a second pdf compiled in and never run", "args": ["--ablate=twicePdf,idle"]},
@@ -84,6 +85,7 @@
                     "withCoatFuzz", "withDispersion", "withTranslucency", "withMetallic", "withAll",
                     "withoutCoatFuzz", "withoutTranslucency", "withoutMetallic"],
         "hit": ["full", "primaryOnly", "bare", "twiceTrace", "idleTrace", "twiceSurface", "idleSurface", "hashSampler"],
+        "deep": ["full", "oneDispatch", "bounces2"],
         "guiding": ["full", "guided"],
         "workload": ["cpu"]
     }

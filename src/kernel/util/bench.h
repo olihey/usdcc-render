@@ -34,6 +34,11 @@
 // With it the second calls are compiled in and never run: what their code alone costs a kernel,
 // which on a GPU is not nothing. The rest of what a second call adds is its work.
 #define UCR_TWICE_IDLE 0x1000u
+// Not a benchmark's to ask for: which of a sample's two dispatches a pipeline is for, when the
+// deep bounces have one of their own (kernel/integrator/survivors.h). The first lists the paths
+// that are still alive before UCR_SURVIVOR_BOUNCE, the second finishes them.
+#define UCR_SURVIVORS_LIST 0x10000u
+#define UCR_SURVIVORS_REST 0x20000u
 #define UCR_ABLATE_ALL 0x7f7fu
 
 #if defined(UCR_TARGET_METAL)

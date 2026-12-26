@@ -69,6 +69,11 @@ constant bool ucr_feature_material_code =
 struct UcrPrimaryAovs
 {
     float alpha;  // 1 where the camera ray hit geometry or sees a dome
+    // Where the deep bounces have a dispatch of their own (survivors.h): whether the path may be
+    // left for the second dispatch, and whether it was, in which case what ucr_path_trace returns
+    // is not the sample.
+    bool mayGather;
+    bool gathered;
     float depth;  // clip-space depth mapped to [0, 1]; 1 where nothing is hit
     int32_t primId;
     int32_t instanceId;
@@ -1490,12 +1495,66 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         coneSpread = 0.5f * (length(rayDiff.dDdx) + length(rayDiff.dDdy));
     }
 
-    for (uint32_t bounce = 0; bounce <= params.maxBounces;)
+    // The second of a sample's two dispatches (survivors.h) starts where the first left the path.
+    // The bounce is a constant: what comes before it is then not in that one's code.
+    const uint32_t firstBounce = ucr_ablated(UCR_SURVIVORS_REST) ? UCR_SURVIVOR_BOUNCE : 0u;
+    if (ucr_ablated(UCR_SURVIVORS_REST))
+    {
+        const UcrSurvivor s = scene.survivors.list[scene.survivors.entry];
+        radiance = UCR_SURVIVOR_GET(s.radiance);
+        throughput = UCR_SURVIVOR_GET(s.throughput);
+        origin = UCR_SURVIVOR_GET(s.origin);
+        direction = UCR_SURVIVOR_GET(s.direction);
+        scatterPoint = UCR_SURVIVOR_GET(s.scatterPoint);
+        scatterNormal = UCR_SURVIVOR_GET(s.scatterNormal);
+        response.diffuse = UCR_SURVIVOR_GET(s.responseDiffuse);
+        response.kind = (s.flags >> UCR_SURVIVOR_KIND_SHIFT) & 3u;
+        scatterTwoSided = (s.flags & UCR_SURVIVOR_TWO_SIDED) != 0u;
+        passThrough = s.flags >> UCR_SURVIVOR_PASS_SHIFT;
+        scatterMask = s.scatterMask;
+        scatterPdf = s.scatterPdf;
+        minRoughness = s.minRoughness;
+        coneWidth = s.coneWidth;
+        coneSpread = s.coneSpread;
+        aovs.alpha = s.alpha;
+        rayDiff.valid = false;
+        primary = false;
+        ucr_rng_drop_blue_noise(rng);
+    }
+
+    for (uint32_t bounce = firstBounce; bounce <= params.maxBounces;)
     {
         // Screen-space blue noise only correlates on primary/first-bounce surfaces; drop the
         // table lookup on deeper bounces to avoid L1 cache pressure without losing quality.
         if (bounce == 2u)
             ucr_rng_drop_blue_noise(rng);
+        if (ucr_ablated(UCR_SURVIVORS_LIST) && bounce == UCR_SURVIVOR_BOUNCE && aovs.mayGather && !inVolume &&
+            !hasRgbWavelengths && segmentStart == 0.0f && !(ucr_feature_aovs && guides.on))
+        {
+            UcrSurvivor s;
+            s.pixel = scene.survivors.pixel;
+            s.scatterMask = scatterMask;
+            s.flags = (scatterTwoSided ? UCR_SURVIVOR_TWO_SIDED : 0u) | response.kind << UCR_SURVIVOR_KIND_SHIFT |
+                      passThrough << UCR_SURVIVOR_PASS_SHIFT;
+            s.alpha = aovs.alpha;
+            UCR_SURVIVOR_PUT(s.radiance, radiance);
+            s.scatterPdf = scatterPdf;
+            UCR_SURVIVOR_PUT(s.throughput, throughput);
+            s.minRoughness = minRoughness;
+            UCR_SURVIVOR_PUT(s.origin, origin);
+            s.coneWidth = coneWidth;
+            UCR_SURVIVOR_PUT(s.direction, direction);
+            s.coneSpread = coneSpread;
+            UCR_SURVIVOR_PUT(s.scatterPoint, scatterPoint);
+            s.pad0 = 0.0f;
+            UCR_SURVIVOR_PUT(s.scatterNormal, scatterNormal);
+            s.pad1 = 0.0f;
+            UCR_SURVIVOR_PUT(s.responseDiffuse, response.diffuse);
+            s.pad2 = 0.0f;
+            scene.survivors.list[ucr_survivor_slot(scene.survivors)] = s;
+            aovs.gathered = true;
+            return radiance;
+        }
         // Fixed per-bounce QMC domain base so neighbouring pixels stay on the same blue-noise
         // and Sobol domains across cutouts, volumes and varying materials.
         const uint32_t bounceBase = 16u + bounce * 16u;

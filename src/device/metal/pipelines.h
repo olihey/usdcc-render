@@ -34,6 +34,8 @@ public:
     // waited for. used gets the features of the variant returned.
     id<MTLComputePipelineState> pathTrace(uint32_t features, uint32_t ablate = 0, bool exact = false,
                                           uint32_t* used = nullptr);
+    // The variant for exactly these, or nil while it is being compiled; the first call asks for it.
+    id<MTLComputePipelineState> pathTraceIfReady(uint32_t features, uint32_t ablate);
     // Starts compiling a variant, or a kernel without variants.
     void requestPathTrace(uint32_t features, uint32_t ablate = 0);
     void requestPlain(NSString* name);

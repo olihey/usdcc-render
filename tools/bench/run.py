@@ -290,6 +290,8 @@ def run(ucr, stage, scene, config, args, defaults):
         "backend": render["backend"],
         "pipelineExact": bench.get("pipelineExact", True),
         "pipelineVariant": bench.get("pipelineVariant", 0),
+        # Paths whose deep bounces had a dispatch of their own; -1 where samples were one dispatch.
+        "deepPaths": median((bench.get("sampleDeepPaths") or [-1])[warmup:] or [-1]),
         "passMs": {name: median(series[warmup:]) for name, series in (bench.get("passMs") or {}).items()},
         "phases": {
             "process": data["processMs"],

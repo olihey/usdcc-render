@@ -31,6 +31,7 @@ class HdCamera;
     ((clampIndirect, "ucr:clampIndirect")) \
     ((fireflyReweight, "ucr:fireflyReweight")) \
     ((glossyFilter, "ucr:glossyFilter"))  \
+    ((deepPass, "ucr:deepPass")) \
     ((pathGuiding, "ucr:pathGuiding"))    \
     ((seed, "ucr:seed"))                  \
     ((motionBlur, "ucr:motionBlur"))      \

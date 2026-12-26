@@ -16,6 +16,7 @@
 #include "device/scene_tables.h"
 #include "kernel/integrator/cache_types.h"
 #include "kernel/integrator/reuse_types.h"
+#include "kernel/integrator/survivors.h"
 
 #include "kernel/scene/scene_types.h"
 
@@ -27,6 +28,7 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -414,7 +416,11 @@ private:
     id<MTLBuffer> _accumHalf = nil;
     id<MTLBuffer> _pixelCount = nil;
     id<MTLBuffer> _belowThreshold = nil;
-    id<MTLBuffer> _activeCounter = nil;  // [0]: active pixels, [1]: active 8x8 tiles
+    // [0]: active pixels, [1]: active 8x8 tiles; from [2] the UCR_SURVIVOR_* numbers of
+    // kernel/integrator/survivors.h
+    id<MTLBuffer> _activeCounter = nil;
+    id<MTLBuffer> _survivors = nil;      // paths left for the deep bounces' dispatch (kernel/integrator/survivors.h)
+    int64_t _deepPaths = -1;             // in the deep bounces' dispatch of the image's last sample that had one
     id<MTLBuffer> _activeTiles = nil;    // packed (tileX | (tileY << 16)) of active 8x8 tiles
     id<MTLBuffer> _cascades = nil;       // optional firefly re-weighting cascades (film.h)
     int64_t _activePixels = -1;
@@ -1220,7 +1226,7 @@ bool MetalDevice::resizeFilm(int width, int height)
     const uint32_t totalTiles = std::max(1u, tilesX * tilesY);
     id<MTLBuffer> activeTiles = makeBuffer(nullptr, size_t(totalTiles) * sizeof(uint32_t), @"film active tiles");
     if (!_activeCounter)
-        _activeCounter = makeBuffer(nullptr, 2 * sizeof(uint32_t), @"film active counters");
+        _activeCounter = makeBuffer(nullptr, 16 * sizeof(uint32_t), @"film active counters");
     if (!accum || !color || !depth || !primId || !instanceId || !elementId || !accumHalf ||
         !pixelCount || !below || !activeTiles || !_activeCounter)
         return false;
@@ -1229,6 +1235,7 @@ bool MetalDevice::resizeFilm(int width, int height)
     _belowThreshold = below;
     _activeTiles = activeTiles;
     _cascades = nil;
+    _survivors = nil;
     _totalTileCount = totalTiles;
     _activeTileCount = totalTiles;
     _accum = accum;
@@ -1383,6 +1390,7 @@ void MetalDevice::updateResidency()
     add(_activeCounter);
     add(_activeTiles);
     add(_cascades);
+    add(_survivors);
     add(_aovFrame);
     add(_aovFilm);
     add(_aovCrypto);
@@ -1799,12 +1807,81 @@ bool MetalDevice::render(const FrameRequest& request)
     if ((request.featuresOn & UCR_FEATURE_DISPERSION) != 0u)
         wanted |= UCR_FEATURE_WAVELENGTHS;
     uint32_t variant = wanted;
-    id<MTLComputePipelineState> pipeline =
-        _pipelines.pathTrace(wanted, request.ablate & UCR_ABLATE_ALL, request.exactPipeline, &variant);
+    const uint32_t ablate = request.ablate & UCR_ABLATE_ALL;
+    // The deep bounces in a dispatch of their own (kernel/integrator/survivors.h), in bands of the
+    // image that one list has room for. Its two pipelines are asked for when the scene's own is
+    // there, and until they are too a sample is one dispatch: nothing waits for them.
+    const uint32_t bandStep = compactTiles ? UCR_SURVIVOR_CAPACITY / uint32_t(kGroupWidth * kGroupHeight)
+                                           : UCR_SURVIVOR_CAPACITY / uint32_t(_width) / uint32_t(kGroupHeight) *
+                                                 uint32_t(kGroupHeight);
+    const bool lightPaths = std::any_of(request.aovs.begin(), request.aovs.end(),
+                                        [](const UcrAovChannel& channel) { return channel.type == UCR_AOV_LPE; });
+    bool deepPass = request.deepPass && params.samplesPerPixel == 1u && params.maxBounces > UCR_SURVIVOR_BOUNCE &&
+                    !guiding && !lightPaths &&
+                    params.debugView == UCR_DEBUG_VIEW_NONE && bandStep > 0u;
+    const bool waits = request.exactPipeline || ablate != 0u;
+    id<MTLComputePipelineState> pipeline = nil, restPipeline = nil, gridPipeline = nil;
+    if (!deepPass && _survivors)
+    {
+        _survivors = nil;
+        updateResidency();
+        [_residency commit];
+    }
+    // Few paths are not worth it, and a sample has hardly more of them than the one before.
+    if (params.sampleIndex == 0)
+        _deepPaths = -1;
+    deepPass = deepPass && (_deepPaths < 0 || _deepPaths >= int64_t(request.deepPassMin));
+    if (deepPass && waits)
+    {
+        _pipelines.requestPathTrace(wanted, ablate);
+        _pipelines.requestPathTrace(wanted, ablate | UCR_SURVIVORS_REST);
+        pipeline = _pipelines.pathTrace(wanted, ablate | UCR_SURVIVORS_LIST, true, &variant);
+        restPipeline = _pipelines.pathTrace(wanted, ablate | UCR_SURVIVORS_REST, true);
+    }
+    else
+    {
+        pipeline = _pipelines.pathTrace(wanted, ablate, request.exactPipeline, &variant);
+        if (deepPass && variant == wanted)
+        {
+            id<MTLComputePipelineState> list = _pipelines.pathTraceIfReady(wanted, UCR_SURVIVORS_LIST);
+            restPipeline = _pipelines.pathTraceIfReady(wanted, UCR_SURVIVORS_REST);
+            if (list && restPipeline)
+                pipeline = list;
+            else
+                restPipeline = nil;
+        }
+    }
+    deepPass = deepPass && pipeline && restPipeline;
+    if (deepPass)
+    {
+        gridPipeline = _pipelines.plain(@"ucr_survivor_grid_kernel");
+        if (!_survivors)
+        {
+            const size_t entries = std::min(size_t(_width) * size_t(_height), size_t(UCR_SURVIVOR_CAPACITY));
+            static_assert(sizeof(UcrSurvivor) == 128, "survivors.h says how large the list is");
+            _survivors = makeBuffer(nullptr, entries * sizeof(UcrSurvivor), @"surviving paths");
+            updateResidency();
+            [_residency commit];
+        }
+        deepPass = gridPipeline && _survivors;
+    }
+    if (!deepPass && (restPipeline || !pipeline))
+        pipeline = _pipelines.pathTrace(wanted, ablate, request.exactPipeline, &variant);
     if (!pipeline)
         return false;
+    uint32_t* survivorNumbers = static_cast<uint32_t*>(_activeCounter.contents) + 2;
+    {
+        const uint64_t list = deepPass ? _survivors.gpuAddress : 0ull;
+        const uint64_t numbers = deepPass ? _activeCounter.gpuAddress + 2 * sizeof(uint32_t) : 0ull;
+        auto* frame = static_cast<UcrAovFrame*>(_aovFrame.contents);
+        std::memcpy(&frame->survivors, &list, sizeof(uint64_t));
+        std::memcpy(&frame->survivorNumbers, &numbers, sizeof(uint64_t));
+        std::fill(survivorNumbers, survivorNumbers + UCR_SURVIVOR_NUMBERS, 0u);
+        survivorNumbers[UCR_SURVIVOR_STEP] = bandStep;
+    }
+    const MTLGPUAddress survivorGrid = _activeCounter.gpuAddress + (2 + UCR_SURVIVOR_GRID) * sizeof(uint32_t);
     // A benchmark's timestamps around each pass of the frame, on the GPU's own clock.
-    constexpr NSUInteger kMaxPasses = 5;
+    constexpr NSUInteger kMaxPasses = 7;
     if (request.profile >= 2 && !_timestamps)
     {
         MTL4CounterHeapDescriptor* heap = [MTL4CounterHeapDescriptor new];
@@ -1881,7 +1958,37 @@ bool MetalDevice::render(const FrameRequest& request)
         }
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:arguments];
-        [encoder dispatchThreads:traceGrid threadsPerThreadgroup:group];
+        const uint32_t whole = compactTiles ? uint32_t(_activeTileCount) : uint32_t(_height);
+        if (!deepPass)
+            [encoder dispatchThreads:traceGrid threadsPerThreadgroup:group];
+        for (uint32_t start = 0; deepPass && start < whole; start += bandStep)
+        {
+            void (^barrier)() = ^{
+                [encoder barrierAfterEncoderStages:MTLStageDispatch
+                               beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+            };
+            const NSUInteger band = std::min(bandStep, whole - start);
+            if (start > 0)
+            {
+                barrier();
+                [encoder setComputePipelineState:pipeline];
+            }
+            [encoder dispatchThreads:compactTiles ? MTLSizeMake(band * kGroupWidth, kGroupHeight, 1)
+                                                  : MTLSizeMake(NSUInteger(_width), band, 1)
+                threadsPerThreadgroup:group];
+            barrier();
+            // One band's passes are a benchmark's to tell apart; of several it gets the sum.
+            if (whole <= bandStep)
+                stamp(encoder, "pathTraceFirst");
+            [encoder setComputePipelineState:gridPipeline];
+            [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            barrier();
+            if (whole <= bandStep)
+                stamp(encoder, "survivorGrid");
+            [encoder setComputePipelineState:restPipeline];
+            [encoder dispatchThreadsWithIndirectBuffer:survivorGrid];
+        }
         if (blendPipeline || reweightPipeline)
         {
             [encoder barrierAfterEncoderStages:MTLStageDispatch
@@ -1917,6 +2024,8 @@ bool MetalDevice::render(const FrameRequest& request)
     _captureTo.clear();
     if (!ok)
         return false;
+    if (deepPass)
+        _deepPaths = int64_t(survivorNumbers[UCR_SURVIVOR_TOTAL]);
     if (request.profile > 0)
     {
         _timing = FrameTiming{};
@@ -1927,6 +2036,8 @@ bool MetalDevice::render(const FrameRequest& request)
         _timing.gpuMs = _submitGpuMs;
         _timing.variant = variant;
         _timing.exactVariant = variant == wanted;
+        if (deepPass)
+            _timing.deepPaths = _deepPaths;
         if (stamps && stampCount > 1)
             if (NSData* data = [stamps resolveCounterRange:NSMakeRange(0, stampCount)])
             {

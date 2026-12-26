@@ -86,6 +86,17 @@ through indices the compiler cannot know are the same. With `lambert,noNee` besi
 suite's `bare`) they split what is left of a sample into traversal and what is done with a hit.
 The suite's `hit` set runs them, each with `idle` too.
 
+### The deep bounces' dispatch
+
+On Metal a sample is two dispatches by default (`ucr:deepPass`, docs/ARCHITECTURE.md §7.1), and
+the image is the same to the bit as in one. `--set deepPass=0` renders in one; the suite's
+`oneDispatch` configuration is that, and its `deep` set runs it beside `full` and `bounces2`.
+`sampleDeepPaths` in a result says how many paths each sample's second dispatch had, -1 where the
+sample was one dispatch. With `UCR_PROFILE=2` the two are passes of their own (`pathTraceFirst`,
+`pathTrace`), unless the image takes more than one band.
+
+`UCR_DEEP_PASS_MIN` is the number of paths (4096) below which an image goes back to one dispatch.
+
 ### What a feature's code costs
 
 `ucr --features LIST` compiles the kernel with (`+`) or without (`-`) what materials may use,
@@ -253,6 +264,79 @@ dome and with sun, lamp and soft boxes.
   scenes, at 8 bounces and at 2: paths that start again at different times are at different
   places in the loop.
 
+### The paths left after two bounces, in dispatches of their own
+
+This is what `ucr:deepPass` was chosen by: gathered once, before bounce 3. It was measured with a
+prototype behind a benchmark switch, which could gather up to four times; that code is no longer
+in the kernel, commit `6f9921c` has it. The configurations' names below are the prototype's.
+GPU ms per sample, 1280×720, median of three runs on a quiet machine.
+
+| configuration | gathered before bounce | kitchen | kitchen_lit |
+|---|---|---|---|
+| full | | 7.98 | 14.28 |
+| gatherSurvivors | 3 | 6.86 (−14%) | 11.31 (−21%) |
+| gatherTwice | 3, 5 | 6.74 (−16%) | 11.02 (−23%) |
+| gatherThrice | 3, 4, 5 | 6.61 (−17%) | 10.96 (−23%) |
+| gatherEach | 3, 4, 5, 6 | 6.61 (−17%) | 10.87 (−24%) |
+| bounces2 | | 4.73 | 7.64 |
+
+- **It is faster, and the image is the same.** 0 pixels differ from the one-dispatch kernel in
+  either scene for six layouts (640×360, 32 samples).
+- **The first gathering does most of it.** Two more take another 3 to 4%, a fourth 1% at most.
+  Of 230,400 paths 26,612 (11.5%) reach bounce 3, 5,809 bounce 5 and 2,933 bounce 6.
+- **It takes back 40 to 50% of what the deep bounces cost.** Bounces 3 and deeper are 3.3 ms of
+  the dome-lit sample and 6.6 ms of the lit one (`full` against `bounces2`); gathered three times
+  they are 1.9 and 3.3 ms.
+- **Before bounce 2 is too early.** Most paths are still alive, and the sample took longer than
+  in one dispatch (+12% and +5%); gathered before bounces 2 and 4, −1% and −11%. (Measured before
+  the change in the next point, which gave the other layouts 2 to 4%: not enough to matter here.)
+- **The first dispatch must not be able to go on past the gathering.** With one list that could
+  be full, a path had to go on where it was when there was no room. That never happened, and the
+  code for it alone cost 2% (lit) to 7% (dome). Two lists of an entry a pixel, read and filled in
+  turn, are never full. They are 256 bytes a pixel: 236 MB at 1280×720, 2.1 GB at 3840×2160.
+- **The gain is in the tail, not at the bounce where the paths are gathered.** With the bounce
+  limit at 3, 4 and 8 (gathered once, a busy machine, so only the differences mean something): one
+  dispatch 5.9, 6.7 and 9.3 ms, two dispatches 6.0, 6.4 and 7.4 ms in the dome-lit kitchen. What
+  one dispatch loses is in the bounces after, where its paths end one by one.
+
+The same in other scenes, with the paths listed over all three gatherings as a share of the paths
+started (a path counts each time it is listed; Kitchen Set 19%):
+
+| scene | listed | full | gatherSurvivors | gatherThrice |
+|---|---|---|---|---|
+| room | 79% | 13.09 | 9.42 (−28%) | 9.13 (−30%) |
+| instances | 9% | 6.97 | 6.11 (−12%) | 5.97 (−14%) |
+| lights | 6% | 9.62 | 8.98 (−7%) | 8.90 (−8%) |
+| hair | 12% | 77.12 | 73.86 (−4%) | 73.64 (−5%) |
+| materials | 3% | 16.66 | 16.21 (−3%) | 16.44 (−1%) |
+| glass | 21% | 33.78 | 33.50 (−1%) | 34.50 (+2%) |
+
+- **Gathering once was not slower in any of the eight scenes**, and gains most where many paths
+  go on for long. 0 pixels differ in these six either (gathered three times).
+- **Gathering three times is not for every scene.** Against once it is 2 to 4% faster in both
+  kitchens, `room` and `instances`, within 1% in `lights` and `hair`, and slower in `materials`
+  (1%) and `glass` (3%). Why has not been measured; a path inside a medium cannot be listed.
+  Once also needs one list instead of two, 128 bytes a pixel.
+
+As the setting, in renders as users make them: adaptive sampling as it is by default, 256 samples,
+and nothing waits for a pipeline, so the first samples are one dispatch. Median of two runs each way
+(`room` five), alternating, on a machine that was in use: differences of a few percent mean nothing.
+
+| scene | all samples after the first, `deepPass=0` | default |
+|---|---|---|
+| kitchen | 2600 ms | 2161 ms (−17%) |
+| kitchen_lit | 4601 ms | 3484 ms (−24%) |
+| instances | 1978 ms | 1751 ms (−11%) |
+| room | 4232 ms | 3047 ms (−28%) |
+| kitchen_lit, 3840×2160, 40 samples, no adaptive sampling | 5355 ms | 4331 ms (−19%) |
+
+- **Nothing waits.** With the pipelines in the cache the pass began at the third sample, and the
+  first sample took as long as without it.
+- **Few paths are not worth a dispatch.** With 1,700 of them (`m1_features`, 320×180) every sample
+  took 0.07 ms longer, 12%. So an image whose last sample had fewer than 4096 goes back to one
+  dispatch, which is also what adaptive sampling's last pixels get.
+- **The list is 134 MB at most**, whatever the resolution: 3840×2160 is traced in eight bands.
+
 ## Environment
 
 `ucr` sets these from its options; an application can be measured with them too.
@@ -263,5 +347,6 @@ dome and with sun, lamp and soft boxes.
 | `UCR_BENCH_EXACT` | wait for the scene's own pipeline (default on with `UCR_PROFILE`) |
 | `UCR_BENCH_ABLATE` | `UCR_ABLATE_*` and `UCR_TWICE_*` bits of `src/kernel/util/bench.h` (Metal) |
 | `UCR_BENCH_FEATURES_ON`, `UCR_BENCH_FEATURES_OFF` | `UCR_FEATURE_*` bits of the materials to compile with or without (Metal) |
+| `UCR_DEEP_PASS_MIN` | paths below which an image has no dispatch for its deep bounces (4096; 0 = always has it; Metal) |
 | `UCR_BENCH_COUNT` | count what the paths do (CPU) |
 | `UCR_GPU_TRACE`, `UCR_GPU_TRACE_SAMPLE` | capture one sample; the process needs `MTL_CAPTURE_ENABLED=1` |

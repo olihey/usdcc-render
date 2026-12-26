@@ -52,6 +52,13 @@ struct FrameRequest
     // Path guiding (kernel/integrator/guiding.h): learns where light comes from while it
     // renders, and starts again with the image.
     bool pathGuiding = false;
+    // The deep bounces in a dispatch of their own (kernel/integrator/survivors.h): faster, and the
+    // same image. Metal only, and only once its pipelines are compiled; not with path guiding,
+    // light path expressions or a debug view.
+    bool deepPass = true;
+    // It costs about 0.07 ms a sample and saves 11 to 23 ns a path (an M5 Pro): once a sample had
+    // fewer paths than this for it, the image's other samples are one dispatch.
+    uint32_t deepPassMin = 4096;
     // Unbiased cascade firefly re-weighting (kernel/film/film.h, Zirr et al. 2018).
     bool fireflyReweight = false;
     // Motion blur: when the frame itself is, from 0 where the shutter opens to 1 where it closes, and
@@ -131,6 +138,9 @@ struct FrameTiming
     // compiled for just the scene's features rather than a more general stand-in.
     uint32_t variant = 0;
     bool exactVariant = true;
+    // Paths whose deep bounces had a dispatch of their own (FrameRequest::deepPass); -1 when the
+    // sample was one dispatch.
+    int64_t deepPaths = -1;
     // With profile 2: the GPU time of each pass of the frame, in the order they ran.
     struct Pass
     {
