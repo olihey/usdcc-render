@@ -540,6 +540,25 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   split, which keeps the BSDF and the ray queries in different kernels, is the next step for
   this.
 
+- **The deep bounces' own dispatch, as built** (`kernel/integrator/survivors.h`, `ucr:deepPass`, on
+  by default, Metal). In the megakernel the threads of paths that ended wait for the few that go
+  on. So a sample's first dispatch stops each path before the ray of bounce 3 and puts it in a list
+  (128 bytes), a kernel of one thread makes an indirect dispatch of the list's length, and the
+  second dispatch has one thread for each path in it. Both are the path tracer's kernel, as two
+  function constant variants, and the image is that of one dispatch to the bit
+  (`deep_pass_test`).
+  - Not listed, and finished in the first dispatch: paths inside a medium, in a cut-out, with
+    wavelengths of their own, or whose denoising guides follow a mirror or clear glass. With path
+    guiding, light path expressions, a debug view or a bounce limit of 3 or less a sample is one
+    dispatch.
+  - A render never waits for the two variants: they are asked for once the scene's own pipeline is
+    there, and samples are one dispatch until they are compiled.
+  - The list has 2^20 places (134 MB). A larger image is traced in bands of at most as many pixels,
+    one after the other with the one list; with compacted tiles the bands are of tiles. A path is
+    listed once at most, so the list is never full and the kernel has no code for that case, which
+    cost 2 to 7%.
+  - When a sample had fewer than 4096 paths in the second dispatch, the image's others are one.
+
 ### 7.2 Light transport
 
 - Unidirectional path tracing, next event estimation (one light per vertex), MIS with the power

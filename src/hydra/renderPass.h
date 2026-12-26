@@ -102,6 +102,7 @@ private:
     struct _Bench
     {
         VtDoubleArray call, wall, encode, gpu;
+        VtDoubleArray deepPaths;  // FrameTiming::deepPaths, not a time
         std::vector<std::pair<std::string, VtDoubleArray>> passes;
         uint32_t variant = 0;
         bool exactVariant = true;

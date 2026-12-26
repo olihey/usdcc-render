@@ -73,7 +73,7 @@ struct UcrAovFrame
     UCR_PTR(uint32_t) cryptoIds;             // UCR_CRYPTO_LAYERS an instance
     UCR_PTR(uint16_t) lpeNext;               // UCR_LPE_EVENTS a state
     UCR_PTR(uint32_t) lpeAccept;             // a state's UCR_LPE_END_* bits
-    UCR_MUTABLE_PTR(UcrSurvivor) survivors;  // with UCR_BENCH_SURVIVORS (kernel/integrator/survivors.h)
+    UCR_MUTABLE_PTR(UcrSurvivor) survivors;  // where a sample has two dispatches (survivors.h)
     UCR_MUTABLE_PTR(uint32_t) survivorNumbers;
     uint32_t channelCount;
     uint32_t lpeCount;

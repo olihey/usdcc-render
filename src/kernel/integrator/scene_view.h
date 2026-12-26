@@ -33,5 +33,5 @@ struct UcrSceneView
     float time;
     ucr_global const UcrVolumeGpu* volumes;  // UcrFrameParams::volumeCount of them
     ucr_global const uint32_t* blueNoise;    // 256x256 SobolBn keys + ranks (nullptr for interactive)
-    UcrSurvivorView survivors;               // with UCR_BENCH_SURVIVORS alone
+    UcrSurvivorView survivors;               // where a sample has two dispatches alone
 };

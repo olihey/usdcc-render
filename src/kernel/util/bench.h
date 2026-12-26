@@ -34,20 +34,12 @@
 // With it the second calls are compiled in and never run: what their code alone costs a kernel,
 // which on a GPU is not nothing. The rest of what a second call adds is its work.
 #define UCR_TWICE_IDLE 0x1000u
-// Not an ablation, and the image is the scene's: the paths still alive after their second bounce
-// are put in a list, and a second dispatch finishes them (kernel/integrator/survivors.h). Plain
-// colour renders of one sample a dispatch; others stay as they are.
-#define UCR_BENCH_SURVIVORS 0x10000u
-// The device's own, not a benchmark's to ask for: what one of those dispatches is. One that goes
-// on with the paths of the list; one that lists the paths it has left in turn, for the next; the
-// bounce it starts with, and the one it stops before to list them (4 bits each); and one that
-// reads the first of the two lists and fills the second.
+// Not a benchmark's to ask for: which of a sample's two dispatches a pipeline is for, when the
+// deep bounces have one of their own (kernel/integrator/survivors.h). The first lists the paths
+// that are still alive before UCR_SURVIVOR_BOUNCE, the second finishes them.
+#define UCR_SURVIVORS_LIST 0x10000u
 #define UCR_SURVIVORS_REST 0x20000u
-#define UCR_SURVIVORS_HAND_ON 0x40000u
-#define UCR_SURVIVORS_ODD 0x80000u
-#define UCR_SURVIVORS_START_SHIFT 20u
-#define UCR_SURVIVORS_STOP_SHIFT 24u
-#define UCR_ABLATE_ALL 0x17f7fu
+#define UCR_ABLATE_ALL 0x7f7fu
 
 #if defined(UCR_TARGET_METAL)
 // Beyond the feature bits (UCR_FEATURE_COUNT of material_types.h), which are constants 0 and up.
@@ -57,8 +49,6 @@ constant uint ucr_ablate = is_function_constant_defined(ucr_ablate_fc) ? ucr_abl
 #define ucr_ablate 0u
 #endif
 #define ucr_ablated(what) ((ucr_ablate & (what)) != 0u)
-#define ucr_survivors_start ((ucr_ablate >> UCR_SURVIVORS_START_SHIFT) & 15u)
-#define ucr_survivors_stop ((ucr_ablate >> UCR_SURVIVORS_STOP_SHIFT) & 15u)
 // 1 and true in every render, from frame parameters the compiler cannot see: two of them, so that
 // one says nothing about the other.
 #define ucr_bench_one(params) ((params).height != 0u ? 1.0f : 0.0f)

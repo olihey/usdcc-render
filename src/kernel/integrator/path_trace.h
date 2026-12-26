@@ -69,7 +69,7 @@ constant bool ucr_feature_material_code =
 struct UcrPrimaryAovs
 {
     float alpha;  // 1 where the camera ray hit geometry
-    // With UCR_BENCH_SURVIVORS: whether the path may be left for the second dispatch, and whether
+    // Where the deep bounces have a dispatch of their own (survivors.h): whether the path may be left for the second dispatch, and whether
     // it was, in which case what ucr_path_trace returns is not the sample.
     bool mayGather;
     bool gathered;
@@ -1494,13 +1494,12 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         coneSpread = 0.5f * (length(rayDiff.dDdx) + length(rayDiff.dDdy));
     }
 
-    // A sample in several dispatches (survivors.h): a later one starts where the one before left
-    // the path, and either may leave it for the next. Both bounces are the pipeline's: what comes
-    // before the first is then not in a later one's code.
-    const uint32_t firstBounce = ucr_ablated(UCR_SURVIVORS_REST) ? ucr_survivors_start : 0u;
+    // The second of a sample's two dispatches (survivors.h) starts where the first left the path.
+    // The bounce is a constant: what comes before it is then not in that one's code.
+    const uint32_t firstBounce = ucr_ablated(UCR_SURVIVORS_REST) ? UCR_SURVIVOR_BOUNCE : 0u;
     if (ucr_ablated(UCR_SURVIVORS_REST))
     {
-        const UcrSurvivor s = *scene.survivors.from;
+        const UcrSurvivor s = scene.survivors.list[scene.survivors.entry];
         radiance = UCR_SURVIVOR_GET(s.radiance);
         throughput = UCR_SURVIVOR_GET(s.throughput);
         origin = UCR_SURVIVOR_GET(s.origin);
@@ -1519,8 +1518,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         aovs.alpha = s.alpha;
         rayDiff.valid = false;
         primary = false;
-        if (firstBounce > 2u)
-            ucr_rng_drop_blue_noise(rng);
+        ucr_rng_drop_blue_noise(rng);
     }
 
     for (uint32_t bounce = firstBounce; bounce <= params.maxBounces;)
@@ -1529,8 +1527,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         // table lookup on deeper bounces to avoid L1 cache pressure without losing quality.
         if (bounce == 2u)
             ucr_rng_drop_blue_noise(rng);
-        if (ucr_ablated(UCR_SURVIVORS_HAND_ON) && bounce == ucr_survivors_stop && aovs.mayGather && !inVolume &&
-            !hasRgbWavelengths && segmentStart == 0.0f)
+        if (ucr_ablated(UCR_SURVIVORS_LIST) && bounce == UCR_SURVIVOR_BOUNCE && aovs.mayGather && !inVolume &&
+            !hasRgbWavelengths && segmentStart == 0.0f && !(ucr_feature_aovs && guides.on))
         {
             UcrSurvivor s;
             s.pixel = scene.survivors.pixel;
@@ -1552,7 +1550,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             s.pad1 = 0.0f;
             UCR_SURVIVOR_PUT(s.responseDiffuse, response.diffuse);
             s.pad2 = 0.0f;
-            scene.survivors.to[ucr_survivor_slot(scene.survivors)] = s;
+            scene.survivors.list[ucr_survivor_slot(scene.survivors)] = s;
             aovs.gathered = true;
             return radiance;
         }

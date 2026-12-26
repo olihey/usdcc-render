@@ -1,21 +1,30 @@
-// A sample in several dispatches (UCR_BENCH_SURVIVORS of kernel/util/bench.h, docs/BENCHMARKS.md):
-// the first takes every path up to its third bounce ray and puts the ones still alive there in a
-// list, the next has one thread for each entry of the list and goes on with it. That one finishes
-// its paths, or after a few bounces lists the ones it has left for a dispatch after it. Few paths
-// get far, and in one dispatch the threads of the ones that ended wait for them.
+// The deep bounces in a dispatch of their own (ucr:deepPass, docs/ARCHITECTURE.md §7.1): a sample's
+// first dispatch takes every path up to the ray of bounce UCR_SURVIVOR_BOUNCE and puts the ones
+// still alive there in a list; the second has one thread for each entry of the list and finishes
+// that path. Few paths get far, and in one dispatch the threads of the ones that ended wait for them.
 //
 // A path in the list has not written its pixel: what it has gathered by then goes with it, and the
-// dispatch it ends in writes the sample. A path inside a medium, in a cut-out or with wavelengths
-// of its own is not listed and goes on where it is.
+// second dispatch writes the sample. A path that carries more than the list holds (inside a medium,
+// in a cut-out, with wavelengths of its own, or whose denoising guides follow a mirror) is not
+// listed and ends in the first. The image is the same to the bit.
 #pragma once
 
 #include "kernel/compat/compat.h"
+#include "kernel/util/bench.h"
+
+// Earlier, most paths are alive still and the sample takes longer than in one dispatch; and
+// listing them again further on gains little (docs/BENCHMARKS.md).
+#define UCR_SURVIVOR_BOUNCE 3u
+// Entries in the list at most, 128 bytes each. An image with more pixels is traced in bands of at
+// most this many, one after the other with the one list. A path is listed once at most, so it is
+// never full: code for going on without a place in it made the first dispatch 2 to 7% slower.
+#define UCR_SURVIVOR_CAPACITY (1u << 20u)
 
 #define UCR_SURVIVOR_TWO_SIDED 0x1u
 #define UCR_SURVIVOR_KIND_SHIFT 1u  // UCR_RESPONSE_*, two bits
 #define UCR_SURVIVOR_PASS_SHIFT 3u  // cut-outs passed so far
 
-// What ucr_path_trace carries from one bounce to the next, for a path that is not in a medium.
+// What ucr_path_trace carries from one bounce to the next, for a path that may be listed.
 struct UcrSurvivor
 {
     uint32_t pixel;
@@ -38,23 +47,21 @@ struct UcrSurvivor
     float pad2;
 };
 
-// There are two lists of an entry a pixel: a dispatch reads one and fills the other. A dispatch
-// lists a path once at most, so neither is ever full. (With one list that could be, a path must be
-// able to go on where it is, and the code for that made the first dispatch 2 to 7% slower.)
-//
-// The numbers that go with them. Between two dispatches a kernel of one thread
-// (ucr_survivor_grid_kernel) makes the next one's grid of what was listed.
-#define UCR_SURVIVOR_LISTED 0u  // entries in the list being filled, counted up by the threads
-#define UCR_SURVIVOR_TOTAL 1u   // entries in all the sample's lists, to be logged
-#define UCR_SURVIVOR_GRID 2u    // the next dispatch's MTLDispatchThreadsIndirectArguments, six numbers
-#define UCR_SURVIVOR_NUMBERS 8u
+// The numbers that go with the list. Between the two dispatches of a band a kernel of one thread
+// (ucr_survivor_grid_kernel) makes the second one's grid of what the first listed.
+#define UCR_SURVIVOR_LISTED 0u  // entries in the list, counted up by the threads
+#define UCR_SURVIVOR_START 1u   // where the band starts: a row, or a tile where tiles are compacted
+#define UCR_SURVIVOR_GRID 2u    // the second dispatch's MTLDispatchThreadsIndirectArguments, six numbers
+#define UCR_SURVIVOR_STEP 8u    // from one band's start to the next's
+#define UCR_SURVIVOR_TOTAL 9u   // entries of all the sample's bands
+#define UCR_SURVIVOR_NUMBERS 10u
 
 struct UcrSurvivorView
 {
-    ucr_global UcrSurvivor* from;  // the entry of the thread, in a dispatch that goes on with a list
-    ucr_global UcrSurvivor* to;    // the list a dispatch fills
+    ucr_global UcrSurvivor* list;
     ucr_global uint32_t* numbers;  // UCR_SURVIVOR_*
     uint32_t pixel;                // the thread's
+    uint32_t entry;                // the one it goes on with, in the second dispatch
 };
 
 // A place in the list for one more.

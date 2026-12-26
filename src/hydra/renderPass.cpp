@@ -36,6 +36,7 @@ std::shared_ptr<const VtDictionary> _BenchStats(Bench const& bench, ucr::Device*
     d["sampleWallMs"] = VtValue(bench.wall);
     d["sampleEncodeMs"] = VtValue(bench.encode);
     d["sampleGpuMs"] = VtValue(bench.gpu);
+    d["sampleDeepPaths"] = VtValue(bench.deepPaths);
     VtDictionary passes;
     for (const auto& [name, series] : bench.passes)
     {
@@ -533,6 +534,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.fireflyReweight =
         _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->fireflyReweight, false);
     request.pathGuiding = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->pathGuiding, false);
+    request.deepPass = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->deepPass, true);
+    static const int deepPassMin = TfGetenvInt("UCR_DEEP_PASS_MIN", int(request.deepPassMin));
+    request.deepPassMin = uint32_t(std::max(0, deepPassMin));
     request.seed = uint32_t(std::max(0, _renderDelegate->GetRenderSetting<int>(HdUcrSettingsTokens->seed, 0)));
     request.glossyFilter = std::clamp(
         _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->glossyFilter, 1.0f), 0.0f, 1.0f);
@@ -652,6 +656,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
                 _bench.wall.push_back(timing->wallMs);
                 _bench.encode.push_back(timing->encodeMs);
                 _bench.gpu.push_back(timing->gpuMs);
+                _bench.deepPaths.push_back(double(timing->deepPaths));
                 _bench.variant = timing->variant;
                 _bench.exactVariant = timing->exactVariant;
                 _bench.inexactSamples += timing->exactVariant ? 0 : 1;

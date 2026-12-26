@@ -330,6 +330,19 @@ if(UCR_ENABLE_METAL)
         ENV "UCR_OIDN_LIBRARY=${UCR_PXR_ROOT}/lib/libusd_tf.dylib")
     # It measures time: nothing may run beside it.
     set_tests_properties(latency_test PROPERTIES RUN_SERIAL TRUE)
+
+    # The deep bounces in a dispatch of their own, against the image of one dispatch.
+    add_executable(deep_pass_test deep_pass_test.cpp)
+    target_link_libraries(deep_pass_test PRIVATE usdImagingGL usd usdGeom)
+    add_dependencies(deep_pass_test hdUcr)
+    set_target_properties(deep_pass_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+    add_test(NAME deep_pass_test COMMAND deep_pass_test "${_scenes}")
+    add_test(NAME deep_pass_bands_test COMMAND deep_pass_test --bands "${_scenes}")
+    add_test(NAME deep_pass_few_test COMMAND deep_pass_test --few "${_scenes}")
+    add_test(NAME deep_pass_background_test COMMAND deep_pass_test --background "${_scenes}")
+    ucr_test_env(deep_pass_test deep_pass_bands_test ENV UCR_VIEWPORT_DENOISE=0 UCR_PROFILE=1 UCR_DEEP_PASS_MIN=0)
+    ucr_test_env(deep_pass_few_test ENV UCR_VIEWPORT_DENOISE=0 UCR_PROFILE=1)
+    ucr_test_env(deep_pass_background_test ENV UCR_VIEWPORT_DENOISE=0 UCR_PROFILE=1 UCR_BENCH_EXACT=0 UCR_DEEP_PASS_MIN=0)
 endif()
 
 # The kernels as CUDA against the CPU, function by function (docs/ARCHITECTURE.md §5). It needs an

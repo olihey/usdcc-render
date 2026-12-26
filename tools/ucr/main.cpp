@@ -99,8 +99,6 @@ Benchmarks (docs/BENCHMARKS.md):
                           twice, and the image is right: twicePrepare, twiceEval, twicePdf,
                           twiceSample, twiceTrace, twiceSurface; with idle the second call is
                           compiled in and never runs
-                          gatherSurvivors leaves nothing out: the paths alive after their second
-                          bounce are finished by a second dispatch, and the image is the same
       --features LIST     compiles the kernel with (+) or without (-) what materials may use,
                           whatever the scene's do (Metal backend): coatFuzz, dispersion,
                           translucency, metallic, as in +coatFuzz,-metallic

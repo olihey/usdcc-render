@@ -74,7 +74,7 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         UcrRng rng = ucr_rng_init(x + params.pixelOffsetX, y + params.pixelOffsetY, sample, params.seed, scene.blueNoise);
         // The first sample goes through the pixel centre, so depth and ids are stable.
         const bool first = sample == 0 && !guided;
-        if (ucr_feature_aovs && first)
+        if (ucr_feature_aovs && first && !rest)
             aov.clear();
         float jx, jy;
         ucr_rng_next2(rng, jx, jy);
@@ -121,7 +121,7 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
             continue;
         }
         // Left for the second dispatch, which writes the pixel when the path has ended.
-        if (ucr_ablated(UCR_BENCH_SURVIVORS) && aovs.gathered)
+        if (ucr_ablated(UCR_SURVIVORS_LIST) && aovs.gathered)
             return;
         // A sample that is not finite would ruin the pixel for good.
         if (!ucr_is_finite(l))
