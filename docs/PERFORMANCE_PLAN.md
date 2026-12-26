@@ -6,7 +6,8 @@ the device times a scene's kernels with and without reordering and keeps the fas
 times); of phase 3 a fast BSDF is built beside the reference one on OptiX and the CPU, with the
 reference's numbers exactly and 1.01 to 1.45 times as fast on OptiX, 1.08 to 1.16 times on the CPU,
 and is the default; of phase 5 light sampling costs less, with the same image (1.04 to 1.21 times as
-fast on OptiX, 1.05 to 1.08 times on the CPU); the rest is a proposal. Numbers marked *measured* are
+fast on OptiX, 1.05 to 1.08 times on the CPU), and picking a light too (up to 1.20 times on OptiX), and
+approximate division and square roots are the default on OptiX (1.05 to 1.71 times); the rest is a proposal. Numbers marked *measured* are
 from this renderer on an RTX 4090 (driver 621.47) and a Ryzen 9 9950X3D (16 cores, 32 threads); the others
 are the sources' own. Targets are goals, not predictions.
 
@@ -95,8 +96,9 @@ Milliseconds per sample on OptiX.
 | Chess set, glass and metal | 47.3 | 40.7 | 31.0 |
 | Chess set, textured | 33.5 | 31.9 | 23.6 |
 
-- **Fast math is not the answer.** The kernel is built without it to stay close to the CPU. Turning it
-  on made the PTX 30% smaller and changed the time by -14% to +8%. The parity flags can stay.
+- **Fast math is not the answer for this kernel.** It is built without it to stay close to the CPU. Turning
+  it on made the PTX 30% smaller and changed the time by -14% to +8%. In the kernels compiled for a scene
+  approximate division and square roots alone give 1.05 to 1.71 times (phase 5).
 - **Specialising the kernel to the scene gives 1.4-6 times.** It helps least where textures and
   transmission dominate. A cold compile of a feature set took 7.5-42 s; with a warm cache the first
   sample comes as fast as today.
@@ -603,9 +605,63 @@ A trap for later probes: a generator that gives neighbouring pixels the same num
 alike, and halved the time of `m1_features`. With numbers of its own for each pixel the same generator
 gained 2-3%.
 
+**The pick of a light, made cheaper (2026-12-25).** Doing the pick twice added 1.7 ms to `m1_features`, which
+has 3040 emissive triangles and 12 levels of light tree, and 1.1 ms to `m3_lights`, which has six lights.
+A second point on the light added 0.2 and 0.9 ms, a second MIS probability 0.1 and 0.4 ms. Three changes to
+`kernel/light/light_tree.h`:
+
+- a node's importance takes no divisions, and square roots that are good to about a last bit
+  (`ucr_fast_sqrt`): it only decides which light is picked, and the same function gives the probability
+  that the result is divided by;
+- a node holds the centre and the size of its bounds in place of their corners, 48 bytes in place of 64;
+- each level reads the tree once, not twice.
+
+| Stage, *measured* on OptiX without reordering | Before | After | Faster |
+|---|---|---|---|
+| `m1_features` | 4.27 | 3.57 | 1.20 |
+| `m3_lights` | 7.59 | 6.65 | 1.14 |
+| `m2_materials` | 15.70 | 14.60 | 1.08 |
+| `dispersion` | 35.39 | 33.46 | 1.06 |
+
+The CPU gains 1% at most. Stages without a tree render the same image as before. In the others a random number that falls next to the
+border between two lights can pick the other one: at 32 samples 2 to 9% of the image's bytes differ, and at
+2048 samples the mean and the noise per sample are the same to four digits. Tried and not kept: 4 and 8
+children to a node (3 to 21% slower than two: the arithmetic is what costs, not the reads), and going down
+far, narrow clusters by power alone (3 to 10% on `m1_features` with the old square roots, slower on
+`m3_lights`).
+
+**Approximate division and square roots (built 2026-12-26).** The kernels were compiled with exactly rounded
+division and square roots. With NVRTC's approximate ones (`--prec-div=false --prec-sqrt=false`, good to
+about two last bits), on top of the above:
+
+| Stage | Exact | Approximate | Faster |
+|---|---|---|---|
+| `m1_features` | 3.57 | 2.38 | 1.50 |
+| `m2_materials` | 14.60 | 12.00 | 1.22 |
+| `m2_patterns` | 0.86 | 0.82 | 1.05 |
+| `m3_lights` | 6.63 | 3.88 | 1.71 |
+| `guiding_room` | 6.10 | 4.04 | 1.51 |
+| `dispersion` | 33.38 | 21.74 | 1.54 |
+| `denoise_hard` | 2.10 | 1.70 | 1.24 |
+| `chess_plain` | 3.55 | 2.69 | 1.32 |
+| `chess_glass_metal` | 24.60 | 20.82 | 1.18 |
+| `chess_textured` | 21.34 | 18.88 | 1.13 |
+| `chess_textured_sss` | 26.00 | 22.58 | 1.15 |
+
+Fused multiply-add would give another 5% (`m1_features` 2.28, `m3_lights` 3.65, `dispersion` 20.60). The mean of
+an image moves by less than 0.01%, and noise per sample by at most 0.2% (`dispersion`, which renders its own
+512 samples whatever it is asked for, has no noise figure). This corrects §2.2, which measured fast math on
+the kernels for every scene, where other costs hid it.
+
+On by default since 2026-12-26, in every OptiX kernel alike; `UCR_CUDA_EXACT_DIVISION=ON` builds them exact.
+All kernels alike matters: in a first trial only the kernels compiled for a scene were approximate, and
+`optix_aov_test`, `optix_displacement_test` and `optix_volume_test` failed, since a render starts on the
+kernels for every scene and two renders changed over at different samples. With both alike they pass with
+their limits as they were, and a render that waits for its scene's kernels repeats to the last bit.
+[PARITY.md](PARITY.md) has what it does to single evaluations.
+
 To do:
 
-- The walk down the light tree and the probability of the pick for rays that meet a light.
 - Cut-outs in an any-hit program on flagged geometry only.
 - If noise per sample allows more: MIS-compensated environment sampling, bounded visible-normal sampling.
 
@@ -645,3 +701,5 @@ Independent of the phases above, and cheap. Profile first, since §2.4's CPU poi
 2. **One kernel source.** Phases 1-3 keep it. Phase 4 adds texture code and generated material code that
    exist only on OptiX. Is that acceptable?
 3. **The harness: decided 2026-12-24.** It is in `tools/bench` (phase 0).
+4. **Approximate division and square roots on OptiX: decided 2026-12-26.** They are the default, with a
+   build option for exact ones (phase 5).

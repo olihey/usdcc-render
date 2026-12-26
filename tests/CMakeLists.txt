@@ -338,10 +338,14 @@ endif()
 # The kernels as CUDA against the CPU, function by function (docs/ARCHITECTURE.md §5). It needs an
 # NVIDIA GPU, so it has the label gpu (ctest -LE gpu leaves it out) and skips without a device.
 if(UCR_ENABLE_OPTIX)
+    # With exact division, which tests the source, and as OptiX renders.
     set(_parity_ptx "${CMAKE_CURRENT_BINARY_DIR}/cuda_parity_kernels.ptx")
-    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/cuda_parity_kernels.cu" "${_parity_ptx}"
+    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/cuda_parity_kernels.cu" "${_parity_ptx}" EXACT_DIVISION
                      INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_custom_target(cuda_parity_kernels DEPENDS "${_parity_ptx}")
+    set(_approximate_ptx "${CMAKE_CURRENT_BINARY_DIR}/cuda_parity_kernels_approximate.ptx")
+    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/cuda_parity_kernels.cu" "${_approximate_ptx}"
+                     INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_custom_target(cuda_parity_kernels DEPENDS "${_parity_ptx}" "${_approximate_ptx}")
     add_executable(cuda_parity_test cuda_parity_test.cpp "${PROJECT_SOURCE_DIR}/src/device/optix/cuda_api.cpp")
     target_include_directories(cuda_parity_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
     target_include_directories(cuda_parity_test SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
@@ -349,8 +353,10 @@ if(UCR_ENABLE_OPTIX)
     add_dependencies(cuda_parity_test cuda_parity_kernels)
     add_test(NAME cuda_parity_test
              COMMAND cuda_parity_test "${UCR_PXR_ROOT}/libraries" "${_parity_ptx}")
-    ucr_test_env(cuda_parity_test NO_PLUGIN)
-    set_tests_properties(cuda_parity_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+    add_test(NAME cuda_parity_approximate_test
+             COMMAND cuda_parity_test "${UCR_PXR_ROOT}/libraries" "${_approximate_ptx}" --approximate)
+    ucr_test_env(cuda_parity_test cuda_parity_approximate_test NO_PLUGIN)
+    set_tests_properties(cuda_parity_test cuda_parity_approximate_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
     set_target_properties(cuda_parity_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
     # OptiX against the CPU, and the tests of each feature on OptiX by name, as on the CPU above.

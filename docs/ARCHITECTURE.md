@@ -393,7 +393,8 @@ backend starts (`device/optix/cuda_api.h`), so one build runs on machines with a
   OptiX compiles each on first use (32-36 s) and keeps it in its disk cache; together
   they took 66 s, which a first image would have waited for. The interactive one compiles on a thread
   of its own when frames are first wanted, and until it is there changes go to the film. No fused multiply-adds, no fast math (`UCR_CUDA_FMAD`,
-  `UCR_CUDA_FAST_MATH` turn them on).
+  `UCR_CUDA_FAST_MATH` turn them on), but approximate division and square roots (`UCR_CUDA_EXACT_DIVISION`
+  for exact ones).
 - **Rays.** `OptixTracer` is `optixTraverse` on a hit object, read with the hit object getters; there
   are no closest-hit or miss programs, since the kernels reconstruct the surface themselves. Two of
   OptiX's getters (triangle barycentrics, curve parameter) are not `volatile` in its headers, which let
@@ -596,7 +597,7 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   each local light, each triangle of a constant-emission material (emissive triangles of
   one-sided meshes emit from their front only; two-sided meshes from both) — split at the
   median of the widest centroid axis. Nodes bound position, the emission cone (θo, θe) and
-  power; importance is Estevez and Kulla's. Distant lights and textured domes compete with the
+  power; importance is Estevez and Kulla's, with approximate square roots. Distant lights and textured domes compete with the
   tree's root by an importance of their own; the pick pdf is recomputed at BSDF hits for MIS.
   Scenes specialise the path tracer by function constants for the light kinds they have (local
   lights, dome texture, emissive triangles, cut-outs), so scenes without them pay nothing.

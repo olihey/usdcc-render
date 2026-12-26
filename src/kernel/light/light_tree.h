@@ -32,20 +32,19 @@ ucr_device_fn float ucr_node_importance(UcrLightTreeNodeGpu node, ucr_float3 p, 
 {
     if (!(node.energy > 0.0f))
         return 0.0f;
-    const ucr_float3 lo = ucr_make_float3(node.bboxMin[0], node.bboxMin[1], node.bboxMin[2]);
-    const ucr_float3 hi = ucr_make_float3(node.bboxMax[0], node.bboxMax[1], node.bboxMax[2]);
-    const ucr_float3 c = (lo + hi) * 0.5f;
-    const ucr_float3 ext = hi - c;
-    const float r2 = dot(ext, ext);
-    const ucr_float3 v = c - p;
+    const float r2 = node.radius2;
+    const ucr_float3 v = ucr_make_float3(node.centre[0], node.centre[1], node.centre[2]) - p;
     const float d2 = dot(v, v);
     // Inside the bounds every direction may matter.
     if (d2 <= r2)
         return node.energy / max(r2, 1e-12f);
-    const float d = sqrt(d2);
-    const ucr_float3 dir = v / d;
-    const float sinU = sqrt(r2 / d2);
-    const float cosU = sqrt(max(0.0f, 1.0f - sinU * sinU));
+    // Next event estimation does this twice for each level of the tree, on OptiX a good part of what a
+    // sample of a simple scene takes: so no divisions, and no more square roots than it needs.
+    const float inv = ucr_fast_rsqrt(d2);
+    const ucr_float3 dir = v * inv;
+    const float inv2 = inv * inv;
+    const float sin2U = min(r2 * inv2, 1.0f);
+    const float cosU = ucr_fast_sqrt(1.0f - sin2U);
 
     // At the receiver: the angle to the bounds less the angle they subtend.
     float cosI = dot(n, dir);
@@ -53,7 +52,8 @@ ucr_device_fn float ucr_node_importance(UcrLightTreeNodeGpu node, ucr_float3 p, 
         cosI = fabs(cosI);
     if (ucr_is_volume_normal(n))
         cosI = 1.0f;
-    const float cosIp = ucr_cos_sub_clamped(cosI, sqrt(max(0.0f, 1.0f - cosI * cosI)), cosU, sinU);
+    const float cosIp =
+        cosI >= cosU ? 1.0f : cosI * cosU + ucr_fast_sqrt(max(0.0f, (1.0f - cosI * cosI) * sin2U));
     if (cosIp <= 0.0f)
         return 0.0f;
 
@@ -63,15 +63,15 @@ ucr_device_fn float ucr_node_importance(UcrLightTreeNodeGpu node, ucr_float3 p, 
     float cosP = 1.0f;
     if (cosT < node.cosThetaO)
     {
-        const float sinT = sqrt(max(0.0f, 1.0f - cosT * cosT));
+        const float sinT = ucr_fast_sqrt(max(0.0f, 1.0f - cosT * cosT));
         // theta - thetaO, then less thetaU.
         const float c = cosT * node.cosThetaO + sinT * node.sinThetaO;
         const float s = sinT * node.cosThetaO - cosT * node.sinThetaO;
-        cosP = c >= cosU ? 1.0f : c * cosU + s * sinU;
+        cosP = c >= cosU ? 1.0f : c * cosU + s * ucr_fast_sqrt(sin2U);
     }
     if (cosP <= node.cosThetaE)
         return 0.0f;
-    return node.energy * cosIp * cosP / d2;
+    return node.energy * cosIp * cosP * inv2;
 }
 
 // How much an infinite light (distant or textured dome) may light the point.
@@ -131,10 +131,9 @@ ucr_device_fn UcrLightPick ucr_pick_light(UcrLightPicker picker, ucr_float3 p, u
     // Down the tree, reusing what is left of u at each step.
     u = u * total / tree;
     float pdf = tree / total;
-    uint32_t node = 0;
+    uint32_t child = picker.nodes[0].child;
     for (uint32_t depth = 0; depth < 32u; ++depth)
     {
-        const uint32_t child = picker.nodes[node].child;
         if ((child & UCR_TREE_LEAF) != 0u)
         {
             const uint32_t e = child & ~UCR_TREE_LEAF;
@@ -143,8 +142,9 @@ ucr_device_fn UcrLightPick ucr_pick_light(UcrLightPicker picker, ucr_float3 p, u
             pick.pdf = pdf;
             return pick;
         }
-        const float il = ucr_node_importance(picker.nodes[child], p, n, twoSided);
-        const float ir = ucr_node_importance(picker.nodes[child + 1u], p, n, twoSided);
+        const UcrLightTreeNodeGpu left = picker.nodes[child], right = picker.nodes[child + 1u];
+        const float il = ucr_node_importance(left, p, n, twoSided);
+        const float ir = ucr_node_importance(right, p, n, twoSided);
         if (!(il + ir > 0.0f))
             return pick;
         const float pl = il / (il + ir);
@@ -152,13 +152,13 @@ ucr_device_fn UcrLightPick ucr_pick_light(UcrLightPicker picker, ucr_float3 p, u
         {
             u = min(u / pl, 0.99999994f);
             pdf *= pl;
-            node = child;
+            child = left.child;
         }
         else
         {
             u = min((u - pl) / (1.0f - pl), 0.99999994f);
             pdf *= 1.0f - pl;
-            node = child + 1u;
+            child = right.child;
         }
     }
     return pick;
@@ -177,19 +177,19 @@ ucr_device_fn float ucr_emitter_pick_pdf(UcrLightPicker picker, uint32_t e, ucr_
         infinite += ucr_infinite_importance(picker.lights[i], n, twoSided);
     float pdf = tree / (tree + infinite);
     const uint32_t trail = picker.emitters[e].trail;
-    uint32_t node = 0;
+    uint32_t child = picker.nodes[0].child;
     for (uint32_t depth = 0; depth < 32u; ++depth)
     {
-        const uint32_t child = picker.nodes[node].child;
         if ((child & UCR_TREE_LEAF) != 0u)
             return (child & ~UCR_TREE_LEAF) == e ? pdf : 0.0f;
-        const float il = ucr_node_importance(picker.nodes[child], p, n, twoSided);
-        const float ir = ucr_node_importance(picker.nodes[child + 1u], p, n, twoSided);
+        const UcrLightTreeNodeGpu left = picker.nodes[child], right = picker.nodes[child + 1u];
+        const float il = ucr_node_importance(left, p, n, twoSided);
+        const float ir = ucr_node_importance(right, p, n, twoSided);
         if (!(il + ir > 0.0f))
             return 0.0f;
-        const bool right = ((trail >> depth) & 1u) != 0u;
-        pdf *= (right ? ir : il) / (il + ir);
-        node = child + (right ? 1u : 0u);
+        const bool goesRight = ((trail >> depth) & 1u) != 0u;
+        pdf *= (goesRight ? ir : il) / (il + ir);
+        child = goesRight ? right.child : left.child;
     }
     return 0.0f;
 }

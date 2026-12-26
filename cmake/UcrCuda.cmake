@@ -9,9 +9,9 @@
 # processor. That takes an x64 Python to load its NVRTC, UCR_NVRTC_PYTHON.
 #
 # Sets UCR_ENABLE_OPTIX, and with it on:
-#   ucr_cuda_compile(<source> <output> [OPTIX_IR] [INCLUDES <dir>...] [DEFINES <name>...])
+#   ucr_cuda_compile(<source> <output> [OPTIX_IR] [EXACT_DIVISION] [INCLUDES <dir>...] [DEFINES <name>...])
 # compiles a CUDA source to PTX, or with OPTIX_IR to OptiX-IR, when the source or a header it
-# includes changes, and
+# includes changes, with EXACT_DIVISION as UCR_CUDA_EXACT_DIVISION has it, and
 #   ucr_cuda_options(<variable>)
 # has NVRTC's options for it but the defines and where headers are: the OptiX device compiles the
 # kernels again for a scene with the same (src/device/optix/kernel_compiler.h).
@@ -72,8 +72,10 @@ if(NOT UCR_OPTIX_INCLUDE)
 endif()
 message(STATUS "usdcc-render: OptiX headers from ${UCR_OPTIX_INCLUDE}, CUDA ${CUDAToolkit_VERSION}")
 
-# Floating point as the CPU reference has it: no fused multiply-adds, no fast math. Both cost
-# speed; what they change in the images is measured before either becomes the default.
+# Floating point nearly as the CPU reference has it: no fused multiply-adds, no fast math. Division and
+# square roots are the exception: NVRTC's approximate ones are off by a last bit or two, and the exact
+# ones make a sample take up to 1.7 times as long (docs/PERFORMANCE_PLAN.md, phase 5).
+option(UCR_CUDA_EXACT_DIVISION "Exactly rounded division and square roots in CUDA kernels" OFF)
 option(UCR_CUDA_FMAD "Let CUDA kernels contract multiplies and adds" OFF)
 option(UCR_CUDA_FAST_MATH "Compile CUDA kernels with --use_fast_math" OFF)
 # About 93 MB. Without it an installed plugin looks for NVRTC in a CUDA toolkit (CUDA_PATH).
@@ -93,11 +95,17 @@ function(ucr_cuda_options variable)
     else()
         list(APPEND _options --fmad=false)
     endif()
+    if(NOT UCR_CUDA_EXACT_DIVISION)
+        list(APPEND _options --prec-div=false --prec-sqrt=false)
+    endif()
     set(${variable} "${_options}" PARENT_SCOPE)
 endfunction()
 
 function(ucr_cuda_compile source output)
-    cmake_parse_arguments(_a "OPTIX_IR" "" "INCLUDES;DEFINES" ${ARGN})
+    cmake_parse_arguments(_a "OPTIX_IR;EXACT_DIVISION" "" "INCLUDES;DEFINES" ${ARGN})
+    if(_a_EXACT_DIVISION)
+        set(UCR_CUDA_EXACT_DIVISION ON)  # in this function only
+    endif()
     ucr_cuda_options(_options)
     set(_kind "PTX")
     if(_a_OPTIX_IR)

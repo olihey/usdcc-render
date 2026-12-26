@@ -78,20 +78,16 @@ struct Builder
     void build(uint32_t node, uint32_t begin, uint32_t end, uint32_t trail, uint32_t depth)
     {
         UcrLightTreeNodeGpu n{};
+        float bboxMin[3] = {1e30f, 1e30f, 1e30f}, bboxMax[3] = {-1e30f, -1e30f, -1e30f};
         float centroidMin[3] = {1e30f, 1e30f, 1e30f}, centroidMax[3] = {-1e30f, -1e30f, -1e30f};
-        for (int k = 0; k < 3; ++k)
-        {
-            n.bboxMin[k] = 1e30f;
-            n.bboxMax[k] = -1e30f;
-        }
         Cone cone;
         for (uint32_t i = begin; i < end; ++i)
         {
             const LightBounds& b = bounds[order[i]];
             for (int k = 0; k < 3; ++k)
             {
-                n.bboxMin[k] = std::min(n.bboxMin[k], b.bboxMin[k]);
-                n.bboxMax[k] = std::max(n.bboxMax[k], b.bboxMax[k]);
+                bboxMin[k] = std::min(bboxMin[k], b.bboxMin[k]);
+                bboxMax[k] = std::max(bboxMax[k], b.bboxMax[k]);
                 const float c = 0.5f * (b.bboxMin[k] + b.bboxMax[k]);
                 centroidMin[k] = std::min(centroidMin[k], c);
                 centroidMax[k] = std::max(centroidMax[k], c);
@@ -102,6 +98,11 @@ struct Builder
             e.thetaE = b.thetaE;
             cone = merge(cone, e);
             n.energy += b.energy;
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            n.centre[k] = 0.5f * (bboxMin[k] + bboxMax[k]);
+            n.radius2 += (bboxMax[k] - n.centre[k]) * (bboxMax[k] - n.centre[k]);
         }
         std::copy(cone.axis, cone.axis + 3, n.axis);
         n.cosThetaO = std::cos(cone.thetaO);

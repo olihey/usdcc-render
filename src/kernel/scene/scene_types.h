@@ -161,16 +161,14 @@ struct UcrLightGpu
 
 struct UcrLightTreeNodeGpu
 {
-    float bboxMin[3];
-    float energy;
-    float bboxMax[3];
-    uint32_t child;  // internal: the left child, the right one follows; leaf: UCR_TREE_LEAF | emitter
+    float centre[3];  // of the bounding box
+    float radius2;    // half its diagonal, squared
     float axis[3];
+    float energy;
     float cosThetaO;
     float sinThetaO;
     float cosThetaE;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t child;  // internal: the left child, the right one follows; leaf: UCR_TREE_LEAF | emitter
 };
 
 // What a leaf holds: a light, or a triangle of an emissive mesh with its emitted radiance.

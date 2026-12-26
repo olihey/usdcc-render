@@ -4,7 +4,12 @@
 // difference it found. The twin of the Metal unit tests (material_oracle_test.mm,
 // texture_parity_test.mm), with the oracle's material cases (material_cases.h).
 //
-// Usage: cuda_parity_test <MaterialX libraries folder> <cuda_parity_kernels.ptx> [--verbose]
+// Twice: with exact division and square roots on the GPU, which is the test of the source, and with
+// the approximate ones that OptiX renders with (UCR_CUDA_EXACT_DIVISION). Those are off by a last
+// bit or two, which an ill-conditioned job turns into any difference at all, so --approximate leaves
+// out the jobs where the CPU's own result moves as far for such a change of what goes in.
+//
+// Usage: cuda_parity_test <MaterialX libraries folder> <cuda_parity_kernels.ptx> [--approximate] [--verbose]
 // Exit code 77 (skipped) on a machine without a CUDA device.
 #include "material_cases.h"
 
@@ -30,6 +35,7 @@ namespace ucr::parity {
 namespace {
 
 bool gVerbose = false;
+bool gApproximate = false;  // the GPU's division and square roots
 int gFailures = 0;
 
 // ---------------------------------------------------------------------------------------------
@@ -167,6 +173,9 @@ struct Random
 // A different outcome, not a different number: another lobe sampled, a hit against a miss.
 const double kOtherOutcome = 1e30;
 
+// The share of jobs that may be left out as ill-conditioned (illConditioned).
+const double kAllowedExcused = 0.02;
+
 // How far two values are apart, relative to their size where that is above the floor.
 double apart(float a, float b, double floor)
 {
@@ -175,6 +184,29 @@ double apart(float a, float b, double floor)
     if (std::isinf(a) || std::isinf(b))
         return a == b ? 0.0 : kOtherOutcome;
     return std::fabs(double(a) - double(b)) / std::max({std::fabs(double(a)), std::fabs(double(b)), floor});
+}
+
+// The other values a last bit or two away from v, or v itself. A 0 or a 1 stays: off, or all of it.
+void nudge(Random& random, float* v, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+    {
+        const int steps = v[i] == 0.0f || v[i] == 1.0f ? 0 : int(random.bits() % 5u) - 2;
+        for (int s = 0; s < std::abs(steps); ++s)
+            v[i] = std::nextafter(v[i], steps > 0 ? INFINITY : -INFINITY);
+    }
+}
+
+// Whether the CPU's own result moves at least half as far as the GPU is from it, when what goes in
+// changes by a last bit or two: difference(random) is how far one such change moves it.
+template <typename Difference>
+bool illConditioned(size_t job, double found, const Difference& difference)
+{
+    Random random(0x9e37u + job);
+    for (int i = 0; i < 64; ++i)
+        if (difference(random) >= 0.5 * found)
+            return true;
+    return false;
 }
 
 struct Tally
@@ -188,7 +220,7 @@ struct Tally
     // other way, which makes a different sample.
     double allowedFraction;
     double looseTolerance;
-    size_t jobs = 0, beyond = 0, exact = 0, otherOutcome = 0;
+    size_t jobs = 0, beyond = 0, exact = 0, otherOutcome = 0, excused = 0;
     double worst = 0.0, worstBeyond = 0.0;
     std::vector<size_t> beyondJobs;  // the first few, for --verbose
 
@@ -210,16 +242,26 @@ struct Tally
         else
             worstBeyond = std::max(worstBeyond, difference);
     }
+    // One beyond the tolerance that the CPU does not settle either (illConditioned).
+    void excuse()
+    {
+        ++jobs;
+        ++excused;
+    }
     void report()
     {
         const double fraction = jobs ? double(beyond) / double(jobs) : 0.0;
-        const bool pass = jobs != 0 && fraction <= allowedFraction && worstBeyond <= looseTolerance;
+        const bool pass = jobs != 0 && fraction <= allowedFraction && worstBeyond <= looseTolerance &&
+                          double(excused) <= kAllowedExcused * double(jobs);
         std::printf("%-9s %6zu jobs, %6.2f%% bit-identical, largest difference %.1e (tolerance %.0e)", family, jobs,
                     jobs ? 100.0 * double(exact) / double(jobs) : 0.0, worst, tolerance);
         if (beyond != 0 || allowedFraction > 0.0)
             std::printf("; %zu beyond it (%.3f%%, allowed %.3f%%), largest %.1e (allowed %.0e), %zu with another "
                         "outcome",
                         beyond, 100.0 * fraction, 100.0 * allowedFraction, worstBeyond, looseTolerance, otherOutcome);
+        if (gApproximate && allowedFraction > 0.0)
+            std::printf("; %zu ill-conditioned (%.3f%%, allowed %.3f%%)", excused,
+                        jobs ? 100.0 * double(excused) / double(jobs) : 0.0, 100.0 * kAllowedExcused);
         std::printf("  %s\n", pass ? "ok" : "FAIL");
         if (!pass)
             ++gFailures;
@@ -295,7 +337,20 @@ void runBsdfFamily(Gpu& gpu, const char* family, const char* kernel, const std::
     for (size_t i = 0; i < jobs.size(); ++i)
     {
         const ParityBsdfResult cpu = onCpu(jobs[i]);
-        tally.add(i, apartBsdf(cpu, fromGpu[i]), std::memcmp(&cpu, &fromGpu[i], sizeof(cpu)) == 0);
+        const double found = apartBsdf(cpu, fromGpu[i]);
+        const auto moves = [&](Random& random) {
+            ParityBsdfJob job = jobs[i];
+            nudge(random, job.p, std::size(job.p));
+            nudge(random, job.wo, 3);
+            nudge(random, job.wi, 3);
+            nudge(random, job.n, 3);
+            nudge(random, job.curve, 3);
+            return apartBsdf(cpu, onCpu(job));
+        };
+        if (gApproximate && found > tolerance && illConditioned(i, found, moves))
+            tally.excuse();
+        else
+            tally.add(i, found, std::memcmp(&cpu, &fromGpu[i], sizeof(cpu)) == 0);
     }
     tally.report();
     if (gVerbose)
@@ -403,6 +458,21 @@ void testHair(Gpu& gpu)
 // ---------------------------------------------------------------------------------------------
 // Lights.
 
+double apartLight(const ParityLightResult& a, const ParityLightResult& b)
+{
+    double worst = a.delta != b.delta || a.hit != b.hit ? kOtherOutcome : 0.0;
+    for (int c = 0; c < 3; ++c)
+    {
+        worst = std::max(worst, apart(a.direction[c], b.direction[c], 1.0));
+        worst = std::max(worst, apart(a.radiance[c], b.radiance[c], 1e-3));
+        worst = std::max(worst, apart(a.hitRadiance[c], b.hitRadiance[c], 1e-3));
+    }
+    worst = std::max(worst, apart(a.distance, b.distance, 1e-3));
+    worst = std::max(worst, apart(a.pdf, b.pdf, 1e-3));
+    worst = std::max(worst, apart(a.hitT, b.hitT, 1e-3));
+    return std::max(worst, apart(a.hitPdf, b.hitPdf, 1e-3));
+}
+
 void testLights(Gpu& gpu)
 {
     Random random(4);
@@ -480,22 +550,30 @@ void testLights(Gpu& gpu)
     gpu.launch("parity_light_kernel", count, {&dJobs, &dOut, &count});
     const std::vector<ParityLightResult> fromGpu = gpu.download<ParityLightResult>(dOut, jobs.size());
 
-    Tally tally{"lights", 1e-4, 3e-3, 2e-2};
+    // The solid angle of a rectangle is what is left of a sum of angles near pi, so of one that is a
+    // sliver from the point no more than a few digits are right on the CPU either: at 1e-4 to 1e-5 sr
+    // both are 2% from the angle in double precision (root mean square), each its own way.
+    Tally tally{"lights", 1e-4, 3e-3, gApproximate ? 1e-1 : 2e-2};
     for (size_t i = 0; i < jobs.size(); ++i)
     {
         const ParityLightResult cpu = parity_light(jobs[i]), &g = fromGpu[i];
-        double worst = cpu.delta != g.delta || cpu.hit != g.hit ? kOtherOutcome : 0.0;
-        for (int c = 0; c < 3; ++c)
-        {
-            worst = std::max(worst, apart(cpu.direction[c], g.direction[c], 1.0));
-            worst = std::max(worst, apart(cpu.radiance[c], g.radiance[c], 1e-3));
-            worst = std::max(worst, apart(cpu.hitRadiance[c], g.hitRadiance[c], 1e-3));
-        }
-        worst = std::max(worst, apart(cpu.distance, g.distance, 1e-3));
-        worst = std::max(worst, apart(cpu.pdf, g.pdf, 1e-3));
-        worst = std::max(worst, apart(cpu.hitT, g.hitT, 1e-3));
-        worst = std::max(worst, apart(cpu.hitPdf, g.hitPdf, 1e-3));
-        tally.add(i, worst, std::memcmp(&cpu, &g, sizeof(cpu)) == 0);
+        const double found = apartLight(cpu, g);
+        const auto moves = [&](Random& random) {
+            ParityLightJob job = jobs[i];
+            nudge(random, job.p, 3);
+            nudge(random, job.d, 3);
+            nudge(random, job.light.position, 3);
+            nudge(random, job.light.axisU, 3);
+            nudge(random, job.light.axisV, 3);
+            nudge(random, job.light.normal, 3);
+            nudge(random, &job.light.halfU, 1);
+            nudge(random, &job.light.halfV, 1);
+            return apartLight(cpu, parity_light(job));
+        };
+        if (gApproximate && found > tally.tolerance && illConditioned(i, found, moves))
+            tally.excuse();
+        else
+            tally.add(i, found, std::memcmp(&cpu, &g, sizeof(cpu)) == 0);
     }
     tally.report();
     if (gVerbose)
@@ -855,10 +933,15 @@ int main(int argc, char** argv)
 {
     if (argc < 3)
     {
-        std::fprintf(stderr, "usage: cuda_parity_test <MaterialX libraries folder> <cuda_parity_kernels.ptx> [--verbose]\n");
+        std::fprintf(stderr, "usage: cuda_parity_test <MaterialX libraries folder> <cuda_parity_kernels.ptx> "
+                             "[--approximate] [--verbose]\n");
         return 2;
     }
-    gVerbose = argc > 3 && std::string(argv[3]) == "--verbose";
+    for (int i = 3; i < argc; ++i)
+    {
+        gVerbose = gVerbose || std::string(argv[i]) == "--verbose";
+        gApproximate = gApproximate || std::string(argv[i]) == "--approximate";
+    }
 
     Gpu gpu;
     const int opened = gpu.open(argv[2]);

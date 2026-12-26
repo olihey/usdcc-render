@@ -32,6 +32,10 @@
 #else
 #define ucr_device_call_fn ucr_device_fn
 #endif
+// Square roots good to a last bit or so, where what they decide needs no more (picking a light): exactly
+// rounded ones take longer.
+#define ucr_fast_sqrt(x) __nvvm_sqrt_approx_f(x)
+#define ucr_fast_rsqrt(x) __nvvm_rsqrt_approx_f(x)
 #define ucr_global
 #define ucr_constant const
 #define ucr_private
