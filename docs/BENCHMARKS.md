@@ -7,6 +7,7 @@ How to measure where usdcc Render spends its time, and the scenes to measure it 
 python3 tools/bench/run.py                         # every scene, as the renderer is, 5 processes each
 python3 tools/bench/run.py --set attribution       # each part of the path tracer left out in turn
 python3 tools/bench/run.py --set openpbr           # OpenPBR: each call twice, each feature on or off
+python3 tools/bench/run.py --set hit               # a hit before its material: the ray, the surface, the sampler
 python3 tools/bench/run.py --set workload          # what the paths do, counted on the CPU backend
 python3 tools/bench/run.py --compare build/bench/results/before.json
 python3 tools/bench/run.py --scale 0.1 --samples 24 --resolution 640x360 --repeats 2   # a check of the tools
@@ -56,6 +57,7 @@ would if it had never been written; renders without it use the pipelines they al
 | `noNee` | light sampling, and so shadow rays |
 | `noShadowRays` | shadow rays alone: lights are sampled and count as visible |
 | `lambert` | OpenPBR: a Lambert surface of the base colour in its place |
+| `hashSampler` | the Owen-scrambled Sobol sequence: a hash of pixel, sample and domain in its place. The image is the scene's with more noise, and paths go where they went on average |
 
 The suite's `attribution` set adds the bounce limit (1, 2, 4) and half the resolution. The image of
 an ablated render is wrong; only its time means something. The differences do not add up to the
@@ -76,6 +78,13 @@ never runs (`--ablate=twiceSample,idle`). What `idle` adds is what the second ca
 kernel by being there; the rest is its work. It found that a function with two call sites was no
 longer inlined, and that the call was what cost: up to as much again as the whole sample. With
 OpenPBR inlined (see the results) `idle` adds nothing.
+
+Two more are done twice, for what every hit has before its material: `twiceTrace` traces each
+camera and bounce ray a second time (shadow rays are not: `noShadowRays` has those), and
+`twiceSurface` reads the triangle and makes the shading frame (`ucr_surface_at`) a second time,
+through indices the compiler cannot know are the same. With `lambert,noNee` beside them (the
+suite's `bare`) they split what is left of a sample into traversal and what is done with a hit.
+The suite's `hit` set runs them, each with `idle` too.
 
 ### What a feature's code costs
 
@@ -216,6 +225,33 @@ guiding on.
   up to eight, as a texture would, gained 0 to 10%. A constant in the tables' place looked like 35
   to 55%, and was only darker materials and shorter paths: a change that alters what the materials
   return measures the scene it made, not the code it removed.
+
+### A hit before its material: the ray, the surface, the sampler
+
+The `hit` set, 1280×720, median of five runs (spread 0.4% and 1.0%); the Kitchen Set under its
+dome and with sun, lamp and soft boxes.
+
+| scene | full | primaryOnly | bare | twiceTrace | idleTrace | twiceSurface | idleSurface | hashSampler |
+|---|---|---|---|---|---|---|---|---|
+| kitchen | 7.95 | 0.43 | 5.71 | 12.88 (+62%) | 8.08 (+2%) | 8.47 (+7%) | 8.15 (+3%) | 7.91 (−1%) |
+| kitchen_lit | 14.32 | 0.43 | 6.75 | 17.98 (+26%) | 14.29 (0%) | 14.37 (0%) | 14.29 (0%) | 13.52 (−6%) |
+
+- **Traversal is what is left of a sample once OpenPBR and the lights are out.** Tracing every
+  camera and bounce ray again adds 4.9 ms to the dome-lit kitchen, of the 5.7 that `bare` takes,
+  and 3.7 ms to the lit one. The second trace finds the nodes the first one read still in the
+  cache, so this is the least traversal can cost.
+- **Reading the triangle and making the frame is 0 to 4% of a sample, the Sobol sequence 0 to
+  6%.** Neither is where to look.
+- **Camera rays are nearly free and deep bounces dear.** `primaryOnly` with the ray twice is 0.59
+  against 0.43 ms: 0.16 ms for 921 600 camera rays. The CPU backend's counts for the dome-lit
+  kitchen give 1.8 bounce rays a path, 0.22 of them at depth 3 or more (Russian roulette starts
+  there); the bounce limit says those take 3.1 ms (7.95 against 4.81 at `maxBounces=2`), 39% of
+  the sample for 12% of its bounce rays. A ray there costs about eight times one of the first
+  two bounces: the kernel still runs over every pixel for the few paths that are left.
+- **Several samples in one dispatch do not mend that.** With the kernel's own sample loop
+  (`samplesPerPixel` 2 to 16, tried and taken out again) a sample took 4 to 7% longer in both
+  scenes, at 8 bounces and at 2: paths that start again at different times are at different
+  places in the loop.
 
 ## Environment
 

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "kernel/compat/compat.h"
+#include "kernel/util/bench.h"
 
 #define OQMC_FORCE_SCALAR
 #include "third_party/oqmc/oqmc/float.h"
@@ -53,7 +54,18 @@ ucr_device_fn void ucr_rng_draw(ucr_private const UcrRng& rng, uint32_t domain, 
     const oqmc::State64Bit d = rng.state.newDomain(int(domain));
     const uint32_t h = oqmc::pcg::output(d.patternId);
     uint32_t raw[N];
-    if (rng.bnTable)
+    if (ucr_ablated(UCR_ABLATE_HASH_SAMPLER))
+    {
+        // Benchmarks only (kernel/util/bench.h): white noise, one hash a value.
+        uint32_t s = h ^ (uint32_t(d.sampleId) * 0x9e3779b9u) ^ (uint32_t(d.pixelId) * 0x85ebca6bu);
+        for (int i = 0; i < N; ++i)
+        {
+            s = s * 747796405u + 2891336453u;
+            const uint32_t word = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+            raw[i] = (word >> 22u) ^ word;
+        }
+    }
+    else if (rng.bnTable)
     {
         // Matches oqmc::SobolBnImpl::drawSample bit-for-bit: 2D toroidal shift into interleaved
         // (key, rank) pairs so each lookup touches a single cache line.

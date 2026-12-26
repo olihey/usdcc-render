@@ -96,9 +96,11 @@ Benchmarks (docs/BENCHMARKS.md):
       --count-paths       counts rays, shading and path lengths (CPU backend)
       --ablate LIST       leaves work out of the path tracer (Metal backend), to see what it
                           costs: primaryOnly, noMaterialCode, noTextures, noNee, noShadowRays,
-                          lambert, separated by commas. The image is wrong. Or does it twice,
-                          and the image is right: twicePrepare, twiceEval, twicePdf, twiceSample;
-                          with idle the second call is compiled in and never runs
+                          lambert, separated by commas. The image is wrong. hashSampler puts a
+                          hash in the Sobol sequence's place: the image is noisier. Or does it
+                          twice, and the image is right: twicePrepare, twiceEval, twicePdf,
+                          twiceSample, twiceTrace, twiceSurface; with idle the second call is
+                          compiled in and never runs
       --features LIST     compiles the kernel with (+) or without (-) what materials may use,
                           whatever the scene's do (Metal backend): coatFuzz, dispersion,
                           translucency, metallic, as in +coatFuzz,-metallic

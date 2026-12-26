@@ -1501,7 +1501,15 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         const uint32_t bounceBase = 16u + bounce * 16u;
         UCR_STAT_AT(ucr_stats_of(tracer), rays, bounce);
         const uint32_t rayMask = primary ? cameraMask : UCR_LINK_ALL;
-        const UcrHit hit = tracer.intersect(origin, direction, UCR_RAY_FAR, rayMask);
+        UcrHit hit = tracer.intersect(origin, direction, UCR_RAY_FAR, rayMask);
+        if (ucr_ablated(UCR_TWICE_TRACE) && ucr_bench_runs(params))
+        {
+            // Benchmarks only (kernel/util/bench.h): the same ray again, and either hit may be the
+            // one used as far as the compiler knows.
+            const UcrHit again = tracer.intersect(origin, direction * ucr_bench_one(params), UCR_RAY_FAR, rayMask);
+            if (ucr_bench_always(params))
+                hit = again;
+        }
         if (ucr_ablated(UCR_ABLATE_PRIMARY_ONLY))
         {
             // Something of the hit, so that the traversal cannot be left out.
@@ -1716,7 +1724,18 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             break;
         }
 
-        const UcrSurface surface = ucr_surface_at(scene, hit, origin, direction);
+        UcrSurface surface = ucr_surface_at(scene, hit, origin, direction);
+        if (ucr_ablated(UCR_TWICE_SURFACE) && ucr_bench_runs(params))
+        {
+            // Benchmarks only (kernel/util/bench.h): the same hit again, through indices the
+            // compiler cannot know are the same, so that the triangle is read a second time.
+            UcrHit hitAgain = hit;
+            hitAgain.instance += ucr_bench_zero(params);
+            hitAgain.primitive += ucr_bench_zero(params);
+            const UcrSurface again = ucr_surface_at(scene, hitAgain, origin, direction * ucr_bench_one(params));
+            if (ucr_bench_always(params))
+                surface = again;
+        }
         const UcrMaterialGpu material = scene.materials[surface.material];
         const bool isHair = (material.flags & UCR_MATERIAL_HAIR) != 0u;
         const float hitConeRadius = coneWidth + coneSpread * hit.t;
