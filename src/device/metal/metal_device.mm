@@ -283,7 +283,7 @@ public:
     void setScene(std::shared_ptr<const SceneDesc> scene) override;
     bool prepareScene() override { return buildScene(); }
     bool render(const FrameRequest& request) override;
-    FilmView film() const override;
+    FilmView film(uint32_t parts) const override;
     InteractiveCaptureView interactiveCapture() const override;
     int64_t activePixels() const override { return _activePixels; }
     int backgroundWork() const override { return _pipelines.pending() + (_pendingInteractive ? 1 : 0); }
@@ -2065,7 +2065,7 @@ bool MetalDevice::render(const FrameRequest& request)
     return true;
 }
 
-FilmView MetalDevice::film() const
+FilmView MetalDevice::film(uint32_t /*parts*/) const
 {
     FilmView view;
     view.width = _width;

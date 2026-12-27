@@ -82,7 +82,8 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
             jx = jy = 0.5f;
         ucr_float3 origin;
         ucr_float3 direction;
-        // That one also shows the frame's own moment.
+        // That one also shows the frame's own moment. The time is all of the scene that a sample
+        // changes: what a called function is given for the scene counts on it (path_trace.h).
         if (ucr_feature_motion || params.cameraKeys > 1u)
             scene.time = tracer.time = first ? params.frameTime : ucr_rng_time(rng);
         float lx = 0.0f, ly = 0.0f;

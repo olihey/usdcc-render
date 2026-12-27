@@ -5,14 +5,137 @@
 // generation programs too, launched on their own.
 #include <optix.h>
 
+#include "kernel/material/material_types.h"
+
+// What a scene and a frame use (UCR_FEATURE_*), which Metal's kernels have as function constants.
+// UCR_OPTIX_FEATURES=<bits>: the kernels are compiled for those alone, by NVRTC where the image is
+// rendered (kernel_compiler.h). UCR_OPTIX_BOUND_FEATURES: they are for every scene and read the
+// bits from the launch parameters, which a pipeline can bind to one value (optix_pipeline.h): the
+// film's kernels that come with the plugin. With neither, every feature is there.
+// Ahead of every header of the kernels, the launch parameters' among them: each has its own switch
+// where none is defined yet.
+#if defined(UCR_OPTIX_FEATURES) || defined(UCR_OPTIX_BOUND_FEATURES)
+#ifdef UCR_OPTIX_FEATURES
+#define UCR_OPTIX_HAS(bit) (((UCR_OPTIX_FEATURES) & (bit)) != 0u)
+#else
+static __forceinline__ __device__ unsigned int ucr_optix_features();  // of ucr_launch, below
+#define UCR_OPTIX_HAS(bit) ((ucr_optix_features() & (bit)) != 0u)
+#endif
+#define ucr_feature_coat_fuzz UCR_OPTIX_HAS(UCR_FEATURE_COAT_FUZZ)
+#define ucr_feature_dispersion UCR_OPTIX_HAS(UCR_FEATURE_DISPERSION)
+#define ucr_feature_translucency UCR_OPTIX_HAS(UCR_FEATURE_TRANSLUCENCY)
+#define ucr_feature_metallic UCR_OPTIX_HAS(UCR_FEATURE_METALLIC)
+#define ucr_feature_wavelengths UCR_OPTIX_HAS(UCR_FEATURE_WAVELENGTHS)
+#define ucr_feature_local_lights UCR_OPTIX_HAS(UCR_FEATURE_LOCAL_LIGHTS)
+#define ucr_feature_dome_texture UCR_OPTIX_HAS(UCR_FEATURE_DOME_TEXTURE)
+#define ucr_feature_emitters UCR_OPTIX_HAS(UCR_FEATURE_EMITTERS)
+#define ucr_feature_cutouts UCR_OPTIX_HAS(UCR_FEATURE_CUTOUTS)
+#define ucr_feature_curves UCR_OPTIX_HAS(UCR_FEATURE_CURVES)
+#define ucr_feature_motion UCR_OPTIX_HAS(UCR_FEATURE_MOTION)
+#define ucr_feature_volumes UCR_OPTIX_HAS(UCR_FEATURE_VOLUMES)
+#define ucr_feature_light_type(type) UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_TYPE(type))
+#define ucr_feature_light_shaping UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_SHAPING)
+#define ucr_feature_light_links UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_LINKS)
+#define ucr_feature_camera_visibility UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_LINKS)
+#define ucr_feature_light_response UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_RESPONSE)
+#define ucr_feature_solids UCR_OPTIX_HAS(UCR_FEATURE_SOLIDS)
+#define ucr_feature_hair UCR_OPTIX_HAS(UCR_FEATURE_HAIR)
+#define ucr_feature_material_code UCR_OPTIX_HAS(UCR_FEATURE_MATERIAL_CODE)
+#define ucr_feature_light_walk UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_WALK)
+// A scene's own kernels are for frames with AOVs or for those without (OptixDevice::variant), and do
+// not look: with a frame that may be null carried across the traces, OptiX 621.47 compiled kernels that
+// took it for null in some samples, whose light was then in no AOV.
+#if defined(UCR_OPTIX_FEATURES) && !defined(UCR_OPTIX_INTERACTIVE_PROGRAMS)
+#define ucr_feature_aovs UCR_OPTIX_HAS(UCR_FEATURE_AOVS)
+#else
+#define ucr_feature_aovs (UCR_OPTIX_HAS(UCR_FEATURE_AOVS) && aov.frame != nullptr)
+#endif
+#define ucr_feature_guiding (UCR_OPTIX_HAS(UCR_FEATURE_GUIDING) && scene.guide.keys != nullptr)
+#define ucr_feature_reuse (UCR_OPTIX_HAS(UCR_FEATURE_REUSE) && scene.reuse.now != nullptr)
+#define ucr_feature_cache (UCR_OPTIX_HAS(UCR_FEATURE_CACHE) && scene.cache.parameters != nullptr)
+#define ucr_feature_interactive \
+    (UCR_OPTIX_HAS(UCR_FEATURE_INTERACTIVE) && (params.flags & UCR_FRAME_INTERACTIVE) != 0u)
+#endif
+// The fast BSDF or the reference one (kernel/closure/bsdf.h): the kernels compiled for a scene hold
+// the one that was asked for, the fast one for the kinds of the scene's materials (UCR_BSDF_KINDS,
+// kernel_compiler.h). Those for every scene hold the reference, which renders the same while a
+// scene's own are compiled.
+#if defined(UCR_OPTIX_FEATURES) && ((UCR_OPTIX_FEATURES) & UCR_FEATURE_FAST_BSDF) != 0u
+#define UCR_BSDF_ONE 1
+#else
+#define UCR_BSDF_ONE 0
+#endif
+#ifndef ucr_feature_solids
+#define ucr_feature_solids true
+#endif
+
 #include "device/optix/launch.h"
-#include "kernel/film/film.h"
-#include "kernel/integrator/interactive.h"
-#include "kernel/integrator/solids.h"
 
 extern "C" {
 __constant__ UcrOptixLaunch ucr_launch;
 }
+
+#ifdef UCR_OPTIX_BOUND_FEATURES
+static __forceinline__ __device__ unsigned int ucr_optix_features()
+{
+    return ucr_launch.features;
+}
+#endif
+
+#ifdef UCR_DEVICE_CALLS
+// What a called function is given for the scene (kernel/integrator/path_trace.h): the time, which
+// the film sets for each sample. Everything else of it is in the launch parameters.
+typedef float UcrSceneKey;
+static __forceinline__ __device__ UcrSceneKey ucr_scene_key(const UcrSceneView& scene)
+{
+    return scene.time;
+}
+static __forceinline__ __device__ UcrSceneView ucr_scene_of(UcrSceneKey key)
+{
+    UcrSceneView scene = ucr_launch.scene;
+    scene.time = key;
+    return scene;
+}
+static __forceinline__ __device__ const UcrFrameParams& ucr_called_params()
+{
+    return ucr_launch.frame;
+}
+static __forceinline__ __device__ UcrOptixTextures ucr_called_textures()
+{
+    return ucr_launch.textures;
+}
+#endif
+
+#ifdef UCR_OPTIX_FEATURES
+#define ucr_may_have(bits) UCR_OPTIX_HAS(bits)
+// A hit is a call (ucr_shade_hit) where a closure is one. Around closures that are not, the call costs
+// more than it saves: up to a quarter of a sample.
+#if UCR_BSDF_ONE
+#define UCR_HIT_CALLED                                                                                            \
+    ((UCR_BSDF_KIND_0 | UCR_BSDF_KIND_1 | UCR_BSDF_KIND_2 | UCR_BSDF_KIND_3 | UCR_BSDF_KIND_4 | UCR_BSDF_KIND_5 | \
+      UCR_BSDF_KIND_6 | UCR_BSDF_KIND_7) &                                                                        \
+     UCR_PARTS_CALLED)
+#else
+#define UCR_HIT_CALLED ((UCR_OPTIX_FEATURES) & (UCR_FEATURE_COAT_FUZZ | UCR_FEATURE_TRANSLUCENCY))
+#endif
+#if UCR_HIT_CALLED != 0u
+#define ucr_device_hit_fn ucr_device_call_fn
+#endif
+#endif
+
+// The programs of the scene's materials, a function for each (device/optix/material_programs.h, which writes
+// the header). Called where the hit is: as a part of it, and of the opacity again, they made some kernels
+// so large that NVRTC left the small functions of every closure as calls, and a sample took a third longer.
+// Where the hit is not called they are part of it, which is up to three times as fast.
+#ifdef UCR_SCENE_PROGRAMS
+#include "device/optix/scene_programs.h"
+#define ucr_feature_footprints (UCR_SCENE_IMAGES != 0)
+#define UCR_SCENE_PROGRAMS_CALLED (UCR_HIT_CALLED != 0u)
+#endif
+
+#include "kernel/film/film.h"
+#include "kernel/integrator/interactive.h"
+#include "kernel/integrator/solids.h"
 
 // OptiX 9.1 reads these two from a hit object with an asm statement that is not volatile and has
 // no inputs, which lets the compiler take one value for every traversal of a path or move the read
@@ -37,15 +160,27 @@ struct OptixTracer
     OptixTraversableHandle scene;
     OptixTraversableHandle solids;  // the points and curves a ray can start inside (optix_accel.h)
     float time;
+#ifdef UCR_OPTIX_REORDER
+    uint32_t traces = 0u;  // rays intersected so far
+#endif
 
     UcrHit intersect(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask = UCR_LINK_ALL)
     {
         traverse(scene, origin, direction, tMax, mask, 0u);
+#ifdef UCR_OPTIX_REORDER
+        // Threads whose rays hit something are brought together, and so are those that are done.
+        // Not after a path's first ray, whose threads are neighbours still. Compiled in, not
+        // switched by a launch parameter: kernels that have the call and do not make it are half
+        // as fast. What it costs goes with what a thread carries, and it pays where shading costs
+        // most (docs/PERFORMANCE_PLAN.md, phase 1).
+        if (traces++ != 0u)
+            optixReorder(optixHitObjectIsHit() ? 1u : 0u, 1u);
+#endif
         UcrHit hit = read();
         // OptiX's points and curves report no hit to a ray that starts inside one, Embree's do: the
         // wall it leaves through, which a ray coming the other way enters (solids.h). The search
         // is of the solids alone, so it cannot find the surface it starts on again.
-        const float far = solids ? searchFrom(origin, direction, hit.hit ? hit.t : tMax) : 0.0f;
+        const float far = ucr_feature_solids && solids ? searchFrom(origin, direction, hit.hit ? hit.t : tMax) : 0.0f;
         if (far > 0.0f)
         {
             traverse(solids, origin + direction * far, -direction, far, mask, 0u);
@@ -67,7 +202,7 @@ struct OptixTracer
         traverse(scene, origin, direction, tMax, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
         if (optixHitObjectIsHit())
             return true;
-        const float far = solids ? searchFrom(origin, direction, tMax) : 0.0f;
+        const float far = ucr_feature_solids && solids ? searchFrom(origin, direction, tMax) : 0.0f;
         if (!(far > 0.0f))
             return false;
         traverse(solids, origin + direction * far, -direction, far, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
@@ -98,7 +233,9 @@ private:
             // the acceleration structure.
             hit.instance = optixHitObjectGetInstanceId();
             hit.primitive = optixHitObjectGetPrimitiveIndex();
-            const OptixPrimitiveType type = optixGetPrimitiveType(optixHitObjectGetHitKind());
+            const OptixPrimitiveType type = ucr_feature_curves
+                                                ? optixGetPrimitiveType(optixHitObjectGetHitKind())
+                                                : OPTIX_PRIMITIVE_TYPE_TRIANGLE;
             if (type == OPTIX_PRIMITIVE_TYPE_TRIANGLE)
             {
                 const float2 uv = ucr_hit_barycentrics();
@@ -146,9 +283,13 @@ extern "C" __global__ void __raygen__ucr_film_pixel()
     const uint3 at = optixGetLaunchIndex();
     OptixTracer tracer{OptixTraversableHandle(ucr_launch.traversable), OptixTraversableHandle(ucr_launch.solids),
                        ucr_launch.frame.frameTime};
-    UcrBufferTextures textures = ucr_launch.textures;
+    UcrOptixTextures textures = ucr_launch.textures;
     UcrAovPixel aov;
+#ifdef UCR_OPTIX_FEATURES
+    aov.frame = &ucr_launch.aovs;  // looked at where ucr_feature_aovs is on, and only there
+#else
     aov.frame = ucr_launch.gathering != 0u ? &ucr_launch.aovs : nullptr;
+#endif
     aov.pixel = at.y * ucr_launch.frame.width + at.x;
     ucr_film_pixel(ucr_launch.frame, ucr_launch.scene, tracer, textures, aov, ucr_launch.film, at.x, at.y);
 }
@@ -231,7 +372,7 @@ extern "C" __global__ void __raygen__ucr_interactive()
     const uint32_t pixel = at.y * params.width + at.x;
     OptixTracer tracer{OptixTraversableHandle(ucr_launch.traversable), OptixTraversableHandle(ucr_launch.solids),
                        params.frameTime};
-    UcrBufferTextures textures = ucr_launch.textures;
+    UcrOptixTextures textures = ucr_launch.textures;
     UcrSceneView scene = ucr_launch.scene;
     if (scene.reuse.now)
     {

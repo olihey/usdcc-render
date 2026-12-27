@@ -12,7 +12,9 @@
 constant bool ucr_feature_volumes_fc [[function_constant(13)]];
 constant bool ucr_feature_volumes = is_function_constant_defined(ucr_feature_volumes_fc) ? ucr_feature_volumes_fc : true;
 #else
+#ifndef ucr_feature_volumes
 #define ucr_feature_volumes true
+#endif
 #endif
 
 // Volumes a ray is tracked through at one place; more that overlap there are left out.

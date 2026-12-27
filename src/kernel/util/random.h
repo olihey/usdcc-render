@@ -17,6 +17,60 @@
 
 #define UCR_BN_TABLE_SIZE 65536u
 
+// OpenQMC's sobolReversedIndex, the same numbers: dimension D of the Sobol sequence, 16 bits, at an
+// index whose 16 bits are reversed. Each bit of the index adds (by exclusive or) a column of the
+// dimension's matrix. OpenQMC keeps the columns in local arrays and walks them in a loop with a
+// branch, which on a GPU is a thread's stack memory and threads that part. Here the columns are
+// constants in straight code; the matrices of the first two dimensions, the bits in reverse and
+// Pascal's triangle modulo 2, take a few shifts.
+#define UCR_SOBOL_BIT(bit, column) s ^= (0u - ((r >> bit) & 1u)) & column;
+template <int D>
+ucr_device_fn uint32_t ucr_sobol_reversed_index(uint32_t r)
+{
+    if (D == 0)
+        return oqmc::reverseBits32(r) >> 16u;
+    if (D == 1)
+    {
+        r ^= (r & 0x5555u) << 1u;
+        r ^= (r & 0x3333u) << 2u;
+        r ^= (r & 0x0f0fu) << 4u;
+        r ^= (r & 0x00ffu) << 8u;
+        return oqmc::reverseBits32(r) >> 16u;
+    }
+    uint32_t s = 0u;
+    if (D == 2)
+    {
+        UCR_SOBOL_BIT(0u, 0xaa09u) UCR_SOBOL_BIT(1u, 0x7706u) UCR_SOBOL_BIT(2u, 0x3903u) UCR_SOBOL_BIT(3u, 0x1601u)
+        UCR_SOBOL_BIT(4u, 0x09aau) UCR_SOBOL_BIT(5u, 0x0677u) UCR_SOBOL_BIT(6u, 0x0339u) UCR_SOBOL_BIT(7u, 0x0116u)
+        UCR_SOBOL_BIT(8u, 0x00a3u) UCR_SOBOL_BIT(9u, 0x0071u) UCR_SOBOL_BIT(10u, 0x003au) UCR_SOBOL_BIT(11u, 0x0017u)
+        UCR_SOBOL_BIT(12u, 0x0009u) UCR_SOBOL_BIT(13u, 0x0006u) UCR_SOBOL_BIT(14u, 0x0003u) UCR_SOBOL_BIT(15u, 0x0001u)
+    }
+    else
+    {
+        UCR_SOBOL_BIT(0u, 0xa0c3u) UCR_SOBOL_BIT(1u, 0x4041u) UCR_SOBOL_BIT(2u, 0x302du) UCR_SOBOL_BIT(3u, 0x101eu)
+        UCR_SOBOL_BIT(4u, 0x0b67u) UCR_SOBOL_BIT(5u, 0x079au) UCR_SOBOL_BIT(6u, 0x02a4u) UCR_SOBOL_BIT(7u, 0x011bu)
+        UCR_SOBOL_BIT(8u, 0x00c9u) UCR_SOBOL_BIT(9u, 0x0045u) UCR_SOBOL_BIT(10u, 0x002eu) UCR_SOBOL_BIT(11u, 0x001fu)
+        UCR_SOBOL_BIT(12u, 0x000au) UCR_SOBOL_BIT(13u, 0x0004u) UCR_SOBOL_BIT(14u, 0x0003u) UCR_SOBOL_BIT(15u, 0x0001u)
+    }
+    return s;
+}
+#undef UCR_SOBOL_BIT
+
+// OpenQMC's shuffledScrambledSobol over the function above: N dimensions, up to 4, of the
+// Owen-scrambled sequence at an index, shuffled. tests/random_test.cpp holds the two together.
+template <int N>
+ucr_device_fn void ucr_scrambled_sobol(uint32_t index, uint32_t seed, ucr_private uint32_t* sample)
+{
+    const uint32_t r = oqmc::reverseAndShuffle(index, seed) >> 16u;
+    sample[0] = oqmc::scrambleAndReverse(ucr_sobol_reversed_index<0>(r), seed);
+    if (N > 1)
+        sample[1] = oqmc::scrambleAndReverse(ucr_sobol_reversed_index<1>(r), oqmc::rotateBytes(seed, 1));
+    if (N > 2)
+        sample[2] = oqmc::scrambleAndReverse(ucr_sobol_reversed_index<2>(r), oqmc::rotateBytes(seed, 2));
+    if (N > 3)
+        sample[3] = oqmc::scrambleAndReverse(ucr_sobol_reversed_index<3>(r), oqmc::rotateBytes(seed, 3));
+}
+
 struct UcrRng
 {
     oqmc::State64Bit state;
@@ -74,11 +128,11 @@ ucr_device_fn void ucr_rng_draw(ucr_private const UcrRng& rng, uint32_t domain, 
         const uint32_t idx = ((px + (h & 0xffu)) & 0xffu) | (((py + ((h >> 8u) & 0xffu)) & 0xffu) << 8u);
         const uint32_t key = rng.bnTable[idx * 2u + 0u];
         const uint32_t rank = rng.bnTable[idx * 2u + 1u];
-        oqmc::shuffledScrambledSobol<N>(uint32_t(d.sampleId) ^ rank, key, raw);
+        ucr_scrambled_sobol<N>(uint32_t(d.sampleId) ^ rank, key, raw);
     }
     else
     {
-        oqmc::shuffledScrambledSobol<N>(uint32_t(d.sampleId), h, raw);
+        ucr_scrambled_sobol<N>(uint32_t(d.sampleId), h, raw);
     }
     for (int i = 0; i < N; ++i)
         out[i] = oqmc::uintToFloat(raw[i]);

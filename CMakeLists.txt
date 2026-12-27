@@ -59,6 +59,7 @@ else()
 endif()
 
 option(UCR_BUILD_CLI "Build the ucr command line renderer" ON)
+option(UCR_BUILD_BENCH "Build ucr_bench, the renderer of tools/bench/bench.py" ON)
 include(CTest)
 
 # The final frames' files (used by the ucr CLI and tests).
@@ -114,6 +115,9 @@ set(UCR_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugin/usd")
 add_subdirectory(src)
 if(UCR_BUILD_CLI)
     add_subdirectory(tools/ucr)
+endif()
+if(UCR_BUILD_BENCH)
+    add_subdirectory(tools/bench)
 endif()
 if(BUILD_TESTING)
     add_subdirectory(tests)

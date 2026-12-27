@@ -71,6 +71,10 @@ Build `Release` or `RelWithDebInfo`: OpenUSD's libraries are release builds, and
 would use another C runtime. The tests find OpenUSD's DLLs by themselves; to run `build\bin\ucr.exe`
 or `usdrecord`, put the install's `lib` and `bin` folders on `PATH`.
 
+On x64, Linux too, the plugin needs a CPU with AVX2 (Intel's since 2013 and AMD's since 2015, but for some
+low-end ones), and says so where there is none. `-DUCR_CPU_AVX2=OFF` builds it for every x64 CPU: CPU renders
+take 3 to 5% longer, with the same images to the bit.
+
 With the CUDA toolkit (12.x, for its NVRTC) and the OptiX 9.1 headers,
 `-DUCR_OPTIX_ROOT=C:/path/to/optix` (the folder that holds `include/optix.h`; the `OPTIX_ROOT`
 environment variable works too) builds the OptiX backend. It needs an NVIDIA GPU with RT cores
@@ -86,6 +90,36 @@ compute what the CPU computes. OptiX compiles each for the GPU the first time it
 the second in the background, the viewport showing the film until it is there) and keeps the
 result in its disk cache, so later starts take a fraction of a second. `UCR_OPTIX_LOG=1` to `4` sets how much OptiX logs (warnings with `UCR_VERBOSE`, else
 errors only), and `UCR_OPTIX_VALIDATION=1` turns on its validation mode.
+
+Those kernels are for every scene. The film is rendered with them until a pipeline for what the
+scene and the frame use alone is there, which the device makes in the background, as the Metal
+backend does, in one of two ways:
+
+- Where the machine has the headers of OptiX, NVRTC compiles the kernels' sources, which are beside
+  the PTX in `kernels/`, for the scene's features (`src/device/optix/kernel_compiler.h`). An
+  installed plugin needs `OPTIX_ROOT` (or `UCR_OPTIX_ROOT`) set to the folder that holds
+  `include/optix.h`, of the OptiX it was built with, and nothing else: the headers are not installed
+  with it, since OptiX's licence allows them in a package in binary form only, but NVRTC is, in
+  `nvrtc/` with the CUDA toolkit's licence (`UCR_INSTALL_NVRTC=OFF` leaves its 93 MB out, and it is
+  then looked for in `UCR_NVRTC_LIBRARY` and `CUDA_PATH`), and the kernels include no header of the
+  toolkit (`src/kernel/compat/cuda_std` stands in for the two they would). The build writes where it
+  found OptiX and NVRTC to `kernels/nvrtc_local.txt`. The PTX is kept in `UCR_KERNEL_CACHE`, by default
+  `usdcc-render/kernels` in the user's cache folder (`LOCALAPPDATA`, `XDG_CACHE_HOME` or `~/.cache`).
+- Elsewhere the features are a bound value of the kernels for every scene, which OptiX compiles
+  again for them: of `ucr_kernels.optixir`, the film's kernels as OptiX-IR, from which OptiX takes
+  what the scene does not use before it compiles the rest.
+
+`UCR_OPTIX_SPECIALISE=0` renders with the kernels for every scene only, `=wait` with nothing before
+the scene's own are there (the same image every time; for final frames and timings), and
+`UCR_OPTIX_COMPILER=0` binds the features where there is a compiler too, `UCR_OPTIX_IR=0` in the PTX
+kernels and not the OptiX-IR ones. The scene's own kernels have code for each of its materials'
+programs; with `UCR_OPTIX_MATERIALS=0` they interpret them, as the kernels for every scene do.
+
+Where there is a compiler the device has a second set of kernels for a scene, which reorder threads
+after each ray of a path but the first: up to 1.7 times as fast on some scenes and half as fast on
+others. It times both on the film's first samples, which are the same from either, and renders the
+rest with the faster (`UCR_VERBOSE=1` says which). `UCR_OPTIX_REORDER=0` leaves reordering and its
+kernels out, `=1` renders with them without timing (`docs/PERFORMANCE_PLAN.md`, phase 1).
 
 On Windows on Arm the CPU backend builds the same way with Visual Studio 2026 (MSVC, arm64), against
 usdcc's `win-arm64` OpenUSD and with an arm64 Python 3.13. The OptiX kernels can be built too, with the
@@ -225,11 +259,12 @@ goes (docs/BENCHMARKS.md).
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
 | `ucr:deepPass` | on | Metal: the paths still alive before their fourth ray (bounce 3) are finished in a dispatch of their own. The image is the same to the bit; samples took 1 to 28% less time in the scenes measured (docs/BENCHMARKS.md). It starts once its pipelines are compiled, nothing waits for them, and takes 134 MB at most. Without effect with path guiding, light path expressions, debug views or `ucr:maxBounces` of 3 or less |
 | `ucr:pathGuiding` | off | Cosine-product vMF path guiding with indirect-only training, per-cell adaptive guiding probability, and adjoint-driven Russian roulette (ADRRS). ~30–35% faster to equal noise in rooms/slits and ~11% faster on `m3_lights`; off by default to preserve bit-identical determinism (design doc, §13.2) |
+| `ucr:bsdf` | `fast` | `fast`: Adobe's OpenPBR lobes and formulas without the parts and lobes a material lacks, held to the reference's numbers by `bsdf_test`; the same image but for rounding, for less time. `reference`: Adobe's OpenPBR BSDF as it comes, which `fast` is checked against. On OptiX `fast` is in the kernels compiled for a scene, on Metal there is none yet and it renders as `reference`. `UCR_BSDF` sets the default (`docs/PERFORMANCE_PLAN.md`, phase 3) |
 | `ucr:motionBlur` | on | Motion blur while the camera's shutter is open (`shutter:open`, `shutter:close`) |
 | `ucr:depthOfField` | on | Depth of field from the camera's `fStop` and `focusDistance` (none while either is 0). Frames while navigating stay sharp. Applications that pass a view as matrices only give no lens |
 | `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |
 | `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
-| `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call |
+| `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call; OptiX takes as many at once as fit |
 | `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX (Metal) or OptiX's temporal denoiser (OptiX); the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Not on the CPU |
 | `ucr:interactiveScale` | 0.5 | Resolution of those frames, 0.5 to 1. 0.67 is sharper and costs about 45% more per frame |
 | `ucr:interactiveReuse` | on | Those frames choose their light samples among the last frame's too (ReSTIR): 26-67% less error where lights are sampled, for about 1 ms |
@@ -327,6 +362,14 @@ mirror surfaces. For the comparison with Cycles see the design doc, §13.1, and
 usdrecord --colorCorrectionMode disabled --disableCameraLight -r "usdcc Render" --camera /World/Camera --imageWidth 640 tests/scenes/m3_lights.usda m3.exr
 ```
 
+`bsdf_test` holds the fast BSDF (`ucr:bsdf`) to the reference one: its values, pdfs and samples are
+the reference's but for rounding over some thousand materials, and so are images of nine materials on
+the CPU and, as `optix_bsdf_sync_test`, on OptiX. `bsdf_kinds_test` does the same for more of the kinds
+of material it is compiled for. The fast one is the default, so
+every other test renders with it; `reference_bsdf_golden_test` and
+`optix_reference_bsdf_parity_test` are the golden and the OptiX parity stages with the reference
+one, and `optix_fast_bsdf_parity_test` the parity stages with the fast one from the first sample.
+
 Path guiding is checked in `light_test` too (the same irradiances with `ucr:pathGuiding` on).
 `tests/scenes/guiding_room.usda` is a room lit by the sun and sky through a window, the
 benchmark of §13.2. `tests/compare/convergence.py` (run with a Python that has numpy and
@@ -399,6 +442,7 @@ OpenUSD installs when it is built with it; without one the CPU backend shows dom
 In `ctest`, with the label `gpu` (`ctest -LE gpu` leaves them out): `cuda_parity_test` runs the
 sampler, the BSDFs, light sampling, texture filtering and the material programs on the GPU and on
 the CPU from the same inputs and compares the results, and skips by itself without an NVIDIA GPU;
+`cuda_parity_approximate_test` does so with the approximate division and square roots that OptiX renders with;
 `optix_parity_test` renders every test scene, every AOV, curves and points, motion blur, depth of
 field, textures, re-weighting, adaptive sampling, volumes, hair and the hazards of hardware traversal
 on OptiX and on the CPU with the same random numbers; `optix_converged_test` compares them converged,
@@ -462,6 +506,7 @@ src/output/    final frames: denoising, Cryptomatte, OpenEXR files
 cmake/         build helpers
 tools/ci/      CI and release helpers (updating the pin in olihey/usdcc, the installed plugin's check)
 tools/ucr/     the command that renders stages to files
+tools/bench/   the benchmark: `python3 tools/bench/bench.py build` (docs/PERFORMANCE_PLAN.md)
 tools/parity_report.py, update_goldens.py   parity between the backends (docs/PARITY.md)
 tests/         tests and benchmarks
 tests/scenes/  test stages

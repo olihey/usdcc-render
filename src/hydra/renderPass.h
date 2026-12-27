@@ -43,8 +43,9 @@ private:
 
     // Hands the film to the viewport's denoiser when it is time to, and takes what came out of it. True
     // when that is an image not shown yet.
-    bool _DenoiseViewport(ucr::FilmView const& film, size_t albedo, size_t normal, bool noisyGuides,
-                          float noiseThreshold, uint32_t minSamples, bool canFinish, bool finished);
+    bool _DenoiseViewport(ucr::Device const& device, int width, int height, size_t channels, size_t albedo,
+                          size_t normal, bool noisyGuides, float noiseThreshold, uint32_t minSamples, bool canFinish,
+                          bool finished);
 
     HdUcrRenderDelegate* _renderDelegate;
     bool _converged = false;
@@ -62,6 +63,8 @@ private:
     float _ndc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     GfRect2i _region;  // of the buffers, that the film is
     uint32_t _samples = 0;
+    uint32_t _batch = 1;          // the samples the last call asked the device for at once
+    double _sampleSeconds = 0.0;  // what each of them took
     bool _allStopped = false;  // adaptive sampling stopped every pixel
     // Interactive frames: shown while something changes, and a few more after it stopped, for the
     // upscaler to settle; then the film takes over.

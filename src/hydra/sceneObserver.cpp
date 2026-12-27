@@ -411,7 +411,7 @@ bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, Gf
     put(gpu->normal, -axisZ);  // UsdLux lights emit along -Z
     gpu->coneAngle = gpu->coneSmoothStart = float(M_PI);
     SetLightMultipliers(light, gpu);
-    gpu->cosHalfAngle = 1.0f;
+    gpu->oneMinusCosHalfAngle = 0.0f;
 
     float area = 0.0f;
     if (type == HdPrimTypeTokens->distantLight)
@@ -421,21 +421,26 @@ bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, Gf
         gpu->type = UCR_LIGHT_DISTANT;
         put(gpu->normal, axisZ);  // towards the light
         const float angle = std::clamp(param(HdLightTokens->angle, 0.53f), 0.0f, 360.0f);
-        gpu->cosHalfAngle = std::cos(0.5f * angle * float(M_PI) / 180.0f);
-        const float solidAngle = 2.0f * float(M_PI) * (1.0f - gpu->cosHalfAngle);
+        // 1 - cos of the half angle, by the sine of half of that: small discs keep their digits.
+        const float sinQuarter = std::sin(0.25f * angle * float(M_PI) / 180.0f);
+        const float oneMinusCos = 2.0f * sinQuarter * sinQuarter;
+        const float solidAngle = 2.0f * float(M_PI) * oneMinusCos;
+        // Too small to tell from a delta direction, whose radiance stands for irradiance. An angle of 0
+        // has the intensity as that, as with normalize on.
+        const bool delta = solidAngle <= 1e-9f;
         GfVec3f radiance = emission;
-        if (solidAngle <= 1e-9f)
-            gpu->cosHalfAngle = 1.0f;  // a delta direction: radiance stands for irradiance
+        if (delta)
+            radiance *= normalize || angle <= 0.0f ? 1.0f : solidAngle;
         else if (normalize)
         {
             // UsdLux's size factor: the irradiance of a surface facing the disc, pi sin^2 of the half
-            // angle, and past a hemisphere pi (2 - sin^2). From the cosine sampling goes by, so that
-            // its rounding for small discs cancels.
-            const float c = gpu->cosHalfAngle, sin2 = (1.0f - c) * (1.0f + c);
-            radiance /= float(M_PI) * (c >= 0.0f ? sin2 : 2.0f - sin2);
+            // angle, and past a hemisphere pi (2 - sin^2).
+            const float sin2 = oneMinusCos * (2.0f - oneMinusCos);
+            radiance /= float(M_PI) * (oneMinusCos <= 1.0f ? sin2 : 2.0f - sin2);
         }
+        gpu->oneMinusCosHalfAngle = delta ? 0.0f : oneMinusCos;
         put(gpu->radiance, GfVec3d(radiance));
-        gpu->power = Luminance(solidAngle <= 1e-9f ? radiance : radiance * solidAngle);
+        gpu->power = Luminance(delta ? radiance : radiance * solidAngle);
         return gpu->power > 0.0f;
     }
     if (type == HdPrimTypeTokens->rectLight)

@@ -19,7 +19,9 @@ constant bool ucr_feature_aovs =
     is_function_constant_defined(ucr_feature_aovs_fc) ? ucr_feature_aovs_fc : false;
 #else
 // Every function that asks has the pixel's; a frame without AOVs has no table.
+#ifndef ucr_feature_aovs
 #define ucr_feature_aovs (aov.frame != nullptr)
+#endif
 #endif
 
 #define UCR_LPE_LOBES_ALL 0u

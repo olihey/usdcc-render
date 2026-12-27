@@ -49,6 +49,7 @@ ucr_device_fn UcrInteractiveSample ucr_interactive_pixel(ucr_constant UcrFramePa
     const UcrRayDiff rayDiff = ucr_camera_ray_diff(params, px, py, params.frameTime, 0.0f, 0.0f, origin, direction);
     UcrPrimaryAovs aovs;
     aovs.alpha = 0.0f;
+    aovs.mayGather = aovs.gathered = false;
     aovs.depth = 1.0f;
     aovs.primId = aovs.instanceId = aovs.elementId = -1;
     aovs.position = aovs.objectPosition = origin + direction * 1e6f;

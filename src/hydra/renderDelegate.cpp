@@ -103,6 +103,8 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
     // UCR_BACKEND sets the default backend, for tests and machines without a usable GPU, and
     // UCR_VIEWPORT_DENOISE=0 leaves viewports as rendered, for tests that compare pixels.
     const std::string backend = TfGetenv("UCR_BACKEND", "auto");
+    // UCR_BSDF sets the default of ucr:bsdf, for tests that render everything with either.
+    const std::string bsdf = TfGetenv("UCR_BSDF", "fast");
     return {
         {"Backend (auto, metal, optix, cpu)", HdUcrSettingsTokens->backend, VtValue(backend)},
         {"Samples per pixel", HdUcrSettingsTokens->maxSamples, VtValue(256)},
@@ -113,6 +115,7 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Firefly re-weighting (asymptotically unbiased)", HdUcrSettingsTokens->fireflyReweight, VtValue(false)},
         {"Glossy filter (0 = off)", HdUcrSettingsTokens->glossyFilter, VtValue(1.0f)},
         {"Path guiding", HdUcrSettingsTokens->pathGuiding, VtValue(false)},
+        {"BSDF (reference, fast)", HdUcrSettingsTokens->bsdf, VtValue(bsdf)},
         {"Deep bounces in a pass of their own (faster, same image)", HdUcrSettingsTokens->deepPass, VtValue(true)},
         {"Motion blur (as the camera's shutter)", HdUcrSettingsTokens->motionBlur, VtValue(true)},
         {"Depth of field (as the camera's f-stop and focus distance)", HdUcrSettingsTokens->depthOfField, VtValue(true)},
@@ -403,18 +406,18 @@ ucr::Denoiser* HdUcrRenderDelegate::AcquireDenoiser()
     return _denoiser.get();
 }
 
-ucr::Device* HdUcrRenderDelegate::AcquireDevice()
+std::shared_ptr<ucr::Device> HdUcrRenderDelegate::AcquireDevice()
 {
     std::lock_guard<std::mutex> lock(_deviceMutex);
     const unsigned int version = GetRenderSettingsVersion();
     if (_device && version == _deviceSettingsVersion)
-        return _device.get();
+        return _device;
     _deviceSettingsVersion = version;
 
     const ucr::Backend wanted =
         ucr::parseBackend(GetRenderSetting<std::string>(HdUcrSettingsTokens->backend, "auto"));
     if (_device && wanted == _deviceBackend)
-        return _device.get();
+        return _device;
 
     std::string log;
     ucr::DeviceOptions options;
@@ -429,7 +432,7 @@ ucr::Device* HdUcrRenderDelegate::AcquireDevice()
     if (!log.empty())
         TF_WARN("usdcc Render: %s", log.c_str());
     TF_STATUS("usdcc Render: %s", _device->description().c_str());
-    return _device.get();
+    return _device;
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE

@@ -1,8 +1,9 @@
 #include "device/optix/optix_device.h"
 
 #include "core/blue_noise.h"
-#include "device/cpu/cpu_textures.h"
+#include "device/optix/kernel_compiler.h"
 #include "device/optix/launch.h"
+#include "device/optix/material_programs.h"
 #include "device/scene_tables.h"
 
 // OptiX's headers after the kernels': they bring windows.h.
@@ -10,10 +11,13 @@
 #include "device/optix/optix_common.h"
 #include "device/optix/optix_interactive.h"
 #include "device/optix/optix_pipeline.h"
+#include "device/optix/texture_array.h"
 
 #include <optix_function_table_definition.h>
 
 #include <algorithm>
+#include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -21,7 +25,9 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <list>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 
 namespace ucr {
@@ -31,6 +37,10 @@ using namespace optix;
 
 constexpr const char* kKernelFile = "ucr_kernels.ptx";
 constexpr const char* kInteractiveFile = "ucr_interactive.ptx";
+// The film's kernels again, as OptiX-IR with every function inline: what a scene's features are
+// bound in. OptiX takes what a bound value rules out from OptiX-IR before it compiles the rest;
+// of PTX, which NVRTC has compiled already, it only folds the branches.
+constexpr const char* kBoundKernelFile = "ucr_kernels.optixir";
 static_assert(sizeof(UcrOptixLaunch) <= 64 * 1024, "launch parameters live in constant memory");
 
 bool verbose()
@@ -41,6 +51,76 @@ bool verbose()
     }();
     return on;
 }
+
+// The film is rendered by a pipeline for what the scene and the frame use alone, made in the
+// background while the pipeline for every scene renders (OptixDevice::variant), as on Metal.
+// UCR_OPTIX_SPECIALISE=0: by the pipeline for every scene and no other. =wait: by nothing before the
+// scene's own is there, for images that are to be the same each time and for timings.
+enum class Specialise
+{
+    Off,
+    On,
+    Wait,
+};
+Specialise specialise()
+{
+    static const Specialise mode = [] {
+        const char* value = std::getenv("UCR_OPTIX_SPECIALISE");
+        return !value || !*value                  ? Specialise::On
+               : std::strcmp(value, "0") == 0     ? Specialise::Off
+               : std::strcmp(value, "wait") == 0 ? Specialise::Wait
+                                                  : Specialise::On;
+    }();
+    return mode;
+}
+// UCR_OPTIX_MATERIALS=0: the scene's own kernels interpret its materials' programs, as those for every
+// scene do, and have no code for each.
+bool compiledMaterials()
+{
+    static const bool on = [] {
+        const char* value = std::getenv("UCR_OPTIX_MATERIALS");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+// The most samples one render() is asked for. Each is a launch of its own: with more in one, neighbouring
+// threads are at different samples, and some scenes took more than twice as long
+// (docs/PERFORMANCE_PLAN.md, phase 6).
+constexpr uint32_t kMostSamples = 256;
+// FilmView::pixelCount among the parts of the film that have changed (FilmParts).
+constexpr uint32_t kStaleCounts = 1u << 31;
+// As many of those pipelines are kept, the ones last used: a scene has two where both are timed.
+constexpr size_t kVariants = 12;
+
+// Kernels compiled for a scene can reorder threads after each ray of a path but the first
+// (kernels.cu), which makes one scene half again as fast and another half as fast, and nothing a
+// scene is known by says which. So the device has both kinds and times them on the film's own
+// samples, which are the same from either: each renders a launch that is not counted, then they
+// take turns, one, the other, the other, the one, so that samples getting cheaper or dearer as the
+// film goes on count for neither. When each has rendered for kTimedSeconds, or kTimedRounds such
+// rounds are over, the faster renders the rest; reordering has to be faster by kTimedGain, since
+// two timings of one pipeline differ by about as much.
+// UCR_OPTIX_REORDER=0: no reordering, and no second kernels. =1: reordering, without timing.
+enum class Reorder
+{
+    Timed,
+    Never,
+    Always,
+};
+Reorder reordering()
+{
+    static const Reorder mode = [] {
+        const char* value = std::getenv("UCR_OPTIX_REORDER");
+        return !value || !*value ? Reorder::Timed : std::strcmp(value, "0") == 0 ? Reorder::Never : Reorder::Always;
+    }();
+    return mode;
+}
+constexpr double kTimedSeconds = 0.1;
+constexpr int kTimedRounds = 4;
+constexpr double kTimedGain = 0.95;
+// What the pipelines for every scene have bound: kernels that only read at each branch that every
+// feature is there are half again as slow as kernels that are told when they are compiled.
+const uint32_t kEveryFeature = 0xffffffffu;
 
 // Where an array that lives in a block of host memory is, once the block is copied whole to on.
 template <typename T>
@@ -53,14 +133,12 @@ const T* inBlock(const void* block, size_t blockSize, const Buffer& on, const T*
     return devicePointer<const T>(on.ptr() + CUdeviceptr(at - base));
 }
 
-// A texture's levels on the GPU, kept while the scenes use them. The texels it was copied from are
-// kept too, so that their address is not another's while this is.
+// A texture on the GPU, kept while the scenes use it. The texels it was copied from are kept too, so
+// that their address is not another's while this is.
 struct TexelImage
 {
     std::shared_ptr<const std::vector<uint8_t>> pixels;
-    uint32_t format = 0;
-    std::vector<Buffer> levels;
-    std::vector<UcrTexelLevel> records;
+    TextureArray array;
 };
 
 // A volume's memory, copied whole like a mesh's.
@@ -68,6 +146,14 @@ struct VolumeMemory
 {
     std::shared_ptr<const VolumeDesc> desc;
     Buffer block;
+};
+
+// A launch's parameters among those of others, and its counter of the pixels still sampling.
+struct alignas(256) LaunchRecord
+{
+    static constexpr uint32_t kNoCheck = ~0u;
+    UcrOptixLaunch launch;
+    uint32_t check = kNoCheck;
 };
 
 class OptixDevice final : public Device
@@ -85,7 +171,9 @@ public:
     }
     bool prepareScene() override;
     bool render(const FrameRequest& request) override;
-    FilmView film() const override;
+    uint32_t samplesAtOnce() const override { return kMostSamples; }
+    uint32_t samplesRendered() const override { return _samplesRendered; }
+    FilmView film(uint32_t parts) const override;
     int64_t activePixels() const override { return _activePixels; }
     bool prepareInteractive(int width, int height, float scale) override;
     InteractiveCaptureView interactiveCapture() const override;
@@ -98,7 +186,7 @@ private:
     bool buildTextures(const SceneDesc& scene, std::string* why);
     bool buildVolumes(const SceneDesc& scene, std::string* why);
     bool resizeFilm(int width, int height, std::string* why);
-    bool download(std::string* why) const;
+    bool download(uint32_t parts, std::string* why) const;
     // The scene, textures and traversables of a launch, as every frame has them.
     void fillLaunch(UcrOptixLaunch& launch) const;
     bool renderInteractive(const FrameRequest& request, std::string* why);
@@ -126,6 +214,7 @@ private:
 
     std::string _description;
     std::vector<char> _kernels;
+    std::vector<char> _boundKernels;  // kBoundKernelFile, or none
     std::unique_ptr<Pipeline> _still;   // for scenes that stand still while the shutter is open
     std::unique_ptr<Pipeline> _moving;  // and for those that do not, made when one comes
     // The same for interactive frames, still and moving, from their own kernels.
@@ -138,6 +227,65 @@ private:
     std::unique_ptr<Pipeline> _interactivePipelines[2];
     std::future<Made> _pendingPipelines[2];
     std::string _interactiveFailure;
+    // The film's pipelines for what a scene and a frame use alone (UCR_FEATURE_*): of kernels
+    // compiled for those features where there is a compiler (kernel_compiler.h), else of the kernels
+    // for every scene with the features bound (optix_pipeline.h), the OptiX-IR ones where they are
+    // there. Each is made on a thread of its own, one at a time, and the last few used are kept.
+    // Kernels that reorder threads are compiled or not there at all.
+    struct Uses
+    {
+        uint32_t features = 0;
+        uint64_t kinds = 0;         // of materials, for the fast BSDF (bsdfKinds); 0 without it
+        MaterialPrograms programs;  // of materials, compiled; none without a compiler
+        bool operator==(const Uses& other) const
+        {
+            return features == other.features && kinds == other.kinds && programs == other.programs;
+        }
+    };
+    struct Variant
+    {
+        Uses uses;
+        bool moving = false;
+        bool reorder = false;
+        std::unique_ptr<Pipeline> pipeline;  // none: it could not be made, and is not tried again
+        uint64_t used = 0;
+    };
+    // The pipeline for what is used: the one for exactly that when it is there, else the
+    // one there with the fewest features beyond it, else none, which leaves the pipeline for every scene.
+    // Has the one for exactly that made. What it returns stays where it is when it is asked again.
+    const Variant* variant(const Uses& uses, bool moving, bool reorder);
+    void makeVariant(const Uses& uses, bool moving, bool reorder);
+    uint32_t _sceneFeatures = 0;  // of the scene built, as the Metal device has them
+    uint64_t _materialKinds = 0;  // and the kinds of its materials (bsdfKinds)
+    MaterialPrograms _materialPrograms;  // and their programs
+    // The materials as the table has them, and the programs their numbers are of: those of the
+    // pipeline that rendered last.
+    std::vector<UcrMaterialGpu> _materials;
+    MaterialPrograms _numbered;
+    std::unique_ptr<KernelCompiler> _compiler;
+    std::list<Variant> _variants;
+    Variant _making;  // what _pendingVariant makes
+    std::future<Made> _pendingVariant;
+    std::atomic<bool> _closing{false};
+    uint64_t _variantUses = 0;
+    // The timing of a scene's two pipelines (Reorder). Of one scene, its features and the film's
+    // size: what makes reordering pay is in those. The camera is not, and a scene seen from
+    // elsewhere keeps what was chosen.
+    struct Timing
+    {
+        uint64_t scene = ~0ull;  // _builtVersion
+        Uses uses;
+        bool moving = false;
+        int width = 0, height = 0;
+        int launches = 0;        // rendered so far, by either
+        double seconds[2] = {};  // of the launches counted: without reordering, with it
+        double samples[2] = {};  // and the samples of a pixel they rendered
+        int chosen = -1;         // 0 or 1 once it is known
+        int first = 0;           // the one that begins: what was chosen before
+    } _timing;
+    // Which of the two renders the launch to come, and whether the launch is counted.
+    int timedPipeline(const Uses& uses, bool* counted);
+    void timed(int which, double seconds, uint32_t samples);
 
     std::shared_ptr<const SceneDesc> _scene = std::make_shared<SceneDesc>();
     std::shared_ptr<const SceneDesc> _built;
@@ -149,9 +297,9 @@ private:
         _materialConstants, _motion, _cryptoIds, _volumeTable;
     std::unordered_map<const VolumeDesc*, std::shared_ptr<VolumeMemory>> _volumes;
     std::map<const std::vector<uint8_t>*, std::shared_ptr<TexelImage>> _texels;
-    Buffer _textureTable, _texelImages, _texelLevels;
+    Buffer _textureTable;
     uint32_t _textureCount = 0;
-    Buffer _blueNoise, _srgb;
+    Buffer _blueNoise;
     std::shared_ptr<const LpeSet> _lpes;
     Buffer _lpeNext, _lpeAccept;
 
@@ -165,15 +313,14 @@ private:
     uint32_t _cryptoLayers = 0;
     int64_t _activePixels = -1;
 
-    // What film() hands out: the GPU's film, copied when it has changed since.
-    mutable bool _colorStale = false;
-    mutable bool _idsStale = false;  // depth and ids, which only the first sample writes
-    mutable std::vector<ucr_float4> _hostColor;
-    mutable std::vector<float> _hostDepth;
-    mutable std::vector<int32_t> _hostPrimId, _hostInstanceId, _hostElementId;
-    mutable std::vector<uint32_t> _hostPixelCount;
-    mutable std::vector<float> _hostAovs;
-    mutable std::vector<UcrCryptoSlot> _hostCrypto;
+    uint32_t _samplesRendered = 0;
+
+    // What film() hands out: the parts of the GPU's film (FilmParts), copied when they have changed
+    // since. Hydra's buffers may be read from any thread.
+    mutable std::mutex _filmMutex;
+    mutable uint32_t _stale = 0;
+    mutable HostMemory _hostColor, _hostDepth, _hostPrimId, _hostInstanceId, _hostElementId, _hostPixelCount, _hostAovs,
+        _hostCrypto;
 
     // Interactive frames (optix_interactive.h). What the frame before saw, for motion and reuse, as
     // on Metal.
@@ -203,6 +350,11 @@ OptixDevice::~OptixDevice()
     for (std::future<Made>& pending : _pendingPipelines)
         if (pending.valid())
             pending.wait();
+    // A compile is not stopped half way: its kernels go to the cache for the next device. OptiX is
+    // not asked to make a pipeline of them.
+    _closing = true;
+    if (_pendingVariant.valid())
+        _pendingVariant.wait();
     // The members free their memory after this; it is the context's, which has to be current then.
     if (current())
         cuCtxSynchronize();
@@ -228,7 +380,7 @@ const Pipeline* OptixDevice::interactivePipeline(bool moving, bool wait, std::st
                 result.why = std::string("the kernels of interactive frames (") + kInteractiveFile + ") are missing";
             else if (cuCtxSetCurrent(_cuda.context) != CUDA_SUCCESS)
                 result.why = "the CUDA context is not there";
-            else if (result.pipeline->create(_cuda.optix, _interactiveKernels, moving, true, &result.why) &&
+            else if (result.pipeline->create(_cuda.optix, _interactiveKernels, moving, true, true, &result.why) &&
                      verbose())
                 std::fprintf(stderr, "usdcc-render: OptiX pipeline of interactive frames made in %.2f s\n",
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
@@ -248,9 +400,184 @@ const Pipeline* OptixDevice::interactivePipeline(bool moving, bool wait, std::st
     return made.get();
 }
 
+const OptixDevice::Variant* OptixDevice::variant(const Uses& uses, bool moving, bool reorder)
+{
+    const Specialise mode = specialise();
+    if (mode == Specialise::Off)
+        return nullptr;
+    for (;;)
+    {
+        Variant* best = nullptr;
+        bool known = false;
+        for (Variant& made : _variants)
+        {
+            if (made.moving != moving || made.reorder != reorder)
+                continue;
+            known = known || made.uses == uses;
+            const uint32_t features = made.uses.features;
+            // With AOVs or without is no feature beyond: the kernels do not ask whether the frame has them.
+            if (made.pipeline && (features & uses.features) == uses.features &&
+                ((features ^ uses.features) & UCR_FEATURE_AOVS) == 0u && bsdfKindsCover(made.uses.kinds, uses.kinds) &&
+                programsCover(made.uses.programs, uses.programs) &&
+                (made.uses == uses || !best ||
+                 (!(best->uses == uses) &&
+                  std::bitset<32>(features).count() < std::bitset<32>(best->uses.features).count())))
+                best = &made;
+        }
+        const bool wait = mode == Specialise::Wait && !known;
+        if (_pendingVariant.valid() &&
+            (wait || _pendingVariant.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
+        {
+            Made made = _pendingVariant.get();
+            if (!made.pipeline)
+                report((_making.reorder ? "no pipeline that reorders threads for the scene's features: "
+                                        : "no pipeline for the scene's features: ") +
+                       made.why);
+            _making.pipeline = std::move(made.pipeline);
+            _making.used = ++_variantUses;
+            _variants.push_back(std::move(_making));
+            // Nothing is launched now: the one longest unused can go. Not one just returned, which
+            // is the one last used.
+            if (_variants.size() > kVariants)
+                _variants.erase(std::min_element(_variants.begin(), _variants.end(),
+                                                 [](const Variant& a, const Variant& b) { return a.used < b.used; }));
+            continue;
+        }
+        if (!known && !_pendingVariant.valid())
+        {
+            makeVariant(uses, moving, reorder);
+            if (wait)
+                continue;
+        }
+        if (best)
+            best->used = ++_variantUses;
+        return best;
+    }
+}
+
+void OptixDevice::makeVariant(const Uses& uses, bool moving, bool reorder)
+{
+    _making = Variant{};
+    _making.uses = uses;
+    _making.moving = moving;
+    _making.reorder = reorder;
+    _pendingVariant = std::async(std::launch::async, [this, uses, moving, reorder] {
+        const uint32_t features = uses.features;
+        const bool curves = (features & UCR_FEATURE_CURVES) != 0u;
+        Made result;
+        const auto begin = std::chrono::steady_clock::now();
+        const auto since = [&] {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        };
+        std::vector<char> kernels;
+        bool cached = false;
+        std::string why;
+        const bool compiled = _compiler && _compiler->compile(features, uses.kinds, uses.programs.source(), reorder,
+                                                              &kernels, &cached, &why);
+        if (reorder && !compiled)
+        {
+            // The kernels for every scene do not reorder: there is nothing to bind.
+            result.why = _compiler ? why : "there is no compiler";
+            return result;
+        }
+        if (_compiler && !compiled)
+            report("no kernels for the scene's features, which are bound instead: " + why);
+        const double compileSeconds = since();
+        if (_closing)
+            return result;
+        if (cuCtxSetCurrent(_cuda.context) != CUDA_SUCCESS)
+        {
+            result.why = "the CUDA context is not there";
+            return result;
+        }
+        auto pipeline = std::make_unique<Pipeline>();
+        bool own = compiled && pipeline->create(_cuda.optix, kernels, moving, curves, false, &why);
+        if (reorder && !own)
+        {
+            result.why = why;
+            return result;
+        }
+        if (compiled && !own)
+            report("no pipeline of the kernels for the scene's features, which are bound instead: " + why);
+        bool ir = false;
+        if (!own && !_boundKernels.empty())
+        {
+            pipeline = std::make_unique<Pipeline>();
+            ir = pipeline->create(_cuda.optix, _boundKernels, moving, curves, false, &why, &features);
+            if (!ir)
+                report("no pipeline of the OptiX-IR kernels, the PTX ones are bound instead: " + why);
+        }
+        if (!own && !ir)
+        {
+            pipeline = std::make_unique<Pipeline>();
+            if (!pipeline->create(_cuda.optix, _kernels, moving, curves, false, &result.why, &features))
+                return result;
+        }
+        result.pipeline = std::move(pipeline);
+        if (verbose())
+            std::fprintf(stderr,
+                         "usdcc-render: OptiX pipeline for features 0x%x, materials 0x%llx, %zu material programs%s "
+                         "made in %.2f s, its kernels %s in %.2f s of it\n",
+                         features, static_cast<unsigned long long>(uses.kinds), uses.programs.bodies.size(),
+                         reorder ? " that reorders threads" : "", since(),
+                         ir ? "bound, OptiX-IR" : !own ? "bound" : cached ? "from the cache" : "compiled",
+                         compileSeconds);
+        return result;
+    });
+}
+
+int OptixDevice::timedPipeline(const Uses& uses, bool* counted)
+{
+    Timing& t = _timing;
+    if (t.scene != _builtVersion || !(t.uses == uses) || t.moving != _moves || t.width != _width ||
+        t.height != _height)
+    {
+        const int first = t.chosen >= 0 ? t.chosen : t.first;
+        t = Timing{};
+        t.scene = _builtVersion;
+        t.uses = uses;
+        t.moving = _moves;
+        t.width = _width;
+        t.height = _height;
+        t.first = first;
+    }
+    *counted = false;
+    if (t.chosen >= 0)
+        return t.chosen;
+    // One launch of each that is not counted: a pipeline's first takes longer, and so does a
+    // film's. Then rounds of four.
+    const int turn = t.launches < 2 ? t.launches : (t.launches - 2) % 4 == 0 || (t.launches - 2) % 4 == 3 ? 0 : 1;
+    *counted = t.launches >= 2;
+    return turn == 0 ? t.first : 1 - t.first;
+}
+
+void OptixDevice::timed(int which, double seconds, uint32_t samples)
+{
+    Timing& t = _timing;
+    if (t.launches >= 2)
+    {
+        t.seconds[which] += seconds;
+        t.samples[which] += double(samples);
+    }
+    ++t.launches;
+    const int rounds = (t.launches - 2) / 4;
+    if (t.launches < 6 || (t.launches - 2) % 4 != 0 ||
+        (rounds < kTimedRounds && std::min(t.seconds[0], t.seconds[1]) < kTimedSeconds))
+        return;
+    const double without = t.seconds[0] / t.samples[0], with = t.seconds[1] / t.samples[1];
+    t.chosen = with < kTimedGain * without ? 1 : 0;
+    if (verbose())
+        std::fprintf(stderr,
+                     "usdcc-render: OptiX threads are %s: a sample takes %.3f ms with reordering and %.3f ms without\n",
+                     t.chosen ? "reordered" : "not reordered", with * 1000.0, without * 1000.0);
+}
+
 int OptixDevice::backgroundWork() const
 {
-    int work = 0;
+    int work = _pendingVariant.valid() &&
+                       _pendingVariant.wait_for(std::chrono::seconds(0)) != std::future_status::ready
+                   ? 1
+                   : 0;
     for (const std::future<Made>& pending : _pendingPipelines)
         work += pending.valid() && pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready ? 1 : 0;
     return work;
@@ -334,7 +661,7 @@ bool OptixDevice::start(const DeviceOptions& options, std::string* why)
     }
     const auto begin = std::chrono::steady_clock::now();
     _still = std::make_unique<Pipeline>();
-    if (!_still->create(_cuda.optix, _kernels, false, false, why))
+    if (!_still->create(_cuda.optix, _kernels, false, true, false, why, &kEveryFeature))
         return false;
     // Those of interactive frames are made when they are first wanted; without them there are none.
     std::ifstream interactive(options.kernelDirectory + "/" + kInteractiveFile, std::ios::binary);
@@ -342,9 +669,28 @@ bool OptixDevice::start(const DeviceOptions& options, std::string* why)
     if (verbose())
         std::fprintf(stderr, "usdcc-render: OptiX pipeline made in %.2f s; started in %.2f s, CUDA %.2f s of it\n",
                      since(begin), since(started), cudaSeconds);
+    if (specialise() != Specialise::Off)
+    {
+        // UCR_OPTIX_COMPILER=0: no kernels are compiled here, as on a machine without a compiler.
+        const char* compiler = std::getenv("UCR_OPTIX_COMPILER");
+        auto found = std::make_unique<KernelCompiler>();
+        std::string missing = "UCR_OPTIX_COMPILER=0";
+        if (!(compiler && std::strcmp(compiler, "0") == 0) && found->find(options.kernelDirectory, &missing))
+            _compiler = std::move(found);
+        // UCR_OPTIX_IR=0: the PTX kernels are the ones bound, as where the OptiX-IR ones are not there.
+        const char* ir = std::getenv("UCR_OPTIX_IR");
+        if (!(ir && std::strcmp(ir, "0") == 0))
+        {
+            std::ifstream bound(options.kernelDirectory + "/" + kBoundKernelFile, std::ios::binary);
+            _boundKernels.assign(std::istreambuf_iterator<char>(bound), std::istreambuf_iterator<char>());
+        }
+        if (verbose())
+            std::fprintf(stderr, "usdcc-render: OptiX kernels for a scene's features are %s%s\n",
+                         _compiler ? "compiled here" : ("bound, not compiled: " + missing).c_str(),
+                         _boundKernels.empty() ? "" : "; OptiX-IR is what they are bound in");
+    }
 
     if (!_blueNoise.upload(sobolBlueNoiseTable(), kSobolBlueNoiseWords * sizeof(uint32_t), why) ||
-        !_srgb.upload(CpuTexture::srgbTable(), 256 * sizeof(float), why) ||
         !_counters.reserve(2 * sizeof(uint32_t), why) || !_launch.reserve(sizeof(UcrOptixLaunch), why))
         return false;
 
@@ -379,12 +725,20 @@ bool OptixDevice::buildScene(std::string* why)
     if (moves && !_moving)
     {
         auto pipeline = std::make_unique<Pipeline>();
-        if (!pipeline->create(_cuda.optix, _kernels, true, false, why))
+        if (!pipeline->create(_cuda.optix, _kernels, true, true, false, why, &kEveryFeature))
             return false;
         _moving = std::move(pipeline);
     }
 
-    const std::vector<UcrMaterialGpu> materials = materialTable(scene);
+    std::vector<UcrMaterialGpu> materials = materialTable(scene);
+    bool called = false;  // whether the scene's kernels call the hit (UCR_HIT_CALLED, kernels.cu)
+    for (const UcrMaterialGpu& m : materials)
+        called = called ||
+                 ((m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & (UCR_FEATURE_COAT_FUZZ | UCR_FEATURE_TRANSLUCENCY)) != 0u;
+    _materialPrograms =
+        _compiler && compiledMaterials() ? materialPrograms(materials, scene.materialCode, called) : MaterialPrograms{};
+    numberPrograms(_materialPrograms, scene.materialCode, &materials);
+    _numbered = _materialPrograms;
     std::vector<UcrInstanceGpu> instances;
     std::vector<uint32_t> cryptoIds;
     for (const InstanceDesc& inst : scene.instances)
@@ -413,6 +767,62 @@ bool OptixDevice::buildScene(std::string* why)
     _counts.cutouts = sceneHasCutouts(materials);
     _counts.solids = solidExtent(scene, materials);
     _moves = moves;
+    // What the scene uses, as the Metal device has it (metal_device.mm).
+    _sceneFeatures = 0;
+    _materialKinds = bsdfKinds(materials);
+    for (const UcrMaterialGpu& m : materials)
+    {
+        _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_MATERIAL_ALL;
+        if ((m.flags & UCR_MATERIAL_HAS_THIN_FILM) != 0u)
+            _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
+        if ((m.flags & UCR_MATERIAL_HAIR) != 0u)
+            _sceneFeatures |= UCR_FEATURE_HAIR;
+        if (m.codeCount > 0u)
+            _sceneFeatures |= UCR_FEATURE_MATERIAL_CODE;
+    }
+    if ((_sceneFeatures & UCR_FEATURE_DISPERSION) != 0u)
+        _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
+    if (_counts.cutouts)
+        _sceneFeatures |= UCR_FEATURE_CUTOUTS;
+    if (moves)
+        _sceneFeatures |= UCR_FEATURE_MOTION;
+    if (!scene.volumeInstances.empty())
+        _sceneFeatures |= UCR_FEATURE_VOLUMES;
+    for (const auto& mesh : scene.meshes)
+        if (mesh->isCurves())
+            _sceneFeatures |= UCR_FEATURE_CURVES;
+    for (const UcrLightGpu& l : scene.lights)
+    {
+        if (l.type == UCR_LIGHT_RECT || l.type == UCR_LIGHT_DISK || l.type == UCR_LIGHT_SPHERE ||
+            l.type == UCR_LIGHT_CYLINDER)
+            _sceneFeatures |= UCR_FEATURE_LOCAL_LIGHTS;
+        if (l.type == UCR_LIGHT_DOME && l.texture != UCR_LIGHT_NO_TEXTURE)
+            _sceneFeatures |= UCR_FEATURE_DOME_TEXTURE;
+        _sceneFeatures |= UCR_FEATURE_LIGHT_TYPE(l.type);
+        if ((l.flags & UCR_LIGHT_SHAPED) != 0u)
+            _sceneFeatures |= UCR_FEATURE_LIGHT_SHAPING;
+        if (l.lightLinkMask != UCR_LINK_ALL || l.shadowLinkMask != UCR_LINK_ALL)
+            _sceneFeatures |= UCR_FEATURE_LIGHT_LINKS;
+        if (l.diffuse != 1.0f || l.specular != 1.0f)
+            _sceneFeatures |= UCR_FEATURE_LIGHT_RESPONSE;
+    }
+    if (_counts.solids.reach > 0.0f)
+        _sceneFeatures |= UCR_FEATURE_SOLIDS;
+    for (const UcrEmitterGpu& e : scene.emitters)
+        if (e.light == UCR_NO_EMITTER)
+        {
+            _sceneFeatures |= UCR_FEATURE_EMITTERS;
+            break;
+        }
+    if (scene.sampledLightCount - scene.infiniteLightCount > UCR_LIGHTS_TESTED_IN_TURN)
+        _sceneFeatures |= UCR_FEATURE_LIGHT_WALK;
+    const auto isMatte = [](const auto& inst) { return inst.matte; };
+    if (scene.hidesFromCamera || std::any_of(scene.instances.begin(), scene.instances.end(), isMatte) ||
+        std::any_of(scene.volumeInstances.begin(), scene.volumeInstances.end(), isMatte))
+        _sceneFeatures |= UCR_FEATURE_LIGHT_LINKS;
+    _materials = std::move(materials);
+    if (verbose())
+        std::fprintf(stderr, "usdcc-render: OptiX scene features 0x%x\n", _sceneFeatures);
     _built = _scene;
     _builtVersion = scene.version;
     if (verbose())
@@ -459,78 +869,38 @@ bool OptixDevice::buildVolumes(const SceneDesc& scene, std::string* why)
 
 bool OptixDevice::buildTextures(const SceneDesc& scene, std::string* why)
 {
-    // As the CPU backend makes them (CpuDevice::buildTextures): one image for each texture that is
-    // there more than once, the levels of buildTextureMipChain.
+    // One array for each texture that is there more than once.
     std::vector<const TextureImage*> images;
-    std::vector<UcrTextureGpu> table = textureTable(scene, &images);
-    std::vector<const TextureImage*> known;
-    std::vector<std::shared_ptr<TexelImage>> loaded;
+    const std::vector<UcrTextureGpu> table = textureTable(scene, &images);
+    std::vector<UcrTextureOptix> entries(table.size(), UcrTextureOptix{});
     std::map<const std::vector<uint8_t>*, std::shared_ptr<TexelImage>> kept;
-    for (size_t i = 0; i < images.size(); ++i)
+    for (size_t i = 0; i < table.size(); ++i)
     {
-        if (!images[i])
+        entries[i].flags = table[i].flags;
+        entries[i].udimFirst = table[i].udimFirst;
+        entries[i].udimCount = table[i].udimCount;
+        const std::shared_ptr<const std::vector<uint8_t>> pixels = images[i] ? images[i]->pixels() : nullptr;
+        if (!pixels)
             continue;
-        const size_t at = size_t(std::find(known.begin(), known.end(), images[i]) - known.begin());
-        if (at == known.size())
+        std::shared_ptr<TexelImage>& texels = kept[pixels.get()];
+        if (!texels)
         {
-            known.push_back(images[i]);
-            std::shared_ptr<TexelImage> texels;
-            if (std::shared_ptr<const std::vector<uint8_t>> pixels = images[i]->pixels())
+            if (const auto found = _texels.find(pixels.get()); found != _texels.end())
+                texels = found->second;
+            else
             {
-                const auto found = _texels.find(pixels.get());
-                if (found != _texels.end())
-                    texels = found->second;
-                else
-                {
-                    texels = std::make_shared<TexelImage>();
-                    texels->pixels = pixels;
-                    texels->format = uint32_t(images[i]->format);
-                    std::vector<TextureImage::MipLevel> mips = buildTextureMipChain(*images[i]);
-                    const auto add = [&](const std::vector<uint8_t>& bytes, int width, int height) {
-                        Buffer level;
-                        if (!level.upload(bytes, why))
-                            return false;
-                        texels->records.push_back({level.as<const uint8_t>(), int32_t(width), int32_t(height)});
-                        texels->levels.push_back(std::move(level));
-                        return true;
-                    };
-                    if (!add(*pixels, images[i]->width, images[i]->height))
-                        return false;
-                    for (const TextureImage::MipLevel& mip : mips)
-                        if (!add(mip.pixels, mip.width, mip.height))
-                            return false;
-                }
-                kept[pixels.get()] = texels;
+                texels = std::make_shared<TexelImage>();
+                texels->pixels = pixels;
+                if (!texels->array.create(*images[i], *pixels, why))
+                    return false;
             }
-            loaded.push_back(texels);
         }
-        if (!loaded[at])
-            continue;
-        table[i].handle = at;
-        table[i].flags = UCR_TEXTURE_LOADED;
+        texels->array.describe(&entries[i]);
+        entries[i].flags = UCR_TEXTURE_LOADED;
     }
     _texels = std::move(kept);
-
-    std::vector<UcrTexelLevel> levels;
-    std::vector<size_t> first;
-    for (const auto& texels : loaded)
-    {
-        first.push_back(levels.size());
-        if (texels)
-            levels.insert(levels.end(), texels->records.begin(), texels->records.end());
-    }
-    if (!_texelLevels.upload(levels, why))
-        return false;
-    std::vector<UcrTexelImage> gpuImages(loaded.size(), UcrTexelImage{});
-    for (size_t i = 0; i < loaded.size(); ++i)
-        if (loaded[i])
-        {
-            gpuImages[i].levels = _texelLevels.as<const UcrTexelLevel>() + first[i];
-            gpuImages[i].format = loaded[i]->format;
-            gpuImages[i].count = int32_t(loaded[i]->records.size());
-        }
-    _textureCount = uint32_t(table.size());
-    return _texelImages.upload(gpuImages, why) && _textureTable.upload(table, why);
+    _textureCount = uint32_t(entries.size());
+    return _textureTable.upload(entries, why);
 }
 
 bool OptixDevice::resizeFilm(int width, int height, std::string* why)
@@ -554,13 +924,7 @@ bool OptixDevice::resizeFilm(int width, int height, std::string* why)
         return false;
     _width = width;
     _height = height;
-    _hostColor.assign(pixels, ucr_float4(0.0f, 0.0f, 0.0f, 0.0f));
-    _hostDepth.assign(pixels, 1.0f);
-    _hostPrimId.assign(pixels, -1);
-    _hostInstanceId.assign(pixels, -1);
-    _hostElementId.assign(pixels, -1);
-    _hostPixelCount.assign(pixels, 0u);
-    _colorStale = _idsStale = false;
+    _stale = kFilmAll | kStaleCounts;
     return true;
 }
 
@@ -580,13 +944,12 @@ void OptixDevice::fillLaunch(UcrOptixLaunch& launch) const
     scene.volumes = _volumeTable.as<const UcrVolumeGpu>();
     scene.blueNoise = _blueNoise.as<const uint32_t>();
     scene.time = launch.frame.frameTime;
-    launch.textures.table = _textureTable.as<const UcrTextureGpu>();
+    launch.textures.table = _textureTable.as<const UcrTextureOptix>();
     launch.textures.count = _textureCount;
-    launch.textures.images = _texelImages.as<const UcrTexelImage>();
-    launch.textures.srgb = _srgb.as<const float>();
     launch.traversable = _geometry.handle();
     launch.solids = _geometry.solids();
     launch.linkAnyHit = _geometry.linkAnyHit;
+    launch.features = kEveryFeature;  // the film's own are set where its pipeline is chosen
     std::memcpy(launch.linkVisibility, _geometry.linkVisibility, sizeof(launch.linkVisibility));
 }
 
@@ -838,7 +1201,7 @@ bool OptixDevice::renderInteractive(const FrameRequest& request, std::string* wh
     _captureWidth = capture ? inputWidth : 0;
     _captureHeight = capture ? inputHeight : 0;
     _captureStale = capture;
-    _colorStale = _idsStale = true;
+    _stale = kFilmAll | kStaleCounts;
     _activePixels = -1;
     return true;
 }
@@ -862,6 +1225,7 @@ bool OptixDevice::render(const FrameRequest& request)
 {
     if (request.width <= 0 || request.height <= 0 || !current())
         return false;
+    const std::lock_guard<std::mutex> lock(_filmMutex);
     std::string why;
     const auto fail = [&] {
         report(why);
@@ -943,108 +1307,215 @@ bool OptixDevice::render(const FrameRequest& request)
     film.cascades = request.fireflyReweight ? _cascades.as<ucr_float4>() : nullptr;
 
     launch.below = _below.as<uint8_t>();
-    launch.active = _counters.as<uint32_t>();
     // The film's first samples fade in over the last interactive frame (Hydra's renderPass says how
     // many); pixels that stopped sampling are not written again by the path tracer, so the fade is
     // one pass more than it needs, at the film's full share.
     const bool blending = _interactiveHistory && _shown.bytes() >= pixels * sizeof(ucr_float4) &&
-                          request.blendSamples > 0u && launch.frame.sampleIndex < request.blendSamples;
+                          request.blendSamples > 0u && params.sampleIndex < request.blendSamples;
     if (blending)
     {
-        launch.frame.blend = std::min(1.0f, float(launch.frame.sampleIndex + launch.frame.samplesPerPixel) /
+        launch.frame.blend = std::min(1.0f, float(params.sampleIndex + params.samplesPerPixel) /
                                                 float(request.blendSamples));
         launch.interactive.shown = _shown.as<ucr_float4>();
     }
-    if (!cudaOk(cuMemcpyHtoD(_launch.ptr(), &launch, sizeof(launch)), "cuMemcpyHtoD", &why))
+    // The pipeline for what this scene and frame use, once it is there; before, and where there is
+    // none, the one for every scene, whose kernels read that they are to do everything.
+    // The fast BSDF is in kernels that are compiled here, and in no others: for the kinds of the
+    // scene's materials.
+    const bool fastBsdf = request.fastBsdf && _compiler;
+    Uses uses;
+    uses.kinds = fastBsdf ? _materialKinds : 0u;
+    uses.programs = _materialPrograms;
+    uses.features = _sceneFeatures | (request.pathGuiding ? UCR_FEATURE_GUIDING : 0u) |
+                    (gathering ? UCR_FEATURE_AOVS : 0u) | (fastBsdf ? UCR_FEATURE_FAST_BSDF : 0u);
+    const Variant* own = variant(uses, _moves, false);
+    // And the one that reorders threads, where there can be one: it renders when it is asked for,
+    // or once it has been timed against the other and is the faster (Reorder). A debug view is
+    // not what the film costs, and is not timed.
+    const Variant* reorders = own && own->uses == uses && _compiler && reordering() != Reorder::Never
+                                  ? variant(uses, _moves, true)
+                                  : nullptr;
+    if (reorders && !(reorders->uses == uses))
+        reorders = nullptr;
+    // Which one renders the next launch, and as which of the two it is timed; -1 when it is not.
+    const auto choose = [&](int* timing) {
+        *timing = -1;
+        if (!reorders)
+            return own;
+        if (reordering() == Reorder::Always)
+            return reorders;
+        if (params.debugView != UCR_DEBUG_VIEW_NONE)
+            return _timing.chosen == 1 && _timing.scene == _builtVersion ? reorders : own;
+        bool counted = false;
+        const int which = timedPipeline(uses, &counted);
+        *timing = _timing.chosen < 0 ? which : -1;
+        return which == 1 ? reorders : own;
+    };
+    launch.features = own ? own->uses.features : kEveryFeature;
+    if (own && !own->uses.programs.bodies.empty() && !(own->uses.programs == _numbered))
+    {
+        // The kernels of a scene like this one, whose functions have other numbers.
+        numberPrograms(own->uses.programs, _scene->materialCode, &_materials);
+        if (!_materialTable.upload(_materials, &why))
+            return fail();
+        _numbered = own->uses.programs;
+    }
+
+    // A launch for each sample, with its own parameters: all are handed to the GPU at once and waited for
+    // together. Each look through the film for noise has a counter of its own, so that nothing has to
+    // be read back in between.
+    std::vector<LaunchRecord> launches(params.samplesPerPixel);
+    uint32_t checks = 0;
+    for (uint32_t i = 0; i < params.samplesPerPixel; ++i)
+    {
+        std::memcpy(&launches[i].launch, &launch, sizeof(launch));
+        UcrFrameParams& frame = launches[i].launch.frame;
+        frame.sampleIndex += i;
+        frame.samplesPerPixel = 1;
+        if (checksNoise(frame))
+            launches[i].check = checks++;
+    }
+    if (!_counters.reserve(checks * 2 * sizeof(uint32_t), &why) ||
+        !_launch.reserve(launches.size() * sizeof(LaunchRecord), &why))
+        return fail();
+    for (LaunchRecord& record : launches)
+        if (record.check != LaunchRecord::kNoCheck)
+            record.launch.active = _counters.as<uint32_t>() + record.check * 2;
+    if (!cudaOk(cuMemcpyHtoD(_launch.ptr(), launches.data(), launches.size() * sizeof(LaunchRecord)), "cuMemcpyHtoD",
+                &why) ||
+        (checks > 0 && !cudaOk(cuMemsetD32(_counters.ptr(), 0u, checks * 2), "cuMemsetD32", &why)))
         return fail();
 
-    const Pipeline& pipeline = _moves ? *_moving : *_still;
     const unsigned width = unsigned(_width), height = unsigned(_height);
+    const Pipeline* pipeline = nullptr;
+    CUdeviceptr at = _launch.ptr();
     const auto run = [&](Program program, unsigned w, unsigned h) {
-        return pipeline.launch(program, _launch.ptr(), sizeof(launch), w, h, &why);
+        return pipeline->launch(program, at, sizeof(launch), w, h, &why);
     };
-    if (step != GuideStep::None && !run(step == GuideStep::Clear ? kGuideClear : kGuideBuild, UCR_GUIDE_CELLS, 1))
-        return fail();
-    if (!run(kFilmPixel, width, height))
-        return fail();
+    for (const LaunchRecord& record : launches)
+    {
+        const UcrFrameParams& frame = record.launch.frame;
+        int timing = -1;
+        const Variant* chosen = choose(&timing);
+        pipeline = chosen ? chosen->pipeline.get() : _moves ? _moving.get() : _still.get();
+        at = _launch.ptr() + CUdeviceptr(&record - launches.data()) * sizeof(LaunchRecord);
+        const GuideStep step = request.pathGuiding ? guideStep(frame) : GuideStep::None;
+        if (step != GuideStep::None &&
+            !run(step == GuideStep::Clear ? kGuideClear : kGuideBuild, UCR_GUIDE_CELLS, 1))
+            return fail();
+        // A launch that is timed is waited for, and so is what came before it.
+        if (timing >= 0 && !cudaOk(cuCtxSynchronize(), "the kernels", &why))
+            return fail();
+        const auto launched = std::chrono::steady_clock::now();
+        if (!run(kFilmPixel, width, height))
+            return fail();
+        if (timing >= 0)
+        {
+            if (!cudaOk(cuCtxSynchronize(), "the kernels", &why))
+                return fail();
+            timed(timing, std::chrono::duration<double>(std::chrono::steady_clock::now() - launched).count(), 1);
+        }
+        if (record.check != LaunchRecord::kNoCheck &&
+            (!run(kAdaptiveError, width, height) || !run(kAdaptiveStop, width, height)))
+            return fail();
+    }
     if (blending ? !run(kBlend, width, height)
                  : request.fireflyReweight && params.debugView != UCR_DEBUG_VIEW_SAMPLE_COUNT &&
                        !run(kReweight, width, height))
         return fail();
-    if (checksNoise(params))
-    {
-        uint32_t active = 0;
-        if (!cudaOk(cuMemsetD32(_counters.ptr(), 0u, 2), "cuMemsetD32", &why) || !run(kAdaptiveError, width, height) ||
-            !run(kAdaptiveStop, width, height) ||
-            !cudaOk(cuMemcpyDtoH(&active, _counters.ptr(), sizeof(active)), "cuMemcpyDtoH", &why))
-            return fail();
-        _activePixels = int64_t(active);
-    }
-    else if (params.sampleIndex == 0)
+
+    if (params.sampleIndex == 0)
         _activePixels = params.noiseThreshold > 0.0f ? int64_t(pixels) : -1;
+    _samplesRendered = params.samplesPerPixel;
+    if (checks > 0)
+    {
+        std::vector<uint32_t> active(checks * 2);
+        if (!cudaOk(cuMemcpyDtoH(active.data(), _counters.ptr(), active.size() * sizeof(uint32_t)), "cuMemcpyDtoH",
+                    &why))
+            return fail();
+        // The launches after every pixel stopped did nothing.
+        for (const LaunchRecord& record : launches)
+            if (record.check != LaunchRecord::kNoCheck)
+            {
+                _activePixels = int64_t(active[record.check * 2]);
+                if (_activePixels == 0)
+                {
+                    const UcrFrameParams& frame = record.launch.frame;
+                    _samplesRendered = frame.sampleIndex + 1 - params.sampleIndex;
+                    break;
+                }
+            }
+    }
     if (!cudaOk(cuCtxSynchronize(), "the kernels", &why))
         return fail();
-    _colorStale = true;
+    _stale |= kFilmColor | kFilmAovs | kFilmCrypto | kStaleCounts;
     if (params.sampleIndex == 0)
-        _idsStale = true;
+        _stale |= kFilmIds;
     return true;
 }
 
-bool OptixDevice::download(std::string* why) const
+bool OptixDevice::download(uint32_t parts, std::string* why) const
 {
+    if (parts & (kFilmAovs | kFilmCrypto))
+        parts |= kStaleCounts;
+    parts &= _stale;
     const size_t pixels = size_t(_width) * size_t(_height);
-    if (pixels == 0 || (!_colorStale && !_idsStale))
+    if (pixels == 0 || parts == 0)
         return true;
     if (!current())
     {
         *why = "the GPU's CUDA context cannot be made current";
         return false;
     }
-    const auto copy = [&](void* to, const Buffer& from, size_t bytes) {
-        return bytes == 0 || cudaOk(cuMemcpyDtoH(to, from.ptr(), bytes), "cuMemcpyDtoH", why);
+    const auto copy = [&](uint32_t part, HostMemory& to, const Buffer& from, size_t bytesPerPixel) {
+        const size_t bytes = pixels * bytesPerPixel;
+        if ((parts & part) == 0u)
+            return true;
+        to.resize(bytes);
+        return bytes == 0 || cudaOk(cuMemcpyDtoH(to.as<void>(), from.ptr(), bytes), "cuMemcpyDtoH", why);
     };
-    if (_colorStale)
-    {
-        _hostAovs.resize(pixels * _aovCount * 4);
-        _hostCrypto.resize(pixels * _cryptoLayers * UCR_CRYPTO_SLOTS);
-        if (!copy(_hostColor.data(), _color, pixels * sizeof(ucr_float4)) ||
-            !copy(_hostPixelCount.data(), _pixelCount, pixels * sizeof(uint32_t)) ||
-            !copy(_hostAovs.data(), _aovFilm, _hostAovs.size() * sizeof(float)) ||
-            !copy(_hostCrypto.data(), _crypto, _hostCrypto.size() * sizeof(UcrCryptoSlot)))
-            return false;
-        _colorStale = false;
-    }
-    if (_idsStale)
-    {
-        if (!copy(_hostDepth.data(), _depth, pixels * sizeof(float)) ||
-            !copy(_hostPrimId.data(), _primId, pixels * sizeof(int32_t)) ||
-            !copy(_hostInstanceId.data(), _instanceId, pixels * sizeof(int32_t)) ||
-            !copy(_hostElementId.data(), _elementId, pixels * sizeof(int32_t)))
-            return false;
-        _idsStale = false;
-    }
+    if (!copy(kFilmColor, _hostColor, _color, sizeof(ucr_float4)) ||
+        !copy(kStaleCounts, _hostPixelCount, _pixelCount, sizeof(uint32_t)) ||
+        !copy(kFilmAovs, _hostAovs, _aovFilm, _aovCount * 4 * sizeof(float)) ||
+        !copy(kFilmCrypto, _hostCrypto, _crypto, _cryptoLayers * UCR_CRYPTO_SLOTS * sizeof(UcrCryptoSlot)) ||
+        !copy(kFilmIds, _hostDepth, _depth, sizeof(float)) || !copy(kFilmIds, _hostPrimId, _primId, sizeof(int32_t)) ||
+        !copy(kFilmIds, _hostInstanceId, _instanceId, sizeof(int32_t)) ||
+        !copy(kFilmIds, _hostElementId, _elementId, sizeof(int32_t)))
+        return false;
+    _stale &= ~parts;
     return true;
 }
 
-FilmView OptixDevice::film() const
+FilmView OptixDevice::film(uint32_t parts) const
 {
     static_assert(sizeof(ucr_float4) == 4 * sizeof(float), "colours are four floats");
-    std::string why;
-    if (!download(&why))
-        report(why);
+    const std::lock_guard<std::mutex> lock(_filmMutex);
     FilmView view;
     view.width = _width;
     view.height = _height;
-    view.color = _hostColor.empty() ? nullptr : &_hostColor[0].x;
-    view.depth = _hostDepth.data();
-    view.primId = _hostPrimId.data();
-    view.instanceId = _hostInstanceId.data();
-    view.elementId = _hostElementId.data();
-    view.pixelCount = _hostPixelCount.data();
-    view.aovs = _aovCount > 0 ? _hostAovs.data() : nullptr;
     view.aovCount = _aovCount;
-    view.crypto = _cryptoMask ? _hostCrypto.data() : nullptr;
     view.cryptoMask = _cryptoMask;
+    std::string why;
+    if (!download(parts, &why))
+    {
+        report(why);
+        return view;
+    }
+    if (parts & kFilmColor)
+        view.color = _hostColor.as<const float>();
+    if (parts & kFilmIds)
+    {
+        view.depth = _hostDepth.as<const float>();
+        view.primId = _hostPrimId.as<const int32_t>();
+        view.instanceId = _hostInstanceId.as<const int32_t>();
+        view.elementId = _hostElementId.as<const int32_t>();
+    }
+    if (parts & (kFilmAovs | kFilmCrypto))
+        view.pixelCount = _hostPixelCount.as<const uint32_t>();
+    if (parts & kFilmAovs)
+        view.aovs = _hostAovs.as<const float>();
+    if (parts & kFilmCrypto)
+        view.crypto = _hostCrypto.as<const UcrCryptoSlot>();
     return view;
 }
 

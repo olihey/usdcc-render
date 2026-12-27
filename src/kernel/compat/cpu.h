@@ -12,6 +12,16 @@
 #define UCR_TARGET_CPU 1
 
 #define ucr_device_fn inline
+// Inline where a compiler would rather call: a step of a loop that was split from it.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define ucr_device_inline_fn __forceinline
+#else
+#define ucr_device_inline_fn inline __attribute__((always_inline))
+#endif
+#define ucr_device_call_fn inline  // a function of its own where that pays (compat/cuda.h)
+// As kernel/compat/cuda.h has them.
+#define ucr_fast_sqrt(x) sqrt(x)
+#define ucr_fast_rsqrt(x) (1.0f / sqrt(x))
 #define ucr_global
 #define ucr_constant const
 #define ucr_private

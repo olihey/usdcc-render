@@ -21,7 +21,9 @@ constant bool ucr_feature_wavelengths =
     is_function_constant_defined(ucr_feature_wavelengths_fc) ? ucr_feature_wavelengths_fc : true;
 #define UCR_WAVELENGTH_TABLE static constexpr constant
 #else
+#ifndef ucr_feature_wavelengths
 #define ucr_feature_wavelengths true
+#endif
 #define UCR_WAVELENGTH_TABLE static constexpr
 #endif
 

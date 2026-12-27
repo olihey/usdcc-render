@@ -61,6 +61,10 @@ struct FrameRequest
     uint32_t deepPassMin = 4096;
     // Unbiased cascade firefly re-weighting (kernel/film/film.h, Zirr et al. 2018).
     bool fireflyReweight = false;
+    // Surfaces are shaded by the fast BSDF, which gives the reference's numbers for less
+    // (kernel/closure/bsdf.h), and not by the reference one. A backend that has only the reference
+    // renders with that.
+    bool fastBsdf = true;
     // Motion blur: when the frame itself is, from 0 where the shutter opens to 1 where it closes, and
     // clipToWorld at even times of the shutter, 16 floats each (up to UCR_MAX_CAMERA_KEYS); empty
     // when the camera stands still. The scene's meshes and instances have their own keys.
@@ -159,9 +163,20 @@ struct InteractiveCaptureView
     const UcrInteractiveCapture* samples = nullptr;
 };
 
+// The parts of the film Device::film() is asked for.
+enum FilmParts : uint32_t
+{
+    kFilmColor = 1u << 0,
+    kFilmIds = 1u << 1,     // depth and ids
+    kFilmAovs = 1u << 2,    // with pixelCount, which their averages need
+    kFilmCrypto = 1u << 3,  // with pixelCount too
+    kFilmAll = kFilmColor | kFilmIds | kFilmAovs | kFilmCrypto,
+};
+
 // A view of the finished film, valid until the next render() or until the device is destroyed.
 // Rows are bottom-up. On Metal the pointers are the GPU's own buffers (unified memory), so
-// reading them copies nothing; OptiX copies the film to the host when it has changed.
+// reading them copies nothing; OptiX copies the parts asked for to the host when they have changed,
+// and leaves the others' pointers null.
 struct FilmView
 {
     int width = 0;
@@ -200,7 +215,13 @@ public:
 
     // Adds samples to the film and waits for them. Returns false when nothing was rendered.
     virtual bool render(const FrameRequest& request) = 0;
-    virtual FilmView film() const = 0;
+    // The most FrameRequest::samplesPerPixel worth asking for: above 1 where that is faster than as many
+    // calls, and the image the same.
+    virtual uint32_t samplesAtOnce() const { return 1; }
+    // The samples the last render() added: fewer than it was asked for when every pixel stopped before.
+    virtual uint32_t samplesRendered() const { return 1; }
+    // The parts asked for (FilmParts) of the film as it is now.
+    virtual FilmView film(uint32_t parts) const = 0;
     // Gets ready for interactive frames (FrameRequest::interactive) of this size, in the
     // background. True once they can be rendered; a backend without them never is.
     virtual bool prepareInteractive(int /*width*/, int /*height*/, float /*scale*/) { return false; }

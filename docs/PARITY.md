@@ -42,7 +42,8 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 | `golden_test` | the CPU against `tests/golden` (every build with Embree) | |
 | `metal_converged_test`, `optix_converged_test` | converged images, below | `gpu` for OptiX |
 | `optix_curves_test` … `optix_volume_test` | the feature tests on OptiX, beside the `cpu_*` ones | `gpu` |
-| `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs | `gpu` |
+| `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs, with exact division and square roots | `gpu` |
+| `cuda_parity_approximate_test` | the same with the approximate ones OptiX renders with (Floating point, below) | `gpu` |
 
 `ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s Windows and
 `linux-x64` rows run on GitHub's runners, which build the OptiX kernels but cannot run them, and all
@@ -157,19 +158,37 @@ two images, their difference ×8 and its checks, and an index of them (`UCR_PARI
 
 ## Floating point
 
-| | multiply-add contraction | fast math |
-|---|---|---|
-| CPU, MSVC | no (`/fp:precise`) | no |
-| CPU, clang and gcc | no: `-ffp-contract=off`, so that every platform's CPU rounds alike | no |
-| OptiX (NVRTC) | no: `--fmad=false` (`UCR_CUDA_FMAD`) | no (`UCR_CUDA_FAST_MATH`) |
-| Metal | yes | `-ffast-math` |
+| | multiply-add contraction | division and square roots | fast math |
+|---|---|---|---|
+| CPU, MSVC | no (`/fp:precise`) | exact | no |
+| CPU, clang and gcc | no: `-ffp-contract=off`, so that every platform's CPU rounds alike | exact | no |
+| OptiX (NVRTC) | no: `--fmad=false` (`UCR_CUDA_FMAD`) | approximate, off by a last bit or two (`UCR_CUDA_EXACT_DIVISION` for exact) | no (`UCR_CUDA_FAST_MATH`) |
+| Metal | yes | approximate | `-ffast-math` |
 
-Measured on OptiX (RTX 4090), with either option on: the images stay within every check of
+Measured on OptiX (RTX 4090), with contraction or fast math on: the images stay within every check of
 `optix_parity_test` and `optix_converged_test`, with no measurable change in the converged ratios;
 `cuda_parity_test` fails, because single BSDF and light evaluations move past its 1e-4 (2.4–2.5% of
 the OpenPBR evaluations, 0.9–1.5% of the light samples, the largest a different lobe chosen). Both
-stay off until their speed is measured on an idle GPU and found worth that. Metal is held to the
-CPU by the statistical checks; its pixels are not expected to match bit for bit.
+stay off.
+
+Approximate division and square roots are on, for their speed (`docs/PERFORMANCE_PLAN.md`, phase 5).
+Images stay within every check, and the mean of a long render is the same to 0.01%. Of single
+evaluations 1.5% of OpenPBR's and 0.13% of the light samples are more than 1e-4 from the CPU's. Nearly
+all of OpenPBR's are ill-conditioned: of 929 in 60000, the CPU's own result moves at least half as far in
+919 when what goes in changes by a last bit or two. The mean weight over mirrors and smooth glass is the
+CPU's to 2e-6. The 5 weights more than 1% off are all of dispersive glass: at worst 0.65 for 0.46, where
+such a change takes the CPU's anywhere from 0.12 to 0.95.
+
+So `cuda_parity_test` compiles the functions with exact division, which tests that both sides have the
+same mathematics, and `cuda_parity_approximate_test` as they are rendered with. The second leaves out up
+to 2% of the evaluations as ill-conditioned, by the test above, and holds the rest to the same limits.
+
+Comparing backends does not see an error they share. `light_sampling_test` compares the solid angles of
+lights, from 1 sr to 1e-9 sr, with double precision, and `light_test` rendered irradiance with sums done by
+hand, down to a sphere of 0.1 mm radius at 2 m: until 2026-12-26 lights below about 1e-4 sr were too bright
+or too dark on every backend.
+
+Metal is held to the CPU by the statistical checks; its pixels are not expected to match bit for bit.
 
 ## Where they differ
 

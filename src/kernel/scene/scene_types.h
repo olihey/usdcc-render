@@ -136,7 +136,7 @@ struct UcrLightGpu
     float focus;         // 0 is off
     float coneAngle;        // radians
     float coneSmoothStart;  // where the cone starts to fade; pi or more: there is no cone
-    float cosHalfAngle;  // distant lights: 1 is a delta direction
+    float oneMinusCosHalfAngle;  // distant lights: 0 is a delta direction
     float power;         // a measure of the light's power for picking among lights
     // Domes: the lat-long texture and its importance map in the light data buffer, at
     // dataOffset: the CDF along a Hilbert curve (count + 1), each texel's probability in
@@ -170,14 +170,14 @@ struct UcrLightGpu
 
 struct UcrLightTreeNodeGpu
 {
-    float bboxMin[3];
-    float energy;
-    float bboxMax[3];
-    uint32_t child;  // internal: the left child, the right one follows; leaf: UCR_TREE_LEAF | emitter
+    float centre[3];  // of the bounding box
+    float radius2;    // half its diagonal, squared
     float axis[3];
+    float energy;
     float cosThetaO;
     float sinThetaO;
     float cosThetaE;
+    uint32_t child;  // internal: the left child, the right one follows; leaf: UCR_TREE_LEAF | emitter
     // For the rays that look for the lights they pass (ucr_lights_along_ray): the node to go on with
     // when this one's bounds are missed or its subtree is done, UCR_TREE_END after the last; and
     // how many local lights (not triangles, which are geometry) are below it.
@@ -245,6 +245,9 @@ struct UcrVolumeGpu
 #define UCR_FRAME_PIXEL_JITTER 0x10u
 // And its samples are kept for tests too (FrameRequest::interactiveCapture).
 #define UCR_FRAME_CAPTURE 0x20u
+// Surfaces are shaded by the fast BSDF, not the reference one (kernel/closure/bsdf.h): the render
+// setting ucr:bsdf. For kernels that have both.
+#define UCR_FRAME_FAST_BSDF 0x80u
 // Something is hidden from the camera: its rays only meet what has UCR_LINK_EVERYONE.
 #define UCR_FRAME_CAMERA_MASK 0x40u
 

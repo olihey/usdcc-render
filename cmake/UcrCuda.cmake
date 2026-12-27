@@ -9,10 +9,20 @@
 # processor. That takes an x64 Python to load its NVRTC, UCR_NVRTC_PYTHON.
 #
 # Sets UCR_ENABLE_OPTIX, and with it on:
-#   ucr_cuda_compile(<source> <output> [INCLUDES <dir>...])
-# compiles a CUDA source to PTX when the source or a header it includes changes. PTX, not OptiX-IR:
-# OptiX 9.1 makes modules of NVRTC's OptiX-IR, but no pipeline of them links ("COMPILE ERROR: failed
-# to create pipeline", even for a module of empty programs), while the same kernels as PTX do.
+#   ucr_cuda_compile(<source> <output> [OPTIX_IR] [EXACT_DIVISION] [INCLUDES <dir>...] [DEFINES <name>...])
+# compiles a CUDA source to PTX, or with OPTIX_IR to OptiX-IR, when the source or a header it
+# includes changes, with EXACT_DIVISION as UCR_CUDA_EXACT_DIVISION has it, and
+#   ucr_cuda_options(<variable>)
+# has NVRTC's options for it but the defines and where headers are: the OptiX device compiles the
+# kernels again for a scene with the same (src/device/optix/kernel_compiler.h).
+#
+# OptiX-IR takes two things PTX does not (OptiX 9.1, driver 621.47; "COMPILE ERROR: failed to create
+# pipeline" is all OptiX says of either):
+#   - Every function inline (UCR_CUDA_FORCE_INLINE). A function NVRTC leaves as one, where a
+#     struct of more than 128 bytes is copied or passed on by value, fails in the driver: small
+#     modules do not compile or crash it, the kernels make a module and then link no pipeline.
+#   - pipelineLaunchParamsSizeInBytes as the module has the variable: a size given for a variable
+#     no program reads links no pipeline either.
 
 set(UCR_NVRTC_PYTHON "" CACHE FILEPATH "The Python that loads NVRTC, where Python3's is for another processor")
 # CMake knows a toolkit by its runtime's import library, which it looks for in the folder of the
@@ -62,22 +72,22 @@ if(NOT UCR_OPTIX_INCLUDE)
 endif()
 message(STATUS "usdcc-render: OptiX headers from ${UCR_OPTIX_INCLUDE}, CUDA ${CUDAToolkit_VERSION}")
 
-# Floating point as the CPU reference has it: no fused multiply-adds, no fast math. Both cost
-# speed; what they change in the images is measured before either becomes the default.
+# Floating point nearly as the CPU reference has it: no fused multiply-adds, no fast math. Division and
+# square roots are the exception: NVRTC's approximate ones are off by a last bit or two, and the exact
+# ones make a sample take up to 1.7 times as long (docs/PERFORMANCE_PLAN.md, phase 5).
+option(UCR_CUDA_EXACT_DIVISION "Exactly rounded division and square roots in CUDA kernels" OFF)
 option(UCR_CUDA_FMAD "Let CUDA kernels contract multiplies and adds" OFF)
 option(UCR_CUDA_FAST_MATH "Compile CUDA kernels with --use_fast_math" OFF)
+# About 93 MB. Without it an installed plugin looks for NVRTC in a CUDA toolkit (CUDA_PATH).
+option(UCR_INSTALL_NVRTC "Install NVRTC with the kernels, to compile them for a scene with OptiX's headers alone" ON)
 set(UCR_CUDA_ARCH "sm_75" CACHE STRING "The oldest GPU architecture the CUDA kernels run on")
 
-function(ucr_cuda_compile source output)
-    cmake_parse_arguments(_a "" "" "INCLUDES;DEFINES" ${ARGN})
+function(ucr_cuda_options variable)
     # NDEBUG, as the CPU backend's release builds have it: no asserts in OpenPBR.
     # PTX for the virtual architecture: the driver compiles it for the GPU it runs on. For a real
     # one NVRTC would assemble it too, and OptiX's functions are not there to link.
     string(REPLACE "sm_" "compute_" _arch "${UCR_CUDA_ARCH}")
     set(_options -std=c++17 "-arch=${_arch}" --device-as-default-execution-space -DNDEBUG)
-    foreach(_define ${_a_DEFINES})
-        list(APPEND _options "-D${_define}")
-    endforeach()
     if(UCR_CUDA_FAST_MATH)
         list(APPEND _options --use_fast_math)
     elseif(UCR_CUDA_FMAD)
@@ -85,9 +95,30 @@ function(ucr_cuda_compile source output)
     else()
         list(APPEND _options --fmad=false)
     endif()
-    # The stand-ins for the standard headers first, then the sources, then OptiX and CUDA.
+    if(NOT UCR_CUDA_EXACT_DIVISION)
+        list(APPEND _options --prec-div=false --prec-sqrt=false)
+    endif()
+    set(${variable} "${_options}" PARENT_SCOPE)
+endfunction()
+
+function(ucr_cuda_compile source output)
+    cmake_parse_arguments(_a "OPTIX_IR;EXACT_DIVISION" "" "INCLUDES;DEFINES" ${ARGN})
+    if(_a_EXACT_DIVISION)
+        set(UCR_CUDA_EXACT_DIVISION ON)  # in this function only
+    endif()
+    ucr_cuda_options(_options)
+    set(_kind "PTX")
+    if(_a_OPTIX_IR)
+        list(APPEND _options --optix-ir)
+        set(_kind "OptiX-IR")
+    endif()
+    foreach(_define ${_a_DEFINES})
+        list(APPEND _options "-D${_define}")
+    endforeach()
+    # The stand-ins for the standard headers and for the CUDA toolkit's first, then the sources,
+    # then OptiX. Not the toolkit's headers: the kernels are compiled again where there are none.
     foreach(_dir "${PROJECT_SOURCE_DIR}/src/kernel/compat/cuda_std" "${PROJECT_SOURCE_DIR}/src" ${_a_INCLUDES}
-                 "${UCR_OPTIX_INCLUDE}" ${CUDAToolkit_INCLUDE_DIRS})
+                 "${UCR_OPTIX_INCLUDE}")
         list(APPEND _options "-I${_dir}")
     endforeach()
     get_filename_component(_name "${output}" NAME)
@@ -102,6 +133,6 @@ function(ucr_cuda_compile source output)
                 "${source}" "${output}" --depfile "${_depfile}" ${_options}
         DEPENDS "${source}" "${PROJECT_SOURCE_DIR}/cmake/nvrtc_compile.py"
         DEPFILE "${_depfile}"
-        COMMENT "Compiling ${_name} with NVRTC"
+        COMMENT "Compiling ${_name} with NVRTC (${_kind})"
         VERBATIM)
 endfunction()

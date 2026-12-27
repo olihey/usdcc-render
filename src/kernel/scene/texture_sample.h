@@ -1,6 +1,6 @@
-// Texture filtering in software, for the backends that read texels from plain buffers: the CPU
-// and CUDA. The same lines on both, so their texture lookups agree to rounding. (Metal filters in
-// hardware, device/metal/metal_textures.h.)
+// Texture filtering in software, for the CPU, which reads texels from plain buffers. As CUDA it is
+// tested too (tests/cuda_parity_test.cpp). Metal and OptiX filter in hardware
+// (device/metal/metal_textures.h, device/optix/texture_objects.h) and are held to this.
 //
 // An Image is one texture's mip chain:
 //   uint32_t texelFormat()        one of UCR_TEXELS_*

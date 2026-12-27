@@ -4,15 +4,23 @@
 // difference it found. The twin of the Metal unit tests (material_oracle_test.mm,
 // texture_parity_test.mm), with the oracle's material cases (material_cases.h).
 //
-// Usage: cuda_parity_test <MaterialX libraries folder> <cuda_parity_kernels.ptx> [--verbose]
+// Twice: with exact division and square roots on the GPU, which is the test of the source, and with
+// the approximate ones that OptiX renders with (UCR_CUDA_EXACT_DIVISION). Those are off by a last
+// bit or two, which an ill-conditioned job turns into any difference at all, so --approximate leaves
+// out the jobs where the CPU's own result moves as far for such a change of what goes in.
+//
+// Usage: cuda_parity_test <MaterialX libraries folder> <cuda_parity_kernels.ptx> [--approximate] [--verbose]
 // Exit code 77 (skipped) on a machine without a CUDA device.
 #include "material_cases.h"
 
 #include "cuda_parity_jobs.h"
 #include "device/cpu/cpu_textures.h"
 #include "device/optix/cuda_api.h"
+#include "device/optix/texture_array.h"
 
 #include <MaterialXFormat/Util.h>
+
+#include <optix_function_table_definition.h>
 
 #include <algorithm>
 #include <cmath>
@@ -30,6 +38,7 @@ namespace ucr::parity {
 namespace {
 
 bool gVerbose = false;
+bool gApproximate = false;  // the GPU's division and square roots
 int gFailures = 0;
 
 // ---------------------------------------------------------------------------------------------
@@ -167,6 +176,9 @@ struct Random
 // A different outcome, not a different number: another lobe sampled, a hit against a miss.
 const double kOtherOutcome = 1e30;
 
+// The share of jobs that may be left out as ill-conditioned (illConditioned).
+const double kAllowedExcused = 0.02;
+
 // How far two values are apart, relative to their size where that is above the floor.
 double apart(float a, float b, double floor)
 {
@@ -175,6 +187,29 @@ double apart(float a, float b, double floor)
     if (std::isinf(a) || std::isinf(b))
         return a == b ? 0.0 : kOtherOutcome;
     return std::fabs(double(a) - double(b)) / std::max({std::fabs(double(a)), std::fabs(double(b)), floor});
+}
+
+// The other values a last bit or two away from v, or v itself. A 0 or a 1 stays: off, or all of it.
+void nudge(Random& random, float* v, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+    {
+        const int steps = v[i] == 0.0f || v[i] == 1.0f ? 0 : int(random.bits() % 5u) - 2;
+        for (int s = 0; s < std::abs(steps); ++s)
+            v[i] = std::nextafter(v[i], steps > 0 ? INFINITY : -INFINITY);
+    }
+}
+
+// Whether the CPU's own result moves at least half as far as the GPU is from it, when what goes in
+// changes by a last bit or two: difference(random) is how far one such change moves it.
+template <typename Difference>
+bool illConditioned(size_t job, double found, const Difference& difference)
+{
+    Random random(0x9e37u + job);
+    for (int i = 0; i < 64; ++i)
+        if (difference(random) >= 0.5 * found)
+            return true;
+    return false;
 }
 
 struct Tally
@@ -188,7 +223,7 @@ struct Tally
     // other way, which makes a different sample.
     double allowedFraction;
     double looseTolerance;
-    size_t jobs = 0, beyond = 0, exact = 0, otherOutcome = 0;
+    size_t jobs = 0, beyond = 0, exact = 0, otherOutcome = 0, excused = 0;
     double worst = 0.0, worstBeyond = 0.0;
     std::vector<size_t> beyondJobs;  // the first few, for --verbose
 
@@ -210,16 +245,26 @@ struct Tally
         else
             worstBeyond = std::max(worstBeyond, difference);
     }
+    // One beyond the tolerance that the CPU does not settle either (illConditioned).
+    void excuse()
+    {
+        ++jobs;
+        ++excused;
+    }
     void report()
     {
         const double fraction = jobs ? double(beyond) / double(jobs) : 0.0;
-        const bool pass = jobs != 0 && fraction <= allowedFraction && worstBeyond <= looseTolerance;
+        const bool pass = jobs != 0 && fraction <= allowedFraction && worstBeyond <= looseTolerance &&
+                          double(excused) <= kAllowedExcused * double(jobs);
         std::printf("%-9s %6zu jobs, %6.2f%% bit-identical, largest difference %.1e (tolerance %.0e)", family, jobs,
                     jobs ? 100.0 * double(exact) / double(jobs) : 0.0, worst, tolerance);
         if (beyond != 0 || allowedFraction > 0.0)
             std::printf("; %zu beyond it (%.3f%%, allowed %.3f%%), largest %.1e (allowed %.0e), %zu with another "
                         "outcome",
                         beyond, 100.0 * fraction, 100.0 * allowedFraction, worstBeyond, looseTolerance, otherOutcome);
+        if (gApproximate && allowedFraction > 0.0)
+            std::printf("; %zu ill-conditioned (%.3f%%, allowed %.3f%%)", excused,
+                        jobs ? 100.0 * double(excused) / double(jobs) : 0.0, 100.0 * kAllowedExcused);
         std::printf("  %s\n", pass ? "ok" : "FAIL");
         if (!pass)
             ++gFailures;
@@ -295,7 +340,20 @@ void runBsdfFamily(Gpu& gpu, const char* family, const char* kernel, const std::
     for (size_t i = 0; i < jobs.size(); ++i)
     {
         const ParityBsdfResult cpu = onCpu(jobs[i]);
-        tally.add(i, apartBsdf(cpu, fromGpu[i]), std::memcmp(&cpu, &fromGpu[i], sizeof(cpu)) == 0);
+        const double found = apartBsdf(cpu, fromGpu[i]);
+        const auto moves = [&](Random& random) {
+            ParityBsdfJob job = jobs[i];
+            nudge(random, job.p, std::size(job.p));
+            nudge(random, job.wo, 3);
+            nudge(random, job.wi, 3);
+            nudge(random, job.n, 3);
+            nudge(random, job.curve, 3);
+            return apartBsdf(cpu, onCpu(job));
+        };
+        if (gApproximate && found > tolerance && illConditioned(i, found, moves))
+            tally.excuse();
+        else
+            tally.add(i, found, std::memcmp(&cpu, &fromGpu[i], sizeof(cpu)) == 0);
     }
     tally.report();
     if (gVerbose)
@@ -403,6 +461,21 @@ void testHair(Gpu& gpu)
 // ---------------------------------------------------------------------------------------------
 // Lights.
 
+double apartLight(const ParityLightResult& a, const ParityLightResult& b)
+{
+    double worst = a.delta != b.delta || a.hit != b.hit ? kOtherOutcome : 0.0;
+    for (int c = 0; c < 3; ++c)
+    {
+        worst = std::max(worst, apart(a.direction[c], b.direction[c], 1.0));
+        worst = std::max(worst, apart(a.radiance[c], b.radiance[c], 1e-3));
+        worst = std::max(worst, apart(a.hitRadiance[c], b.hitRadiance[c], 1e-3));
+    }
+    worst = std::max(worst, apart(a.distance, b.distance, 1e-3));
+    worst = std::max(worst, apart(a.pdf, b.pdf, 1e-3));
+    worst = std::max(worst, apart(a.hitT, b.hitT, 1e-3));
+    return std::max(worst, apart(a.hitPdf, b.hitPdf, 1e-3));
+}
+
 void testLights(Gpu& gpu)
 {
     Random random(4);
@@ -453,7 +526,7 @@ void testLights(Gpu& gpu)
             light.coneAngle = random.chance(0.3f) ? pi : random.in(0.3f, 1.5f);
             light.coneSmoothStart = light.coneAngle * random.unit();
         }
-        light.cosHalfAngle = random.chance(0.3f) ? 1.0f : std::cos(random.in(0.002f, 0.2f));
+        light.oneMinusCosHalfAngle = random.chance(0.3f) ? 0.0f : 1.0f - std::cos(random.in(0.002f, 0.2f));
         light.power = 1.0f;
         light.texture = UCR_LIGHT_NO_TEXTURE;
         light.emitter = UCR_NO_EMITTER;
@@ -484,18 +557,23 @@ void testLights(Gpu& gpu)
     for (size_t i = 0; i < jobs.size(); ++i)
     {
         const ParityLightResult cpu = parity_light(jobs[i]), &g = fromGpu[i];
-        double worst = cpu.delta != g.delta || cpu.hit != g.hit ? kOtherOutcome : 0.0;
-        for (int c = 0; c < 3; ++c)
-        {
-            worst = std::max(worst, apart(cpu.direction[c], g.direction[c], 1.0));
-            worst = std::max(worst, apart(cpu.radiance[c], g.radiance[c], 1e-3));
-            worst = std::max(worst, apart(cpu.hitRadiance[c], g.hitRadiance[c], 1e-3));
-        }
-        worst = std::max(worst, apart(cpu.distance, g.distance, 1e-3));
-        worst = std::max(worst, apart(cpu.pdf, g.pdf, 1e-3));
-        worst = std::max(worst, apart(cpu.hitT, g.hitT, 1e-3));
-        worst = std::max(worst, apart(cpu.hitPdf, g.hitPdf, 1e-3));
-        tally.add(i, worst, std::memcmp(&cpu, &g, sizeof(cpu)) == 0);
+        const double found = apartLight(cpu, g);
+        const auto moves = [&](Random& random) {
+            ParityLightJob job = jobs[i];
+            nudge(random, job.p, 3);
+            nudge(random, job.d, 3);
+            nudge(random, job.light.position, 3);
+            nudge(random, job.light.axisU, 3);
+            nudge(random, job.light.axisV, 3);
+            nudge(random, job.light.normal, 3);
+            nudge(random, &job.light.halfU, 1);
+            nudge(random, &job.light.halfV, 1);
+            return apartLight(cpu, parity_light(job));
+        };
+        if (gApproximate && found > tally.tolerance && illConditioned(i, found, moves))
+            tally.excuse();
+        else
+            tally.add(i, found, std::memcmp(&cpu, &g, sizeof(cpu)) == 0);
     }
     tally.report();
     if (gVerbose)
@@ -738,6 +816,148 @@ void testTextures(Gpu& gpu)
         std::printf("          %zu of %zu lookups found texels\n", found, jobs.size());
 }
 
+// The same in the GPU's texture hardware (texture_objects.h), which OptiX renders with, on the arrays and
+// samplers the device makes of an image. It blends texels and levels in steps of 1/256, so what a lookup
+// may be off by is a share of what the texels differ by. At the centre of a texel there is nothing to blend,
+// but it decodes sRGB with fewer bits than the CPU: off by less than half of what a byte's last step is, and
+// to neither side on average.
+void testTextureHardware(Gpu& gpu)
+{
+    Random random(6);
+    struct Shape
+    {
+        int width, height;
+    };
+    const Shape shapes[] = {{37, 23}, {64, 64}, {16, 8}, {1, 1}, {5, 131}};
+    const ucr::TextureImage::Format formats[] = {
+        ucr::TextureImage::Format::R8,          ucr::TextureImage::Format::R8Srgb,
+        ucr::TextureImage::Format::Rg8,         ucr::TextureImage::Format::Rgba8,
+        ucr::TextureImage::Format::Rgba8Srgb,   ucr::TextureImage::Format::R16Float,
+        ucr::TextureImage::Format::Rg16Float,   ucr::TextureImage::Format::Rgba16Float,
+        ucr::TextureImage::Format::Rgba32Float,
+    };
+
+    std::vector<ucr::CpuTexture> cpuImages;
+    std::vector<std::unique_ptr<ucr::optix::TextureArray>> arrays;
+    std::vector<UcrTextureGpu> hostTable;
+    std::vector<UcrTextureOptix> table;
+    std::vector<double> range;  // of an image's values
+    for (const ucr::TextureImage::Format format : formats)
+        for (const Shape& shape : shapes)
+        {
+            ucr::TextureImage image;
+            image.width = shape.width;
+            image.height = shape.height;
+            image.format = format;
+            const auto texels =
+                std::make_shared<const std::vector<uint8_t>>(randomTexels(random, format, shape.width, shape.height));
+            image.reload = [texels] { return *texels; };
+            cpuImages.push_back({texels, shape.width, shape.height, format, ucr::buildTextureMipChain(image)});
+            arrays.push_back(std::make_unique<ucr::optix::TextureArray>());
+            std::string why;
+            if (!arrays.back()->create(image, *texels, &why))
+            {
+                std::fprintf(stderr, "%s\n", why.c_str());
+                ++gFailures;
+                return;
+            }
+            UcrTextureGpu host = {};
+            host.handle = hostTable.size();
+            host.flags = UCR_TEXTURE_LOADED;
+            hostTable.push_back(host);
+            UcrTextureOptix entry = {};
+            entry.flags = host.flags;
+            arrays.back()->describe(&entry);
+            table.push_back(entry);
+            range.push_back(format == ucr::TextureImage::Format::Rgba32Float ? 52.0
+                            : format >= ucr::TextureImage::Format::R16Float  ? 4.0
+                                                                             : 1.0);
+        }
+    const uint32_t udimId = uint32_t(table.size());
+    {
+        UcrTextureGpu host = {};
+        host.flags = UCR_TEXTURE_UDIM;
+        host.udimCount = 12;
+        hostTable.push_back(host);
+        UcrTextureOptix entry = {};
+        entry.flags = host.flags;
+        entry.udimCount = host.udimCount;
+        table.push_back(entry);
+        range.push_back(1.0);
+    }
+
+    std::vector<ParityTextureJob> jobs(60000);
+    for (size_t i = 0; i < jobs.size(); ++i)
+    {
+        ParityTextureJob& job = jobs[i];
+        std::memset(&job, 0, sizeof(job));
+        job.id = random.chance(0.1f) ? udimId : random.bits() % udimId;
+        job.addrU = random.bits() % 4u;
+        job.addrV = random.chance(0.5f) ? job.addrU : random.bits() % 4u;
+        if (i % 2 == 0 && job.id != udimId)
+        {
+            // The centre of a texel, in some repeat of the image.
+            const ucr::CpuTexture& image = cpuImages[job.id];
+            const uint32_t x = random.bits() % uint32_t(image.width), y = random.bits() % uint32_t(image.height);
+            job.u = (float(x) + 0.5f) / float(image.width) + float(int(random.bits() % 5u) - 2);
+            job.v = (float(y) + 0.5f) / float(image.height) + float(int(random.bits() % 5u) - 2);
+            continue;
+        }
+        job.u = job.id == udimId ? random.in(-0.5f, 10.5f) : random.in(-2.5f, 3.5f);
+        job.v = job.id == udimId ? random.in(-0.5f, 2.5f) : random.in(-2.5f, 3.5f);
+        if (random.chance(0.7f))
+        {
+            const float size = std::pow(10.0f, random.in(-3.0f, 0.5f));
+            job.dUvDx[0] = random.in(-1.0f, 1.0f) * size;
+            job.dUvDx[1] = random.in(-1.0f, 1.0f) * size;
+            job.dUvDy[0] = random.in(-1.0f, 1.0f) * size;
+            job.dUvDy[1] = random.in(-1.0f, 1.0f) * size;
+            job.lodBias = random.chance(0.5f) ? 0.0f : random.in(-1.5f, 1.5f);
+        }
+    }
+    jobs[1].u = NAN;
+    jobs[3].v = INFINITY;
+
+    UcrOptixTextures deviceTextures = {};
+    deviceTextures.table = reinterpret_cast<const UcrTextureOptix*>(uintptr_t(gpu.upload(table)));
+    deviceTextures.count = uint32_t(table.size());
+    uint32_t count = uint32_t(jobs.size());
+    CUdeviceptr dJobs = gpu.upload(jobs), dTextures = gpu.upload(&deviceTextures, sizeof(deviceTextures));
+    CUdeviceptr dOut = gpu.allocate(jobs.size() * sizeof(ParityTextureResult));
+    gpu.launch("parity_texture_hardware_kernel", count, {&dJobs, &dOut, &count, &dTextures});
+    const std::vector<ParityTextureResult> fromGpu = gpu.download<ParityTextureResult>(dOut, jobs.size());
+
+    ucr::CpuTextures production{hostTable.data(), uint32_t(hostTable.size()), cpuImages.data()};
+    Tally centres{"texels", 1e-4, 0.0, 0.0}, srgb{"srgb", 0.5 * 2.28 / 255.0, 0.0, 0.0},
+        blends{"blends", 1.0 / 100.0, 0.0, 0.0};
+    double bias = 0.0;
+    for (size_t i = 0; i < jobs.size(); ++i)
+    {
+        const ParityTextureJob& job = jobs[i];
+        float out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const bool has = production.sample(job.id, job.u, job.v, job.addrU, job.addrV,
+                                           ucr_make_float2(job.dUvDx[0], job.dUvDx[1]),
+                                           ucr_make_float2(job.dUvDy[0], job.dUvDy[1]), job.lodBias, out);
+        const ParityTextureResult& g = fromGpu[i];
+        double worst = has != (g.found != 0u) ? kOtherOutcome : 0.0;
+        for (int c = 0; c < 4; ++c)
+            worst = std::max(worst, std::abs(double(out[c]) - double(g.rgba[c])) / range[job.id]);
+        const bool centre = i % 2 == 0 && job.id != udimId;
+        const bool decoded = centre && (cpuImages[job.id].format == ucr::TextureImage::Format::R8Srgb ||
+                                        cpuImages[job.id].format == ucr::TextureImage::Format::Rgba8Srgb);
+        if (decoded)
+            bias += double(g.rgba[0]) - double(out[0]);
+        (decoded ? srgb : centre ? centres : blends).add(i, worst, has && std::memcmp(out, g.rgba, sizeof(out)) == 0);
+    }
+    centres.report();
+    srgb.report();
+    blends.report();
+    bias /= double(std::max<size_t>(srgb.jobs, 1));
+    if (std::abs(bias) > 2e-4)
+        ++gFailures;
+    std::printf("          sRGB decoded in hardware is off by %.1e on average (allowed 2e-04)\n", bias);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Material programs: every MaterialX nodedef with numeric outputs that the oracle tests, its
 // inputs fed through primvars so nothing folds away.
@@ -855,10 +1075,15 @@ int main(int argc, char** argv)
 {
     if (argc < 3)
     {
-        std::fprintf(stderr, "usage: cuda_parity_test <MaterialX libraries folder> <cuda_parity_kernels.ptx> [--verbose]\n");
+        std::fprintf(stderr, "usage: cuda_parity_test <MaterialX libraries folder> <cuda_parity_kernels.ptx> "
+                             "[--approximate] [--verbose]\n");
         return 2;
     }
-    gVerbose = argc > 3 && std::string(argv[3]) == "--verbose";
+    for (int i = 3; i < argc; ++i)
+    {
+        gVerbose = gVerbose || std::string(argv[i]) == "--verbose";
+        gApproximate = gApproximate || std::string(argv[i]) == "--approximate";
+    }
 
     Gpu gpu;
     const int opened = gpu.open(argv[2]);
@@ -875,6 +1100,7 @@ int main(int argc, char** argv)
     testHair(gpu);
     testLights(gpu);
     testTextures(gpu);
+    testTextureHardware(gpu);
     const int materials = testMaterials(gpu, argv[1]);
     if (materials != 0)
         return materials;

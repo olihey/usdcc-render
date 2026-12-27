@@ -79,6 +79,34 @@ private:
     size_t _bytes = 0;
 };
 
+// Host memory that the GPU copies into by itself, without a detour through the driver's own: almost
+// twice as fast. Large arrays, and those the driver has no such memory for, are ordinary memory.
+class HostMemory
+{
+public:
+    HostMemory() = default;
+    ~HostMemory() { release(); }
+    HostMemory(const HostMemory&) = delete;
+    HostMemory& operator=(const HostMemory&) = delete;
+
+    // Memory of this size; what was in it is not kept, unless it had the size already. Its context has to
+    // be current, here and when it is freed.
+    void resize(size_t bytes);
+    void release();
+    size_t bytes() const { return _bytes; }
+    // Null when there is none.
+    template <typename T>
+    T* as() const
+    {
+        return static_cast<T*>(_data);
+    }
+
+private:
+    void* _data = nullptr;
+    size_t _bytes = 0;
+    bool _pinned = false;
+};
+
 template <typename T>
 T* devicePointer(CUdeviceptr ptr)
 {

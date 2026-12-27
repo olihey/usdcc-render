@@ -302,11 +302,6 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const int width = region.GetWidth();
     const int height = region.GetHeight();
 
-    // What the last frame left to be read is gone once the film moves on.
-    for (HdUcrRenderBuffer* buffer : buffers)
-        if (buffer)
-            buffer->SetPending(nullptr);
-
     _renderDelegate->ApplySceneRenderSettings();
     const std::string denoise =
         _renderDelegate->GetRenderSetting<std::string>(HdUcrSettingsTokens->denoise, std::string("off"));
@@ -376,7 +371,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     std::vector<std::string> gathered = filmAovs;
     gathered.push_back("cryptomatte " + std::to_string(cryptoMask));
 
-    ucr::Device* device = _renderDelegate->AcquireDevice();
+    const std::shared_ptr<ucr::Device> device = _renderDelegate->AcquireDevice();
     HdCamera const* camera = renderPassState->GetCamera();
     const HdUcrShutter shutter = _renderDelegate->GetShutter(camera);
     // The projection maps the data window to NDC [-1, 1], as Storm's viewport does.
@@ -460,7 +455,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
 
     const unsigned int settingsVersion = _renderDelegate->GetRenderSettingsVersion();
     const float frame = _renderDelegate->GetCurrentFrame();
-    const bool restart = device != _device || scene->version != _sceneVersion ||
+    const bool restart = device.get() != _device || scene->version != _sceneVersion ||
                          settingsVersion != _settingsVersion || worldToClip != _worldToClip ||
                          shutter != _shutter || frame != _frame || cameraMotion != _cameraMotion ||
                          !std::equal(lens, lens + 4, _lens) ||
@@ -468,11 +463,11 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
                          !std::equal(ndc, ndc + 4, _ndc);
     // What changed is the view or the scene of an image already on screen: someone is working
     // on it. (A new size or setting, or the first image, goes to the film at once.)
-    const bool edited = restart && device == _device && settingsVersion == _settingsVersion &&
+    const bool edited = restart && device.get() == _device && settingsVersion == _settingsVersion &&
                         region == _region && _filmAovs == gathered;
     if (restart)
     {
-        _device = device;
+        _device = device.get();
         _sceneVersion = scene->version;
         _settingsVersion = settingsVersion;
         _worldToClip = worldToClip;
@@ -496,6 +491,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _checkSamples = 0;
         _checkCare = ucr::Denoiser::Care::Quick;
         _samples = 0;
+        _batch = 1;
+        _sampleSeconds = 0.0;
         _allStopped = false;
         _renderSeconds = 0.0;
         _settleFrames = 0;
@@ -534,6 +531,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.fireflyReweight =
         _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->fireflyReweight, false);
     request.pathGuiding = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->pathGuiding, false);
+    request.fastBsdf = _renderDelegate->GetRenderSetting<std::string>(
+                           HdUcrSettingsTokens->bsdf, TfGetenv("UCR_BSDF", "fast")) == "fast";
     request.deepPass = _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->deepPass, true);
     static const int deepPassMin = TfGetenvInt("UCR_DEEP_PASS_MIN", int(request.deepPassMin));
     request.deepPassMin = uint32_t(std::max(0, deepPassMin));
@@ -585,7 +584,18 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     // Samples until the time budget is spent, so the viewport stays responsive; at least one
     // per call, so the image always moves on.
     const auto start = std::chrono::steady_clock::now();
+    const auto spent = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    };
     bool rendered = false;
+    // What the last frame left to be read is gone once the film moves on.
+    const auto render = [&] {
+        if (!rendered)
+            for (HdUcrRenderBuffer* buffer : buffers)
+                if (buffer)
+                    buffer->SetPending(nullptr);
+        return device->render(request);
+    };
     if (interactiveFrame)
     {
         // One frame a call: what moves next is a frame away.
@@ -593,7 +603,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         request.sampleIndex = _interactiveFrames;
         const GfMatrix4d viewToClip = renderPassState->GetProjectionMatrix();
         std::copy(viewToClip.data(), viewToClip.data() + 16, request.viewToClip);
-        if (!device->render(request))
+        if (!render())
         {
             // With capture the backend may not be ready yet (Metal makes its upscaler in the
             // background): the next call tries again.
@@ -635,13 +645,19 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     while (!capture && !interactiveFrame && _samples < maxSamples && !_allStopped && !_denoisedConverged)
     {
         request.sampleIndex = _samples;
-        request.samplesPerPixel = 1;
+        // As many at once as the rest of the budget has room for, going by the last ones; not many
+        // more than those, as the first samples say little about the next.
+        const double before = spent();
+        const double room = _sampleSeconds > 0.0 ? (budgetMs * 1e-3 - before) / _sampleSeconds : 1.0;
+        const uint32_t most = std::min({device->samplesAtOnce(), _batch * 4u, maxSamples - _samples});
+        _batch = uint32_t(std::clamp(room, 1.0, double(most)));
+        request.samplesPerPixel = _batch;
         // One sample of the image, or its last where it has fewer.
         request.gpuTrace = !gpuTrace.empty() && int(_samples) == std::min(gpuTraceSample, int(maxSamples) - 1)
                                ? gpuTrace
                                : std::string();
         const auto callStart = std::chrono::steady_clock::now();
-        if (!device->render(request))
+        if (!render())
         {
             TF_WARN("usdcc Render: the %s backend failed to render a frame",
                     ucr::backendName(device->backend()));
@@ -649,8 +665,12 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         }
         if (profile > 0)
         {
-            _bench.call.push_back(
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - callStart).count());
+            // One entry a sample, also where a call renders several.
+            const uint32_t took = std::max(device->samplesRendered(), 1u);
+            const double call =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - callStart).count();
+            for (uint32_t i = 0; i < took; ++i)
+                _bench.call.push_back(call / took);
             if (const ucr::FrameTiming* timing = device->timing())
             {
                 _bench.wall.push_back(timing->wallMs);
@@ -673,38 +693,40 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
             }
         }
         rendered = true;
-        _samples += request.samplesPerPixel;
+        _samples += device->samplesRendered();
         _allStopped = device->activePixels() == 0;
-        const auto elapsed = std::chrono::steady_clock::now() - start;
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() >= budgetMs)
+        const double after = spent();
+        _sampleSeconds = (after - before) / double(std::max(device->samplesRendered(), 1u));
+        if (after * 1e3 >= double(budgetMs))
             break;
     }
     const bool wasConverged = _converged && !restart;
     const bool canFinish = _refinedView == _lastView;
     const bool sampled = _samples >= maxSamples || _allStopped || _denoisedConverged;
     _converged = capture ? _settleFrames == 0 : sampled && canFinish;
-    const ucr::FilmView film = device->film();
     bool newlyDenoised = false;
     if (viewportDenoise && !interactiveFrame && _samples >= request.blendSamples)
     {
         const bool noisyGuides = std::any_of(lens, lens + 4, [](float axis) { return axis != 0.0f; }) ||
                                  !scene->motion.empty() || !cameraMotion.empty() || !scene->volumeInstances.empty();
-        newlyDenoised = _DenoiseViewport(film, albedoChannel, normalChannel, noisyGuides, noiseThreshold, minSamples,
-                                         canFinish && !denoising, _converged && !denoising);
+        newlyDenoised = _DenoiseViewport(*device, width, height, channels.size(), albedoChannel, normalChannel,
+                                         noisyGuides, noiseThreshold, minSamples, canFinish && !denoising,
+                                         _converged && !denoising);
         // The image is not finished before it has been denoised for good.
         if (!denoising && _viewportDenoiser->state() != ucr::ViewportDenoiser::State::Failed)
             _converged = (_samples >= maxSamples || _allStopped || _denoisedConverged) && canFinish &&
                          _submittedFinished && _viewport && _viewportSamples == _samples;
     }
-    if (denoising && _converged && _denoised.empty() && film.aovs && request.debugView == UCR_DEBUG_VIEW_NONE)
-        _Denoise(film, channels, albedoChannel, normalChannel, denoise == "all");
+    if (denoising && _converged && _denoised.empty() && !channels.empty() && request.debugView == UCR_DEBUG_VIEW_NONE)
+        _Denoise(device->film(ucr::kFilmColor | ucr::kFilmAovs), channels, albedoChannel, normalChannel,
+                 denoise == "all");
     {
         HdUcrRenderDelegate::Progress progress;
         progress.samples = _samples;
         progress.maxSamples = maxSamples;
         progress.activePixels = device->activePixels();
         progress.pixels = int64_t(width) * height;
-        progress.seconds = _renderSeconds + std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        progress.seconds = _renderSeconds + spent();
         progress.converged = _converged;
         progress.sceneUpdateMs = sceneUpdateMs;
         progress.deviceUpdateMs = deviceUpdateMs;
@@ -715,7 +737,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         progress.denoiseMs = _viewport && _denoiseMs == 0.0 ? _viewportDenoiser->milliseconds() : _denoiseMs;
         progress.denoisedSamples = !_denoised.empty() ? _samples : _viewport ? _viewportSamples : 0u;
         if (profile > 0 || countPaths)
-            progress.bench = _BenchStats(_bench, device, scene.get(), ablate);
+            progress.bench = _BenchStats(_bench, device.get(), scene.get(), ablate);
         if (capture && _interactiveFrames > 0)
         {
             const ucr::InteractiveCaptureView kept = device->interactiveCapture();
@@ -743,7 +765,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _renderDelegate->SetProgress(progress);
     }
     if (!interactiveFrame)
-        _renderSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        _renderSeconds += spent();
     static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
     if (verbose && _converged && !wasConverged)
         TF_STATUS("usdcc Render: %ux%u, %u samples in %.3f s, %.2f ms per sample, %lld pixels "
@@ -757,49 +779,74 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const bool hold = viewportDenoise && !interactiveFrame && _fadeFromInteractive && !_fades && !_viewport &&
                       _viewportDenoiser->state() == ucr::ViewportDenoiser::State::Ready;
 
+    // The film's own images are copied from the device when the buffer is read: most frames on the way to a
+    // finished image never are. An interactive frame is for the screen, and its film goes on to be the next.
+    const auto later = [&](HdUcrRenderBuffer* buffer, uint32_t parts, auto&& write) {
+        const auto copy = [device, buffer, region, parts, write] {
+            const ucr::FilmView film = device->film(parts);
+            if (film.width == region.GetWidth() && film.height == region.GetHeight())
+                write(film);
+        };
+        if (interactiveFrame)
+            copy();
+        else
+            buffer->SetPending(copy);
+    };
     for (size_t i = 0; i < bindings.size(); ++i)
     {
         HdUcrRenderBuffer* buffer = buffers[i];
         if (!buffer)
             continue;
         TfToken const& aov = bindings[i].aovName;
-        const bool sameSize = int(buffer->GetWidth()) == bufferWidth && int(buffer->GetHeight()) == bufferHeight &&
-                              film.width == width && film.height == height;
+        const bool sameSize = int(buffer->GetWidth()) == bufferWidth && int(buffer->GetHeight()) == bufferHeight;
+        const bool color = sameSize && aov == HdAovTokens->color;
+        if (color && hold)
+        {
+            buffer->SetConverged(_converged);
+            continue;
+        }
+        buffer->SetPending(nullptr);
         if (restart && region != wholeBuffer)
             buffer->Fill(bindings[i].clearValue);
-        if (sameSize && aov == HdAovTokens->color)
-        {
-            if (!hold)
-                buffer->WriteFloats(!_denoised.empty() ? _denoised.data() : _viewport ? _viewport : film.color, region, 4);
-        }
+        if (color && (!_denoised.empty() || _viewport))
+            buffer->WriteFloats(!_denoised.empty() ? _denoised.data() : _viewport, region, 4);
+        else if (color)
+            later(buffer, ucr::kFilmColor,
+                  [buffer, region](ucr::FilmView const& film) { buffer->WriteFloats(film.color, region, 4); });
         else if (sameSize && aov == HdAovTokens->depth)
-            buffer->WriteFloats(film.depth, region, 1);
-        else if (sameSize && aov == HdAovTokens->primId)
-            buffer->WriteInts(film.primId, region);
-        else if (sameSize && aov == HdAovTokens->instanceId)
-            buffer->WriteInts(film.instanceId, region);
-        else if (sameSize && aov == HdAovTokens->elementId)
-            buffer->WriteInts(film.elementId, region);
-        else if (sameSize && film.aovs && bindingChannels[i] < channels.size())
+            later(buffer, ucr::kFilmIds,
+                  [buffer, region](ucr::FilmView const& film) { buffer->WriteFloats(film.depth, region, 1); });
+        else if (sameSize &&
+                 (aov == HdAovTokens->primId || aov == HdAovTokens->instanceId || aov == HdAovTokens->elementId))
+        {
+            const auto ids = aov == HdAovTokens->primId       ? &ucr::FilmView::primId
+                             : aov == HdAovTokens->instanceId ? &ucr::FilmView::instanceId
+                                                              : &ucr::FilmView::elementId;
+            later(buffer, ucr::kFilmIds,
+                  [buffer, region, ids](ucr::FilmView const& film) { buffer->WriteInts(film.*ids, region); });
+        }
+        else if (sameSize && bindingChannels[i] < channels.size())
         {
             const size_t channel = bindingChannels[i];
             const std::shared_ptr<const std::vector<float>> cleaned =
                 channel < _denoisedAovs.size() ? _denoisedAovs[channel] : nullptr;
             const uint32_t type = channels[channel].type;
             const int components = names[i].components;
-            buffer->SetPending([buffer, film, region, channel, type, components, cleaned] {
-                if (cleaned)
-                    buffer->WriteFloats(cleaned->data(), region, 4);
-                else
-                    buffer->WriteFloats(ReadChannel(film, uint32_t(channel), type, components).data(), region,
-                                        components);
-            });
+            if (cleaned)
+                buffer->SetPending([buffer, region, cleaned] { buffer->WriteFloats(cleaned->data(), region, 4); });
+            else
+                later(buffer, ucr::kFilmAovs, [buffer, region, channel, type, components](ucr::FilmView const& film) {
+                    if (film.aovs && channel < film.aovCount)
+                        buffer->WriteFloats(ReadChannel(film, uint32_t(channel), type, components).data(), region,
+                                            components);
+                });
         }
-        else if (sameSize && film.crypto && names[i].kind == ucr::AovName::Kind::Crypto)
+        else if (sameSize && names[i].kind == ucr::AovName::Kind::Crypto)
         {
             const uint32_t layer = names[i].layer, rank = names[i].rank;
-            buffer->SetPending([buffer, film, region, layer, rank] {
-                buffer->WriteFloats(ReadCrypto(film, layer, rank).data(), region, 4);
+            later(buffer, ucr::kFilmCrypto, [buffer, region, layer, rank](ucr::FilmView const& film) {
+                if (film.crypto && (film.cryptoMask >> layer & 1u) != 0u)
+                    buffer->WriteFloats(ReadCrypto(film, layer, rank).data(), region, 4);
             });
         }
         else
@@ -808,8 +855,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     }
 }
 
-bool HdUcrRenderPass::_DenoiseViewport(ucr::FilmView const& film, size_t albedo, size_t normal, bool noisyGuides,
-                                        float noiseThreshold, uint32_t minSamples, bool canFinish, bool finished)
+bool HdUcrRenderPass::_DenoiseViewport(ucr::Device const& device, int width, int height, size_t channels, size_t albedo,
+                                       size_t normal, bool noisyGuides, float noiseThreshold, uint32_t minSamples,
+                                       bool canFinish, bool finished)
 {
     using State = ucr::ViewportDenoiser::State;
     using Care = ucr::Denoiser::Care;
@@ -829,12 +877,12 @@ bool HdUcrRenderPass::_DenoiseViewport(ucr::FilmView const& film, size_t albedo,
         if (!finished && !_denoisedConverged && canFinish && noiseThreshold > 0.0f &&
             _viewportCare != Care::Finished)
         {
-            const size_t expectedSize = size_t(film.width) * size_t(film.height) * 3;
+            const size_t expectedSize = size_t(width) * size_t(height) * 3;
             if (_checkSamples == 0 || _checkCare != _viewportCare || _checkTone.size() != expectedSize)
             {
                 if (_viewportSamples >= std::max(minSamples, 16u))
                 {
-                    ToneMapRgb(image, film.width, film.height, _checkTone);
+                    ToneMapRgb(image, width, height, _checkTone);
                     _checkSamples = _viewportSamples;
                     _checkCare = _viewportCare;
                 }
@@ -843,7 +891,7 @@ bool HdUcrRenderPass::_DenoiseViewport(ucr::FilmView const& film, size_t albedo,
                      double(_viewportSamples) >= 1.4 * double(_checkSamples))
             {
                 std::vector<float> currTone;
-                if (DenoisedImagesConverged(_checkTone, image, film.width, film.height, noiseThreshold, currTone))
+                if (DenoisedImagesConverged(_checkTone, image, width, height, noiseThreshold, currTone))
                 {
                     _denoisedConverged = true;
                     finished = true;
@@ -860,7 +908,7 @@ bool HdUcrRenderPass::_DenoiseViewport(ucr::FilmView const& film, size_t albedo,
     };
     // The first image is worth a short wait, and so is the last: there is nothing else to do then.
     const auto wait = [&] { return !_viewport || finished ? kDenoiseWait : std::chrono::milliseconds(0); };
-    if (!film.aovs || std::max(albedo, normal) >= film.aovCount || !denoiser.idle(wait()))
+    if (std::max(albedo, normal) >= channels || !denoiser.idle(wait()))
         return false;
     take();
     if (denoiser.state() != State::Ready)
@@ -881,10 +929,13 @@ bool HdUcrRenderPass::_DenoiseViewport(ucr::FilmView const& film, size_t albedo,
     const bool careful = _submittedSamples >= kCarefulSamples && since >= kCarefulSeconds;
     if (finished ? _submittedFinished : !due)
         return fresh;
-    const ucr::Denoiser::Images* images = denoiser.begin(film.width, film.height);
+    const ucr::FilmView film = device.film(ucr::kFilmColor | ucr::kFilmAovs);
+    if (film.width != width || film.height != height || !film.color || !film.aovs)
+        return fresh;
+    const ucr::Denoiser::Images* images = denoiser.begin(width, height);
     if (!images)
         return fresh;
-    WorkParallelForN(size_t(film.width) * size_t(film.height), [&](size_t begin, size_t end) {
+    WorkParallelForN(size_t(width) * size_t(height), [&](size_t begin, size_t end) {
         for (size_t p = begin; p < end; ++p)
         {
             const float scale = 1.0f / float(std::max(film.sampleCount(p), 1u));
@@ -914,7 +965,7 @@ void HdUcrRenderPass::_Denoise(ucr::FilmView const& film, std::vector<UcrAovChan
     ucr::Denoiser* denoiser = albedo < channels.size() && normal < channels.size()
                                   ? _renderDelegate->AcquireDenoiser()
                                   : nullptr;
-    if (!denoiser)
+    if (!denoiser || !film.color || !film.aovs)
         return;
     const auto start = std::chrono::steady_clock::now();
     const size_t values = size_t(film.width) * size_t(film.height) * 4;

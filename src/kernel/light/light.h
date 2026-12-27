@@ -34,12 +34,32 @@ constant bool ucr_feature_cutouts =
 constant bool ucr_feature_light_walk =
     is_function_constant_defined(ucr_feature_light_walk_fc) ? ucr_feature_light_walk_fc : true;
 #else
+#ifndef ucr_feature_local_lights
 #define ucr_feature_local_lights true
+#endif
+#ifndef ucr_feature_dome_texture
 #define ucr_feature_dome_texture true
+#endif
+#ifndef ucr_feature_emitters
 #define ucr_feature_emitters true
+#endif
+#ifndef ucr_feature_cutouts
 #define ucr_feature_cutouts true
+#endif
+#ifndef ucr_feature_light_walk
 #define ucr_feature_light_walk true
 #endif
+#endif
+// What the kernels OptiX compiles for a scene leave out besides (UCR_FEATURE_LIGHT_*).
+#ifndef ucr_feature_light_type
+#define ucr_feature_light_type(type) true
+#define ucr_feature_light_shaping true
+#define ucr_feature_light_links true
+#define ucr_feature_light_response true
+#endif
+
+// Whether a light is of a type (UCR_LIGHT_*): false without looking when the scene has none.
+#define ucr_light_is(light, of) (ucr_feature_light_type(of) && (light).type == (of))
 
 // A light sample as next event estimation uses it.
 struct UcrLightSample
@@ -63,7 +83,7 @@ struct UcrLightSample
 ucr_device_fn ucr_float3 ucr_light_shaping(UcrLightGpu light, ucr_global const float* data, ucr_float3 leaving)
 {
     ucr_float3 scale = ucr_make_float3(1.0f, 1.0f, 1.0f);
-    if ((light.flags & UCR_LIGHT_SHAPED) == 0u)
+    if (!ucr_feature_light_shaping || (light.flags & UCR_LIGHT_SHAPED) == 0u)
         return scale;
     const float cosTheta = clamp(dot(leaving, ucr_light_vec(light.normal)), -1.0f, 1.0f);
     if (light.focus > 0.0f)
@@ -117,14 +137,49 @@ ucr_device_fn ucr_float3 ucr_light_shaping(UcrLightGpu light, ucr_global const f
     return scale;
 }
 
-// The solid angle a rectangle subtends from p, and what sampling it needs (Ureña et al. 2013,
-// "An area-preserving parametrization for spherical rectangles").
+// The pdf of directions uniform in a cone, from 1 - cos of its half angle. The difference has to come
+// from what the angle is made of: of a cone of a few minutes of arc, 1 less a cosine has no digits left.
+ucr_device_fn float ucr_cone_pdf(float oneMinusCos)
+{
+    return 1.0f / (2.0f * UCR_PI * oneMinusCos);
+}
+
+// A direction in such a cone round z, for u0, u1 in [0, 1).
+ucr_device_fn ucr_float3 ucr_cone_sample(float oneMinusCos, float u0, float u1)
+{
+    const float v = u0 * oneMinusCos;
+    const float sinT = sqrt(max(0.0f, v * (2.0f - v)));
+    const float phi = 2.0f * UCR_PI * u1;
+    return ucr_make_float3(cos(phi) * sinT, sin(phi) * sinT, 1.0f - v);
+}
+
+// 1 - cos of the half angle of the cone that a sphere of radius r subtends, its centre sqrt(d2) away.
+ucr_device_fn float ucr_sphere_cone(float r, float d2)
+{
+    const float sin2 = r * r / d2;
+    return sin2 / (1.0f + sqrt(max(0.0f, 1.0f - sin2)));
+}
+
+// The square of half the chord that a ray cuts from a sphere of radius r, negative where it misses:
+// toC goes from its origin to the centre, b is toC along its direction d. By the distance of the centre
+// from the ray, as a small sphere far away is lost in b * b - dot(toC, toC).
+ucr_device_fn float ucr_sphere_chord2(ucr_float3 toC, ucr_float3 d, float b, float r)
+{
+    const ucr_float3 off = toC - d * b;
+    return r * r - dot(off, off);
+}
+
+// A rectangle as seen from p, and the solid angle it subtends.
 struct UcrSphericalRect
 {
     ucr_float3 x, y, z;  // local frame: edges and the normal facing away from p
     float x0, y0, z0, x1, y1;
-    float b0, b1, k, solidAngle;
+    float solidAngle;
 };
+
+// Below this solid angle a rectangle is sampled uniformly over its area: too few digits are left of
+// the angles that sampling it by solid angle takes.
+#define UCR_RECT_BY_AREA 1e-4f
 
 ucr_device_fn UcrSphericalRect ucr_spherical_rect(UcrLightGpu light, ucr_float3 p)
 {
@@ -146,30 +201,38 @@ ucr_device_fn UcrSphericalRect ucr_spherical_rect(UcrLightGpu light, ucr_float3 
     r.y0 = dot(d, r.y);
     r.x1 = r.x0 + 2.0f * light.halfU;
     r.y1 = r.y0 + 2.0f * light.halfV;
-    const ucr_float3 v00 = ucr_make_float3(r.x0, r.y0, r.z0);
-    const ucr_float3 v01 = ucr_make_float3(r.x0, r.y1, r.z0);
-    const ucr_float3 v10 = ucr_make_float3(r.x1, r.y0, r.z0);
-    const ucr_float3 v11 = ucr_make_float3(r.x1, r.y1, r.z0);
-    const ucr_float3 n0 = normalize(cross(v00, v10));
-    const ucr_float3 n1 = normalize(cross(v10, v11));
-    const ucr_float3 n2 = normalize(cross(v11, v01));
-    const ucr_float3 n3 = normalize(cross(v01, v00));
-    const float g0 = acos(clamp(-dot(n0, n1), -1.0f, 1.0f));
-    const float g1 = acos(clamp(-dot(n1, n2), -1.0f, 1.0f));
-    const float g2 = acos(clamp(-dot(n2, n3), -1.0f, 1.0f));
-    const float g3 = acos(clamp(-dot(n3, n0), -1.0f, 1.0f));
-    r.b0 = n0.z;
-    r.b1 = n2.z;
-    r.k = 2.0f * UCR_PI - g2 - g3;
-    r.solidAngle = g0 + g1 - r.k;
+    // Two triangles, each by van Oosterom and Strackee (1983): the tangent of half its solid angle is
+    // the triple product of its corners' directions, here from the rectangle's area, over a sum of
+    // cosines. Nothing cancels, however small it is. The two angles add up in one arc tangent.
+    const float zz = r.z0 * r.z0;
+    const float i00 = 1.0f / sqrt(r.x0 * r.x0 + r.y0 * r.y0 + zz);
+    const float i10 = 1.0f / sqrt(r.x1 * r.x1 + r.y0 * r.y0 + zz);
+    const float i11 = 1.0f / sqrt(r.x1 * r.x1 + r.y1 * r.y1 + zz);
+    const float i01 = 1.0f / sqrt(r.x0 * r.x0 + r.y1 * r.y1 + zz);
+    const float xx = r.x0 * r.x1 + zz, yy = r.y0 * r.y1 + zz;
+    const float across = 1.0f + (xx + r.y0 * r.y1) * i00 * i11;
+    const float d0 = across + (xx + r.y0 * r.y0) * i00 * i10 + (yy + r.x1 * r.x1) * i10 * i11;
+    const float d1 = across + (xx + r.y1 * r.y1) * i11 * i01 + (yy + r.x0 * r.x0) * i01 * i00;
+    const float triple = -r.z0 * (4.0f * light.halfU * light.halfV) * i00 * i11;
+    const float t0 = triple * i10, t1 = triple * i01;
+    r.solidAngle = triple > 0.0f ? 2.0f * atan2(t0 * d1 + t1 * d0, d0 * d1 - t0 * t1) : 0.0f;
     return r;
 }
 
+// A point of the rectangle for a direction uniform in its solid angle (Ureña et al. 2013, "An
+// area-preserving parametrization for spherical rectangles").
 ucr_device_fn ucr_float3 ucr_spherical_rect_sample(UcrSphericalRect r, ucr_float3 p, float u, float v)
 {
-    const float au = u * r.solidAngle + r.k;
-    const float fu = (cos(au) * r.b0 - r.b1) / sin(au);
-    float cu = (fu > 0.0f ? 1.0f : -1.0f) / sqrt(fu * fu + r.b0 * r.b0);
+    // The normals of the planes through p and an edge have one component along z that counts.
+    const float zz = r.z0 * r.z0;
+    const float b0 = -r.y0 / sqrt(zz + r.y0 * r.y0);
+    const float b1 = r.y1 / sqrt(zz + r.y1 * r.y1);
+    const float b3 = -r.x0 / sqrt(zz + r.x0 * r.x0);
+    const float g2 = acos(clamp(-b1 * b3, -1.0f, 1.0f));
+    const float g3 = acos(clamp(-b3 * b0, -1.0f, 1.0f));
+    const float au = u * r.solidAngle + (2.0f * UCR_PI - g2 - g3);
+    const float fu = (cos(au) * b0 - b1) / sin(au);
+    float cu = (fu > 0.0f ? 1.0f : -1.0f) / sqrt(fu * fu + b0 * b0);
     cu = clamp(cu, -1.0f, 1.0f);
     float xu = -(cu * r.z0) / max(sqrt(1.0f - cu * cu), 1e-7f);
     xu = clamp(xu, r.x0, r.x1);
@@ -194,30 +257,26 @@ ucr_device_fn UcrLightSample ucr_light_sample(UcrLightGpu light, ucr_global cons
     s.radiance = ucr_light_vec(light.radiance);
     const ucr_float3 axis = ucr_light_vec(light.normal);
 
-    if (light.type == UCR_LIGHT_DISTANT)
+    if (ucr_light_is(light, UCR_LIGHT_DISTANT))
     {
         // A cone of directions round the light's direction (normal holds the direction
         // towards the light); a delta direction when its angle is zero.
-        if (light.cosHalfAngle >= 1.0f)
+        if (light.oneMinusCosHalfAngle <= 0.0f)
         {
             s.direction = axis;
             s.pdf = 1.0f;
             s.delta = true;
             return s;
         }
-        const float cosT = 1.0f - u0 * (1.0f - light.cosHalfAngle);
-        const float sinT = sqrt(max(0.0f, 1.0f - cosT * cosT));
-        const float phi = 2.0f * UCR_PI * u1;
-        const UcrFrame f = ucr_make_frame(axis);
-        s.direction = ucr_to_world(f, ucr_make_float3(cos(phi) * sinT, sin(phi) * sinT, cosT));
-        s.pdf = 1.0f / (2.0f * UCR_PI * (1.0f - light.cosHalfAngle));
+        s.direction = ucr_to_world(ucr_make_frame(axis), ucr_cone_sample(light.oneMinusCosHalfAngle, u0, u1));
+        s.pdf = ucr_cone_pdf(light.oneMinusCosHalfAngle);
         return s;
     }
 
     if (!ucr_feature_local_lights)
         return s;
     const ucr_float3 c = ucr_light_vec(light.position);
-    if (light.type == UCR_LIGHT_SPHERE)
+    if (ucr_light_is(light, UCR_LIGHT_SPHERE))
     {
         const ucr_float3 toC = c - p;
         const float d2 = dot(toC, toC);
@@ -237,43 +296,49 @@ ucr_device_fn UcrLightSample ucr_light_sample(UcrLightGpu light, ucr_global cons
         }
         // Uniform in the cone the sphere subtends.
         const float d = sqrt(d2);
-        const float sinMax2 = r * r / d2;
-        const float cosMax = sqrt(max(0.0f, 1.0f - sinMax2));
-        const float cosT = 1.0f - u0 * (1.0f - cosMax);
-        const float sinT = sqrt(max(0.0f, 1.0f - cosT * cosT));
-        const float phi = 2.0f * UCR_PI * u1;
-        const UcrFrame f = ucr_make_frame(toC / d);
-        s.direction = ucr_to_world(f, ucr_make_float3(cos(phi) * sinT, sin(phi) * sinT, cosT));
+        const float cone = ucr_sphere_cone(r, d2);
+        s.direction = ucr_to_world(ucr_make_frame(toC / d), ucr_cone_sample(cone, u0, u1));
         // Distance to the near side of the sphere along the direction.
         const float b = dot(toC, s.direction);
-        const float disc = max(0.0f, b * b - (d2 - r * r));
-        s.distance = b - sqrt(disc);
-        s.pdf = 1.0f / (2.0f * UCR_PI * (1.0f - cosMax));
+        s.distance = b - sqrt(max(0.0f, ucr_sphere_chord2(toC, s.direction, b, r)));
+        s.pdf = ucr_cone_pdf(cone);
         s.radiance = s.radiance * ucr_light_shaping(light, data, -s.direction);
         return s;
     }
 
-    if (light.type == UCR_LIGHT_RECT)
+    if (ucr_light_is(light, UCR_LIGHT_RECT))
     {
         // Only the -Z face emits.
         if (dot(p - c, axis) <= 0.0f)
             return s;
         const UcrSphericalRect r = ucr_spherical_rect(light, p);
-        if (!(r.solidAngle > 1e-7f))
+        if (!(r.solidAngle > 0.0f))
             return s;
-        const ucr_float3 x = ucr_spherical_rect_sample(r, p, u0, u1);
-        const ucr_float3 toX = x - p;
+        const bool byArea = r.solidAngle < UCR_RECT_BY_AREA;
+        const ucr_float3 toX =
+            byArea ? c - p + r.x * ((2.0f * u0 - 1.0f) * light.halfU) + r.y * ((2.0f * u1 - 1.0f) * light.halfV)
+                   : ucr_spherical_rect_sample(r, p, u0, u1) - p;
         s.distance = length(toX);
         s.direction = toX / s.distance;
-        s.pdf = 1.0f / r.solidAngle;
+        if (byArea)
+        {
+            const float cosL = -dot(s.direction, axis);
+            if (cosL <= 1e-6f)
+                return s;
+            s.pdf = s.distance * s.distance / (cosL * light.area);
+        }
+        else
+            s.pdf = 1.0f / r.solidAngle;
         s.radiance = s.radiance * ucr_light_shaping(light, data, -s.direction);
         return s;
     }
 
+    if (!ucr_feature_light_type(UCR_LIGHT_DISK) && !ucr_feature_light_type(UCR_LIGHT_CYLINDER))
+        return s;
     // Disk and cylinder: uniform over the emitting area, converted to solid angle.
     ucr_float3 x;
     ucr_float3 n;
-    if (light.type == UCR_LIGHT_DISK)
+    if (ucr_light_is(light, UCR_LIGHT_DISK))
     {
         if (dot(p - c, axis) <= 0.0f)
             return s;
@@ -332,7 +397,7 @@ ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data
     const ucr_float3 c = ucr_light_vec(light.position);
     const ucr_float3 axis = ucr_light_vec(light.normal);
     radiance = ucr_light_vec(light.radiance);
-    if (light.type == UCR_LIGHT_RECT || light.type == UCR_LIGHT_DISK)
+    if (ucr_light_is(light, UCR_LIGHT_RECT) || ucr_light_is(light, UCR_LIGHT_DISK))
     {
         const float denom = dot(d, axis);
         if (denom >= 0.0f)  // travelling with the emission: sees the back
@@ -343,19 +408,19 @@ ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data
         const ucr_float3 x = p + d * t - c;
         const float a = dot(x, ucr_light_vec(light.axisU)) / light.halfU;
         const float b = dot(x, ucr_light_vec(light.axisV)) / light.halfV;
-        if (light.type == UCR_LIGHT_RECT ? (fabs(a) > 1.0f || fabs(b) > 1.0f) : (a * a + b * b > 1.0f))
+        if (ucr_light_is(light, UCR_LIGHT_RECT) ? (fabs(a) > 1.0f || fabs(b) > 1.0f) : (a * a + b * b > 1.0f))
             return false;
-        if (light.type == UCR_LIGHT_RECT)
+        pdf = -denom > 1e-6f ? t * t / (-denom * light.area) : 0.0f;
+        if (ucr_light_is(light, UCR_LIGHT_RECT))
         {
             const UcrSphericalRect r = ucr_spherical_rect(light, p);
-            pdf = r.solidAngle > 1e-7f ? 1.0f / r.solidAngle : 0.0f;
+            if (!(r.solidAngle < UCR_RECT_BY_AREA))
+                pdf = 1.0f / r.solidAngle;
         }
-        else
-            pdf = t * t / (-denom * light.area);
         radiance = radiance * ucr_light_shaping(light, data, -d);
         return true;
     }
-    if (light.type == UCR_LIGHT_SPHERE)
+    if (ucr_light_is(light, UCR_LIGHT_SPHERE))
     {
         const float r = light.halfU;
         if (r <= 0.0f)
@@ -365,18 +430,17 @@ ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data
         if (d2 <= r * r * 1.0001f)
             return false;
         const float b = dot(toC, d);
-        const float disc = b * b - (d2 - r * r);
+        const float disc = ucr_sphere_chord2(toC, d, b, r);
         if (disc < 0.0f)
             return false;
         t = b - sqrt(disc);
         if (!(t > 0.0f) || t >= tMax)
             return false;
-        const float cosMax = sqrt(max(0.0f, 1.0f - r * r / d2));
-        pdf = 1.0f / (2.0f * UCR_PI * (1.0f - cosMax));
+        pdf = ucr_cone_pdf(ucr_sphere_cone(r, d2));
         radiance = radiance * ucr_light_shaping(light, data, -d);
         return true;
     }
-    if (light.type == UCR_LIGHT_CYLINDER)
+    if (ucr_light_is(light, UCR_LIGHT_CYLINDER))
     {
         // The side of a cylinder along axisU, radius halfV, length 2 halfU.
         const ucr_float3 ax = ucr_light_vec(light.axisU);
@@ -412,12 +476,14 @@ ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data
 ucr_device_fn bool ucr_distant_light_hit(UcrLightGpu light, ucr_float3 d, ucr_private ucr_float3& radiance,
                                          ucr_private float& pdf)
 {
-    if (light.type != UCR_LIGHT_DISTANT || light.cosHalfAngle >= 1.0f)
+    if (!ucr_light_is(light, UCR_LIGHT_DISTANT) || light.oneMinusCosHalfAngle <= 0.0f)
         return false;
-    if (dot(d, ucr_light_vec(light.normal)) < light.cosHalfAngle)
+    // The square of the distance between the ends of two unit vectors is 2 (1 - cos).
+    const ucr_float3 apart = d - ucr_light_vec(light.normal);
+    if (dot(apart, apart) > 2.0f * light.oneMinusCosHalfAngle)
         return false;
     radiance = ucr_light_vec(light.radiance);
-    pdf = 1.0f / (2.0f * UCR_PI * (1.0f - light.cosHalfAngle));
+    pdf = ucr_cone_pdf(light.oneMinusCosHalfAngle);
     return true;
 }
 

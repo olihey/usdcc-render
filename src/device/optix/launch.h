@@ -4,12 +4,12 @@
 // the kernels.
 #pragma once
 
+#include "device/optix/texture_objects.h"
 #include "kernel/film/aov_types.h"
 #include "kernel/film/film_types.h"
 #include "kernel/integrator/interactive_types.h"
 #include "kernel/integrator/scene_view.h"
 #include "kernel/scene/scene_types.h"
-#include "kernel/scene/texture_sample.h"
 
 // An interactive frame's own buffers (device/optix/optix_interactive.h): what it traces for the
 // denoiser at the size it is traced at, and what the denoiser made of it at its own.
@@ -45,7 +45,7 @@ struct UcrOptixLaunch
     UcrSceneView scene;
     UcrFilm film;
     UcrAovFrame aovs;
-    UcrBufferTextures textures;
+    UcrOptixTextures textures;
     uint64_t traversable;  // OptixTraversableHandle of the instances; 0 when there are none
     uint64_t solids;  // of the points and curves that are solid (optix_accel.h); 0 when there are none
     uint8_t* below;        // adaptive sampling: whether each pixel's own error is below the threshold
@@ -57,5 +57,11 @@ struct UcrOptixLaunch
     // an any-hit program, which compares the instance's whole linkMask.
     uint32_t linkAnyHit;
     uint8_t linkVisibility[32];
+    // The features (UCR_FEATURE_*) the pipeline launched is for: every one, or those of a scene and a
+    // frame alone. The film's kernels for every scene read them here (UCR_OPTIX_BOUND_FEATURES in
+    // kernels.cu), and a pipeline of theirs can have the value bound, a constant its module is
+    // compiled for; kernels compiled for a scene (kernel_compiler.h) have it from the compiler
+    // and read nothing.
+    uint32_t features;
     UcrOptixInteractive interactive;
 };

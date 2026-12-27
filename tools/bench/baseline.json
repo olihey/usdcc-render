@@ -1,0 +1,157 @@
+{
+ "optix": {
+  "date": "2026-12-24",
+  "commit": "014bd2d",
+  "machine": "RTX 4090 (driver 621.47), Ryzen 9 9950X3D (16 cores, 32 threads), Windows 11",
+  "resolution": "1280x720",
+  "stages": {
+   "m1_features": {
+    "ms_per_sample": 22.1836,
+    "first_sample_s": 0.5333,
+    "bounce_ms": 7.0701,
+    "noise": 0.0947,
+    "noise_x_ms": 2.1006
+   },
+   "m2_materials": {
+    "ms_per_sample": 26.8102,
+    "first_sample_s": 0.5231,
+    "bounce_ms": 7.1132,
+    "noise": 0.1016,
+    "noise_x_ms": 2.7239
+   },
+   "m2_patterns": {
+    "ms_per_sample": 4.8619,
+    "first_sample_s": 0.5185,
+    "bounce_ms": -0.0001,
+    "noise": 0.0,
+    "noise_x_ms": 0.0002
+   },
+   "m3_lights": {
+    "ms_per_sample": 34.7508,
+    "first_sample_s": 0.5242,
+    "bounce_ms": 11.6017,
+    "noise": 1.0924,
+    "noise_x_ms": 37.9605
+   },
+   "guiding_room": {
+    "ms_per_sample": 76.69,
+    "first_sample_s": 0.5889,
+    "bounce_ms": 12.5897,
+    "noise": 0.7647,
+    "noise_x_ms": 58.6454
+   },
+   "dispersion": {
+    "ms_per_sample": 70.3728,
+    "first_sample_s": 0.5707,
+    "bounce_ms": 0.012,
+    "noise": 2.0701,
+    "noise_x_ms": 145.6822
+   },
+   "denoise_hard": {
+    "ms_per_sample": 9.9327,
+    "first_sample_s": 0.5111,
+    "bounce_ms": 1.1711,
+    "noise": 0.0254,
+    "noise_x_ms": 0.2518
+   },
+   "chess_plain": {
+    "ms_per_sample": 27.0312,
+    "first_sample_s": 0.654,
+    "bounce_ms": 8.7259,
+    "noise": 0.5461,
+    "noise_x_ms": 14.7606
+   },
+   "chess_glass_metal": {
+    "ms_per_sample": 46.3052,
+    "first_sample_s": 0.6725,
+    "bounce_ms": 8.4441,
+    "noise": 1.1748,
+    "noise_x_ms": 54.3993
+   },
+   "chess_textured": {
+    "ms_per_sample": 33.0351,
+    "first_sample_s": 2.8829,
+    "bounce_ms": 10.1253,
+    "noise": 0.3315,
+    "noise_x_ms": 10.9508
+   },
+   "chess_textured_sss": {
+    "ms_per_sample": 41.1943,
+    "first_sample_s": 3.0184,
+    "bounce_ms": 9.7683,
+    "noise": 0.4122,
+    "noise_x_ms": 16.9814
+   }
+  },
+  "kernel": {
+   "functions": 15,
+   "entries": 9,
+   "calls": 22,
+   "intrinsic_calls": 59,
+   "largest_frame": 2400
+  }
+ },
+ "cpu": {
+  "date": "2026-12-24",
+  "commit": "014bd2d",
+  "machine": "RTX 4090 (driver 621.47), Ryzen 9 9950X3D (16 cores, 32 threads), Windows 11",
+  "resolution": "1280x720",
+  "stages": {
+   "m1_features": {
+    "ms_per_sample": 122.4917,
+    "first_sample_s": 0.322,
+    "bounce_ms": 21.4389
+   },
+   "m2_materials": {
+    "ms_per_sample": 109.5457,
+    "first_sample_s": 0.2915,
+    "bounce_ms": 15.3165
+   },
+   "m2_patterns": {
+    "ms_per_sample": 36.7243,
+    "first_sample_s": 0.2835,
+    "bounce_ms": 0.2223
+   },
+   "m3_lights": {
+    "ms_per_sample": 146.5028,
+    "first_sample_s": 0.3528,
+    "bounce_ms": 27.6139
+   },
+   "guiding_room": {
+    "ms_per_sample": 268.3556,
+    "first_sample_s": 0.3306,
+    "bounce_ms": 61.1256
+   },
+   "dispersion": {
+    "ms_per_sample": 207.1599,
+    "first_sample_s": 0.2808,
+    "bounce_ms": 0.2188
+   },
+   "denoise_hard": {
+    "ms_per_sample": 86.3118,
+    "first_sample_s": 0.3182,
+    "bounce_ms": -0.2275
+   },
+   "chess_plain": {
+    "ms_per_sample": 152.5556,
+    "first_sample_s": 0.5103,
+    "bounce_ms": 25.5889
+   },
+   "chess_glass_metal": {
+    "ms_per_sample": 193.1333,
+    "first_sample_s": 0.5917,
+    "bounce_ms": 36.8111
+   },
+   "chess_textured": {
+    "ms_per_sample": 190.0611,
+    "first_sample_s": 2.7473,
+    "bounce_ms": 33.7667
+   },
+   "chess_textured_sss": {
+    "ms_per_sample": 199.7588,
+    "first_sample_s": 2.6294,
+    "bounce_ms": 31.2278
+   }
+  }
+ }
+}

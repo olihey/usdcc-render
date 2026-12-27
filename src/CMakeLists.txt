@@ -32,6 +32,35 @@ else()
     message(STATUS "usdcc-render: no Embree beside OpenUSD: the CPU backend shows domes only")
 endif()
 
+# The kernels as C++, where a CPU render spends most of its time: MSVC inlines too little of them by
+# itself (its warning D9025 is that /Ob3 replaces the build type's /Ob2 or /Ob1). AVX2 leaves the images
+# the same to the bit, as no multiply and add are fused. A CPU without it cannot use the plugin at all,
+# not only this backend: the linker may give other files this one's copy of an inline function.
+set(_target_cpu "${CMAKE_SYSTEM_PROCESSOR}")
+if(MSVC)
+    set(_target_cpu "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")  # the other is the machine it is built on
+endif()
+set(_x64 OFF)
+if(NOT APPLE AND _target_cpu MATCHES "^(x64|AMD64|amd64|x86_64)$")
+    set(_x64 ON)
+endif()
+option(UCR_CPU_AVX2 "Compile the CPU backend for AVX2: the plugin then needs a CPU that has it" ${_x64})
+set(_cpu_options "")
+if(MSVC)
+    list(APPEND _cpu_options $<$<NOT:$<CONFIG:Debug>>:/Ob3>)
+endif()
+if(UCR_CPU_AVX2)
+    if(NOT _x64)
+        message(FATAL_ERROR "UCR_CPU_AVX2 is for Windows and Linux on x64 alone")
+    endif()
+    if(MSVC)
+        list(APPEND _cpu_options /arch:AVX2)
+    else()
+        list(APPEND _cpu_options -mavx2)
+    endif()
+endif()
+set_source_files_properties(device/cpu/cpu_device.cpp PROPERTIES COMPILE_OPTIONS "${_cpu_options}")
+
 if(UCR_ENABLE_METAL)
     option(UCR_BUILD_PIPELINE_ARCHIVE
            "Precompile generic Metal pipelines for this machine's GPU" ON)
@@ -113,17 +142,62 @@ if(UCR_ENABLE_OPTIX)
     # loads them from there. Twice: the film's programs, and those of interactive frames, which
     # compile in the background when they are first wanted (device/optix/kernels.cu).
     set(UCR_OPTIX_KERNELS "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.ptx"
-        "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_interactive.ptx")
+        "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_interactive.ptx"
+        "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.optixir")
     set(UCR_OPTIX_KERNELS "${UCR_OPTIX_KERNELS}" PARENT_SCOPE)
+    # The film's read which features a pipeline is for, so that one can be made for a scene's alone.
     ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu"
-                     "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.ptx")
+                     "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.ptx" DEFINES UCR_OPTIX_BOUND_FEATURES)
     ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu"
                      "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_interactive.ptx" DEFINES UCR_OPTIX_INTERACTIVE_PROGRAMS)
-    add_custom_target(ucr_optix_kernels ALL DEPENDS ${UCR_OPTIX_KERNELS})
+    # The film's a third time, as OptiX-IR: what a scene's features are bound in where no kernels
+    # are compiled for them, as from a package. Every function inline, without which no pipeline of
+    # OptiX-IR links (cmake/UcrCuda.cmake).
+    ucr_cuda_compile("${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu"
+                     "${UCR_PLUGIN_DIR}/hdUcr/resources/ucr_kernels.optixir" OPTIX_IR
+                     DEFINES UCR_OPTIX_BOUND_FEATURES UCR_CUDA_FORCE_INLINE)
+
+    # The kernels' sources beside them, with NVRTC's options: where a machine has the headers of
+    # OptiX, the device compiles the film's kernels for each scene's features
+    # (device/optix/kernel_compiler.h). nvrtc_local.txt says where this machine has them and NVRTC;
+    # it is not installed, and neither are the headers, which OptiX's licence keeps out of a package.
+    set(UCR_OPTIX_SOURCES "${UCR_PLUGIN_DIR}/hdUcr/resources/kernels")
+    set(UCR_OPTIX_SOURCES "${UCR_OPTIX_SOURCES}" PARENT_SCOPE)
+    file(GLOB_RECURSE _kernel_sources CONFIGURE_DEPENDS
+         "${CMAKE_CURRENT_SOURCE_DIR}/kernel/*" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openpbr/*"
+         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/oqmc/*")
+    list(APPEND _kernel_sources "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu"
+         "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/launch.h"
+         "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/texture_objects.h")
+    set(_kernel_stamp "${CMAKE_CURRENT_BINARY_DIR}/ucr_kernel_sources.stamp")
+    add_custom_command(
+        OUTPUT "${_kernel_stamp}"
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${UCR_OPTIX_SOURCES}/kernel" "${UCR_OPTIX_SOURCES}/third_party"
+                "${UCR_OPTIX_SOURCES}/device"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/kernel" "${UCR_OPTIX_SOURCES}/kernel"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openpbr"
+                "${UCR_OPTIX_SOURCES}/third_party/openpbr"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/third_party/oqmc"
+                "${UCR_OPTIX_SOURCES}/third_party/oqmc"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${UCR_OPTIX_SOURCES}/device/optix"
+        COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/kernels.cu"
+                "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/launch.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/device/optix/texture_objects.h" "${UCR_OPTIX_SOURCES}/device/optix"
+        COMMAND ${CMAKE_COMMAND} -E touch "${_kernel_stamp}"
+        DEPENDS ${_kernel_sources}
+        COMMENT "Copying the kernels' sources"
+        VERBATIM)
+    ucr_cuda_options(_nvrtc_options)
+    string(REPLACE ";" "\n" _nvrtc_options "${_nvrtc_options}")
+    file(WRITE "${UCR_OPTIX_SOURCES}/nvrtc_options.txt" "${_nvrtc_options}\n")
+    file(WRITE "${UCR_OPTIX_SOURCES}/nvrtc_local.txt" "optix=${UCR_OPTIX_INCLUDE}\nnvrtc=${UCR_NVRTC_LIBRARY}\n")
+
+    add_custom_target(ucr_optix_kernels ALL DEPENDS ${UCR_OPTIX_KERNELS} "${_kernel_stamp}")
     add_dependencies(ucr_device ucr_optix_kernels)
 
     target_sources(ucr_device PRIVATE device/optix/cuda_api.cpp device/optix/optix_device.cpp
-        device/optix/optix_accel.cpp
+        device/optix/optix_accel.cpp device/optix/kernel_compiler.cpp device/optix/material_programs.cpp
+        device/optix/texture_array.cpp
         device/optix/optix_pipeline.cpp device/optix/optix_common.cpp device/optix/optix_interactive.cpp)
     target_compile_definitions(ucr_device PUBLIC UCR_HAS_OPTIX=1)
     target_include_directories(ucr_device SYSTEM PRIVATE "${UCR_OPTIX_INCLUDE}" ${CUDAToolkit_INCLUDE_DIRS})
@@ -220,7 +294,7 @@ else()
 endif()
 # USD's plugin registration (TF_REGISTRY_FUNCTION) needs the module name.
 target_compile_definitions(hdUcr PRIVATE MFB_PACKAGE_NAME=hdUcr MFB_ALT_PACKAGE_NAME=hdUcr
-    MFB_PACKAGE_MODULE=HdUcr)
+    MFB_PACKAGE_MODULE=HdUcr $<$<BOOL:${UCR_CPU_AVX2}>:UCR_CPU_AVX2=1>)
 
 # Relative to the plugin root, which is the resources folder's parent.
 set(PLUG_INFO_LIBRARY_PATH "../hdUcr${CMAKE_SHARED_LIBRARY_SUFFIX}")
@@ -234,6 +308,30 @@ install(FILES "${UCR_PLUGIN_DIR}/hdUcr/resources/plugInfo.json"
         DESTINATION plugin/usd/hdUcr/resources)
 if(UCR_OPTIX_KERNELS)
     install(FILES ${UCR_OPTIX_KERNELS} DESTINATION plugin/usd/hdUcr/resources)
+    install(DIRECTORY "${UCR_OPTIX_SOURCES}/" DESTINATION plugin/usd/hdUcr/resources/kernels
+            PATTERN nvrtc_local.txt EXCLUDE)
+    # NVRTC and its builtins beside them, so that a machine needs OptiX's headers alone to compile
+    # the kernels for a scene. The CUDA toolkit's licence lets an application bring both (EULA.txt,
+    # the libraries listed for distribution); the licence goes with them.
+    if(UCR_INSTALL_NVRTC)
+        get_filename_component(_nvrtc_folder "${UCR_NVRTC_LIBRARY}" DIRECTORY)
+        file(GLOB _nvrtc_builtins "${_nvrtc_folder}/nvrtc-builtins64_*.dll" "${_nvrtc_folder}/libnvrtc-builtins.so.*")
+        list(FILTER _nvrtc_builtins EXCLUDE REGEX "\\.alt\\.dll$")
+        # The files, not the links a toolkit on Linux has to them.
+        set(_nvrtc_files "")
+        foreach(_file "${UCR_NVRTC_LIBRARY}" ${_nvrtc_builtins})
+            get_filename_component(_file "${_file}" REALPATH)
+            list(APPEND _nvrtc_files "${_file}")
+        endforeach()
+        list(REMOVE_DUPLICATES _nvrtc_files)
+        find_file(UCR_CUDA_EULA EULA.txt HINTS "${_nvrtc_folder}/.." "${_nvrtc_folder}/../.." NO_DEFAULT_PATH)
+        if(UCR_CUDA_EULA)
+            list(APPEND _nvrtc_files "${UCR_CUDA_EULA}")
+        else()
+            message(WARNING "usdcc-render: the CUDA toolkit's EULA.txt was not found; NVRTC is installed without it")
+        endif()
+        install(FILES ${_nvrtc_files} DESTINATION plugin/usd/hdUcr/resources/nvrtc)
+    endif()
 endif()
 if(UCR_METALLIB)
     install(FILES "${UCR_METALLIB}" DESTINATION plugin/usd/hdUcr/resources)

@@ -357,6 +357,9 @@ that (tables of meshes, instances, volumes and textures, a frame's parameters) i
 vector types, so that neither our kernels nor OpenPBR's need GLM, which not every OpenUSD install has.
 Rays go through the Embree of the OpenUSD install (`device/cpu/embree_scene.cpp`): a scene for each mesh,
 kept while it is in use. Round Bezier curves are open at their ends in Embree, so discs close them.
+Embree's part of a sample is 8 to 19%, the kernels' the rest, so how `cpu_device.cpp` is compiled matters
+more than Embree's settings: MSVC is told to inline more (`/Ob3`), and on x64 it is compiled for AVX2, which
+the plugin then needs (`UCR_CPU_AVX2=OFF` builds without).
 
 With the same random numbers the test scenes differ from Metal in at most 0.13% of the pixels
 (`metal_parity_test`; how parity is checked is in [PARITY.md](PARITY.md)). In Kitchen Set rounding sends more paths another way (18% of the pixels are over 5% apart at
@@ -378,13 +381,21 @@ backend starts (`device/optix/cuda_api.h`), so one build runs on machines with a
   adaptive error and stop). The launch parameters (`launch.h`) carry the same frame parameters, scene
   view, film and AOV frame as the other backends. NVRTC compiles them rather than `nvcc`, for its
   `--device-as-default-execution-space`: the kernels and the vendored OpenPBR and OpenQMC have no
-  `__device__` on their functions, and so stay unchanged. They are PTX, not OptiX-IR: OptiX 9.1 makes
-  modules of NVRTC's OptiX-IR but links no pipeline of them. Two PTX files, each with one copy of the
+  `__device__` on their functions, and so stay unchanged. Two PTX files, each with one copy of the
   path tracer: the film's programs and those of interactive frames (`UCR_OPTIX_INTERACTIVE_PROGRAMS`).
+  The film's are there a third time as OptiX-IR, `ucr_kernels.optixir`, for a scene's features to be
+  bound in. OptiX 9.1 links a pipeline of NVRTC's OptiX-IR only with every function inline
+  (`UCR_CUDA_FORCE_INLINE`): where NVRTC leaves a function as one and a struct of more than 128 bytes
+  is copied in it or passed on by value, as the scene view is to the light sampling, a small module
+  does not compile or crashes the driver, and the kernels make a module of which no pipeline links
+  ("COMPILE ERROR: failed to create pipeline" is all OptiX says). As PTX the same functions are fine.
+  All inline, the OptiX-IR takes OptiX 171 s with every feature bound, so the pipelines for every
+  scene stay PTX; for one scene's features it takes 15 to 30 s.
   OptiX compiles each on first use (32-36 s) and keeps it in its disk cache; together
   they took 66 s, which a first image would have waited for. The interactive one compiles on a thread
   of its own when frames are first wanted, and until it is there changes go to the film. No fused multiply-adds, no fast math (`UCR_CUDA_FMAD`,
-  `UCR_CUDA_FAST_MATH` turn them on).
+  `UCR_CUDA_FAST_MATH` turn them on), but approximate division and square roots (`UCR_CUDA_EXACT_DIVISION`
+  for exact ones).
 - **Rays.** `OptixTracer` is `optixTraverse` on a hit object, read with the hit object getters; there
   are no closest-hit or miss programs, since the kernels reconstruct the surface themselves. Two of
   OptiX's getters (triangle barycentrics, curve parameter) are not `volatile` in its headers, which let
@@ -399,8 +410,15 @@ backend starts (`device/optix/cuda_api.h`), so one build runs on machines with a
 - **Light linking.** OptiX instance masks have 8 bits. When the scene's link categories fit, shadow rays
   select instances by mask; otherwise masked shadow rays run one any-hit program that reads the
   instance's link mask, and every other ray turns any-hit off.
-- **Film.** Device buffers; `film()` copies colour, depth, ids, sample counts and AOVs to host mirrors
-  when Hydra asks, because its buffers keep host pointers.
+- **Film.** Device buffers; `film(parts)` copies the parts asked for (colour, depth and ids, AOVs,
+  Cryptomatte) to host mirrors when they have changed. The render pass leaves that to the render buffers,
+  which ask when they are mapped or resolved, so the frames on the way to a finished image that nobody
+  reads are not copied. Interactive frames are copied at once.
+- **Samples.** The render pass asks for as many samples a call as the rest of `ucr:frameBudgetMs` has room
+  for, going by the last ones (`Device::samplesAtOnce`). Each is a launch of its own. The launches of a call
+  are handed over together, with their parameters and a counter for each look through the film for noise,
+  and waited for once. The image and the samples taken are to the bit what one call a sample gives (`tests/batch_test.cpp`). Metal and the CPU take one a call.
+- **Primitive types.** The pipelines for a scene without points and curves declare triangles alone.
 
 - **Points and curves from inside.** Embree's spheres and tubes are solid: a ray that starts inside
   one hits its wall on the way out. OptiX's built-in ones report no hit from inside, so the points and
@@ -426,9 +444,32 @@ curves), except under path guiding, whose atomic training sums arrive in another
 other ways (the mean is 0.0–0.3% apart). Converged, with different seeds, OptiX is as far from the
 CPU as the CPU is from itself (`optix_converged_test`). [PARITY.md](PARITY.md) has the method and
 figures.
-`m1_features` at 1280×720 takes 21.9 ms per sample on an RTX 4090, against 182 ms on the CPU with
-32 threads; nothing is tuned yet (no shader execution reordering, no specialisation, software texture
-filtering).
+`m1_features` at 1280×720 takes 21.9 ms per sample on an RTX 4090 with the kernels for every scene,
+against 182 ms on the CPU with 32 threads, and 5.8 ms with kernels compiled for what the scene uses
+(`src/device/optix/kernel_compiler.h`): NVRTC compiles the sources for the scene's features in the
+background, with every function inlined, and the film moves to their pipeline when it is there, as on
+Metal. Over the test scenes that is 1.4 to 6 times as fast (m2_materials, which uses nearly every
+feature, gains least). It takes the headers of OptiX on the machine (`OPTIX_ROOT`), which its licence
+keeps out of a package; NVRTC is installed with the plugin, and `kernel/compat/cuda_std` stands in for
+the CUDA toolkit's `vector_types.h` and `cuda_fp16.h`, which OpenPBR's interop and OptiX's headers
+include (NVRTC has the vector types itself; the PTX is the same byte for byte). Without the headers
+the features are a bound value of the kernels for every scene, which OptiX then compiles for
+them: 1.4 to 2.2 times as fast from the OptiX-IR kernels (m1_features 11.3 ms), of which OptiX takes
+more than from the PTX ones (1.3 to 1.7 times, 13.8 ms; `UCR_OPTIX_IR=0`), but not what NVRTC takes
+when it is told the features as it compiles. What it takes for OptiX-IR to link is in
+`cmake/UcrCuda.cmake`.
+Shader execution reordering after each traversal, by hit and material, was 16 to 140% slower in the
+kernels for every scene, which have none. Of the kernels compiled for a scene there are two sets, one
+that reorders threads by hit or miss after each ray of a path but the first: the device times both on
+the film's own samples and keeps the faster (`OptixDevice::timedPipeline`). Reordering moves all that a
+thread has in memory, so little may be there while a ray is traced: the path between two hits is one
+struct (`UcrPath`), and all that a hit works out, from its surface to its closure, is in one function
+(`ucr_shade_hit`, `kernel/integrator/path_trace.h`). Where a scene's materials have a coat, fuzz or
+transmission that function is called and its memory is gone when it returns; elsewhere, and on the other
+backends, it is inline. Those kernels also have a function for each material program of the scene, made of the
+interpreter's own steps (`src/device/optix/material_programs.h`, §8.1; `UCR_OPTIX_MATERIALS=0` interprets).
+Textures are filtered by the GPU's texture units (`src/device/optix/texture_objects.h`), in steps of 1/256
+where the CPU blends exactly.
 
 Interactive frames at 1280×720 (`latency_test`, RTX 4090 shared with another program): 16–19 ms while
 the camera moves, 16–18 ms while a prim moves or a colour changes; they have 16–21 dB less error than
@@ -572,7 +613,7 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   (`UsdLuxBlackbodyTemperatureAsRgb`), over the surface's area with `normalize`; a distant
   light's intensity is the radiance of its disc (with `normalize` over UsdLux's size factor,
   π sin² of the half angle up to a hemisphere and π (2 − sin²) past it; a delta direction at angle 0; Hydra's fallback intensity for it is 50000). Sampling: rects by
-  solid angle (Ureña et al. 2013), spheres by the cone they subtend, disks and cylinders by
+  solid angle (Ureña et al. 2013), over their area below 1e-4 sr, spheres by the cone they subtend, disks and cylinders by
   area, distant lights in their cone. Shaping: focus, a cone (UsdLux's fallback of 90°
   included, which halves a sphere light that has `ShapingAPI`) and IES profiles (LM-63 type C, resampled to a θ×φ grid in the light
   data, `angleScale` as UsdLux defines it; `normalize` divides by the mean intensity over the
@@ -594,12 +635,12 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   each local light, each triangle of a constant-emission material (emissive triangles of
   one-sided meshes emit from their front only; two-sided meshes from both) — split at the
   median of the widest centroid axis. Nodes bound position, the emission cone (θo, θe) and
-  power; importance is Estevez and Kulla's. Distant lights and textured domes compete with the
+  power; importance is Estevez and Kulla's, with approximate square roots. Distant lights and textured domes compete with the
   tree's root by an importance of their own; the pick pdf is recomputed at BSDF hits for MIS.
   Scenes specialise the path tracer by function constants for the light kinds they have (local
   lights, dome texture, emissive triangles, cut-outs), so scenes without them pay nothing.
   BSDF rays find the local lights they pass through the same tree where a scene has more than
-  eight of them: its nodes' bounds, walked without a stack (each node says where to go on when it
+  eight of them: the spheres round its nodes' bounds, walked without a stack (each node says where to go on when it
   is missed or done), passing over subtrees that hold only triangles. Up to eight are tested in
   turn, which costs less than the walk, and their kernel is built without it
   (`UCR_FEATURE_LIGHT_WALK`). With 1024 lights the walk took a sample from 195 ms to 23 ms
@@ -680,7 +721,8 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
 ### 7.3 Sampling
 
 - OpenQMC Owen-scrambled Sobol per pixel (`kernel/util/random.h`, the sampler's headers
-  vendored in `third_party/oqmc` with the changes MSL needs). Each draw takes a new domain;
+  vendored in `third_party/oqmc` with the changes MSL needs; the sequence itself is computed by our own
+  code with the same numbers, which `random_test` checks). Each draw takes a new domain;
   the parts of one decision (pixel position, light pick and position, BSDF sample) come from
   one draw, so they are stratified together. Against PCG on `m2_materials` it lowers RMSE by
   14% at 1024 spp (as many samples again would take 35% more), 25% at 16 spp. The
@@ -795,10 +837,25 @@ HdMaterialNetwork2
   On Metal every OpenPBR function is inlined (a pragma around the include): the compiler keeps a
   function with two call sites out of line, and a call costs an Apple GPU far more than the code
   it saves. Path guiding, which evaluates the BSDF a second time, was twice as slow in a scene of
-  glass for it. The compiled kernels are two to three times the size. The path tracer calls OpenPBR through
+  glass for it. The compiled kernels are two to three times the size. There the path tracer calls OpenPBR through
   `ucr_openpbr_eval`, `_pdf` and `_sample`, which take a surface with neither coat nor fuzz
   straight to the base lobes: OpenPBR nests fuzz over coat over the base and evaluates each layer
-  whatever its weight.
+  whatever its weight. The other backends have the fast BSDF below for such surfaces.
+- **Two BSDFs** behind the render setting `ucr:bsdf`, which the path tracer reaches through
+  `kernel/closure/bsdf.h`. `reference` is Adobe's code as it comes and what is correct. `fast`,
+  the default, is the reference's layers from the prepared BSDF up (prepare, coat, fuzz), compiled
+  again around `kernel/closure/openpbr_fast_aggregate.h`: the reference's six base lobes, of which a hit
+  sets up and walks only those its material has. That is done for each kind of material, a set of parts
+  (`UCR_PART_*`: coat, metal, transmission, ...), in a namespace of its own and without code for the
+  other parts (`kernel/closure/bsdf_kind.h`); a hit goes to the first kind that has every part it needs. What
+  is left out adds nothing in the reference, so `fast` gives its numbers but for rounding; `bsdf_test`
+  and `bsdf_kinds_test` compare the two value for value and image for image. The OptiX kernels
+  compiled for a scene hold the one that was asked for, `fast` for the kinds of the scene's materials;
+  the CPU's hold both, with seven fixed kinds, and branch per hit; Metal's and the OptiX kernels for every
+  scene hold the reference alone (`docs/PERFORMANCE_PLAN.md`, phase 3).
+- On OptiX a scene's own kernels have a function for each program, which calls the interpreter's step
+  (`ucr_material_step`) with each instruction known when it is compiled. Programs that differ only in
+  constants, textures and primvars share one, so a changed value needs no new kernel.
 - Not done yet: MSL generation per material (the interpreter is fast enough so far), `bump` and
   `heighttonormal` (need derivatives), hex tiling, flakes, hair nodes, texture filtering by ray
   footprint (the finest level is sampled and pixel samples filter it).

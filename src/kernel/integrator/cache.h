@@ -9,7 +9,9 @@
 constant bool ucr_feature_cache_fc [[function_constant(15)]];
 constant bool ucr_feature_cache = is_function_constant_defined(ucr_feature_cache_fc) ? ucr_feature_cache_fc : false;
 #else
+#ifndef ucr_feature_cache
 #define ucr_feature_cache (scene.cache.parameters != nullptr)
+#endif
 #endif
 
 struct UcrCacheView
