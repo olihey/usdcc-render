@@ -16,7 +16,9 @@ to 1.20 times on OptiX), and approximate division and square roots are the defau
 times), and a scene's kernels keep nothing on a thread's stack and have denormal numbers as zero (1.06 to
 1.60 times); of phase 6 the launches of a call are waited for once and the film is copied only when it is read
 (1.02 to 1.25 times), a launch traces several samples side by side and a scene's kernels have lost more code
-that they never ran (1.2 to 2.3 times together); the CPU's kernels are compiled for AVX2 with more inlining (1.03 to 1.07 times);
+that they never ran (1.2 to 2.3 times together), and threads are ordered by material after each ray while a dome's
+texture is sampled through an index (up to 1.2 times); scenes with large textures start 2.6 to 3.2 times as soon; the CPU's
+kernels are compiled for AVX2 with more inlining (1.03 to 1.07 times);
 the rest is a proposal. Numbers marked *measured* are from this renderer on an RTX 4090 (driver 621.47)
 and a Ryzen 9 9950X3D (16 cores, 32 threads); the others are the sources' own. Targets are goals, not
 predictions.
@@ -878,10 +880,10 @@ What was tried and not kept, on the same stages:
 | The sequence as a function that is called, not inlined | 4-5% slower |
 | Lights and tree nodes by reference, to load only what is read | 1-7% slower |
 | The light loop split: first find the light a ray meets, then shade it | no difference |
-| An index over the dome's table, so that a search takes a few steps in place of 19 | 1% at most on OptiX and the CPU |
+| An index over the dome's table, so that a search takes a few steps in place of 19 | 1% at most on OptiX and the CPU then; built since, when a sample had become cheap enough for it to count (phase 6) |
 
 The index stands in for the alias table planned here, which would also lose the stratification that the
-table's order along a Hilbert curve keeps. Since a search that is all but free gains 1%, neither is needed.
+table's order along a Hilbert curve keeps.
 
 A trap for later probes: a generator that gives neighbouring pixels the same numbers makes their rays run
 alike, and halved the time of `m1_features`. With numbers of its own for each pixel the same generator
@@ -994,7 +996,7 @@ To do:
 ### Phase 6: reordering and the host (built on OptiX)
 
 - Shader execution reordering is on for the scenes it pays for (phase 1, built). Ordering by material too
-  gained nothing once materials had code of their own (phase 4).
+  gained nothing when materials got code of their own (phase 4), and does now that a sample costs a quarter (below).
 - **A call's launches are handed over together and waited for once.** The render pass asks for as many
   samples as the rest of the frame budget has room for (`Device::samplesAtOnce`). Each look through the
   film for noise has its own counter, read at the end; samples launched after every pixel stopped do
@@ -1067,14 +1069,62 @@ on the stages tried. `m2_materials` is 6% faster with the code for media in, whi
 compiler's doing, and was left. All 69 tests pass on Windows with OptiX and the CPU. Metal has the same film code,
 not built or measured there; it and the CPU take samples as before.
 
+**Threads ordered by material, and an index for the dome (built, 2026-12-27).** Both had been tried when a sample
+took several times as long, and gave nothing then:
+
+- **Reordering goes by the material a ray hit,** three bits of its number, and by whether it hit anything, after
+  every ray of a path and not all but the first (`kernels.cu`). Two bits more gained nothing. The device still times
+  the kernels with and without, and `denoise_hard` still renders without.
+- **A dome's texture is sampled through an index.** A search of the whole CDF of 524,288 texels took 19 reads, each
+  of which waits for the one before. A table has the step that each of as many equal parts of [0, 1) begins in, so that
+  one or two reads are left, and what a step needs is in one group of four floats (`src/core/dome_map.h`,
+  `ucr_dome_sample`). It finds the very step the search did (`tests/dome_map_test.cpp`). The map takes 11.5 MB for
+  6.3 before.
+
+*Measured* at 1280×720, ms per sample, the faster of two rounds, with reordering but for `denoise_hard`:
+
+| Stage | Before | After | Faster |
+|---|---|---|---|
+| `m1_features` | 0.800 | 0.795 | 1.01 |
+| `m2_materials` | 1.747 | 1.464 | 1.19 |
+| `m3_lights` | 0.917 | 0.819 | 1.12 |
+| `guiding_room` | 1.228 | 1.079 | 1.14 |
+| `dispersion` | 2.431 | 2.223 | 1.09 |
+| `denoise_hard` | 0.527 | 0.527 | 1.00 |
+| `chess_plain` | 0.886 | 0.818 | 1.08 |
+| `chess_glass_metal` | 1.740 | 1.614 | 1.08 |
+| `chess_textured` | 1.339 | 1.204 | 1.11 |
+| `chess_textured_sss` | 3.746 | 3.317 | 1.13 |
+
+The images of these stages are the same to the bit at 64 samples. The chess stages are the ones with a dome's
+texture. Metal has the index too, not built or measured there; its threads are ordered by the GPU.
+
 What was tried and not kept:
 
 | Tried | Result |
 |---|---|
-| Reordering after a path's first ray too | 2 to 14% on `m2_materials`, `chess_glass_metal`, `dispersion` and `chess_textured_sss`, but slower on others: it would have to be timed for each scene |
 | No light sample where a surface is nearly a mirror | 0 to 3% |
 | A loop over several samples in each thread of a launch | Without reordering, 16 samples took 0.45 times the speed on `denoise_hard` and 0.78 on `m2_materials`, and up to 1.5 times on others: neighbouring threads are at different samples. With reordering, which most of those others use, 0.93 to 1.13 times. One sample a launch is never slower than before |
 | One acceleration structure for all static meshes, transformed as it is built, with no instances | 0.89 times the speed on `chess_plain` and `m1_features`, 0.94 on `chess_glass_metal` |
+
+### Alongside: the first sample (built, 2026-12-27)
+
+What comes before a scene's first sample, *measured* with timers on `chess_textured_sss` with its kernels in the
+cache: of 2.8 s on OptiX, 2.0 were the smaller levels of its 44 textures, worked out on one thread, one image after
+another, on the CPU backend as on OptiX. The start of CUDA and OptiX is 0.25 s, reading the files 0.18 (in parallel
+already), the materials 0.08, the copies to the GPU 0.09. The levels' rows are worked out in parallel now, and the first
+of them from the image's own texels and not a copy of it as floats (`src/core/mip_chain.cpp`):
+
+| Seconds to the first sample | Before | After |
+|---|---|---|
+| `chess_textured_sss`, OptiX | 2.90 | 1.11 |
+| `chess_textured`, OptiX | 2.86 | 1.09 |
+| `chess_textured_sss`, CPU | 2.69 | 0.84 |
+
+Stages with little or no texture take 0.4 to 0.6 s on OptiX as before. The levels are the same to the bit, but for one
+error that is gone: a 16-bit float whose mantissa rounded up to the next power of two lost the carry where the
+exponent was odd, and came out half as large (about one in 6,000 values of noise; `tests/mip_chain_test.cpp`).
+None of the benchmark's images change by it. Metal uses the same function, not measured there.
 
 ### Alongside: the CPU (compiler and Embree settings measured)
 

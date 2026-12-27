@@ -139,8 +139,12 @@ struct UcrLightGpu
     float oneMinusCosHalfAngle;  // distant lights: 0 is a delta direction
     float power;         // a measure of the light's power for picking among lights
     // Domes: the lat-long texture and its importance map in the light data buffer, at
-    // dataOffset: the CDF along a Hilbert curve (count + 1), each texel's probability in
-    // raster order (count), and the texel of each step of the curve (count, as exact floats).
+    // dataOffset, each part of it from a multiple of four on (core/dome_map.h):
+    //   - each texel's probability in raster order (count);
+    //   - for each step of a Hilbert curve over the texels, the CDF before and after it, its texel
+    //     (as an exact float) and that texel's probability (4 x count);
+    //   - for each of mapParts equal parts of [0, 1), a power of two of them, and for 1 itself, the
+    //     step whose interval of the CDF holds where it starts (mapParts + 1, as exact floats).
     // IES lights: the profile at dataOffset, mapHeight rows of theta over [0, pi] inclusive by
     // mapWidth columns of phi over [0, 2 pi).
     uint32_t texture;  // UCR_LIGHT_NO_TEXTURE: a constant colour
@@ -155,7 +159,7 @@ struct UcrLightGpu
     // UsdLux's multipliers of what surfaces reflect of it by their diffuse and their other lobes.
     float diffuse;
     float specular;
-    uint32_t pad0;
+    uint32_t mapParts;  // domes
 };
 
 // The light tree (kernel/light/light_tree.h) over local lights and emissive triangles: a binary

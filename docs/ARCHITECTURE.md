@@ -475,8 +475,8 @@ when it is told the features as it compiles. What it takes for OptiX-IR to link 
 `cmake/UcrCuda.cmake`.
 Shader execution reordering after each traversal, by hit and material, was 16 to 140% slower in the
 kernels for every scene, which have none. Of the kernels compiled for a scene there are two sets, one
-that reorders threads by hit or miss after each ray of a path but the first: the device times both on
-the film's own samples, once the GPU is up to speed, and keeps the faster (`OptixDevice::timedPipeline`).
+that reorders threads after each ray of a path, by the material it hit (three bits of its number) or
+that it hit nothing: the device times both on the film's own samples, once the GPU is up to speed, and keeps the faster (`OptixDevice::timedPipeline`).
 Reordering moves all that a
 thread has in memory, so little may be there while a ray is traced: the path between two hits is one
 struct (`UcrPath`), and all that a hit works out, from its surface to its closure, is in one function
@@ -642,7 +642,8 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
 - **Dome**: a lat-long texture (OpenEXR convention, +Y up; `poleAxis` is not read), importance
   sampled through a map of at most 1024×512 texels of luminance × cos(latitude) laid out along
   a generalised Hilbert curve, so one random number walks it in order and the next jitters in
-  the texel. Constant domes are left to BSDF sampling. HDR values above the half-float range
+  the texel. An index over the map finds a number's step in a read or two (`core/dome_map.h`). Constant
+  domes are left to BSDF sampling. HDR values above the half-float range
   keep 32-bit textures (a sun in an HDRI otherwise becomes infinite). Where a camera ray sees a dome,
   alpha is 1, as Storm, PrismRT, Cycles and Arnold have it: with 0, blending the premultiplied image
   would add the dome to the background. Domes the camera does not see (`domeLightCameraVisibility`, a

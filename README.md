@@ -116,7 +116,7 @@ kernels and not the OptiX-IR ones. The scene's own kernels have code for each of
 programs; with `UCR_OPTIX_MATERIALS=0` they interpret them, as the kernels for every scene do.
 
 Where there is a compiler the device has a second set of kernels for a scene, which reorder threads
-after each ray of a path but the first: up to 1.7 times as fast on some scenes and half as fast on
+after each ray of a path by the material it hit: up to 1.7 times as fast on some scenes and slower on
 others. It times both on the film's first samples, which are the same from either, and renders the
 rest with the faster (`UCR_VERBOSE=1` says which). `UCR_OPTIX_REORDER=0` leaves reordering and its
 kernels out, `=1` renders with them without timing (`docs/PERFORMANCE_PLAN.md`, phase 1).

@@ -6,9 +6,11 @@ target_include_directories(ucr_kernel INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 # Backends, behind one interface. No Hydra headers here.
 add_library(ucr_device STATIC
     core/scene.cpp
+    core/mip_chain.cpp
     core/aov.cpp
     core/lpe.cpp
     core/light_tree.cpp
+    core/dome_map.cpp
     core/ies.cpp
     core/blue_noise.cpp
     device/device.cpp

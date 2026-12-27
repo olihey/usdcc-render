@@ -45,6 +45,12 @@ ucr_device_fn ucr_float4 ucr_make_float4(float x, float y, float z, float w)
     return float4(x, y, z, w);
 }
 
+// Four floats from an address that is a multiple of 16 bytes.
+ucr_device_fn ucr_float4 ucr_load_float4(device const float* at)
+{
+    return ucr_make_float4(at[0], at[1], at[2], at[3]);
+}
+
 ucr_device_fn bool ucr_is_finite(ucr_float3 v)
 {
     return all(isfinite(v));

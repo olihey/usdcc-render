@@ -117,7 +117,7 @@ constexpr uint32_t kStaleCounts = 1u << 31;
 // As many of those pipelines are kept, the ones last used: a scene has two where both are timed.
 constexpr size_t kVariants = 12;
 
-// Kernels compiled for a scene can reorder threads after each ray of a path but the first
+// Kernels compiled for a scene can reorder threads after each ray of a path, by its material
 // (kernels.cu), which makes one scene half again as fast and another half as fast, and nothing a
 // scene is known by says which. So the device has both kinds and times them on the film's own
 // samples, which are the same from either: each renders a launch that is not counted, then they
