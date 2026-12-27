@@ -102,6 +102,13 @@ ucr_device_fn ucr_float4 ucr_make_float4(float x, float y, float z, float w)
     return ucr_float4{x, y, z, w};
 }
 
+// Four floats from an address that is a multiple of 16 bytes, in one read.
+ucr_device_fn ucr_float4 ucr_load_float4(const float* at)
+{
+    const float4 v = *reinterpret_cast<const float4*>(at);
+    return ucr_float4{v.x, v.y, v.z, v.w};
+}
+
 // A 16-bit float as it is in a buffer.
 ucr_device_fn float ucr_half(uint16_t h)
 {

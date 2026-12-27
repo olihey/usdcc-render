@@ -328,61 +328,6 @@ GfVec3f TexelRgb(ucr::TextureImage const& image, const uint8_t* pixels, size_t i
     return GfVec3f(texel[0], texel[1], texel[2]);
 }
 
-// The cells of a w x h grid along a generalised Hilbert curve (Cerveny's gilbert2d): each step
-// moves to a neighbouring cell, for any w and h.
-void Gilbert(int x, int y, int ax, int ay, int bx, int by, std::vector<uint32_t>* order, int gridWidth)
-{
-    const auto sgn = [](int v) { return (v > 0) - (v < 0); };
-    const auto half = [](int v) { return v >= 0 ? v / 2 : -((-v + 1) / 2); };  // floor(v / 2)
-    const int w = std::abs(ax + ay), h = std::abs(bx + by);
-    const int dax = sgn(ax), day = sgn(ay), dbx = sgn(bx), dby = sgn(by);
-    if (h == 1)
-    {
-        for (int i = 0; i < w; ++i, x += dax, y += day)
-            order->push_back(uint32_t(y * gridWidth + x));
-        return;
-    }
-    if (w == 1)
-    {
-        for (int i = 0; i < h; ++i, x += dbx, y += dby)
-            order->push_back(uint32_t(y * gridWidth + x));
-        return;
-    }
-    int ax2 = half(ax), ay2 = half(ay), bx2 = half(bx), by2 = half(by);
-    const int w2 = std::abs(ax2 + ay2), h2 = std::abs(bx2 + by2);
-    if (2 * w > 3 * h)
-    {
-        if ((w2 % 2) != 0 && w > 2)
-        {
-            ax2 += dax;
-            ay2 += day;
-        }
-        Gilbert(x, y, ax2, ay2, bx, by, order, gridWidth);
-        Gilbert(x + ax2, y + ay2, ax - ax2, ay - ay2, bx, by, order, gridWidth);
-        return;
-    }
-    if ((h2 % 2) != 0 && h > 2)
-    {
-        bx2 += dbx;
-        by2 += dby;
-    }
-    Gilbert(x, y, bx2, by2, ax2, ay2, order, gridWidth);
-    Gilbert(x + bx2, y + by2, ax, ay, bx - bx2, by - by2, order, gridWidth);
-    Gilbert(x + (ax - dax) + (bx2 - dbx), y + (ay - day) + (by2 - dby), -bx2, -by2, -(ax - ax2), -(ay - ay2),
-            order, gridWidth);
-}
-
-std::vector<uint32_t> HilbertOrder(int w, int h)
-{
-    std::vector<uint32_t> order;
-    order.reserve(size_t(w) * h);
-    if (w >= h)
-        Gilbert(0, 0, w, 0, 0, h, &order, w);
-    else
-        Gilbert(0, 0, 0, h, w, 0, &order, w);
-    return order;
-}
-
 // A distant, rect, disk, sphere or cylinder light as the kernel samples it (kernel/light/light.h).
 // Sizes take the transform's scale; a sphere scaled unevenly stays a sphere of the mean radius.
 bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, GfMatrix4d const& xf,
@@ -2131,13 +2076,16 @@ void HdUcrSceneObserver::_FinishLights()
             continue;
         }
         const DomeMap& map = _DomeMap(texture.colorSpace + "|" + texture.path, texture.image);
-        light.mapWidth = map.width;
-        light.mapHeight = map.height;
+        light.mapWidth = map.map.width;
+        light.mapHeight = map.map.height;
+        light.mapParts = map.map.parts;
         // Its importance against other lights: the irradiance of its mean radiance.
         light.power = float(M_PI) * map.meanLuminance *
                       Luminance(GfVec3f(light.radiance[0], light.radiance[1], light.radiance[2]));
+        // The kernels read it in groups of four floats.
+        _building->lightData.resize((_building->lightData.size() + 3) / 4 * 4);
         light.dataOffset = uint32_t(_building->lightData.size());
-        _building->lightData.insert(_building->lightData.end(), map.data.begin(), map.data.end());
+        _building->lightData.insert(_building->lightData.end(), map.map.data.begin(), map.map.data.end());
     }
     // Lights the render pass hides count as not there, as those it prunes do; hidden in the stage
     // they leave it dark.
@@ -2980,7 +2928,7 @@ const HdUcrSceneObserver::DomeMap& HdUcrSceneObserver::_DomeMap(
     std::string const& key, std::shared_ptr<const ucr::TextureImage> const& image)
 {
     DomeMap& map = _domeMaps[key];
-    if (map.image == image && !map.data.empty())
+    if (map.image == image && !map.map.data.empty())
         return map;
     map = DomeMap();
     map.image = image;
@@ -3009,27 +2957,12 @@ const HdUcrSceneObserver::DomeMap& HdUcrSceneObserver::_DomeMap(
             }
         }
     });
-    const std::vector<uint32_t> order = HilbertOrder(w, h);
-    const size_t count = size_t(w) * h;
     double total = 0.0;
     for (double v : weight)
         total += v;
-    if (!(total > 0.0))
+    map.map = ucr::buildDomeMap(weight, w, h);
+    if (map.map.width == 0)
         return map;
-    map.width = uint32_t(w);
-    map.height = uint32_t(h);
-    map.data.resize(3 * count + 1);
-    double running = 0.0;
-    map.data[0] = 0.0f;
-    for (size_t i = 0; i < count; ++i)
-    {
-        running += weight[order[i]];
-        map.data[i + 1] = float(running / total);
-        map.data[2 * count + 1 + i] = float(order[i]);
-    }
-    map.data[count] = 1.0f;
-    for (size_t i = 0; i < count; ++i)
-        map.data[count + 1 + i] = float(weight[i] / total);
     double rowWeights = 0.0;
     for (int y = 0; y < h; ++y)
         rowWeights += std::cos(((double(y) + 0.5) / h - 0.5) * M_PI) * w;

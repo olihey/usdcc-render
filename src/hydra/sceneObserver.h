@@ -8,6 +8,7 @@
 // cost a scene traversal and an instance rebuild.
 #pragma once
 
+#include "core/dome_map.h"
 #include "core/scene.h"
 #include "hydra/displacement.h"
 #include "hydra/faceParts.h"
@@ -282,8 +283,7 @@ private:
     struct DomeMap
     {
         std::shared_ptr<const ucr::TextureImage> image;
-        uint32_t width = 0, height = 0;
-        std::vector<float> data;  // CDF, probabilities, curve
+        ucr::DomeMap map;
         float meanLuminance = 0.0f;  // over the sphere
     };
     std::unordered_map<std::string, DomeMap> _domeMaps;

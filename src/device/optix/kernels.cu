@@ -170,21 +170,21 @@ struct OptixTracer
     OptixTraversableHandle scene;
     OptixTraversableHandle solids;  // the points and curves a ray can start inside (optix_accel.h)
     float time;
-#ifdef UCR_OPTIX_REORDER
-    uint32_t traces = 0u;  // rays intersected so far
-#endif
 
     UcrHit intersect(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask = UCR_LINK_ALL)
     {
         traverse(scene, origin, direction, tMax, mask, 0u);
 #ifdef UCR_OPTIX_REORDER
-        // Threads whose rays hit something are brought together, and so are those that are done.
-        // Not after a path's first ray, whose threads are neighbours still. Compiled in, not
-        // switched by a launch parameter: kernels that have the call and do not make it are half
-        // as fast. What it costs goes with what a thread carries, and it pays where shading costs
-        // most (docs/PERFORMANCE_PLAN.md, phase 1).
-        if (traces++ != 0u)
-            optixReorder(optixHitObjectIsHit() ? 1u : 0u, 1u);
+        // Threads whose rays hit the same material, or one of eight that share its three bits, are
+        // brought together, and so are those that are done: what they run next is mostly the
+        // material's. After a path's first ray too, whose threads are neighbours still but not all
+        // on one material. Compiled in, not switched by a launch parameter: kernels that have the
+        // call and do not make it are half as fast. What it costs goes with what a thread carries, and
+        // it pays where shading costs most (docs/PERFORMANCE_PLAN.md, phases 1 and 6).
+        optixReorder(optixHitObjectIsHit()
+                         ? 8u | (ucr_launch.scene.instances[optixHitObjectGetInstanceId()].material & 7u)
+                         : 0u,
+                     4u);
 #endif
         UcrHit hit = read();
         // OptiX's points and curves report no hit to a ray that starts inside one, Embree's do: the

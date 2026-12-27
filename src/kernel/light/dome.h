@@ -49,6 +49,20 @@ ucr_device_fn ucr_float3 ucr_dome_radiance_st(UcrLightGpu dome, ucr_private Text
     return tint * ucr_make_float3(c[0], c[1], c[2]);
 }
 
+// The texel of the importance map at (s, t).
+ucr_device_fn uint32_t ucr_dome_texel(UcrLightGpu dome, float s, float t)
+{
+    const uint32_t x = min(uint32_t(s * float(dome.mapWidth)), dome.mapWidth - 1u);
+    const uint32_t y = min(uint32_t(t * float(dome.mapHeight)), dome.mapHeight - 1u);
+    return y * dome.mapWidth + x;
+}
+
+// The solid-angle pdf in a texel of that probability; cosLat is the cosine of the latitude.
+ucr_device_fn float ucr_dome_texel_pdf(UcrLightGpu dome, float probability, float cosLat)
+{
+    return probability * float(dome.mapWidth * dome.mapHeight) / (2.0f * UCR_PI * UCR_PI * cosLat);
+}
+
 // The solid-angle pdf of the importance map at (s, t); cosLat is the cosine of the latitude.
 ucr_device_fn float ucr_dome_map_pdf(UcrLightGpu dome, ucr_global const float* data, float s, float t, float cosLat)
 {
@@ -56,12 +70,7 @@ ucr_device_fn float ucr_dome_map_pdf(UcrLightGpu dome, ucr_global const float* d
         return 0.25f * UCR_INV_PI;
     if (cosLat <= 1e-6f)
         return 0.0f;
-    const uint32_t w = dome.mapWidth, h = dome.mapHeight;
-    const uint32_t x = min(uint32_t(s * float(w)), w - 1u);
-    const uint32_t y = min(uint32_t(t * float(h)), h - 1u);
-    const uint32_t count = w * h;
-    const float p = data[dome.dataOffset + count + 1u + y * w + x];
-    return p * float(count) / (2.0f * UCR_PI * UCR_PI * cosLat);
+    return ucr_dome_texel_pdf(dome, data[dome.dataOffset + ucr_dome_texel(dome, s, t)], cosLat);
 }
 
 // The dome seen along a world direction: radiance, and next event estimation's pdf for it.
@@ -95,27 +104,35 @@ ucr_device_fn UcrLightSample ucr_dome_sample(UcrLightGpu dome, ucr_global const 
         return ls;
     }
     // The step of the curve whose CDF interval holds u0; what is left of u0 inside it places
-    // the sample across the texel, u1 up it.
+    // the sample across the texel, u1 up it. It is among the steps the part of [0, 1) that u0 is in
+    // has, mostly one or two: a search of the whole CDF is 19 reads, each of which waits for the last.
     const uint32_t count = dome.mapWidth * dome.mapHeight;
-    ucr_global const float* cdf = data + dome.dataOffset;
-    uint32_t lo = 0u, hi = count;
+    ucr_global const float* steps = data + dome.dataOffset + (count + 3u) / 4u * 4u;
+    ucr_global const float* starts = steps + 4u * count;
+    const uint32_t part = min(uint32_t(u0 * float(dome.mapParts)), dome.mapParts - 1u);
+    uint32_t lo = uint32_t(starts[part]), hi = uint32_t(starts[part + 1u]) + 1u;
     while (lo + 1u < hi)
     {
         const uint32_t mid = (lo + hi) >> 1u;
-        if (cdf[mid] <= u0)
+        if (steps[4u * mid] <= u0)
             lo = mid;
         else
             hi = mid;
     }
-    const float width = cdf[lo + 1u] - cdf[lo];
-    const float across = width > 0.0f ? clamp((u0 - cdf[lo]) / width, 0.0f, 0.99999994f) : 0.5f;
-    const uint32_t texel = uint32_t(data[dome.dataOffset + 2u * count + 1u + lo]);
+    const ucr_float4 step = ucr_load_float4(steps + 4u * lo);
+    const float width = step.y - step.x;
+    const float across = width > 0.0f ? clamp((u0 - step.x) / width, 0.0f, 0.99999994f) : 0.5f;
+    const uint32_t texel = uint32_t(step.z);
     const uint32_t x = texel % dome.mapWidth, y = texel / dome.mapWidth;
     const float s = (float(x) + across) / float(dome.mapWidth);
     const float t = (float(y) + u1) / float(dome.mapHeight);
     ls.direction = ucr_dome_direction(dome, s, t);
     const float cosLat = cos((t - 0.5f) * UCR_PI);
-    ls.pdf = ucr_dome_map_pdf(dome, data, s, t, cosLat);
+    // At a texel's edge (s, t) can round into the next one, whose probability the pdf of a ray that
+    // way has.
+    ls.pdf = cosLat <= 1e-6f                         ? 0.0f
+             : ucr_dome_texel(dome, s, t) == texel ? ucr_dome_texel_pdf(dome, step.w, cosLat)
+                                                     : ucr_dome_map_pdf(dome, data, s, t, cosLat);
     ls.radiance = ucr_dome_radiance_st(dome, textures, s, t);
     return ls;
 }

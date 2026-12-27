@@ -188,6 +188,16 @@ add_test(NAME material_programs_test COMMAND material_programs_test)
 add_executable(light_sampling_test light_sampling_test.cpp)
 target_link_libraries(light_sampling_test PRIVATE ucr_kernel)
 add_test(NAME light_sampling_test COMMAND light_sampling_test)
+# The table a dome's texture is sampled by, against a search of all of it.
+add_executable(dome_map_test dome_map_test.cpp "${PROJECT_SOURCE_DIR}/src/core/dome_map.cpp")
+target_link_libraries(dome_map_test PRIVATE ucr_kernel)
+add_test(NAME dome_map_test COMMAND dome_map_test)
+# The smaller levels of textures, against means in double precision.
+add_executable(mip_chain_test mip_chain_test.cpp "${PROJECT_SOURCE_DIR}/src/core/mip_chain.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/scene.cpp")
+target_link_libraries(mip_chain_test PRIVATE ucr_kernel TBB::tbb)
+add_test(NAME mip_chain_test COMMAND mip_chain_test)
+ucr_test_env(mip_chain_test NO_PLUGIN)
 
 # The files of the command line renderer.
 add_executable(exr_test exr_test.cpp)
@@ -223,9 +233,10 @@ if(UCR_ENABLE_METAL)
         )
         add_custom_target(texture_parity_kernel_metallib DEPENDS "${_tex_parity_lib}")
 
-        add_executable(texture_parity_test texture_parity_test.mm "${PROJECT_SOURCE_DIR}/src/core/scene.cpp")
+        add_executable(texture_parity_test texture_parity_test.mm "${PROJECT_SOURCE_DIR}/src/core/scene.cpp"
+            "${PROJECT_SOURCE_DIR}/src/core/mip_chain.cpp")
         target_include_directories(texture_parity_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
-        target_link_libraries(texture_parity_test PRIVATE ucr_kernel "-framework Metal" "-framework Foundation")
+        target_link_libraries(texture_parity_test PRIVATE ucr_kernel TBB::tbb "-framework Metal" "-framework Foundation")
         add_dependencies(texture_parity_test texture_parity_kernel_metallib)
         add_test(NAME texture_parity_test COMMAND texture_parity_test "${_tex_parity_lib}")
     endif()
@@ -406,10 +417,11 @@ if(UCR_ENABLE_OPTIX)
     add_custom_target(cuda_parity_kernels DEPENDS "${_parity_ptx}" "${_approximate_ptx}")
     add_executable(cuda_parity_test cuda_parity_test.cpp
         "${PROJECT_SOURCE_DIR}/src/device/optix/cuda_api.cpp" "${PROJECT_SOURCE_DIR}/src/device/optix/optix_common.cpp"
-        "${PROJECT_SOURCE_DIR}/src/device/optix/texture_array.cpp" "${PROJECT_SOURCE_DIR}/src/core/scene.cpp")
+        "${PROJECT_SOURCE_DIR}/src/device/optix/texture_array.cpp" "${PROJECT_SOURCE_DIR}/src/core/scene.cpp"
+        "${PROJECT_SOURCE_DIR}/src/core/mip_chain.cpp")
     target_include_directories(cuda_parity_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
     target_include_directories(cuda_parity_test SYSTEM PRIVATE "${UCR_OPTIX_INCLUDE}" ${CUDAToolkit_INCLUDE_DIRS})
-    target_link_libraries(cuda_parity_test PRIVATE ucr_material ${CMAKE_DL_LIBS})
+    target_link_libraries(cuda_parity_test PRIVATE ucr_material TBB::tbb ${CMAKE_DL_LIBS})
     add_dependencies(cuda_parity_test cuda_parity_kernels)
     add_test(NAME cuda_parity_test
              COMMAND cuda_parity_test "${UCR_PXR_ROOT}/libraries" "${_parity_ptx}")
