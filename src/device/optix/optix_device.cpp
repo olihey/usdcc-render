@@ -83,6 +83,16 @@ bool compiledMaterials()
     }();
     return on;
 }
+// UCR_OPTIX_CLOSURES=called or inlined: how the scene's own kernels have the closures of its large kinds of
+// material, instead of as bsdfKindsCalled would.
+bool closuresCalled(uint64_t kinds)
+{
+    static const int forced = [] {
+        const char* value = std::getenv("UCR_OPTIX_CLOSURES");
+        return !value ? -1 : std::strcmp(value, "called") == 0 ? 1 : std::strcmp(value, "inlined") == 0 ? 0 : -1;
+    }();
+    return forced < 0 ? bsdfKindsCalled(kinds) : forced == 1;
+}
 // The most samples one render() is asked for. Each is a launch of its own: with more in one, neighbouring
 // threads are at different samples, and some scenes took more than twice as long
 // (docs/PERFORMANCE_PLAN.md, phase 6).
@@ -100,6 +110,9 @@ constexpr size_t kVariants = 12;
 // film goes on count for neither. When each has rendered for kTimedSeconds, or kTimedRounds such
 // rounds are over, the faster renders the rest; reordering has to be faster by kTimedGain, since
 // two timings of one pipeline differ by about as much.
+// A GPU that had nothing to do, as while the kernels were compiled, starts at a tenth of its speed and with
+// other bottlenecks: the wrong one of the two was the faster then. So nothing counts before it has rendered
+// for kWarmSeconds, nor what came before a round that took less than kSettled of the ones until then.
 // UCR_OPTIX_REORDER=0: no reordering, and no second kernels. =1: reordering, without timing.
 enum class Reorder
 {
@@ -118,6 +131,8 @@ Reorder reordering()
 constexpr double kTimedSeconds = 0.1;
 constexpr int kTimedRounds = 4;
 constexpr double kTimedGain = 0.95;
+constexpr double kWarmSeconds = 0.25;
+constexpr double kSettled = 0.8;
 // What the pipelines for every scene have bound: kernels that only read at each branch that every
 // feature is there are half again as slow as kernels that are told when they are compiled.
 const uint32_t kEveryFeature = 0xffffffffu;
@@ -236,10 +251,12 @@ private:
     {
         uint32_t features = 0;
         uint64_t kinds = 0;         // of materials, for the fast BSDF (bsdfKinds); 0 without it
+        bool called = false;        // the large ones' closures are (closuresCalled)
         MaterialPrograms programs;  // of materials, compiled; none without a compiler
         bool operator==(const Uses& other) const
         {
-            return features == other.features && kinds == other.kinds && programs == other.programs;
+            return features == other.features && kinds == other.kinds && called == other.called &&
+                   programs == other.programs;
         }
     };
     struct Variant
@@ -257,6 +274,7 @@ private:
     void makeVariant(const Uses& uses, bool moving, bool reorder);
     uint32_t _sceneFeatures = 0;  // of the scene built, as the Metal device has them
     uint64_t _materialKinds = 0;  // and the kinds of its materials (bsdfKinds)
+    bool _closuresCalled = false;
     MaterialPrograms _materialPrograms;  // and their programs
     // The materials as the table has them, and the programs their numbers are of: those of the
     // pipeline that rendered last.
@@ -277,15 +295,18 @@ private:
         Uses uses;
         bool moving = false;
         int width = 0, height = 0;
-        int launches = 0;        // rendered so far, by either
-        double seconds[2] = {};  // of the launches counted: without reordering, with it
-        double samples[2] = {};  // and the samples of a pixel they rendered
+        int launches = 0;        // before the GPU was warm: at most the first of each
+        double warm = 0.0;       // seconds rendered until it was
+        int turns = 0;           // of the round of four that is under way
+        double turn[2] = {};     // and its seconds: without reordering, with it
+        int rounds = 0;          // counted
+        double seconds[2] = {};  // and their seconds
         int chosen = -1;         // 0 or 1 once it is known
         int first = 0;           // the one that begins: what was chosen before
     } _timing;
     // Which of the two renders the launch to come, and whether the launch is counted.
     int timedPipeline(const Uses& uses, bool* counted);
-    void timed(int which, double seconds, uint32_t samples);
+    void timed(int which, bool counted, double seconds);
 
     std::shared_ptr<const SceneDesc> _scene = std::make_shared<SceneDesc>();
     std::shared_ptr<const SceneDesc> _built;
@@ -472,8 +493,8 @@ void OptixDevice::makeVariant(const Uses& uses, bool moving, bool reorder)
         std::vector<char> kernels;
         bool cached = false;
         std::string why;
-        const bool compiled = _compiler && _compiler->compile(features, uses.kinds, uses.programs.source(), reorder,
-                                                              &kernels, &cached, &why);
+        const bool compiled = _compiler && _compiler->compile(features, uses.kinds, uses.called, uses.programs.source(),
+                                                              reorder, &kernels, &cached, &why);
         if (reorder && !compiled)
         {
             // The kernels for every scene do not reorder: there is nothing to bind.
@@ -516,9 +537,10 @@ void OptixDevice::makeVariant(const Uses& uses, bool moving, bool reorder)
         result.pipeline = std::move(pipeline);
         if (verbose())
             std::fprintf(stderr,
-                         "usdcc-render: OptiX pipeline for features 0x%x, materials 0x%llx, %zu material programs%s "
+                         "usdcc-render: OptiX pipeline for features 0x%x, materials 0x%llx%s, %zu material programs%s "
                          "made in %.2f s, its kernels %s in %.2f s of it\n",
-                         features, static_cast<unsigned long long>(uses.kinds), uses.programs.bodies.size(),
+                         features, static_cast<unsigned long long>(uses.kinds), uses.called ? " called" : "",
+                         uses.programs.bodies.size(),
                          reorder ? " that reorders threads" : "", since(),
                          ir ? "bound, OptiX-IR" : !own ? "bound" : cached ? "from the cache" : "compiled",
                          compileSeconds);
@@ -545,26 +567,44 @@ int OptixDevice::timedPipeline(const Uses& uses, bool* counted)
     if (t.chosen >= 0)
         return t.chosen;
     // One launch of each that is not counted: a pipeline's first takes longer, and so does a
-    // film's. Then rounds of four.
-    const int turn = t.launches < 2 ? t.launches : (t.launches - 2) % 4 == 0 || (t.launches - 2) % 4 == 3 ? 0 : 1;
-    *counted = t.launches >= 2;
-    return turn == 0 ? t.first : 1 - t.first;
+    // film's. Then those that warm the GPU, then rounds of four.
+    if (t.launches < 2)
+        return t.launches == 0 ? t.first : 1 - t.first;
+    if (t.warm < kWarmSeconds)
+        return t.first;
+    *counted = true;
+    return t.turns == 0 || t.turns == 3 ? t.first : 1 - t.first;
 }
 
-void OptixDevice::timed(int which, double seconds, uint32_t samples)
+void OptixDevice::timed(int which, bool counted, double seconds)
 {
     Timing& t = _timing;
-    if (t.launches >= 2)
+    if (!counted)
     {
-        t.seconds[which] += seconds;
-        t.samples[which] += double(samples);
-    }
-    ++t.launches;
-    const int rounds = (t.launches - 2) / 4;
-    if (t.launches < 6 || (t.launches - 2) % 4 != 0 ||
-        (rounds < kTimedRounds && std::min(t.seconds[0], t.seconds[1]) < kTimedSeconds))
+        t.launches = std::min(t.launches + 1, 2);
+        t.warm += seconds;
         return;
-    const double without = t.seconds[0] / t.samples[0], with = t.seconds[1] / t.samples[1];
+    }
+    t.turn[which] += seconds;
+    if (++t.turns < 4)
+        return;
+    const double before = t.seconds[0] + t.seconds[1];
+    if (t.rounds > 0 && t.turn[0] + t.turn[1] < kSettled * before / t.rounds)
+    {
+        t.rounds = 0;
+        t.seconds[0] = t.seconds[1] = 0.0;
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        t.seconds[i] += t.turn[i];
+        t.turn[i] = 0.0;
+    }
+    t.turns = 0;
+    ++t.rounds;
+    if (t.rounds < kTimedRounds && std::min(t.seconds[0], t.seconds[1]) < kTimedSeconds)
+        return;
+    // Two launches of each a round, of a sample each.
+    const double without = t.seconds[0] / (2 * t.rounds), with = t.seconds[1] / (2 * t.rounds);
     t.chosen = with < kTimedGain * without ? 1 : 0;
     if (verbose())
         std::fprintf(stderr,
@@ -731,12 +771,11 @@ bool OptixDevice::buildScene(std::string* why)
     }
 
     std::vector<UcrMaterialGpu> materials = materialTable(scene);
-    bool called = false;  // whether the scene's kernels call the hit (UCR_HIT_CALLED, kernels.cu)
-    for (const UcrMaterialGpu& m : materials)
-        called = called ||
-                 ((m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & (UCR_FEATURE_COAT_FUZZ | UCR_FEATURE_TRANSLUCENCY)) != 0u;
-    _materialPrograms =
-        _compiler && compiledMaterials() ? materialPrograms(materials, scene.materialCode, called) : MaterialPrograms{};
+    _materialKinds = bsdfKinds(materials);
+    _closuresCalled = closuresCalled(_materialKinds);
+    _materialPrograms = _compiler && compiledMaterials()
+                            ? materialPrograms(materials, scene.materialCode, _closuresCalled)
+                            : MaterialPrograms{};
     numberPrograms(_materialPrograms, scene.materialCode, &materials);
     _numbered = _materialPrograms;
     std::vector<UcrInstanceGpu> instances;
@@ -769,7 +808,6 @@ bool OptixDevice::buildScene(std::string* why)
     _moves = moves;
     // What the scene uses, as the Metal device has it (metal_device.mm).
     _sceneFeatures = 0;
-    _materialKinds = bsdfKinds(materials);
     for (const UcrMaterialGpu& m : materials)
     {
         _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_MATERIAL_ALL;
@@ -1325,6 +1363,7 @@ bool OptixDevice::render(const FrameRequest& request)
     const bool fastBsdf = request.fastBsdf && _compiler;
     Uses uses;
     uses.kinds = fastBsdf ? _materialKinds : 0u;
+    uses.called = _closuresCalled;
     uses.programs = _materialPrograms;
     uses.features = _sceneFeatures | (request.pathGuiding ? UCR_FEATURE_GUIDING : 0u) |
                     (gathering ? UCR_FEATURE_AOVS : 0u) | (fastBsdf ? UCR_FEATURE_FAST_BSDF : 0u);
@@ -1338,16 +1377,16 @@ bool OptixDevice::render(const FrameRequest& request)
     if (reorders && !(reorders->uses == uses))
         reorders = nullptr;
     // Which one renders the next launch, and as which of the two it is timed; -1 when it is not.
-    const auto choose = [&](int* timing) {
+    const auto choose = [&](int* timing, bool* counted) {
         *timing = -1;
+        *counted = false;
         if (!reorders)
             return own;
         if (reordering() == Reorder::Always)
             return reorders;
         if (params.debugView != UCR_DEBUG_VIEW_NONE)
             return _timing.chosen == 1 && _timing.scene == _builtVersion ? reorders : own;
-        bool counted = false;
-        const int which = timedPipeline(uses, &counted);
+        const int which = timedPipeline(uses, counted);
         *timing = _timing.chosen < 0 ? which : -1;
         return which == 1 ? reorders : own;
     };
@@ -1396,7 +1435,8 @@ bool OptixDevice::render(const FrameRequest& request)
     {
         const UcrFrameParams& frame = record.launch.frame;
         int timing = -1;
-        const Variant* chosen = choose(&timing);
+        bool counted = false;
+        const Variant* chosen = choose(&timing, &counted);
         pipeline = chosen ? chosen->pipeline.get() : _moves ? _moving.get() : _still.get();
         at = _launch.ptr() + CUdeviceptr(&record - launches.data()) * sizeof(LaunchRecord);
         const GuideStep step = request.pathGuiding ? guideStep(frame) : GuideStep::None;
@@ -1413,7 +1453,7 @@ bool OptixDevice::render(const FrameRequest& request)
         {
             if (!cudaOk(cuCtxSynchronize(), "the kernels", &why))
                 return fail();
-            timed(timing, std::chrono::duration<double>(std::chrono::steady_clock::now() - launched).count(), 1);
+            timed(timing, counted, std::chrono::duration<double>(std::chrono::steady_clock::now() - launched).count());
         }
         if (record.check != LaunchRecord::kNoCheck &&
             (!run(kAdaptiveError, width, height) || !run(kAdaptiveStop, width, height)))

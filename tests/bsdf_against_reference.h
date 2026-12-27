@@ -6,6 +6,12 @@
 // add nothing. So its values, pdfs and samples have to be the reference's but for the last bits (a
 // layer that is not there is a multiplication less), and where they are not, it has gone its own
 // way: after a change to it, or after an update of the reference that it has not followed.
+//
+// A sample is held to more than to be near the reference's: its direction is the reference's, and its
+// density and its weight are of the reference's pdf and value of that direction. The reference's own
+// sample has them another way (kernel/closure/openpbr_fast_sample.h), and where a lobe is as narrow as
+// a mirror's, or is seen from its very edge, differs from its own pdf and value by rounding. How often,
+// and that it adds up to nothing, is checked apart.
 #pragma once
 
 #include "kernel/closure/bsdf.h"
@@ -152,6 +158,28 @@ OpenPBR_ResolvedInputs randomInputs(Rng& rng)
     return in;
 }
 
+// The same as narrow as lobes come: smooth, and half of them stretched. A quarter is glass that spreads
+// colours far apart: a direction is then of one colour's lobe and not of the others'.
+OpenPBR_ResolvedInputs smoothInputs(Rng& rng)
+{
+    OpenPBR_ResolvedInputs in = randomInputs(rng);
+    auto narrow = [&rng] {
+        const float pick = rng.next(), value = rng.next();
+        return pick < 0.2f ? 0.0f : 0.1f * value * value;
+    };
+    in.specular_roughness = narrow();
+    in.coat_roughness = narrow();
+    const float pick = rng.next(), abbe = rng.next(), ior = rng.next();
+    if (pick < 0.25f)
+    {
+        in.transmission_weight = in.transmission_dispersion_scale = in.specular_weight = 1.0f;
+        in.base_metalness = 0.0f;
+        in.transmission_dispersion_abbe_number = 10.0f + 10.0f * abbe;
+        in.specular_ior = 1.4f + 0.4f * ior;
+    }
+    return in;
+}
+
 // The slots of a material with inputs (kernel/material/material_types.h); its frames are the query's.
 void writeSlots(const OpenPBR_ResolvedInputs& in, float* s)
 {
@@ -276,6 +304,23 @@ std::vector<BsdfKind> bsdfKindsHere()
 struct BsdfComparison
 {
     size_t compared = 0, different = 0;
+    size_t samples = 0, oneSided = 0;  // samples both have, and those only one has, of no density by the other
+    size_t roundedApart = 0;  // samples whose weights are 1% apart: the reference's sample from its own value and pdf
+    size_t lost = 0;          // directions whose density has lost the lobe that they are of
+    double weights = 0.0, weightsTried = 0.0;  // the sums of the weights, times the path's throughput
+    // Rounding is rare, and favours neither: what is not rounding is in different.
+    bool rounds() const
+    {
+        return roundedApart * 200 <= samples && oneSided * 1000 <= samples && lost * 1000 <= samples &&
+               std::fabs(weightsTried - weights) <= 0.002 * weights;
+    }
+    std::string rounding() const
+    {
+        return std::to_string(samples) + " samples, " + std::to_string(oneSided) + " more of one alone, " +
+               std::to_string(roundedApart) + " with weights 1% apart, " + std::to_string(lost) +
+               " of a density without the lobe, the sums of the weights apart by " +
+               std::to_string(1e6 * (weightsTried / weights - 1.0)) + "e-6";
+    }
     double worst = 0.0;  // relative, of what is not taken for different
     std::string first;
 };
@@ -335,6 +380,13 @@ BsdfComparison compareWithReference(const std::vector<OpenPBR_ResolvedInputs>& m
             const float v0 = rng.next(), v1 = rng.next();
             UcrClosureQuery query = makeQuery(uniformSphere(v0, v1));
             query.throughput = v == 0 ? vec3(1.0f) : rng.next3();
+            if (v == 2)
+            {
+                // Of one colour, as behind dispersive glass, with nothing or next to nothing left of the others.
+                const vec3 left = query.throughput * ((m / kinds.size()) % 2 == 0 ? 0.0f : 1e-3f);
+                const int colour = int(m / kinds.size() / 2 % 3);
+                query.throughput = vec3(colour == 0 ? 3.0f : left.x, colour == 1 ? 3.0f : left.y, colour == 2 ? 3.0f : left.z);
+            }
             const vec3 shift = rng.next3();
             if (v == 2)
                 query.rgbWavelengths = OpenPBR_BaseRgbWavelengths_nm + (shift - vec3(0.5f)) * 60.0f;
@@ -354,11 +406,37 @@ BsdfComparison compareWithReference(const std::vector<OpenPBR_ResolvedInputs>& m
                     differs("pdf");
                 // A surface that is all black still has a sample, of a lobe that is not there: without
                 // weight in both, which ends the path wherever it points.
-                const bool nothing = black(reference.scattered) && black(tried.scattered);
-                if (!nothing && (!same(reference.pdf, tried.pdf) || reference.lobe != tried.lobe ||
-                                 (reference.pdf > 0.0f && (!sameVec(reference.wi, tried.wi) ||
-                                                           !sameValue(reference.scattered, tried.scattered)))))
-                    differs("sample");
+                const UcrClosureResult sample = tried;
+                if (!(black(reference.scattered) && black(sample.scattered)))
+                {
+                    // The direction and the lobe are the reference's, but for those towards which it says
+                    // itself that nothing is scattered: at a narrow lobe's edge.
+                    if (reference.pdf > 0.0f && sample.pdf > 0.0f &&
+                        (reference.lobe != sample.lobe || !sameVec(reference.wi, sample.wi)))
+                        differs("sample's direction");
+                    if ((reference.pdf > 0.0f) != (sample.pdf > 0.0f))
+                    {
+                        query.wanted = UCR_CLOSURE_TOWARDS_U;
+                        query.u = reference.pdf > 0.0f ? reference.wi : sample.wi;
+                        UcrClosureResult towards;
+                        kind.reference(slots, query, towards);
+                        ++all.oneSided;
+                        if (reference.pdf <= 0.0f || towards.pdf > 0.0f)
+                            differs("sample's being there");
+                    }
+                    // The weight: the reference's sample has it of the microfacet it drew, ours of the direction.
+                    if (reference.pdf > 0.0f && sample.pdf > 0.0f)
+                    {
+                        const vec3 a = openpbr_get_sum_of_diffuse_specular(reference.scattered) * query.throughput;
+                        const vec3 b = openpbr_get_sum_of_diffuse_specular(sample.scattered) * query.throughput;
+                        ++all.samples;
+                        all.weights += double(a.x) + double(a.y) + double(a.z);
+                        all.weightsTried += double(b.x) + double(b.y) + double(b.z);
+                        const double error = std::fabs(double(a.x) - b.x) + std::fabs(double(a.y) - b.y) +
+                                             std::fabs(double(a.z) - b.z);
+                        all.roundedApart += error > 0.01 * (double(a.x) + double(a.y) + double(a.z)) ? 1 : 0;
+                    }
+                }
                 if (reference.pdf > 0.0f)
                 {
                     // Towards the sample, which finds the narrow lobes.
@@ -369,6 +447,18 @@ BsdfComparison compareWithReference(const std::vector<OpenPBR_ResolvedInputs>& m
                     if (!sameValue(reference.scattered, tried.scattered) ||
                         (!black(reference.scattered) && !same(reference.pdf, tried.pdf)))
                         differs("value towards a sample");
+                    // And the sample's own density and value are those, not nearly: but where that density
+                    // has lost the lobe (UCR_FAST_MOST_WEIGHT), and would make it weigh a million.
+                    // By what the path has of each colour: one it has nothing of may weigh anything.
+                    const vec3 value = openpbr_get_sum_of_diffuse_specular(reference.scattered) * query.throughput;
+                    const float weight = std::max({value.x, value.y, value.z}) /
+                                         std::max({query.throughput.x, query.throughput.y, query.throughput.z});
+                    if (weight > 100.0f * reference.pdf)
+                        ++all.lost;
+                    else if (sample.pdf > 0.0f && !black(reference.scattered) &&
+                        (!same(reference.pdf, sample.pdf) ||
+                         !sameValue(reference.scattered, openpbr_scale_diffuse_specular(sample.scattered, sample.pdf))))
+                        differs("sample's density");
                 }
 
                 query.wanted = UCR_CLOSURE_LIGHT;

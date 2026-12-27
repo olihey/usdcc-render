@@ -468,12 +468,14 @@ when it is told the features as it compiles. What it takes for OptiX-IR to link 
 Shader execution reordering after each traversal, by hit and material, was 16 to 140% slower in the
 kernels for every scene, which have none. Of the kernels compiled for a scene there are two sets, one
 that reorders threads by hit or miss after each ray of a path but the first: the device times both on
-the film's own samples and keeps the faster (`OptixDevice::timedPipeline`). Reordering moves all that a
+the film's own samples, once the GPU is up to speed, and keeps the faster (`OptixDevice::timedPipeline`).
+Reordering moves all that a
 thread has in memory, so little may be there while a ray is traced: the path between two hits is one
 struct (`UcrPath`), and all that a hit works out, from its surface to its closure, is in one function
-(`ucr_shade_hit`, `kernel/integrator/path_trace.h`). Where a scene's materials have a coat, fuzz or
-transmission that function is called and its memory is gone when it returns; elsewhere, and on the other
-backends, it is inline. Those kernels also have a function for each material program of the scene, made of the
+(`ucr_shade_hit`, `kernel/integrator/path_trace.h`). It is inline, but where a scene has more than six
+kinds of material with a coat, fuzz or transmission (`bsdfKindsCalled`, §8.1), which take too long to
+compile inlined: there it is called, and its memory is gone when it returns. Those kernels also have a
+function for each material program of the scene, made of the
 interpreter's own steps (`src/device/optix/material_programs.h`, §8.1; `UCR_OPTIX_MATERIALS=0` interprets).
 Textures are filtered by the GPU's texture units (`src/device/optix/texture_objects.h`), in steps of 1/256
 where the CPU blends exactly.
@@ -859,7 +861,10 @@ HdMaterialNetwork2
   sets up and walks only those its material has. That is done for each kind of material, a set of parts
   (`UCR_PART_*`: coat, metal, transmission, ...), in a namespace of its own and without code for the
   other parts (`kernel/closure/bsdf_kind.h`); a hit goes to the first kind that has every part it needs. What
-  is left out adds nothing in the reference, so `fast` gives its numbers but for rounding; `bsdf_test`
+  is left out adds nothing in the reference, so `fast` gives its numbers but for rounding. It also samples
+  in another order (`kernel/closure/openpbr_fast_sample.h`): the lobe and the direction by the reference's
+  functions, and then the value and pdf of all lobes once, where the reference has that code
+  behind every lobe it can pick, which is most of what a GPU pays for. `bsdf_test`
   and `bsdf_kinds_test` compare the two value for value and image for image. The OptiX kernels
   compiled for a scene hold the one that was asked for, `fast` for the kinds of the scene's materials;
   the CPU's hold both, with seven fixed kinds, and branch per hit; Metal's and the OptiX kernels for every

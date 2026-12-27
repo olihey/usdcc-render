@@ -120,6 +120,9 @@ after each ray of a path but the first: up to 1.7 times as fast on some scenes a
 others. It times both on the film's first samples, which are the same from either, and renders the
 rest with the faster (`UCR_VERBOSE=1` says which). `UCR_OPTIX_REORDER=0` leaves reordering and its
 kernels out, `=1` renders with them without timing (`docs/PERFORMANCE_PLAN.md`, phase 1).
+`UCR_OPTIX_CLOSURES=called` or `=inlined` sets how those kernels hold the BSDFs of materials with a coat,
+fuzz or transmission; by default they are inlined up to six kinds of them, which compile longer and
+render faster (phase 3).
 
 On Windows on Arm the CPU backend builds the same way with Visual Studio 2026 (MSVC, arm64), against
 usdcc's `win-arm64` OpenUSD and with an arm64 Python 3.13. The OptiX kernels can be built too, with the

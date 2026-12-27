@@ -341,7 +341,7 @@ uint64_t bsdfKinds(const std::vector<UcrMaterialGpu>& materials)
         if ((m.flags & UCR_MATERIAL_HAIR) != 0u)
             continue;
         const uint32_t parts = materialParts(m);
-        if ((parts & UCR_PARTS_CALLED) == 0u)
+        if ((parts & UCR_PARTS_LARGE) == 0u)
         {
             plain |= parts;
             hasPlain = true;
@@ -381,6 +381,15 @@ uint64_t bsdfKinds(const std::vector<UcrMaterialGpu>& materials)
     for (size_t i = 0; i < kinds.size(); ++i)
         packed |= uint64_t(0x80u | kinds[i]) << (8 * i);
     return packed;
+}
+
+bool bsdfKindsCalled(uint64_t kinds)
+{
+    constexpr int kMostInlined = 6;
+    int large = 0;
+    for (; kinds != 0; kinds >>= 8)
+        large += (kinds & UCR_PARTS_LARGE) != 0u ? 1 : 0;
+    return large > kMostInlined;
 }
 
 bool bsdfKindsCover(uint64_t kinds, uint64_t wanted)

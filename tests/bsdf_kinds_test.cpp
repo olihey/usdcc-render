@@ -33,7 +33,7 @@ UcrMaterialGpu materialWith(uint32_t parts)
 }
 
 // Lists of scenes with up to 40 materials: 1 to 8 kinds without a gap between them, at most one that is
-// not called, and one with every part of each material.
+// not large, and one with every part of each material. Many large ones are called.
 int wrongLists()
 {
     int wrong = 0;
@@ -54,15 +54,16 @@ int wrongLists()
         materials.push_back(hair);
 
         const uint64_t kinds = ucr::bsdfKinds(materials);
-        int plain = 0;
+        int plain = 0, large = 0;
         bool good = kinds != 0u && ucr::bsdfKindsCover(kinds, kinds);
         for (uint64_t k = kinds; k != 0u; k >>= 8)
         {
             good = good && (k & 0x80u) != 0u;
-            plain += (k & UCR_PARTS_CALLED) == 0u ? 1 : 0;
+            ((k & UCR_PARTS_LARGE) == 0u ? plain : large) += 1;
         }
         for (const uint32_t p : parts)
             good = good && ucr::bsdfKindsCover(kinds, 0x80u | p);
+        good = good && ucr::bsdfKindsCalled(kinds) == (large > 6);
         wrong += good && plain <= 1 ? 0 : 1;
     }
     // And a list does not cover what it lacks.
@@ -75,12 +76,18 @@ int main()
 {
     const int wrong = wrongLists();
     std::printf("%d lists of kinds are wrong\n", wrong);
-    std::vector<OpenPBR_ResolvedInputs> materials;
-    Rng rng;
-    for (int i = 0; i < 4000; ++i)
-        materials.push_back(randomInputs(rng));
-    const BsdfComparison all = compareWithReference(materials);
-    std::printf("%zu comparisons, %zu differ%s%s, the others by %.3g at most\n", all.compared, all.different,
-                all.first.empty() ? "" : ", first the ", all.first.c_str(), all.worst);
-    return all.different == 0 && wrong == 0 ? 0 : 1;
+    bool good = wrong == 0;
+    for (const bool smooth : {false, true})
+    {
+        std::vector<OpenPBR_ResolvedInputs> materials;
+        Rng rng;
+        for (int i = 0; i < 4000; ++i)
+            materials.push_back(smooth ? smoothInputs(rng) : randomInputs(rng));
+        const BsdfComparison all = compareWithReference(materials);
+        std::printf("%s: %zu comparisons, %zu differ%s%s, the others by %.3g at most; %s\n",
+                    smooth ? "smooth materials" : "materials", all.compared, all.different,
+                    all.first.empty() ? "" : ", first the ", all.first.c_str(), all.worst, all.rounding().c_str());
+        good = good && all.different == 0 && all.rounds();
+    }
+    return good ? 0 : 1;
 }

@@ -140,6 +140,9 @@ UCR_CLOSURE_FN void ucr_closure(ucr_private const float* slots, UcrClosureQuery 
     result.lightPdf = result.pdf = 0.0f;
     result.wi = query.wo;
     result.lobe = OpenPBR_BsdfLobeTypeNone;
+#ifdef UCR_CLOSURE_FAST
+    ucr_fast_answer(bsdf, query, result);
+#else
     if ((query.wanted & UCR_CLOSURE_LIGHT) != 0u)
     {
         OpenPBR_DiffuseSpecular value = ucr_closure_value(bsdf, query.toLight);
@@ -189,4 +192,5 @@ UCR_CLOSURE_FN void ucr_closure(ucr_private const float* slots, UcrClosureQuery 
         result.pdf = ucr_closure_pdf(bsdf, query.u);
         result.scattered = ucr_closure_value(bsdf, query.u);
     }
+#endif
 }

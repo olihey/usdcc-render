@@ -355,18 +355,23 @@ void runShortcutTests()
 
 void runFastAgainstReferenceTests()
 {
-    std::vector<OpenPBR_ResolvedInputs> materials;
-    for (const BsdfCase& bc : directCases())
-        for (int kind = 0; kind < UCR_BSDF_KINDS; ++kind)
-            materials.push_back(bc.inputs);
-    Rng rng;
-    for (int i = 0; i < 4000; ++i)
-        materials.push_back(randomInputs(rng));
-    const BsdfComparison all = compareWithReference(materials);
-    check(all.different == 0, "fast bsdf is the reference bsdf in " + std::to_string(all.compared) + " comparisons over " +
-                                  std::to_string(materials.size()) + " materials (" + std::to_string(all.different) +
-                                  " differ" + (all.first.empty() ? "" : ", first the " + all.first) +
-                                  ", the others by " + std::to_string(all.worst * 1e6) + "e-6 at most)");
+    for (const bool smooth : {false, true})
+    {
+        std::vector<OpenPBR_ResolvedInputs> materials;
+        for (const BsdfCase& bc : directCases())
+            for (int kind = 0; kind < UCR_BSDF_KINDS; ++kind)
+                materials.push_back(bc.inputs);
+        Rng rng;
+        for (int i = 0; i < 4000; ++i)
+            materials.push_back(smooth ? smoothInputs(rng) : randomInputs(rng));
+        const BsdfComparison all = compareWithReference(materials);
+        const std::string of = std::to_string(materials.size()) + (smooth ? " smooth" : "") + " materials";
+        check(all.different == 0, "fast bsdf is the reference bsdf in " + std::to_string(all.compared) +
+                                      " comparisons over " + of + " (" + std::to_string(all.different) + " differ" +
+                                      (all.first.empty() ? "" : ", first the " + all.first) + ", the others by " +
+                                      std::to_string(all.worst * 1e6) + "e-6 at most)");
+        check(all.rounds(), "fast bsdf samples like the reference bsdf over " + of + " (" + all.rounding() + ")");
+    }
 }
 
 UsdStageRefPtr makeFurnaceStage(const std::string& shaderId,

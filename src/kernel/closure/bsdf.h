@@ -6,8 +6,10 @@
 //   fast       the same lobes and formulas, put together by us so that a hit pays only for what its
 //              material has: compiled once for each kind of material, with the parts (UCR_PART_*)
 //              that kind has and no code for the others (kernel/closure/bsdf_kind.h), and within it
-//              only the lobes that are not black (kernel/closure/openpbr_fast_aggregate.h). It has to
-//              give the reference's numbers, and tests/bsdf_test.cpp holds it to that. The default.
+//              only the lobes that are not black (kernel/closure/openpbr_fast_aggregate.h). It draws
+//              the reference's directions, and works out value and pdf once
+//              (kernel/closure/openpbr_fast_sample.h). It has to give the reference's numbers but for
+//              rounding, and tests/bsdf_test.cpp holds it to that. The default.
 //
 // Code a hit does not need is not free where it is compiled in: with coat, glass and metal in the
 // scene, a kernel with one BSDF for all of them takes five times as long on plain materials.

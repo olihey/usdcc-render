@@ -300,6 +300,11 @@ if(TARGET volume_test)
     list(APPEND _auto_tests volume_test)
 endif()
 ucr_test_env(${_auto_tests} ENV UCR_VIEWPORT_DENOISE=0)
+# The image with AOVs is held to the one without, value for value. On OptiX a render starts on the kernels for
+# every scene, which have the reference BSDF, and may go on with the scene's own at any sample; the fast BSDF
+# rounds otherwise and sends the odd path another way. So here the scene's have the reference too, and
+# optix_aov_test has the fast one, in the scene's kernels alone.
+ucr_test_env(aov_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BSDF=reference)
 
 # The reference: the CPU against images it rendered before, on Windows (tests/golden), which links
 # the CPU of one platform with the CPU of another. UCR_WRITE_GOLDENS=1 ctest -R golden_test
@@ -450,6 +455,7 @@ if(UCR_ENABLE_OPTIX)
         list(APPEND _optix_tests optix_volume_test)
     endif()
     ucr_test_env(${_optix_tests} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
+    ucr_test_env(optix_aov_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix UCR_OPTIX_SPECIALISE=wait)
     set_tests_properties(${_optix_tests} PROPERTIES LABELS gpu)
     # The fast BSDF against the reference one (ucr:bsdf) in the kernels that have it on OptiX: those
     # compiled for a scene, which UCR_OPTIX_SPECIALISE=wait renders with from the first sample.
