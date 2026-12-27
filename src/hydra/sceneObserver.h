@@ -10,6 +10,7 @@
 
 #include "core/scene.h"
 #include "hydra/displacement.h"
+#include "hydra/faceParts.h"
 #include "hydra/shutter.h"
 #include "hydra/subdivision.h"
 
@@ -154,8 +155,19 @@ private:
     void _ReadVolume(HdRenderIndex* renderIndex, SdfPath const& path, HdSceneIndexPrim const& prim);
     // Reads the files of textures, new ones in parallel.
     void _LoadTextures(std::vector<ucr::TextureDesc>* textures);
-    std::shared_ptr<const ucr::MeshDesc> _Mesh(SdfPath const& path,
-                                               HdSceneIndexPrim const& prim);
+    // What a prim is traced as: a mesh for each of its parts that has any triangles.
+    struct MeshPart
+    {
+        uint32_t part = 0;  // of its HdUcrFaceParts
+        std::shared_ptr<const ucr::MeshDesc> mesh;
+    };
+    using MeshParts = std::vector<MeshPart>;
+    const MeshParts& _Mesh(SdfPath const& path, HdSceneIndexPrim const& prim);
+    // The parts its GeomSubsets make of a mesh prim's faces; null when it is all one.
+    std::shared_ptr<const HdUcrFaceParts> _ReadFaceParts(HdSceneIndexPrim const& prim,
+                                                         std::vector<HdSceneIndexPrim> const& subsets) const;
+    // The material of each part of a prim.
+    std::vector<SdfPath> _PartMaterials(SdfPath const& path, HdSceneIndexPrim const& prim) const;
     uint32_t _Material(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim);
     // Compiles a material prim's network, its program appended to _building's.
     bool _CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material);
@@ -183,8 +195,10 @@ private:
     // What the current scene was read from. A dirtied prim that is not here is not in it.
     struct MeshPrim
     {
+        // Its parts one after the other, each with instanceCount instances in the same places.
         uint32_t firstInstance = 0;
         uint32_t instanceCount = 0;
+        uint32_t partCount = 0;
         bool instanced = false;  // by an instancer
         bool shown = false;  // by its visibility and purpose
     };
@@ -218,10 +232,23 @@ private:
             size_t operator()(GeometryKey const& k) const { return size_t(k.a); }
         };
     };
-    std::unordered_map<GeometryKey, std::weak_ptr<const ucr::MeshDesc>, GeometryKey::Hash> _sharedMeshes;
+    struct SharedMesh
+    {
+        uint32_t part = 0;
+        std::weak_ptr<const ucr::MeshDesc> mesh;
+    };
+    std::unordered_map<GeometryKey, std::vector<SharedMesh>, GeometryKey::Hash> _sharedMeshes;
+    // Those of a key; empty when one is gone, or there are none.
+    MeshParts _Shared(GeometryKey const& key) const;
+    void _Share(GeometryKey const& key, MeshParts const& meshes);
 
     // Kept across rebuilds until the prim's geometry changes.
-    std::unordered_map<SdfPath, std::shared_ptr<const ucr::MeshDesc>, SdfPath::Hash> _meshCache;
+    std::unordered_map<SdfPath, MeshParts, SdfPath::Hash> _meshCache;
+
+    // Which faces of a mesh have which material, null for those all of one; kept until its faces, its
+    // GeomSubsets or a binding of either change. And every GeomSubset of the scene.
+    std::unordered_map<SdfPath, std::shared_ptr<const HdUcrFaceParts>, SdfPath::Hash> _faceParts;
+    std::unordered_set<SdfPath, SdfPath::Hash> _subsetPrims;
 
     // The volumes in use, by everything they are made from; null for those with nothing to show.
     std::unordered_map<GeometryKey, std::shared_ptr<const ucr::VolumeDesc>, GeometryKey::Hash> _volumes;

@@ -91,6 +91,10 @@ struct TestCpuEnv
     {
         out[0] = 0.0f; out[1] = 0.83205029f; out[2] = -0.55470020f; out[3] = 0.0f;
     }
+    void viewDirection(uint32_t, float* out)
+    {
+        out[0] = 0.48f; out[1] = -0.6f; out[2] = -0.64f; out[3] = 0.0f;
+    }
     float time() { return timeCode; }
     void transform(uint32_t, uint32_t, uint32_t, float*) {}
 };
@@ -460,7 +464,7 @@ int main(int argc, char** argv)
     mx::DocumentPtr library = mx::createDocument();
     try
     {
-        mx::loadLibraries({"targets", "stdlib", "pbrlib", "bxdf", "cmlib"}, mx::FileSearchPath(libPath), library);
+        mx::loadLibraries({"targets", "stdlib", "pbrlib", "bxdf", "cmlib", "nprlib"}, mx::FileSearchPath(libPath), library);
     }
     catch (const std::exception& e)
     {
@@ -478,7 +482,7 @@ int main(int argc, char** argv)
         "geompropvalue", "geompropvalueuniform", "time", "frame",
         "transformpoint", "transformvector", "transformnormal",
         "image", "tiledimage", "triplanarprojection", "UsdUVTexture",
-        "UsdPrimvarReader", "ambientocclusion", "curvature", "facingratio", "viewdirection",
+        "UsdPrimvarReader", "ambientocclusion", "curvature", "viewdirection", "gooch_shade",
         "randomfloat", "randomcolor", "geomname",
         // Matrix outputs are skipped via skipTypes; these take filename/string/matrix dynamic inputs.
     };

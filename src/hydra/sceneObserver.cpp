@@ -46,6 +46,7 @@
 #include <pxr/imaging/hd/basisCurvesTopologySchema.h>
 #include <pxr/imaging/hd/categoriesSchema.h>
 #include <pxr/imaging/hd/dataSourceMaterialNetworkInterface.h>
+#include <pxr/imaging/hd/geomSubsetSchema.h>
 #include <pxr/imaging/hd/instancedBySchema.h>
 #include <pxr/imaging/hd/legacyDisplayStyleSchema.h>
 #include <pxr/imaging/hd/light.h>
@@ -765,15 +766,20 @@ constexpr uint64_t kAllDisplacedTriangles = 1u << 24;
 struct MeshRecipe
 {
     HdUcrRefinement refinement;
-    std::shared_ptr<const HdUcrDisplacement> displacement;  // null without
+    std::shared_ptr<const HdUcrFaceParts> parts;  // null when it is all one
+    std::vector<std::shared_ptr<const HdUcrDisplacement>> displacements;  // of each part; empty without any
     DataHash displacementHash;
 
+    bool Displaces() const { return !displacements.empty(); }
     // Cut by size rather than by level (HdUcrDice).
-    bool Dices() const { return displacement || refinement.edgeLength > 0.0f; }
+    bool Dices() const { return Displaces() || refinement.edgeLength > 0.0f; }
     bool Refines() const { return Dices() || refinement.level > 0; }
     DataHash Hash() const
     {
         DataHash hash;
+        // Not the parts' materials: copies with others share a mesh.
+        if (parts)
+            hash.Add(parts->ofFace.data(), parts->ofFace.size() * sizeof(int32_t));
         if (!Refines())
             return hash;
         hash.Add(refinement.level);
@@ -784,7 +790,7 @@ struct MeshRecipe
             hash.Add(refinement.objectToWorld.data(), 16 * sizeof(double));
             hash.Add(refinement.eye.data(), 3 * sizeof(double));
         }
-        if (displacement)
+        if (Displaces())
         {
             hash.Add(&displacementHash.a, sizeof(uint64_t));
             hash.Add(&displacementHash.b, sizeof(uint64_t));
@@ -1012,7 +1018,7 @@ bool BuildRefined(SdfPath const& path, HdContainerDataSourceHandle const& prim, 
 {
     const bool smooth = topology.GetScheme() == PxOsdOpenSubdivTokens->catmullClark ||
                         topology.GetScheme() == PxOsdOpenSubdivTokens->loop;
-    if (!recipe.Refines() || (!smooth && !recipe.displacement))
+    if (!recipe.Refines() || (!smooth && !recipe.Displaces()))
         return false;
     using Kind = HdUcrCagePrimvar::Kind;
     const size_t pointCount = mesh->positions.size() / 3;
@@ -1154,8 +1160,8 @@ bool BuildMesh(SdfPath const& path, HdContainerDataSourceHandle const& prim, flo
 
     if (BuildRefined(path, prim, meshSchema, topology, recipe, time, mesh))
     {
-        if (recipe.displacement)
-            HdUcrDisplace(*recipe.displacement, mesh);
+        if (recipe.Displaces())
+            HdUcrDisplace(recipe.displacements, recipe.parts.get(), mesh);
         return true;
     }
 
@@ -1340,9 +1346,10 @@ bool BuildCurvesOrPoints(TfToken const& type, HdContainerDataSourceHandle const&
                                   primvars, mesh);
 }
 
-// What a prim is traced as. It reads nothing but the prim, so many are built at once.
-std::shared_ptr<const ucr::MeshDesc> BuildGeometry(SdfPath const& path, HdSceneIndexPrim const& prim,
-                                                   HdUcrShutter const& shutter, MeshRecipe const& recipe)
+// What a prim is traced as, a mesh for each of its parts, null for those without a triangle. It reads
+// nothing but the prim, so many are built at once.
+std::vector<std::shared_ptr<const ucr::MeshDesc>> BuildGeometry(SdfPath const& path, HdSceneIndexPrim const& prim,
+                                                                HdUcrShutter const& shutter, MeshRecipe const& recipe)
 {
     const auto build = [&](float time, ucr::MeshArrays* arrays) {
         return prim.primType == HdPrimTypeTokens->mesh ? BuildMesh(path, prim.dataSource, time, recipe, arrays)
@@ -1371,10 +1378,20 @@ std::shared_ptr<const ucr::MeshDesc> BuildGeometry(SdfPath const& path, HdSceneI
             arrays = ucr::MeshArrays();
     }
     if (arrays.keys < 2 && !build(0.0f, &arrays))
-        return nullptr;
-    std::shared_ptr<const ucr::MeshDesc> result = ucr::makeMesh(arrays);
-    if (!result)
-        TF_WARN("usdcc Render: no memory for %s", path.GetText());
+        return {};
+    std::vector<ucr::MeshArrays> parts;
+    if (recipe.parts)
+        parts = HdUcrSplitMesh(arrays, *recipe.parts);
+    else
+        parts.push_back(std::move(arrays));
+    std::vector<std::shared_ptr<const ucr::MeshDesc>> result;
+    for (const ucr::MeshArrays& part : parts)
+    {
+        const bool empty = part.triangles.empty();
+        result.push_back(empty ? nullptr : ucr::makeMesh(part));
+        if (!empty && !result.back())
+            TF_WARN("usdcc Render: no memory for %s", path.GetText());
+    }
     return result;
 }
 
@@ -1483,6 +1500,7 @@ void HdUcrSceneObserver::SetSceneIndex(HdSceneIndexBaseRefPtr const& sceneIndex)
     if (_sceneIndex)
         _sceneIndex->AddObserver(HdSceneIndexObserverPtr(this));
     _meshCache.clear();
+    _faceParts.clear();
     _dirty = true;
 }
 
@@ -1504,6 +1522,9 @@ void HdUcrSceneObserver::PrimsAdded(const HdSceneIndexBase&, const AddedPrimEntr
     {
         _meshCache.erase(entry.primPath);
         _bounds.erase(entry.primPath);
+        // The prim may be a mesh, or a GeomSubset of one.
+        _faceParts.erase(entry.primPath);
+        _faceParts.erase(entry.primPath.GetParentPath());
     }
     _dirty = true;
 }
@@ -1515,6 +1536,7 @@ void HdUcrSceneObserver::PrimsRemoved(const HdSceneIndexBase&, const RemovedPrim
         for (auto it = _meshCache.begin(); it != _meshCache.end();)
             it = it->first.HasPrefix(entry.primPath) ? _meshCache.erase(it) : std::next(it);
     _bounds.clear();
+    _faceParts.clear();
     _dirty = true;
 }
 
@@ -1534,6 +1556,14 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
         HdInstancerTopologySchema::GetDefaultLocator(), HdVisibilitySchema::GetDefaultLocator(),
         HdInstancedBySchema::GetDefaultLocator(), HdDataSourceLocator(HdUcrRenderPassTokens->ucrRenderPass)};
     static const HdDataSourceLocatorSet xformLocators = {HdXformSchema::GetDefaultLocator()};
+    // What a mesh's parts are read from, of itself and of its GeomSubsets.
+    static const HdDataSourceLocatorSet partLocators = {HdMeshSchema::GetDefaultLocator(),
+                                                        HdMaterialBindingsSchema::GetDefaultLocator()};
+    // OpenUSD 26.11 names the values of a subset edited on a stage without the schema they are in.
+    static const HdDataSourceLocatorSet subsetLocators = {
+        HdGeomSubsetSchema::GetDefaultLocator(), HdDataSourceLocator(HdGeomSubsetSchemaTokens->indices),
+        HdDataSourceLocator(HdGeomSubsetSchemaTokens->type), HdMaterialBindingsSchema::GetDefaultLocator(),
+        HdVisibilitySchema::GetDefaultLocator()};
 
     std::lock_guard<std::mutex> lock(_mutex);
     for (const DirtiedPrimEntry& entry : entries)
@@ -1545,6 +1575,13 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
             _meshCache.erase(entry.primPath);
         if (geometry)
             _bounds.erase(entry.primPath);
+        if (entry.dirtyLocators.Intersects(partLocators))
+            _faceParts.erase(entry.primPath);
+        if (entry.dirtyLocators.Intersects(subsetLocators) && _subsetPrims.count(entry.primPath))
+        {
+            _faceParts.erase(entry.primPath.GetParentPath());
+            _dirty = true;
+        }
         if (_dirty)
             continue;
         if (_volumePrims.count(entry.primPath))
@@ -1584,6 +1621,7 @@ void HdUcrSceneObserver::PrimsRenamed(const HdSceneIndexBase&, const RenamedPrim
 {
     std::lock_guard<std::mutex> lock(_mutex);
     _meshCache.clear();
+    _faceParts.clear();
     _dirty = true;
 }
 
@@ -1720,6 +1758,7 @@ std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex
     if (TfTokenVector purposes = _ReadMaterialPurposes(); purposes != _materialPurposes)
     {
         _materialPurposes = std::move(purposes);
+        _faceParts.clear();
         _dirty = true;
     }
     if (_view != view)
@@ -1781,13 +1820,15 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
     {
         const MeshPrim& mesh = _meshPrims.at(path);
         const GfMatrix4d xform = PrimTransform(_sceneIndex->GetPrim(path).dataSource);
-        for (uint32_t i = mesh.firstInstance; i < mesh.firstInstance + mesh.instanceCount; ++i)
+        const uint32_t count = mesh.partCount * mesh.instanceCount;
+        for (uint32_t i = mesh.firstInstance; i < mesh.firstInstance + count; ++i)
         {
             ucr::InstanceDesc& inst = _building->instances[i];
             std::copy(xform.data(), xform.data() + 16, inst.objectToWorld);
             emittersChanged = emittersChanged || emissive(_building->materials[inst.material]);
         }
-        _SetMotion(path, mesh.firstInstance, mesh.instanceCount);
+        for (uint32_t part = 0; part < mesh.partCount; ++part)
+            _SetMotion(path, mesh.firstInstance + part * mesh.instanceCount, mesh.instanceCount);
     }
 
     if (!_movedInstancers.empty())
@@ -1800,15 +1841,19 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
             const std::vector<Placement>& placements = _Placements(path, 0);
             if (placements.size() != mesh.instanceCount)
                 return false;
-            for (uint32_t i = 0; i < mesh.instanceCount; ++i)
+            for (uint32_t part = 0; part < mesh.partCount; ++part)
             {
-                ucr::InstanceDesc& inst = _building->instances[mesh.firstInstance + i];
-                const double* m = placements[i].first.data();
-                std::copy(m, m + 16, inst.objectToWorld);
-                inst.instanceId = placements[i].second;
-                emittersChanged = emittersChanged || emissive(_building->materials[inst.material]);
+                const uint32_t first = mesh.firstInstance + part * mesh.instanceCount;
+                for (uint32_t i = 0; i < mesh.instanceCount; ++i)
+                {
+                    ucr::InstanceDesc& inst = _building->instances[first + i];
+                    const double* m = placements[i].first.data();
+                    std::copy(m, m + 16, inst.objectToWorld);
+                    inst.instanceId = placements[i].second;
+                    emittersChanged = emittersChanged || emissive(_building->materials[inst.material]);
+                }
+                _SetMotion(path, first, mesh.instanceCount);
             }
-            _SetMotion(path, mesh.firstInstance, mesh.instanceCount);
         }
     }
     _ClearPlacements();
@@ -2156,26 +2201,56 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     // copies of a mesh already read need no more than that.
     std::vector<std::pair<SdfPath, HdSceneIndexPrim>> prims;
     std::vector<size_t> toHash;
+    std::unordered_map<SdfPath, std::vector<HdSceneIndexPrim>, SdfPath::Hash> subsets;  // of each prim
+    _subsetPrims.clear();
     for (const SdfPath& path : HdSceneIndexPrimView(_sceneIndex))
     {
         HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
         if (!prim.dataSource)
             continue;
+        if (prim.primType == HdPrimTypeTokens->geomSubset)
+        {
+            _subsetPrims.insert(path);
+            subsets[path.GetParentPath()].push_back(std::move(prim));
+            continue;
+        }
         prims.emplace_back(path, std::move(prim));
     }
+    // Which faces have which material, for the meshes with subsets that are not known yet.
+    std::vector<size_t> toPart;  // of prims
+    for (size_t i = 0; i < prims.size(); ++i)
+        if (prims[i].second.primType == HdPrimTypeTokens->mesh && PrimRenderable(prims[i].second.dataSource) &&
+            subsets.count(prims[i].first) && !_faceParts.count(prims[i].first))
+            toPart.push_back(i);
+    std::vector<std::shared_ptr<const HdUcrFaceParts>> faceParts(toPart.size());
+    WorkParallelForN(toPart.size(), [&](size_t begin, size_t end) {
+        for (size_t k = begin; k < end; ++k)
+        {
+            const auto& [path, prim] = prims[toPart[k]];
+            faceParts[k] = _ReadFaceParts(prim, subsets.at(path));
+        }
+    });
+    for (size_t k = 0; k < toPart.size(); ++k)
+        _faceParts.emplace(prims[toPart[k]].first, std::move(faceParts[k]));
 
     // How fine each mesh is to be and what displaces it; one for which that changed is read again.
     _displacements.clear();
     size_t displaced = 0;
     for (const auto& [path, prim] : prims)
         if (prim.primType == HdPrimTypeTokens->mesh && PrimRenderable(prim.dataSource))
-            if (const SdfPath material = BoundMaterial(prim.dataSource, _materialPurposes); !material.IsEmpty())
+        {
+            bool any = false;
+            for (const SdfPath& material : _PartMaterials(path, prim))
             {
+                if (material.IsEmpty())
+                    continue;
                 auto found = _displacements.find(material);
                 if (found == _displacements.end())
                     found = _displacements.emplace(material, _ReadDisplacement(material)).first;
-                displaced += found->second ? 1 : 0;
+                any = any || found->second;
             }
+            displaced += any ? 1 : 0;
+        }
     // Without a size on screen displaced meshes share out a number of triangles, in powers of two
     // so that one more seldom changes the others.
     _displacedTriangles = kMostDisplacedTriangles;
@@ -2197,7 +2272,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
             if (old == _recipeKeys.end() || !(old->second == key))
                 _meshCache.erase(path);
             recipeKeys.emplace(path, key);
-            if (recipe.Refines())
+            if (recipe.Refines() || recipe.parts)
                 _recipes.emplace(path, std::move(recipe));
         }
         if (!_meshCache.count(path))
@@ -2226,20 +2301,23 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     std::unordered_set<GeometryKey, GeometryKey::Hash> building;
     for (size_t k = 0; k < toHash.size(); ++k)
     {
-        const auto shared = _sharedMeshes.find(keys[k]);
-        if ((shared == _sharedMeshes.end() || shared->second.expired()) && building.insert(keys[k]).second)
+        if (_Shared(keys[k]).empty() && building.insert(keys[k]).second)
             toBuild.push_back(k);
     }
-    std::vector<std::shared_ptr<const ucr::MeshDesc>> built(toBuild.size());
+    // They are kept here until prims have them.
+    std::vector<MeshParts> built(toBuild.size());
     WorkParallelForN(toBuild.size(), [&](size_t begin, size_t end) {
         for (size_t i = begin; i < end; ++i)
         {
             const auto& [path, prim] = prims[toHash[toBuild[i]]];
-            built[i] = BuildGeometry(path, prim, _shutter, recipeOf(path));
+            const auto meshes = BuildGeometry(path, prim, _shutter, recipeOf(path));
+            for (size_t part = 0; part < meshes.size(); ++part)
+                if (meshes[part] && meshes[part]->triangleCount() > 0)
+                    built[i].push_back({uint32_t(part), meshes[part]});
         }
     }, 1);
     for (size_t i = 0; i < toBuild.size(); ++i)
-        _sharedMeshes[keys[toBuild[i]]] = built[i];
+        _Share(keys[toBuild[i]], built[i]);
 
     for (const auto& [path, prim] : prims)
     {
@@ -2257,27 +2335,13 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         if (!meshPrim.shown)
             continue;
 
-        std::shared_ptr<const ucr::MeshDesc> mesh = _Mesh(path, prim);
-        if (!mesh || mesh->triangleCount() == 0)
+        const MeshParts& meshes = _Mesh(path, prim);
+        if (meshes.empty())
             continue;
 
         const std::vector<Placement>& placements = _Placements(path, 0);
         if (placements.empty())
             continue;
-
-        uint32_t meshIndex;
-        auto found = _meshIndices.find(mesh.get());
-        if (found != _meshIndices.end())
-            meshIndex = found->second;
-        else
-        {
-            meshIndex = uint32_t(_building->meshes.size());
-            _building->meshes.push_back(mesh);
-            _meshIndices.emplace(mesh.get(), meshIndex);
-        }
-
-        const SdfPath materialPath = BoundMaterial(prim.dataSource, _materialPurposes);
-        const uint32_t material = _Material(materialPath, prim.dataSource);
 
         int32_t primId = -1;
         if (renderIndex)
@@ -2289,37 +2353,49 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
 
         meshPrim.firstInstance = uint32_t(_building->instances.size());
         meshPrim.instanceCount = uint32_t(placements.size());
+        meshPrim.partCount = uint32_t(meshes.size());
         meshPrim.instanced = placements.size() != 1 || placements[0].second != -1;
-        // A material the compiler cannot read still names its prims.
-        const uint32_t materialId =
-            _named && !materialPath.IsEmpty()
-                ? _CryptoId(1, _OriginPath(materialPath, _sceneIndex->GetPrim(materialPath).dataSource, SdfPath())
-                                   .GetString())
-                : 0u;
         const std::string asset = _named ? _AssetName(path) : std::string();
-        for (const Placement& placement : placements)
+        const std::vector<SdfPath> materials = _PartMaterials(path, prim);
+        for (const auto& [part, mesh] : meshes)
         {
-            ucr::InstanceDesc inst;
-            if (_named)
+            const auto [found, added] = _meshIndices.emplace(mesh.get(), uint32_t(_building->meshes.size()));
+            if (added)
+                _building->meshes.push_back(mesh);
+            const uint32_t meshIndex = found->second;
+            const SdfPath& materialPath = materials[part];
+            const uint32_t material = _Material(materialPath, prim.dataSource);
+            // A material the compiler cannot read still names its prims.
+            const uint32_t materialId =
+                _named && !materialPath.IsEmpty()
+                    ? _CryptoId(1, _OriginPath(materialPath, _sceneIndex->GetPrim(materialPath).dataSource, SdfPath())
+                                       .GetString())
+                    : 0u;
+            const uint32_t first = uint32_t(_building->instances.size());
+            for (const Placement& placement : placements)
             {
-                const std::string object = _OriginPath(path, prim.dataSource, placement.origin).GetString();
-                inst.cryptoIds[0] = _CryptoId(0, object);
-                inst.cryptoIds[1] = materialId;
-                inst.cryptoIds[2] = _CryptoId(2, asset.empty() ? placement.asset : asset);
+                ucr::InstanceDesc inst;
+                if (_named)
+                {
+                    const std::string object = _OriginPath(path, prim.dataSource, placement.origin).GetString();
+                    inst.cryptoIds[0] = _CryptoId(0, object);
+                    inst.cryptoIds[1] = materialId;
+                    inst.cryptoIds[2] = _CryptoId(2, asset.empty() ? placement.asset : asset);
+                }
+                inst.mesh = meshIndex;
+                inst.material = material;
+                inst.primId = primId;
+                inst.instanceId = placement.second;
+                const double* m = placement.first.data();
+                std::copy(m, m + 16, inst.objectToWorld);
+                inst.matte = placement.matte;
+                _building->instances.push_back(inst);
+                cameraHidden.push_back(placement.cameraHidden);
+                _building->hidesFromCamera = _building->hidesFromCamera || placement.cameraHidden;
+                instanceCategories.push_back(categories);
             }
-            inst.mesh = meshIndex;
-            inst.material = material;
-            inst.primId = primId;
-            inst.instanceId = placement.second;
-            const double* m = placement.first.data();
-            std::copy(m, m + 16, inst.objectToWorld);
-            inst.matte = placement.matte;
-            _building->instances.push_back(inst);
-            cameraHidden.push_back(placement.cameraHidden);
-            _building->hidesFromCamera = _building->hidesFromCamera || placement.cameraHidden;
-            instanceCategories.push_back(categories);
+            _SetMotion(path, first, meshPrim.instanceCount);
         }
-        _SetMotion(path, meshPrim.firstInstance, meshPrim.instanceCount);
     }
 
     if (_linkOverflow)
@@ -2348,7 +2424,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _geometryKeys.clear();
     _recipes.clear();
     for (auto it = _sharedMeshes.begin(); it != _sharedMeshes.end();)
-        it = it->second.expired() ? _sharedMeshes.erase(it) : std::next(it);
+        it = _Shared(it->first).empty() ? _sharedMeshes.erase(it) : std::next(it);
 
     if (verbose)
         TF_STATUS("usdcc Render: scene %llu: %zu meshes, %zu instances, %zu materials, "
@@ -2642,25 +2718,33 @@ HdUcrSceneObserver::Recipe HdUcrSceneObserver::_Recipe(SdfPath const& path, HdSc
     Recipe recipe;
     if (prim.primType != HdPrimTypeTokens->mesh)
         return recipe;
-    if (const SdfPath material = BoundMaterial(prim.dataSource, _materialPurposes); !material.IsEmpty())
+    if (const auto found = _faceParts.find(path); found != _faceParts.end())
+        recipe.parts = found->second;
+    const std::vector<SdfPath> materials = _PartMaterials(path, prim);
+    for (size_t part = 0; part < materials.size(); ++part)
     {
-        auto found = _displacements.find(material);
+        if (materials[part].IsEmpty())
+            continue;
+        auto found = _displacements.find(materials[part]);
         if (found == _displacements.end())
-            found = _displacements.emplace(material, _ReadDisplacement(material)).first;
+            found = _displacements.emplace(materials[part], _ReadDisplacement(materials[part])).first;
         if (found->second)
         {
-            recipe.displacement = found->second;
-            recipe.displacementHash = found->second->hash;
+            recipe.displacements.resize(materials.size());
+            recipe.displacements[part] = found->second;
+            recipe.displacementHash.Add(int(part));
+            recipe.displacementHash.Add(&found->second->hash.a, sizeof(uint64_t));
+            recipe.displacementHash.Add(&found->second->hash.b, sizeof(uint64_t));
         }
     }
     HdUcrRefinement& refinement = recipe.refinement;
     const TfToken scheme = TypedValue<TfToken>(HdMeshSchema::GetFromParent(prim.dataSource).GetSubdivisionScheme(),
                                                PxOsdOpenSubdivTokens->none);
     const bool smooth = scheme == PxOsdOpenSubdivTokens->catmullClark || scheme == PxOsdOpenSubdivTokens->loop;
-    if (_view.edgePixels <= 0.0f || (!smooth && !recipe.displacement))
+    if (_view.edgePixels <= 0.0f || (!smooth && !recipe.Displaces()))
     {
         refinement.level = RefineLevel(prim.dataSource);
-        if (recipe.displacement)
+        if (recipe.Displaces())
             refinement.triangles = _displacedTriangles;
         return recipe;
     }
@@ -3180,8 +3264,85 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
     return known.emplace(path, std::move(data)).first->second;
 }
 
-std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
-    SdfPath const& path, HdSceneIndexPrim const& prim)
+std::shared_ptr<const HdUcrFaceParts> HdUcrSceneObserver::_ReadFaceParts(
+    HdSceneIndexPrim const& prim, std::vector<HdSceneIndexPrim> const& subsets) const
+{
+    auto parts = std::make_shared<HdUcrFaceParts>();
+    parts->materials.push_back(BoundMaterial(prim.dataSource, _materialPurposes));
+    bool several = false;
+    for (const HdSceneIndexPrim& subset : subsets)
+    {
+        HdGeomSubsetSchema schema = HdGeomSubsetSchema::GetFromParent(subset.dataSource);
+        if (!schema || TypedValue<TfToken>(schema.GetType(), TfToken()) != HdGeomSubsetSchemaTokens->typeFaceSet)
+            continue;
+        const bool shown = PrimVisible(subset.dataSource);
+        // Subsets that are for something else than materials have what the mesh is bound to.
+        const SdfPath material = BoundMaterial(subset.dataSource, _materialPurposes);
+        if (shown && (material.IsEmpty() || material == parts->materials[0]))
+            continue;
+        const VtIntArray faces = TypedValue<VtIntArray>(schema.GetIndices(), VtIntArray());
+        if (faces.empty())
+            continue;
+        int32_t part = HdUcrFaceParts::kHidden;
+        if (shown)
+        {
+            // Subsets with the same material are one part.
+            const auto same = std::find(parts->materials.begin() + 1, parts->materials.end(), material);
+            part = int32_t(same - parts->materials.begin());
+            if (same == parts->materials.end())
+                parts->materials.push_back(material);
+        }
+        if (parts->ofFace.empty())
+        {
+            const HdMeshTopologySchema topology = HdMeshSchema::GetFromParent(prim.dataSource).GetTopology();
+            parts->ofFace.assign(TypedValue<VtIntArray>(topology.GetFaceVertexCounts(), VtIntArray()).size(), 0);
+        }
+        for (const int face : faces)
+        {
+            if (face < 0 || size_t(face) >= parts->ofFace.size())
+                continue;
+            // A face is in the first subset that names it, unless one hides it.
+            int32_t& of = parts->ofFace[size_t(face)];
+            if (of == 0 || part == HdUcrFaceParts::kHidden)
+                of = part;
+            several = true;
+        }
+    }
+    return several ? parts : nullptr;
+}
+
+std::vector<SdfPath> HdUcrSceneObserver::_PartMaterials(SdfPath const& path, HdSceneIndexPrim const& prim) const
+{
+    const auto found = _faceParts.find(path);
+    if (found != _faceParts.end() && found->second)
+        return found->second->materials;
+    return {BoundMaterial(prim.dataSource, _materialPurposes)};
+}
+
+HdUcrSceneObserver::MeshParts HdUcrSceneObserver::_Shared(GeometryKey const& key) const
+{
+    MeshParts meshes;
+    const auto found = _sharedMeshes.find(key);
+    if (found == _sharedMeshes.end())
+        return meshes;
+    for (const SharedMesh& shared : found->second)
+    {
+        meshes.push_back({shared.part, shared.mesh.lock()});
+        if (!meshes.back().mesh)
+            return {};
+    }
+    return meshes;
+}
+
+void HdUcrSceneObserver::_Share(GeometryKey const& key, MeshParts const& meshes)
+{
+    std::vector<SharedMesh>& shared = _sharedMeshes[key];
+    shared.clear();
+    for (const MeshPart& part : meshes)
+        shared.push_back({part.part, part.mesh});
+}
+
+const HdUcrSceneObserver::MeshParts& HdUcrSceneObserver::_Mesh(SdfPath const& path, HdSceneIndexPrim const& prim)
 {
     auto cached = _meshCache.find(path);
     if (cached != _meshCache.end())
@@ -3197,17 +3358,16 @@ std::shared_ptr<const ucr::MeshDesc> HdUcrSceneObserver::_Mesh(
         const DataHash hash = HashGeometry(prim.primType, prim.dataSource, _shutter, recipe);
         key = {hash.a, hash.b};
     }
-    std::weak_ptr<const ucr::MeshDesc>& shared = _sharedMeshes[key];
-    if (std::shared_ptr<const ucr::MeshDesc> same = shared.lock())
+    MeshParts meshes = _Shared(key);
+    if (meshes.empty())
     {
-        _meshCache[path] = same;
-        return same;
+        const auto built = BuildGeometry(path, prim, _shutter, recipe);
+        for (size_t part = 0; part < built.size(); ++part)
+            if (built[part] && built[part]->triangleCount() > 0)
+                meshes.push_back({uint32_t(part), built[part]});
+        _Share(key, meshes);
     }
-
-    std::shared_ptr<const ucr::MeshDesc> mesh = BuildGeometry(path, prim, _shutter, recipe);
-    shared = mesh;
-    _meshCache[path] = mesh;
-    return mesh;
+    return _meshCache[path] = std::move(meshes);
 }
 
 bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material)

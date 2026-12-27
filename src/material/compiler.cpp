@@ -176,6 +176,7 @@ struct NullEnv
     void normal(uint32_t, float* o) { o[0] = o[1] = o[3] = 0.0f; o[2] = 1.0f; }
     void tangent(uint32_t, float* o) { o[1] = o[2] = o[3] = 0.0f; o[0] = 1.0f; }
     void bitangent(uint32_t, float* o) { o[0] = o[2] = o[3] = 0.0f; o[1] = 1.0f; }
+    void viewDirection(uint32_t, float* o) { o[0] = o[1] = o[3] = 0.0f; o[2] = -1.0f; }
     float time() { return 0.0f; }
     void transform(uint32_t, uint32_t, uint32_t, float*) {}
 };
@@ -691,6 +692,8 @@ Val Compilation::geomProp(const std::string& name, int width)
         r = emit(UCR_OP_TANGENT, 3, {}, space);
     else if (prop == "bitangent")
         r = emit(UCR_OP_BITANGENT, 3, {}, space);
+    else if (prop == "viewdirection")
+        r = emit(UCR_OP_VIEWDIRECTION, 3, {}, space);
     else if (prop == "texcoord")
         r = texcoord(def->getIndex().empty() ? 0 : std::stoi(def->getIndex()));
     else
@@ -1322,13 +1325,14 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
     }
     if (cat == "texcoord")
         return out(resize(texcoord(int(in("index").c[0])), w));
-    if (cat == "position" || cat == "normal" || cat == "tangent" || cat == "bitangent")
+    if (cat == "position" || cat == "normal" || cat == "tangent" || cat == "bitangent" || cat == "viewdirection")
     {
         const Val space = in("space");
         const uint32_t s = space.str == "object" || space.str == "model" ? UCR_SPACE_OBJECT : UCR_SPACE_WORLD;
         const uint32_t op = cat == "position" ? UCR_OP_POSITION
                             : cat == "normal" ? UCR_OP_NORMAL
-                            : cat == "tangent" ? UCR_OP_TANGENT : UCR_OP_BITANGENT;
+                            : cat == "tangent" ? UCR_OP_TANGENT
+                            : cat == "bitangent" ? UCR_OP_BITANGENT : UCR_OP_VIEWDIRECTION;
         Val r = emit(op, 3, {}, s);
         if (cat == "position" && _hasUvShift)
         {
@@ -3176,7 +3180,8 @@ std::string disassemble(const CompiledMaterial& material)
         {UCR_OP_CROSS, "cross"}, {UCR_OP_LENGTH, "length"}, {UCR_OP_NORMALIZE, "normalize"},
         {UCR_OP_LUMINANCE, "luminance"}, {UCR_OP_RGB_TO_HSV, "rgbtohsv"},
         {UCR_OP_HSV_TO_RGB, "hsvtorgb"}, {UCR_OP_POSITION, "position"}, {UCR_OP_NORMAL, "normal"},
-        {UCR_OP_TANGENT, "tangent"}, {UCR_OP_BITANGENT, "bitangent"}, {UCR_OP_PRIMVAR, "primvar"},
+        {UCR_OP_TANGENT, "tangent"}, {UCR_OP_BITANGENT, "bitangent"},
+        {UCR_OP_VIEWDIRECTION, "viewdirection"}, {UCR_OP_PRIMVAR, "primvar"},
         {UCR_OP_TIME, "time"}, {UCR_OP_IMAGE, "image"}, {UCR_OP_NOISE, "noise"},
         {UCR_OP_FRACTAL, "fractal"}, {UCR_OP_CELLNOISE, "cellnoise"}, {UCR_OP_WORLEY, "worley"},
         {UCR_OP_BLACKBODY, "blackbody"}, {UCR_OP_FLAKE, "flake"}, {UCR_OP_TRANSFORM, "transform"}};

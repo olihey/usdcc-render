@@ -165,7 +165,13 @@ without USD.
 5. **Instancing.** We get `instancer` prims with prototypes and instance indices, not flattened
    copies. This maps directly onto Metal: one primitive acceleration structure per prototype,
    instance acceleration structures above, nested for point instancers.
-6. **Render passes and settings.** `HdRenderSettings` and its products and vars drive final
+6. **Materials per face** (`hydra/faceParts.h`). A mesh whose `GeomSubset`s bind materials is traced as
+   one mesh for each material, its parts. It is refined, displaced and given its normals whole and cut up
+   last, so no border shows, and a part is an instance like any other: the kernels know nothing of it.
+   Prim and face ids are those of the whole mesh. Faces in no subset keep the mesh's material, the first
+   subset that names a face has it, and faces of an invisible subset are left out. Copies share their
+   parts when their subsets have the same faces, whatever they are bound to. `face_groups_test` checks it.
+7. **Render passes and settings.** `HdRenderSettings` and its products and vars drive final
    renders; usdcc's Final Render reads them. Interactive passes use `HdRenderPassAovBinding`s.
 
 When `HdRenderer` gains a real API, the observer and scene delta become the renderer and the
@@ -221,7 +227,8 @@ A mesh with the `catmullClark` or `loop` scheme is refined as often as its displ
 - **Displacement** (`hydra/displacement.h`): the material's `displacement` terminal (MaterialX, scalar
   or vector, or UsdPreviewSurface's) is compiled to the same bytecode as a surface and run on the CPU
   for every point of the refined mesh, which then gets the normals of its new shape. Where texture
-  coordinates have a seam, one side decides, so the surface stays closed. Without `ucr:edgePixels`,
+  coordinates have a seam, one side decides, so the surface stays closed. The same goes for the border
+  between faces of different materials (§4.2), each of which displaces its own. Without `ucr:edgePixels`,
   displaced meshes share 16 million triangles, each getting between 16 thousand and 1 million.
 - **Limits:** a mesh is refined to 16 million triangles at most, with a warning. Displacement is in
   the mesh's own space, as copies share it. Implicit spheres are refined from Hydra's coarse cage, as
@@ -827,6 +834,10 @@ HdMaterialNetwork2
 - Primvars: every numeric primvar of a mesh is uploaded (constant, uniform, vertex, face-varying)
   and found by a name id, for `geompropvalue`, `texcoord` and `UsdPrimvarReader`. Tangents come
   from `st` derivatives.
+- **View direction** (`viewdirection`, and through it `facingratio` and `gooch_shade`): the direction of
+  the ray that met the surface, which is from the eye on camera rays. In a mirror it is that of the
+  reflected ray, and for a cut-out's shadow that of the shadow ray. Displacement and volumes have no
+  such ray: there it goes straight into the surface, and along -z.
 - **OpenPBR BSDF**: Adobe's library (Apache 2.0), vendored unmodified in
   `src/third_party/openpbr` with MSL shims in `kernel/closure/openpbr.h`. Its four feature
   toggles (coat and fuzz, dispersion, translucency, metallic) are Metal function constants; the

@@ -571,6 +571,7 @@ struct UcrShadingEnv
     UcrMeshGpu mesh;
     UcrInstanceGpu instance;
     UcrSurface surface;
+    ucr_float3 direction;  // of the ray that met the surface, unit length
     ucr_private Textures* textures;
     float timeCode;
 
@@ -612,6 +613,17 @@ struct UcrShadingEnv
     void bitangent(uint32_t space, ucr_private float* out) ucr_method
     {
         ucr_put_float3(surface.bitangent, out);
+        if (space == UCR_SPACE_OBJECT)
+        {
+            transform(UCR_TRANSFORM_VECTOR, UCR_SPACE_WORLD, UCR_SPACE_OBJECT, out);
+            const ucr_float3 v = ucr_make_float3(out[0], out[1], out[2]);
+            const float l = dot(v, v);
+            ucr_put_float3(l > 1e-20f ? v * (1.0f / sqrt(l)) : v, out);
+        }
+    }
+    void viewDirection(uint32_t space, ucr_private float* out) ucr_method
+    {
+        ucr_put_float3(direction, out);
         if (space == UCR_SPACE_OBJECT)
         {
             transform(UCR_TRANSFORM_VECTOR, UCR_SPACE_WORLD, UCR_SPACE_OBJECT, out);
@@ -1168,6 +1180,7 @@ ucr_device_fn void ucr_run_material(UcrSceneView scene, ucr_private Textures& te
     if (ucr_feature_motion && env.instance.motionKeys > 1u)
         ucr_move_instance(scene, env.instance);
     env.surface = surface;
+    env.direction = direction;
     if (ucr_feature_footprints && rayDiff)
         ucr_surface_uv_diffs(scene, env.instance, env.mesh, t, direction, *rayDiff, coneRadius, env.surface);
     env.textures = &textures;

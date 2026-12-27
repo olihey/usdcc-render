@@ -504,7 +504,9 @@ void testCoordinateSpaces(const std::string& label, const GfMatrix4d& xform)
     const GfVec3f bObj(invXform.TransformDir(bWorldD).GetNormalized());
 
     // Helper: wire any vector3 node into emission = node * 0.25 + 0.5, render, decode center pixel.
-    auto evalVec = [&](const std::function<UsdShadeOutput(const UsdStageRefPtr&)>& buildNode) -> GfVec3f {
+    // The camera is straight above the quad unless from says otherwise.
+    auto evalVec = [&](const std::function<UsdShadeOutput(const UsdStageRefPtr&)>& buildNode,
+                       const GfVec3d* from = nullptr) -> GfVec3f {
         UsdStageRefPtr stage = makeQuadStage(0.0f, 1.0f, 0.0f, 1.0f, xform);
         UsdShadeShader surf = makeEmissiveOpenPbr(stage);
         UsdShadeOutput vOut = buildNode(stage);
@@ -523,7 +525,7 @@ void testCoordinateSpaces(const std::string& label, const GfMatrix4d& xform)
         surf.CreateInput(TfToken("emission_color"), SdfValueTypeNames->Color3f)
             .ConnectToSource(add.CreateOutput(TfToken("out"), SdfValueTypeNames->Vector3f));
 
-        const Image img = renderStage(stage, eye, pWorldD, upHint, 1);
+        const Image img = renderStage(stage, from ? *from : eye, pWorldD, upHint, 1);
         const GfVec3f enc = centerPixel(img);
         return (enc - GfVec3f(0.5f)) * 4.0f;
     };
@@ -558,6 +560,34 @@ void testCoordinateSpaces(const std::string& label, const GfMatrix4d& xform)
     check(near3(gotBWld, bWorld, 0.02f), label + " bitangent(world) got " + fmt3(gotBWld) + " exp " + fmt3(bWorld));
     check(near3(gotTObj, tObj, 0.02f), label + " tangent(object) got " + fmt3(gotTObj) + " exp " + fmt3(tObj));
     check(near3(gotBObj, bObj, 0.02f), label + " bitangent(object) got " + fmt3(gotBObj) + " exp " + fmt3(bObj));
+
+    // The view direction goes from the eye to the surface, here seen from the side.
+    const GfVec3d aside = pWorldD + (nWorldD + tWorldD * 0.6 - bWorldD * 0.4) * 2.0;
+    const GfVec3d viewWorld = (pWorldD - aside).GetNormalized();
+    const GfVec3f viewObj(invXform.TransformDir(viewWorld).GetNormalized());
+    const GfVec3f gotVWld = evalVec(geomNode("ND_viewdirection_vector3", "world"), &aside);
+    const GfVec3f gotVObj = evalVec(geomNode("ND_viewdirection_vector3", "object"), &aside);
+    check(near3(gotVWld, GfVec3f(viewWorld), 0.02f),
+          label + " viewdirection(world) got " + fmt3(gotVWld) + " exp " + fmt3(GfVec3f(viewWorld)));
+    check(near3(gotVObj, viewObj, 0.02f), label + " viewdirection(object) got " + fmt3(gotVObj) + " exp " + fmt3(viewObj));
+    // The facing ratio, which reads it by default.
+    for (const bool invert : {false, true})
+    {
+        const GfVec3f got = evalVec([&](const UsdStageRefPtr& stage) {
+            UsdShadeShader facing = UsdShadeShader::Define(stage, SdfPath("/Mat/Facing"));
+            facing.CreateIdAttr().Set(TfToken("ND_facingratio_float"));
+            facing.CreateInput(TfToken("invert"), SdfValueTypeNames->Bool).Set(invert);
+            UsdShadeShader all = UsdShadeShader::Define(stage, SdfPath("/Mat/FacingAll"));
+            all.CreateIdAttr().Set(TfToken("ND_combine3_vector3"));
+            for (const char* in : {"in1", "in2", "in3"})
+                all.CreateInput(TfToken(in), SdfValueTypeNames->Float)
+                    .ConnectToSource(facing.CreateOutput(TfToken("out"), SdfValueTypeNames->Float));
+            return all.CreateOutput(TfToken("out"), SdfValueTypeNames->Vector3f);
+        }, &aside);
+        const float ratio = float(-GfDot(viewWorld, nWorldD)), expected = invert ? 1.0f - ratio : ratio;
+        check(near3(got, GfVec3f(expected), 0.02f), label + (invert ? " facingratio(inverted) got " : " facingratio got ") +
+              fmt3(got) + " exp " + fmt3(GfVec3f(expected)));
+    }
 
     // Transformpoint / transformvector / transformnormal (object <-> world)
     const GfVec3d testPt(0.3, -0.4, 0.2);

@@ -304,6 +304,7 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         void normal(uint32_t, float* o) { o[0] = 0; o[1] = 0; o[2] = 1; o[3] = 0; }
         void tangent(uint32_t, float* o) { o[0] = 1; o[1] = 0; o[2] = 0; o[3] = 0; }
         void bitangent(uint32_t, float* o) { o[0] = 0; o[1] = 1; o[2] = 0; o[3] = 0; }
+        void viewDirection(uint32_t, float* o) { o[0] = 0.48f; o[1] = -0.6f; o[2] = -0.64f; o[3] = 0; }
         float time() { return frame; }
         void transform(uint32_t, uint32_t, uint32_t, float*) {}
     };
@@ -342,6 +343,9 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
     checkNear("frame_48", runTimeNode("ND_frame_float", 0.0f), 48.0f);
     checkNear("time_48_24fps", runTimeNode("ND_time_float", 24.0f), 2.0f);
     checkNear("time_48_30fps", runTimeNode("ND_time_float", 30.0f), 1.6f);
+
+    // The normal is z and the view direction's z -0.64; both are what the node reads without inputs.
+    checkNear("facingratio", runTimeNode("ND_facingratio_float", 0.0f), 0.64f);
 
     // 2. Register-pressure DAG: 64 simultaneously live varying primvars combined in reverse order
     //    so all 64 stay live across the first half of the program (>48 regs, tests 96-reg cap).
@@ -875,7 +879,7 @@ int main(int argc, char** argv)
     mx::DocumentPtr library = mx::createDocument();
     try
     {
-        mx::loadLibraries({"stdlib", "pbrlib", "bxdf", "cmlib"}, mx::FileSearchPath(argv[1]), library);
+        mx::loadLibraries({"stdlib", "pbrlib", "bxdf", "cmlib", "nprlib"}, mx::FileSearchPath(argv[1]), library);
     }
     catch (const std::exception& e)
     {

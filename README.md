@@ -11,9 +11,9 @@ light and shadow linking, OpenQMC sampling, denoised frames while navigating, an
 frames AOVs with light path expressions, Cryptomatte, denoising by Open Image Denoise and
 multi-part OpenEXR files from the `ucr` command. Materials go through our own
 compiler: UsdPreviewSurface, MaterialX `open_pbr_surface` and `standard_surface` networks with
-textures and the MaterialX standard library (668 of its 678 value nodes), shaded by Adobe's
-OpenPBR BSDF with volumes, thin walls and cut-outs. The CPU backend runs the same code on Embree
-and is the reference for the others.
+textures and the MaterialX standard library (all its value nodes), shaded by Adobe's
+OpenPBR BSDF with volumes, thin walls and cut-outs. The faces of a mesh may have several, by
+`GeomSubset`s. The CPU backend runs the same code on Embree and is the reference for the others.
 
 ## Platforms
 

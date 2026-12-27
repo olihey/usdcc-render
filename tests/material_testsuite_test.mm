@@ -296,6 +296,7 @@ struct PixelEnv
     void normal(uint32_t, float* out) { out[0] = 0; out[1] = 0; out[2] = 1; out[3] = 0; }
     void tangent(uint32_t, float* out) { out[0] = 1; out[1] = 0; out[2] = 0; out[3] = 0; }
     void bitangent(uint32_t, float* out) { out[0] = 0; out[1] = 1; out[2] = 0; out[3] = 0; }
+    void viewDirection(uint32_t, float* out) { out[0] = 0; out[1] = 0; out[2] = -1; out[3] = 0; }
     float time() { return 0.0f; }
     void transform(uint32_t, uint32_t, uint32_t, float*) {}
 };
@@ -850,6 +851,7 @@ int main(int argc, char** argv)
                     void normal(uint32_t, float* out) { out[0] = 0.26726124f; out[1] = 0.53452248f; out[2] = 0.80178373f; out[3] = 0; }
                     void tangent(uint32_t, float* out) { out[0] = 0.96362411f; out[1] = -0.14824986f; out[2] = -0.22237479f; out[3] = 0; }
                     void bitangent(uint32_t, float* out) { out[0] = 0.0f; out[1] = 0.83205029f; out[2] = -0.55470020f; out[3] = 0; }
+                    void viewDirection(uint32_t, float* out) { out[0] = 0.48f; out[1] = -0.6f; out[2] = -0.64f; out[3] = 0; }
                     float time() { return 0.0f; }
                     void transform(uint32_t, uint32_t, uint32_t, float*) {}
                 };

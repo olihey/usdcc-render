@@ -5,7 +5,7 @@
 // Env supplies what depends on the backend and the hit:
 //   bool env.texture(uint32_t id, float u, float v, uint32_t addrU, uint32_t addrV, float out[4], float lodBias)
 //   bool env.primvar(uint32_t id, float out[4])
-//   void env.position(uint32_t space, float out[4])   and normal, tangent, bitangent alike
+//   void env.position(uint32_t space, float out[4])   and normal, tangent, bitangent, viewDirection alike
 //   void env.transform(uint32_t kind, uint32_t from, uint32_t to, float v[4])
 //   float env.time()
 #pragma once
@@ -298,6 +298,9 @@ ucr_device_inline_fn void ucr_material_step(uint32_t op, uint32_t w, uint32_t d,
         break;
     case UCR_OP_BITANGENT:
         env.bitangent(imm, t);
+        break;
+    case UCR_OP_VIEWDIRECTION:
+        env.viewDirection(imm, t);
         break;
     case UCR_OP_PRIMVAR:
         if (!env.primvar(imm, t))
