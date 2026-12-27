@@ -115,21 +115,18 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
 
         UcrPrimaryAovs aovs;
         aovs.alpha = 0.0f;
+        aovs.film = &film;
+        aovs.pixel = pixel;
         aovs.depth = 1.0f;
         aovs.primId = -1;
         aovs.instanceId = -1;
         aovs.elementId = -1;
         aovs.mayGather = !(first && lens);
         aovs.gathered = false;
+        if (first && !rest)
+            ucr_write_first_hit(aovs, 1.0f, -1, -1, -1);  // until something is hit
         ucr_float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, first, aovs, aov,
                                       pixelEstimate, rayDiff);
-        if (first && !rest)
-        {
-            film.depth[pixel] = aovs.depth;
-            film.primId[pixel] = aovs.primId;
-            film.instanceId[pixel] = aovs.instanceId;
-            film.elementId[pixel] = aovs.elementId;
-        }
         if (first && lens)
         {
             if (ucr_feature_aovs)

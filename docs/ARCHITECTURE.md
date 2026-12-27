@@ -482,7 +482,10 @@ thread has in memory, so little may be there while a ray is traced: the path bet
 struct (`UcrPath`), and all that a hit works out, from its surface to its closure, is in one function
 (`ucr_shade_hit`, `kernel/integrator/path_trace.h`). It is inline, but where a scene has more than six
 kinds of material with a coat, fuzz or transmission (`bsdfKindsCalled`, §8.1), which take too long to
-compile inlined: there it is called, and its memory is gone when it returns. Those kernels also have a
+compile inlined: there it is called, and its memory is gone when it returns. What a bounce works
+out is set on every way through it, needed or not: what is set on some ways alone, the compiler keeps from
+the bounce before and a thread carries it, and 12 bytes are 2 to 3% of a sample (docs/PERFORMANCE_PLAN.md, phase 6).
+Those kernels also have a
 function for each material program of the scene, made of the
 interpreter's own steps (`src/device/optix/material_programs.h`, §8.1; `UCR_OPTIX_MATERIALS=0` interprets).
 Textures are filtered by the GPU's texture units (`src/device/optix/texture_objects.h`), in steps of 1/256

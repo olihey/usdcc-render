@@ -17,7 +17,8 @@ times), and a scene's kernels keep nothing on a thread's stack and have denormal
 1.60 times); of phase 6 the launches of a call are waited for once and the film is copied only when it is read
 (1.02 to 1.25 times), a launch traces several samples side by side and a scene's kernels have lost more code
 that they never ran (1.2 to 2.3 times together), and threads are ordered by material after each ray while a dome's
-texture is sampled through an index (up to 1.2 times); scenes with large textures start 2.6 to 3.2 times as soon; the CPU's
+texture is sampled through an index (up to 1.2 times), and a path carries less across its rays (1.1 to 1.5 times);
+scenes with large textures start 2.6 to 3.2 times as soon; the CPU's
 kernels are compiled for AVX2 with more inlining (1.03 to 1.07 times);
 the rest is a proposal. Numbers marked *measured* are from this renderer on an RTX 4090 (driver 621.47)
 and a Ryzen 9 9950X3D (16 cores, 32 threads); the others are the sources' own. Targets are goals, not
@@ -1099,12 +1100,47 @@ took several times as long, and gave nothing then:
 The images of these stages are the same to the bit at 64 samples. The chess stages are the ones with a dome's
 texture. Metal has the index too, not built or measured there; its threads are ordered by the GPU.
 
+**Nothing carried that a path does not need (built, 2026-12-27).** Of what a thread keeps across a ray, only what
+changes along the path costs. Launch parameters and what is worked out from the thread's place are read or worked
+out again. In the PTX of `chess_plain` 162 bytes changed, where a path needs about 50; taking twelve of
+them out gave 2 to 3% of a sample. Where they came from, and what each cut gave alone on `chess_plain`,
+`chess_textured` and a stage of car paint under area lights:
+
+| Cut | Faster by |
+|---|---|
+| Every value set on every way through a bounce: the light sample, the light a ray meets. What is set on some ways alone, the compiler keeps from the bounce before | 8.5, 5.5, 5.5% |
+| The same for the base lobes a material does not have (`ucr_fast_no_lobe`), on top of the others | 3, 3, 1.5% |
+| The sampler's state worked out from the sample's own at every bounce, not changed once at the third and kept | 7, 6, 7% |
+| Depth and ids written where the camera ray hits (`ucr_write_first_hit`), not kept to the path's end by every sample, of which one writes them | 3, 5, 4% |
+| The point a path was last scattered at forgotten where no light is at a place | 2, 3, 0% |
+
+86 bytes are left on `chess_plain`. *Measured* at 1280×720, ms per sample, the faster of two rounds:
+
+| Stage | Before | After | Faster |
+|---|---|---|---|
+| `m1_features` | 0.804 | 0.662 | 1.21 |
+| `m2_materials` | 1.466 | 0.990 | 1.48 |
+| `m3_lights` | 0.822 | 0.713 | 1.15 |
+| `guiding_room` | 1.091 | 0.880 | 1.24 |
+| `dispersion` | 2.225 | 1.738 | 1.28 |
+| `denoise_hard` | 0.528 | 0.471 | 1.12 |
+| `chess_plain` | 0.826 | 0.622 | 1.33 |
+| `chess_glass_metal` | 1.618 | 1.196 | 1.35 |
+| `chess_textured` | 1.226 | 1.007 | 1.22 |
+| `chess_textured_sss` | 3.327 | 2.837 | 1.17 |
+
+The images of these stages are the same to the bit at 64 samples, and on the CPU on the five tried, which takes as
+long as before. The normal a path was last scattered at has to stay: a distant light and a dome share the light
+samples by it. None of the stages has the two without a local light, so `light_test --domes` does
+(`optix_dome_light_test`). Metal has the same path tracer, not built or measured there.
+
 What was tried and not kept:
 
 | Tried | Result |
 |---|---|
 | No light sample where a surface is nearly a mirror | 0 to 3% |
 | A loop over several samples in each thread of a launch | Without reordering, 16 samples took 0.45 times the speed on `denoise_hard` and 0.78 on `m2_materials`, and up to 1.5 times on others: neighbouring threads are at different samples. With reordering, which most of those others use, 0.93 to 1.13 times. One sample a launch is never slower than before |
+| The camera ray's differentials worked out at the first hit, not carried | 2% on `chess_textured` alone, nothing with the lobes set |
 | One acceleration structure for all static meshes, transformed as it is built, with no instances | 0.89 times the speed on `chess_plain` and `m1_features`, 0.94 on `chess_glass_metal` |
 
 ### Alongside: the first sample (built, 2026-12-27)

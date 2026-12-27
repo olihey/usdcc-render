@@ -482,6 +482,11 @@ if(UCR_ENABLE_OPTIX)
     ucr_test_env(${_optix_tests} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
     ucr_test_env(optix_aov_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix UCR_OPTIX_SPECIALISE=wait)
     set_tests_properties(${_optix_tests} PROPERTIES LABELS gpu)
+    # Domes in the kernels compiled for a scene, which leave out what no light of it needs.
+    add_test(NAME optix_dome_light_test COMMAND light_test --domes)
+    ucr_test_env(optix_dome_light_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix UCR_OPTIX_SPECIALISE=wait
+                 UCR_OPTIX_REORDER=0)
+    set_tests_properties(optix_dome_light_test PROPERTIES LABELS gpu)
     # The fast BSDF against the reference one (ucr:bsdf) in the kernels that have it on OptiX: those
     # compiled for a scene, which UCR_OPTIX_SPECIALISE=wait renders with from the first sample.
     # Without the kernels that reorder threads, which would be compiled for every material too.

@@ -50,6 +50,8 @@ ucr_device_fn UcrInteractiveSample ucr_interactive_pixel(ucr_constant UcrFramePa
     UcrPrimaryAovs aovs;
     aovs.alpha = 0.0f;
     aovs.mayGather = aovs.gathered = false;
+    aovs.film = nullptr;
+    aovs.pixel = 0u;
     aovs.depth = 1.0f;
     aovs.primId = aovs.instanceId = aovs.elementId = -1;
     aovs.position = aovs.objectPosition = origin + direction * 1e6f;

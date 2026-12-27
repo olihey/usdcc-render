@@ -232,10 +232,66 @@ double bandIrradiance(double L, double lat0, double lat1, double dLon)
     return L * dLon * 0.5 * (std::sin(lat1) * std::sin(lat1) - std::sin(lat0) * std::sin(lat0));
 }
 
+void domes()
+{
+    // A constant one of radiance 1 gives irradiance pi.
+    expect("dome, constant", "    def DomeLight \"Light\"\n    {\n    }", kPi);
+    expectGuided("dome, constant", "    def DomeLight \"Light\"\n    {\n    }", kPi);
+    // A textured one: its sky and a bright patch, both found by the importance map.
+    const std::string env = "light_test_env.hdr";
+    writeEnvironment(env);
+    const auto lat = [](double row) { return kPi / 2.0 - kPi * row / kEnvHeight; };
+    const double dLonSun = 2.0 * kPi * (kSunCol1 - kSunCol0) / kEnvWidth;
+    const double sun = bandIrradiance(kSun - kSky, lat(kSunRow1), lat(kSunRow0), dLonSun);
+    expect("dome, textured", "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
+                                 "@\n    }",
+           kPi * kSky + sun);
+    expectGuided("dome, textured", "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
+                                 "@\n    }",
+           kPi * kSky + sun);
+    // With a wide distant light 60 degrees from the plane's normal beside it: the two share the light samples
+    // by how they face the plane, which a BSDF ray that meets either has to weigh them by as well.
+    {
+        const double half = 20.0 * kPi / 180.0;
+        const double distant = kPi * 4.0 * std::sin(half) * std::sin(half) * 0.5;
+        expect("dome, textured, and distant",
+               "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
+                   "@\n    }\n    def DistantLight \"Wide\"\n    {\n        float inputs:angle = 40\n"
+                   "        float inputs:intensity = 4\n        float xformOp:rotateX = -30\n"
+                   "        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
+               kPi * kSky + sun + distant, 0.005);
+    }
+    // Turned 90 degrees about X, the sky faces the plane's side and the patch moves.
+    {
+        // Rotating the dome by +90 degrees about X takes its +Y to +Z: half of the sky
+        // hemisphere (y > 0 in dome space) is now z > 0 and lights the plane with pi/2 * sky.
+        // The patch's direction (dome space) d goes to (d.x, -d.z, d.y); it lights the plane
+        // when -d.z > 0, which for longitudes in the patch (cos(lon) < 0) it does.
+        const double lon0 = kPi - 2.0 * kPi * kSunCol1 / kEnvWidth;
+        const double lon1 = kPi - 2.0 * kPi * kSunCol0 / kEnvWidth;
+        // Irradiance on +Y from the patch: integral of L * (-cos(lat) cos(lon)) * cos(lat) dlat dlon.
+        const double a0 = lat(kSunRow1), a1 = lat(kSunRow0);
+        const double latPart = 0.5 * (a1 - a0) + 0.25 * (std::sin(2.0 * a1) - std::sin(2.0 * a0));
+        const double lonPart = -(std::sin(lon1) - std::sin(lon0));
+        const double rotatedSun = (kSun - kSky) * latPart * lonPart;
+        expect("dome, rotated 90 about X",
+               "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
+                   "@\n        float xformOp:rotateX = 90\n        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
+               0.5 * kPi * kSky + rotatedSun);
+    }
+}
+
 }  // namespace
 
-int main()
+// Usage: light_test [--domes], for the domes alone
+int main(int argc, char** argv)
 {
+    if (argc > 1 && std::string(argv[1]) == "--domes")
+    {
+        domes();
+        std::printf("%s\n", failures ? "domes: FAILED" : "domes: all passed");
+        return failures ? 1 : 0;
+    }
     const double H = kHeight;
 
     expect("rect 1 x 0.5", downLight("RectLight", "        float inputs:width = 1\n        float inputs:height = 0.5\n"),
@@ -582,39 +638,7 @@ int main()
         gShutter = false;
     }
 
-    // Domes. A constant one of radiance 1 gives irradiance pi.
-    expect("dome, constant", "    def DomeLight \"Light\"\n    {\n    }", kPi);
-    expectGuided("dome, constant", "    def DomeLight \"Light\"\n    {\n    }", kPi);
-    // A textured one: its sky and a bright patch, both found by the importance map.
-    const std::string env = "light_test_env.hdr";
-    writeEnvironment(env);
-    const auto lat = [](double row) { return kPi / 2.0 - kPi * row / kEnvHeight; };
-    const double dLonSun = 2.0 * kPi * (kSunCol1 - kSunCol0) / kEnvWidth;
-    const double sun = bandIrradiance(kSun - kSky, lat(kSunRow1), lat(kSunRow0), dLonSun);
-    expect("dome, textured", "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
-                                 "@\n    }",
-           kPi * kSky + sun);
-    expectGuided("dome, textured", "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
-                                 "@\n    }",
-           kPi * kSky + sun);
-    // Turned 90 degrees about X, the sky faces the plane's side and the patch moves.
-    {
-        // Rotating the dome by +90 degrees about X takes its +Y to +Z: half of the sky
-        // hemisphere (y > 0 in dome space) is now z > 0 and lights the plane with pi/2 * sky.
-        // The patch's direction (dome space) d goes to (d.x, -d.z, d.y); it lights the plane
-        // when -d.z > 0, which for longitudes in the patch (cos(lon) < 0) it does.
-        const double lon0 = kPi - 2.0 * kPi * kSunCol1 / kEnvWidth;
-        const double lon1 = kPi - 2.0 * kPi * kSunCol0 / kEnvWidth;
-        // Irradiance on +Y from the patch: integral of L * (-cos(lat) cos(lon)) * cos(lat) dlat dlon.
-        const double a0 = lat(kSunRow1), a1 = lat(kSunRow0);
-        const double latPart = 0.5 * (a1 - a0) + 0.25 * (std::sin(2.0 * a1) - std::sin(2.0 * a0));
-        const double lonPart = -(std::sin(lon1) - std::sin(lon0));
-        const double rotatedSun = (kSun - kSky) * latPart * lonPart;
-        expect("dome, rotated 90 about X",
-               "    def DomeLight \"Light\"\n    {\n        asset inputs:texture:file = @" + env +
-                   "@\n        float xformOp:rotateX = 90\n        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
-               0.5 * kPi * kSky + rotatedSun);
-    }
+    domes();
 
     std::printf("%s\n", failures ? "lights: FAILED" : "lights: all passed");
     return failures ? 1 : 0;
