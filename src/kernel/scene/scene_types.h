@@ -245,6 +245,9 @@ struct UcrVolumeGpu
 #define UCR_FRAME_PIXEL_JITTER 0x10u
 // And its samples are kept for tests too (FrameRequest::interactiveCapture).
 #define UCR_FRAME_CAPTURE 0x20u
+// The path of a pixel's centre through the middle of an open lens, for depth and ids, and no sample
+// (kernel/film/film.h): for kernels that trace one path a call.
+#define UCR_FRAME_LENS_CENTRE 0x100u
 // Surfaces are shaded by the fast BSDF, not the reference one (kernel/closure/bsdf.h): the render
 // setting ucr:bsdf. For kernels that have both.
 #define UCR_FRAME_FAST_BSDF 0x80u

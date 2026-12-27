@@ -35,7 +35,7 @@ public:
     // the ones that reorder threads after a trace. One call at a time, from any thread.
     // kinds: of the materials, for the fast BSDF (bsdfKinds of device/scene_tables.h; 0 without it).
     // called: the closures of the large kinds are functions that are called (UCR_CLOSURES_CALLED).
-    bool compile(uint32_t features, uint64_t kinds, bool called, const std::string& programs, bool reorder,
+    bool compile(uint64_t features, uint64_t kinds, bool called, const std::string& programs, bool reorder,
                  std::vector<char>* ptx, bool* cached, std::string* why);
 
 private:

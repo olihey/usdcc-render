@@ -739,6 +739,51 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         checkNear("chiang_rough_TRT_y", y, s);
     }
 
+    // Whether light can meet something inside the material (UCR_MATERIAL_HAS_MEDIUM): a scene without such a
+    // material has kernels without the code for it.
+    {
+        const struct
+        {
+            const char* what;
+            float transmission, depth, subsurface;
+            bool varyingDepth, medium;
+        } cases[] = {{"opaque", 0.0f, 0.0f, 0.0f, false, false},
+                     {"opaque with a depth", 0.0f, 2.0f, 0.0f, false, false},
+                     {"glass tinted at its surface", 1.0f, 0.0f, 0.0f, false, false},
+                     {"glass with a depth", 1.0f, 2.0f, 0.0f, false, true},
+                     {"glass with a depth from its program", 1.0f, 0.0f, 0.0f, true, true},
+                     {"subsurface", 0.0f, 0.0f, 0.5f, false, true}};
+        for (const auto& k : cases)
+        {
+            ucr::NetworkDesc net;
+            net.surfaceNode = "s";
+            auto& s = net.nodes["s"];
+            s.nodeDef = "ND_open_pbr_surface_surfaceshader";
+            s.inputs["transmission_weight"].value = {ucr::ParamValue::Kind::Floats, {k.transmission}, {}};
+            s.inputs["transmission_depth"].value = {ucr::ParamValue::Kind::Floats, {k.depth}, {}};
+            s.inputs["subsurface_weight"].value = {ucr::ParamValue::Kind::Floats, {k.subsurface}, {}};
+            if (k.varyingDepth)
+            {
+                net.nodes["uv"].nodeDef = "ND_texcoord_vector2";
+                auto& noise = net.nodes["noise"];
+                noise.nodeDef = "ND_noise2d_float";
+                noise.inputs["texcoord"].upstreamNode = "uv";
+                noise.inputs["texcoord"].upstreamOutput = "out";
+                s.inputs["transmission_depth"].upstreamNode = "noise";
+                s.inputs["transmission_depth"].upstreamOutput = "out";
+            }
+            Resources res;
+            ucr::CompiledMaterial mat;
+            const bool ok = c.compile(net, res, &mat);
+            ++checks;
+            if (!ok || ((mat.flags & UCR_MATERIAL_HAS_MEDIUM) != 0u) != k.medium)
+            {
+                ++failures;
+                std::printf("FAIL medium of %s: flags=0x%x\n", k.what, mat.flags);
+            }
+        }
+    }
+
     // Native Chiang hair BSDF compilation (ND_deon_hair_absorption_from_melanin +
     // ND_chiang_hair_roughness -> ND_chiang_hair_bsdf -> multiply -> ND_surface).
     {

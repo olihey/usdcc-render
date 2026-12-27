@@ -93,10 +93,25 @@ bool closuresCalled(uint64_t kinds)
     }();
     return forced < 0 ? bsdfKindsCalled(kinds) : forced == 1;
 }
-// The most samples one render() is asked for. Each is a launch of its own: with more in one, neighbouring
-// threads are at different samples, and some scenes took more than twice as long
-// (docs/PERFORMANCE_PLAN.md, phase 6).
+// The most samples one render() is asked for.
 constexpr uint32_t kMostSamples = 256;
+// And the most of them in one launch, which a thread each traces (UcrOptixLaunch::together). A launch ends
+// when its longest path does, with most of the GPU idle by then, so fewer of them take less time: a sample
+// takes a tenth to a fifth less, most of it with four. A loop over the samples in each thread is another
+// thing, and was slower (docs/PERFORMANCE_PLAN.md, phase 6). They are kept until they are added up, which
+// may take kTogetherBytes, and a launch is to last no longer than kLaunchSeconds: the desktop waits for it.
+// UCR_OPTIX_LAUNCH_SAMPLES: this many wherever a launch can have several; 1 is one launch a sample.
+constexpr uint32_t kLaunchSamples = 8;
+constexpr size_t kTogetherBytes = size_t(512) << 20;
+constexpr double kLaunchSeconds = 0.1;
+uint32_t forcedLaunchSamples()
+{
+    static const uint32_t forced = [] {
+        const char* value = std::getenv("UCR_OPTIX_LAUNCH_SAMPLES");
+        return value ? uint32_t(std::clamp(std::atoi(value), 0, 64)) : 0u;
+    }();
+    return forced;
+}
 // FilmView::pixelCount among the parts of the film that have changed (FilmParts).
 constexpr uint32_t kStaleCounts = 1u << 31;
 // As many of those pipelines are kept, the ones last used: a scene has two where both are timed.
@@ -135,7 +150,7 @@ constexpr double kWarmSeconds = 0.25;
 constexpr double kSettled = 0.8;
 // What the pipelines for every scene have bound: kernels that only read at each branch that every
 // feature is there are half again as slow as kernels that are told when they are compiled.
-const uint32_t kEveryFeature = 0xffffffffu;
+const uint64_t kEveryFeature = ~uint64_t(0);
 
 // Where an array that lives in a block of host memory is, once the block is copied whole to on.
 template <typename T>
@@ -249,7 +264,7 @@ private:
     // Kernels that reorder threads are compiled or not there at all.
     struct Uses
     {
-        uint32_t features = 0;
+        uint64_t features = 0;
         uint64_t kinds = 0;         // of materials, for the fast BSDF (bsdfKinds); 0 without it
         bool called = false;        // the large ones' closures are (closuresCalled)
         MaterialPrograms programs;  // of materials, compiled; none without a compiler
@@ -272,7 +287,7 @@ private:
     // Has the one for exactly that made. What it returns stays where it is when it is asked again.
     const Variant* variant(const Uses& uses, bool moving, bool reorder);
     void makeVariant(const Uses& uses, bool moving, bool reorder);
-    uint32_t _sceneFeatures = 0;  // of the scene built, as the Metal device has them
+    uint64_t _sceneFeatures = 0;  // of the scene built, as the Metal device has them and more
     uint64_t _materialKinds = 0;  // and the kinds of its materials (bsdfKinds)
     bool _closuresCalled = false;
     MaterialPrograms _materialPrograms;  // and their programs
@@ -307,6 +322,8 @@ private:
     // Which of the two renders the launch to come, and whether the launch is counted.
     int timedPipeline(const Uses& uses, bool* counted);
     void timed(int which, bool counted, double seconds);
+    // How many samples a launch of the film may have at the most, with the memory for them.
+    uint32_t launchSamples(size_t pixels);
 
     std::shared_ptr<const SceneDesc> _scene = std::make_shared<SceneDesc>();
     std::shared_ptr<const SceneDesc> _built;
@@ -327,7 +344,8 @@ private:
     int _width = 0;
     int _height = 0;
     Buffer _accum, _accumHalf, _color, _depth, _primId, _instanceId, _elementId, _pixelCount, _below, _counters,
-        _cascades, _aovFilm, _crypto, _launch;
+        _cascades, _aovFilm, _crypto, _launch, _together;
+    double _sampleSeconds = 0.0;  // what a sample of the last render() took; 0 before there was one
     Buffer _guideKeys, _guideTrain, _guideCounts, _guideModel;
     uint32_t _aovCount = 0;
     uint32_t _cryptoMask = 0;
@@ -435,14 +453,14 @@ const OptixDevice::Variant* OptixDevice::variant(const Uses& uses, bool moving, 
             if (made.moving != moving || made.reorder != reorder)
                 continue;
             known = known || made.uses == uses;
-            const uint32_t features = made.uses.features;
+            const uint64_t features = made.uses.features;
             // With AOVs or without is no feature beyond: the kernels do not ask whether the frame has them.
             if (made.pipeline && (features & uses.features) == uses.features &&
                 ((features ^ uses.features) & UCR_FEATURE_AOVS) == 0u && bsdfKindsCover(made.uses.kinds, uses.kinds) &&
                 programsCover(made.uses.programs, uses.programs) &&
                 (made.uses == uses || !best ||
                  (!(best->uses == uses) &&
-                  std::bitset<32>(features).count() < std::bitset<32>(best->uses.features).count())))
+                  std::bitset<64>(features).count() < std::bitset<64>(best->uses.features).count())))
                 best = &made;
         }
         const bool wait = mode == Specialise::Wait && !known;
@@ -483,7 +501,7 @@ void OptixDevice::makeVariant(const Uses& uses, bool moving, bool reorder)
     _making.moving = moving;
     _making.reorder = reorder;
     _pendingVariant = std::async(std::launch::async, [this, uses, moving, reorder] {
-        const uint32_t features = uses.features;
+        const uint64_t features = uses.features;
         const bool curves = (features & UCR_FEATURE_CURVES) != 0u;
         Made result;
         const auto begin = std::chrono::steady_clock::now();
@@ -537,10 +555,10 @@ void OptixDevice::makeVariant(const Uses& uses, bool moving, bool reorder)
         result.pipeline = std::move(pipeline);
         if (verbose())
             std::fprintf(stderr,
-                         "usdcc-render: OptiX pipeline for features 0x%x, materials 0x%llx%s, %zu material programs%s "
-                         "made in %.2f s, its kernels %s in %.2f s of it\n",
-                         features, static_cast<unsigned long long>(uses.kinds), uses.called ? " called" : "",
-                         uses.programs.bodies.size(),
+                         "usdcc-render: OptiX pipeline for features 0x%llx, materials 0x%llx%s, "
+                         "%zu material programs%s made in %.2f s, its kernels %s in %.2f s of it\n",
+                         static_cast<unsigned long long>(features), static_cast<unsigned long long>(uses.kinds),
+                         uses.called ? " called" : "", uses.programs.bodies.size(),
                          reorder ? " that reorders threads" : "", since(),
                          ir ? "bound, OptiX-IR" : !own ? "bound" : cached ? "from the cache" : "compiled",
                          compileSeconds);
@@ -610,6 +628,21 @@ void OptixDevice::timed(int which, bool counted, double seconds)
         std::fprintf(stderr,
                      "usdcc-render: OptiX threads are %s: a sample takes %.3f ms with reordering and %.3f ms without\n",
                      t.chosen ? "reordered" : "not reordered", with * 1000.0, without * 1000.0);
+}
+
+uint32_t OptixDevice::launchSamples(size_t pixels)
+{
+    const size_t image = pixels * sizeof(ucr_float4);
+    size_t samples = forcedLaunchSamples();
+    if (samples == 0)
+        // Nothing is known of a first sample.
+        samples = _sampleSeconds > 0.0
+                      ? std::min<size_t>(kLaunchSamples, size_t(std::min(kLaunchSeconds / _sampleSeconds, 64.0)))
+                      : 1;
+    samples = std::max<size_t>(std::min(samples, kTogetherBytes / image), 1);
+    std::string why;
+    // Without the memory it is a launch a sample.
+    return samples > 1 && _together.reserve(image * samples, &why) ? uint32_t(samples) : 1u;
 }
 
 int OptixDevice::backgroundWork() const
@@ -815,6 +848,8 @@ bool OptixDevice::buildScene(std::string* why)
             _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
         if ((m.flags & UCR_MATERIAL_HAIR) != 0u)
             _sceneFeatures |= UCR_FEATURE_HAIR;
+        if ((m.flags & UCR_MATERIAL_HAS_MEDIUM) != 0u)
+            _sceneFeatures |= UCR_FEATURE_MEDIUM;
         if (m.codeCount > 0u)
             _sceneFeatures |= UCR_FEATURE_MATERIAL_CODE;
     }
@@ -860,7 +895,8 @@ bool OptixDevice::buildScene(std::string* why)
         _sceneFeatures |= UCR_FEATURE_LIGHT_LINKS;
     _materials = std::move(materials);
     if (verbose())
-        std::fprintf(stderr, "usdcc-render: OptiX scene features 0x%x\n", _sceneFeatures);
+        std::fprintf(stderr, "usdcc-render: OptiX scene features 0x%llx\n",
+                     static_cast<unsigned long long>(_sceneFeatures));
     _built = _scene;
     _builtVersion = scene.version;
     if (verbose())
@@ -1361,16 +1397,18 @@ bool OptixDevice::render(const FrameRequest& request)
     // The fast BSDF is in kernels that are compiled here, and in no others: for the kinds of the
     // scene's materials.
     const bool fastBsdf = request.fastBsdf && _compiler;
+    const bool lens = params.lensNear[0] != 0.0f || params.lensFar[0] != 0.0f;  // ucr_has_lens
     Uses uses;
     uses.kinds = fastBsdf ? _materialKinds : 0u;
     uses.called = _closuresCalled;
     uses.programs = _materialPrograms;
     uses.features = _sceneFeatures | (request.pathGuiding ? UCR_FEATURE_GUIDING : 0u) |
-                    (gathering ? UCR_FEATURE_AOVS : 0u) | (fastBsdf ? UCR_FEATURE_FAST_BSDF : 0u);
-    const Variant* own = variant(uses, _moves, false);
+                    (gathering ? UCR_FEATURE_AOVS : 0u) | (lens ? UCR_FEATURE_LENS : 0u) |
+                    (fastBsdf ? UCR_FEATURE_FAST_BSDF : 0u);
+    // A debug view is rendered by the pipeline for every scene: the others have no code for it.
+    const Variant* own = params.debugView == UCR_DEBUG_VIEW_NONE ? variant(uses, _moves, false) : nullptr;
     // And the one that reorders threads, where there can be one: it renders when it is asked for,
-    // or once it has been timed against the other and is the faster (Reorder). A debug view is
-    // not what the film costs, and is not timed.
+    // or once it has been timed against the other and is the faster (Reorder).
     const Variant* reorders = own && own->uses == uses && _compiler && reordering() != Reorder::Never
                                   ? variant(uses, _moves, true)
                                   : nullptr;
@@ -1384,8 +1422,6 @@ bool OptixDevice::render(const FrameRequest& request)
             return own;
         if (reordering() == Reorder::Always)
             return reorders;
-        if (params.debugView != UCR_DEBUG_VIEW_NONE)
-            return _timing.chosen == 1 && _timing.scene == _builtVersion ? reorders : own;
         const int which = timedPipeline(uses, counted);
         *timing = _timing.chosen < 0 ? which : -1;
         return which == 1 ? reorders : own;
@@ -1400,19 +1436,57 @@ bool OptixDevice::render(const FrameRequest& request)
         _numbered = own->uses.programs;
     }
 
-    // A launch for each sample, with its own parameters: all are handed to the GPU at once and waited for
+    // Several samples a launch where only the film's colour gathers them. While two pipelines are being
+    // timed a launch is one sample, so that all the launches compared are alike.
+    bool counts = false;
+    const bool comparing = reorders && reordering() == Reorder::Timed &&
+                           (timedPipeline(uses, &counts), _timing.chosen < 0);
+    const bool severalFit = !gathering && !request.pathGuiding && !request.fireflyReweight &&
+                            params.debugView == UCR_DEBUG_VIEW_NONE && !comparing;
+    const uint32_t most = severalFit && params.samplesPerPixel > 1u ? launchSamples(pixels) : 1u;
+
+    // The launches, each with its own parameters: all are handed to the GPU at once and waited for
     // together. Each look through the film for noise has a counter of its own, so that nothing has to
-    // be read back in between.
-    std::vector<LaunchRecord> launches(params.samplesPerPixel);
+    // be read back in between, and ends a launch, as pixels stop there.
+    std::vector<LaunchRecord> launches;
     uint32_t checks = 0;
-    for (uint32_t i = 0; i < params.samplesPerPixel; ++i)
+    for (uint32_t done = 0; done < params.samplesPerPixel;)
     {
-        std::memcpy(&launches[i].launch, &launch, sizeof(launch));
-        UcrFrameParams& frame = launches[i].launch.frame;
-        frame.sampleIndex += i;
+        UcrFrameParams frame = params;
         frame.samplesPerPixel = 1;
-        if (checksNoise(frame))
-            launches[i].check = checks++;
+        uint32_t run = 0;  // to the next look, or to the end
+        bool looks = false;
+        while (!looks && done + run < params.samplesPerPixel)
+        {
+            frame.sampleIndex = params.sampleIndex + done + run++;
+            looks = checksNoise(frame);
+        }
+        // In as few launches as they fit in, all of about the same size.
+        for (uint32_t parts = (run + most - 1) / most; parts > 0; --parts)
+        {
+            const uint32_t samples = (run + parts - 1) / parts;
+            LaunchRecord& record = launches.emplace_back();
+            std::memcpy(&record.launch, &launch, sizeof(launch));
+            record.launch.frame.sampleIndex = params.sampleIndex + done;
+            record.launch.frame.samplesPerPixel = 1;
+            record.launch.samples = samples;
+            record.launch.together = samples > 1 ? _together.as<ucr_float4>() : nullptr;
+            done += samples;
+            run -= samples;
+        }
+        if (looks)
+            launches.back().check = checks++;
+    }
+    // The centre of an open lens comes first, a launch of its own (kernel/film/film.h).
+    const bool centre = params.sampleIndex == 0u && lens;
+    if (centre)
+    {
+        LaunchRecord first = launches.front();
+        first.launch.frame.flags |= UCR_FRAME_LENS_CENTRE;
+        first.launch.samples = 1;
+        first.launch.together = nullptr;
+        first.check = LaunchRecord::kNoCheck;
+        launches.insert(launches.begin(), first);
     }
     if (!_counters.reserve(checks * 2 * sizeof(uint32_t), &why) ||
         !_launch.reserve(launches.size() * sizeof(LaunchRecord), &why))
@@ -1428,18 +1502,22 @@ bool OptixDevice::render(const FrameRequest& request)
     const unsigned width = unsigned(_width), height = unsigned(_height);
     const Pipeline* pipeline = nullptr;
     CUdeviceptr at = _launch.ptr();
-    const auto run = [&](Program program, unsigned w, unsigned h) {
-        return pipeline->launch(program, at, sizeof(launch), w, h, &why);
+    const auto run = [&](Program program, unsigned w, unsigned h, unsigned d = 1) {
+        return pipeline->launch(program, at, sizeof(launch), w, h, &why, d);
     };
+    const auto begin = std::chrono::steady_clock::now();
     for (const LaunchRecord& record : launches)
     {
         const UcrFrameParams& frame = record.launch.frame;
         int timing = -1;
         bool counted = false;
         const Variant* chosen = choose(&timing, &counted);
+        const bool alone = (frame.flags & UCR_FRAME_LENS_CENTRE) != 0u;  // no sample, and not timed as one
+        if (alone)
+            timing = -1;
         pipeline = chosen ? chosen->pipeline.get() : _moves ? _moving.get() : _still.get();
         at = _launch.ptr() + CUdeviceptr(&record - launches.data()) * sizeof(LaunchRecord);
-        const GuideStep step = request.pathGuiding ? guideStep(frame) : GuideStep::None;
+        const GuideStep step = request.pathGuiding && !alone ? guideStep(frame) : GuideStep::None;
         if (step != GuideStep::None &&
             !run(step == GuideStep::Clear ? kGuideClear : kGuideBuild, UCR_GUIDE_CELLS, 1))
             return fail();
@@ -1447,7 +1525,8 @@ bool OptixDevice::render(const FrameRequest& request)
         if (timing >= 0 && !cudaOk(cuCtxSynchronize(), "the kernels", &why))
             return fail();
         const auto launched = std::chrono::steady_clock::now();
-        if (!run(kFilmPixel, width, height))
+        const uint32_t samples = record.launch.samples;
+        if (!run(kFilmPixel, width, height, samples) || (samples > 1 && !run(kFilmResolve, width, height)))
             return fail();
         if (timing >= 0)
         {
@@ -1481,13 +1560,15 @@ bool OptixDevice::render(const FrameRequest& request)
                 if (_activePixels == 0)
                 {
                     const UcrFrameParams& frame = record.launch.frame;
-                    _samplesRendered = frame.sampleIndex + 1 - params.sampleIndex;
+                    _samplesRendered = frame.sampleIndex + record.launch.samples - params.sampleIndex;
                     break;
                 }
             }
     }
     if (!cudaOk(cuCtxSynchronize(), "the kernels", &why))
         return fail();
+    _sampleSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count() /
+                     double(std::max(_samplesRendered, 1u));
     _stale |= kFilmColor | kFilmAovs | kFilmCrypto | kStaleCounts;
     if (params.sampleIndex == 0)
         _stale |= kFilmIds;

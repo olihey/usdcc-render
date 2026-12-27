@@ -407,6 +407,10 @@ backend starts (`device/optix/cuda_api.h`), so one build runs on machines with a
   `kernel_stack_test` checks: no array indexed by what is known at run
   time only, no choice between two arrays, and `sin` and `cos` without the reduction of huge angles
   (`kernel/compat/cuda.h`).
+- **Launches.** A launch is a thread for each of up to eight samples of each pixel, and each thread traces one
+  path. The samples are added to the film by a launch after it, in their order, so the film is the same to the
+  bit however many went together. The path of the pixel's centre through an open lens, for depth and ids, is a
+  launch of its own before the first. With AOVs, path guiding or firefly re-weighting it is a launch a sample.
 - **Rays.** `OptixTracer` is `optixTraverse` on a hit object, read with the hit object getters; there
   are no closest-hit or miss programs, since the kernels reconstruct the surface themselves. Two of
   OptiX's getters (triangle barycentrics, curve parameter) are not `volatile` in its headers, which let

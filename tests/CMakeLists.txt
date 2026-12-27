@@ -492,7 +492,13 @@ if(UCR_ENABLE_OPTIX)
     add_test(NAME optix_batch_test COMMAND batch_test "${_scenes}")
     ucr_test_env(optix_batch_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix UCR_OPTIX_SPECIALISE=wait
                  UCR_OPTIX_REORDER=0)
-    set_tests_properties(optix_batch_test PROPERTIES LABELS gpu FAIL_REGULAR_EXPRESSION "OptiX backend unavailable")
+    # Again with five samples in each launch from the first on, whatever they take: no divisor of the
+    # samples between two looks at the noise.
+    add_test(NAME optix_launch_samples_test COMMAND batch_test "${_scenes}")
+    ucr_test_env(optix_launch_samples_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix UCR_OPTIX_SPECIALISE=wait
+                 UCR_OPTIX_REORDER=1 UCR_OPTIX_LAUNCH_SAMPLES=5)
+    set_tests_properties(optix_batch_test optix_launch_samples_test PROPERTIES LABELS gpu
+                         FAIL_REGULAR_EXPRESSION "OptiX backend unavailable")
 
     # Frames while navigating, with OptiX's temporal denoiser in MetalFX's place, under the same
     # budgets as on Metal but the first image's: CUDA and OptiX take 0.2-0.3 s to start, and that

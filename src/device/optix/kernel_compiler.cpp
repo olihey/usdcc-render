@@ -277,7 +277,7 @@ bool KernelCompiler::find(const std::string& kernelDirectory, std::string* why)
     return true;
 }
 
-bool KernelCompiler::compile(uint32_t features, uint64_t kinds, bool called, const std::string& programs, bool reorder,
+bool KernelCompiler::compile(uint64_t features, uint64_t kinds, bool called, const std::string& programs, bool reorder,
                              std::vector<char>* ptx, bool* cached, std::string* why)
 {
     const fs::path sources(_sources);
@@ -310,7 +310,8 @@ bool KernelCompiler::compile(uint32_t features, uint64_t kinds, bool called, con
     if (!programs.empty())
         std::snprintf(materials, sizeof(materials), "_%016llx",
                       static_cast<unsigned long long>(hash(0xcbf29ce484222325ull, programs)));
-    std::snprintf(name, sizeof(name), "%s_%08x_%llx%s%s%s.ptx", _key.c_str(), features,
+    std::snprintf(name, sizeof(name), "%s_%09llx_%llx%s%s%s.ptx", _key.c_str(),
+                  static_cast<unsigned long long>(features),
                   static_cast<unsigned long long>(kinds), called ? "" : "_inlined", materials, reorder ? "_reorder" : "");
     const fs::path kept = _cache.empty() ? fs::path() : fs::path(_cache) / name;
     if (!kept.empty() && readFile(kept, ptx) && !ptx->empty())
@@ -333,7 +334,8 @@ bool KernelCompiler::compile(uint32_t features, uint64_t kinds, bool called, con
     text.push_back('\0');
     std::vector<std::string> options = _options;
     char define[48];
-    std::snprintf(define, sizeof(define), "-DUCR_OPTIX_FEATURES=0x%xu", features);
+    std::snprintf(define, sizeof(define), "-DUCR_OPTIX_FEATURES=0x%llxull",
+                  static_cast<unsigned long long>(features));
     options.push_back(define);
     int count = 0;
     for (uint64_t k = kinds; k != 0; k >>= 8)

@@ -65,6 +65,8 @@
 #define UCR_MATERIAL_THIN_WALLED 0x20u      // geometry_thin_walled may be set somewhere
 #define UCR_MATERIAL_HAS_COAT 0x40u         // coat_weight may be above 0 somewhere
 #define UCR_MATERIAL_HAS_FUZZ 0x80u         // fuzz_weight may be above 0 somewhere
+// Bits 8 to 11 are the features below.
+#define UCR_MATERIAL_HAS_MEDIUM 0x1000u     // light may meet something inside: subsurface, transmission_depth
 
 // Chiang hair BSDF slots (aliasing OpenPBR slots[0..19] when UCR_MATERIAL_HAIR is set).
 // Emission, opacity, normal, and curve_direction (tangent) reuse the standard UCR_SLOT_* offsets.
@@ -141,6 +143,11 @@
 #define UCR_FEATURE_SOLIDS 0x20000000u
 // And of its materials: some are hair (UCR_MATERIAL_HAIR).
 #define UCR_FEATURE_HAIR 0x40000000u
+// And whether light can meet something inside one of them (UCR_MATERIAL_HAS_MEDIUM). Past 32 bits, which
+// only the OptiX device's features have.
+#define UCR_FEATURE_MEDIUM 0x100000000ull
+// The frame's camera has a lens rather than a pinhole, a frame feature as guiding is.
+#define UCR_FEATURE_LENS 0x200000000ull
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 // From this bit on: which of the functions of kernels compiled for the scene is the material's program,
 // counted from 1 (device/optix/material_programs.h); 0 for none, and in every other kernel.

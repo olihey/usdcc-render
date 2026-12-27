@@ -44,6 +44,7 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 | `optix_curves_test` … `optix_volume_test` | the feature tests on OptiX, beside the `cpu_*` ones | `gpu` |
 | `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs, with exact division and square roots | `gpu` |
 | `cuda_parity_approximate_test` | the same with the approximate ones OptiX renders with (Floating point, below) | `gpu` |
+| `optix_launch_samples_test` | several samples in one OptiX launch against one call a sample, the same to the bit | `gpu` |
 | `kernel_stack_test` | the kernels OptiX compiles for a scene keep nothing on a thread's stack; compiles, but runs nothing on a GPU | |
 
 `ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s Windows and

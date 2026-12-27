@@ -3143,6 +3143,10 @@ bool Compilation::run()
             features |= UCR_FEATURE_COAT_FUZZ;
         if (used(UCR_SLOT_TRANSMISSION_WEIGHT) || used(UCR_SLOT_SUBSURFACE_WEIGHT))
             features |= UCR_FEATURE_TRANSLUCENCY;
+        // Without a depth, what passes through is tinted at the surface and the inside is empty.
+        if (used(UCR_SLOT_SUBSURFACE_WEIGHT) ||
+            (used(UCR_SLOT_TRANSMISSION_WEIGHT) && used(UCR_SLOT_TRANSMISSION_DEPTH)))
+            _result->flags |= UCR_MATERIAL_HAS_MEDIUM;
         if (used(UCR_SLOT_TRANSMISSION_DISPERSION_SCALE))  // also of what an opaque surface reflects
             features |= UCR_FEATURE_DISPERSION;
         if (used(UCR_SLOT_BASE_METALNESS))

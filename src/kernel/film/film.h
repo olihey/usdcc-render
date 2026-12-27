@@ -34,10 +34,25 @@ ucr_device_fn void ucr_firefly_splat(ucr_global ucr_float4* c, ucr_float3 l)
     }
 }
 
+// Whether the camera may have a lens (UCR_FEATURE_LENS).
+#ifndef ucr_feature_lens
+#define ucr_feature_lens true
+#endif
+// Whether a call traces one path, whatever its frame says: for kernels that are launched for each sample.
+// A loop around the path, which the second path of an open lens needs too, cost the kernels OptiX compiles
+// up to a third of a sample, also where it ran once.
+#ifndef ucr_film_one_path
+#define ucr_film_one_path false
+#endif
+
+// The samples params.sampleIndex and on of a pixel, added to the film. With together, a call is one of
+// several at once: it traces the sample that is ahead further on and leaves it there, in the ahead-th of as
+// many images one after another, for ucr_film_resolve.
 template <typename Tracer, typename Textures>
 ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneView scene, ucr_private Tracer& tracer,
                                   ucr_private Textures& textures, ucr_private UcrAovPixel& aov, UcrFilm film,
-                                  uint32_t x, uint32_t y)
+                                  uint32_t x, uint32_t y, uint32_t ahead = 0u,
+                                  ucr_global ucr_float4* together = nullptr)
 {
     const uint32_t pixel = y * params.width + x;
     // A pixel adaptive sampling has stopped keeps its value.
@@ -63,14 +78,15 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
     float alpha = 0.0f;
     // Depth and ids are those of the pixel's centre, through the lens's. With an open lens a path is
     // traced for them alone: in the image it would be a sharp copy over the blurred one.
-    const bool lens = ucr_has_lens(params);
+    const bool lens = ucr_feature_lens && ucr_has_lens(params);
     // The second of a sample's two dispatches (kernel/integrator/survivors.h) goes on with the path
     // of the sample itself: the one for depth and ids was the first's.
     const bool rest = ucr_ablated(UCR_SURVIVORS_REST);
-    bool guided = rest && lens;
-    for (uint32_t s = 0; s < params.samplesPerPixel;)
+    // And where a call is one path, that one is a call of its own (UCR_FRAME_LENS_CENTRE).
+    bool guided = lens && (rest || (ucr_film_one_path && (params.flags & UCR_FRAME_LENS_CENTRE) == 0u));
+    for (uint32_t s = 0; s < (ucr_film_one_path ? 1u : params.samplesPerPixel);)
     {
-        const uint32_t sample = params.sampleIndex + s;
+        const uint32_t sample = params.sampleIndex + ahead + s;
         UcrRng rng = ucr_rng_init(x + params.pixelOffsetX, y + params.pixelOffsetY, sample, params.seed, scene.blueNoise);
         // The first sample goes through the pixel centre, so depth and ids are stable.
         const bool first = sample == 0 && !guided;
@@ -118,6 +134,8 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         {
             if (ucr_feature_aovs)
                 aov.clearAverages();
+            if (ucr_film_one_path)
+                return;
             guided = true;
             continue;
         }
@@ -127,6 +145,12 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         // A sample that is not finite would ruin the pixel for good.
         if (!ucr_is_finite(l))
             l = ucr_make_float3(0.0f, 0.0f, 0.0f);
+        if (together)
+        {
+            together[size_t(ahead) * (params.width * params.height) + pixel] =
+                ucr_make_float4(l.x, l.y, l.z, aovs.alpha);
+            return;
+        }
         if (film.cascades)
             ucr_firefly_splat(film.cascades + pixel * UCR_FIREFLY_CASCADES, l);
         sum += l;
@@ -154,6 +178,35 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         const float share = float(samples) / float(max(params.maxSamples, 1u));
         film.color[pixel] = ucr_make_float4(share, share, share, 1.0f);
     }
+}
+
+// The samples that calls of ucr_film_pixel left in together, samples of them, added to the film in their
+// order: the film is the same, to the bit, as if they had been taken one after another.
+ucr_device_fn void ucr_film_resolve(ucr_constant UcrFrameParams& params, UcrFilm film,
+                                    ucr_global const ucr_float4* together, uint32_t samples, uint32_t x, uint32_t y)
+{
+    const uint32_t pixel = y * params.width + x;
+    const bool restart = params.sampleIndex == 0u;
+    const uint32_t counted = restart ? 0u : film.pixelCount[pixel];
+    if ((counted & UCR_PIXEL_STOPPED) != 0u)
+        return;
+    const bool halves = params.noiseThreshold > 0.0f;
+    const ucr_float4 nothing = ucr_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    ucr_float4 total = restart ? nothing : film.accum[pixel];
+    ucr_float4 halfSum = restart || !halves ? nothing : film.accumHalf[pixel];
+    for (uint32_t s = 0; s < samples; ++s)
+    {
+        const ucr_float4 l = together[size_t(s) * (params.width * params.height) + pixel];
+        total = total + l;
+        if (((params.sampleIndex + s) & 1u) != 0u)
+            halfSum = halfSum + ucr_make_float4(2.0f * l.x, 2.0f * l.y, 2.0f * l.z, 0.0f);
+    }
+    film.accum[pixel] = total;
+    if (halves)
+        film.accumHalf[pixel] = halfSum;
+    const uint32_t count = (counted & UCR_PIXEL_COUNT_MASK) + samples;
+    film.pixelCount[pixel] = count;
+    film.color[pixel] = total / float(count);
 }
 
 // Adaptive sampling, first pass: whether a pixel's own error is below the threshold.

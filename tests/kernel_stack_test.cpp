@@ -89,7 +89,7 @@ int main(int argc, char** argv)
     const struct
     {
         const char* name;
-        uint32_t features;
+        uint64_t features;
         uint64_t kinds;
         std::string programs;
     } scenes[] = {
@@ -99,7 +99,7 @@ int main(int argc, char** argv)
          uint64_t(glass) << 8 | plain, textured()},
         {"coat and prism",
          local | UCR_FEATURE_COAT_FUZZ | UCR_FEATURE_METALLIC | UCR_FEATURE_TRANSLUCENCY | UCR_FEATURE_DISPERSION |
-             UCR_FEATURE_WAVELENGTHS,
+             UCR_FEATURE_WAVELENGTHS | UCR_FEATURE_MEDIUM,
          uint64_t(coat) << 16 | uint64_t(prism) << 8 | plain, {}},
     };
     int failures = 0;
