@@ -62,6 +62,11 @@ struct UcrOptixLaunch
     // kernels.cu), and a pipeline of theirs can have the value bound, a constant its module is
     // compiled for; kernels compiled for a scene (kernel_compiler.h) have it from the compiler
     // and read nothing.
-    uint32_t features;
+    uint64_t features;
+    // A launch is a thread for each pixel, or for each of several samples of each: the samples are then the
+    // launch's third dimension, and are left in together, an image each, until they are added to the film in
+    // their order (ucr_film_resolve of kernel/film/film.h). Null for one sample, which goes to the film.
+    ucr_float4* together;
+    uint32_t samples;
     UcrOptixInteractive interactive;
 };

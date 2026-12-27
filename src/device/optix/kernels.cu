@@ -18,7 +18,7 @@
 #ifdef UCR_OPTIX_FEATURES
 #define UCR_OPTIX_HAS(bit) (((UCR_OPTIX_FEATURES) & (bit)) != 0u)
 #else
-static __forceinline__ __device__ unsigned int ucr_optix_features();  // of ucr_launch, below
+static __forceinline__ __device__ unsigned long long ucr_optix_features();  // of ucr_launch, below
 #define UCR_OPTIX_HAS(bit) ((ucr_optix_features() & (bit)) != 0u)
 #endif
 #define ucr_feature_coat_fuzz UCR_OPTIX_HAS(UCR_FEATURE_COAT_FUZZ)
@@ -40,6 +40,8 @@ static __forceinline__ __device__ unsigned int ucr_optix_features();  // of ucr_
 #define ucr_feature_light_response UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_RESPONSE)
 #define ucr_feature_solids UCR_OPTIX_HAS(UCR_FEATURE_SOLIDS)
 #define ucr_feature_hair UCR_OPTIX_HAS(UCR_FEATURE_HAIR)
+#define ucr_feature_medium UCR_OPTIX_HAS(UCR_FEATURE_MEDIUM)
+#define ucr_feature_lens UCR_OPTIX_HAS(UCR_FEATURE_LENS)
 #define ucr_feature_material_code UCR_OPTIX_HAS(UCR_FEATURE_MATERIAL_CODE)
 #define ucr_feature_light_walk UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_WALK)
 // A scene's own kernels are for frames with AOVs or for those without (OptixDevice::variant), and do
@@ -65,6 +67,12 @@ static __forceinline__ __device__ unsigned int ucr_optix_features();  // of ucr_
 #else
 #define UCR_BSDF_ONE 0
 #endif
+// A scene's own kernels have no debug views: the ones for every scene render those (OptixDevice::render).
+#ifdef UCR_OPTIX_FEATURES
+#define ucr_feature_debug_views false
+#endif
+// A launch is a path a thread (UcrOptixLaunch::together).
+#define ucr_film_one_path true
 #ifndef ucr_feature_solids
 #define ucr_feature_solids true
 #endif
@@ -76,7 +84,7 @@ __constant__ UcrOptixLaunch ucr_launch;
 }
 
 #ifdef UCR_OPTIX_BOUND_FEATURES
-static __forceinline__ __device__ unsigned int ucr_optix_features()
+static __forceinline__ __device__ unsigned long long ucr_optix_features()
 {
     return ucr_launch.features;
 }
@@ -258,12 +266,13 @@ private:
     {
         uint32_t visible = 255u;
         uint32_t payload = mask;
-        if (mask != UCR_LINK_ALL && ucr_launch.linkAnyHit != 0u)
+        // Without the feature every ray has every link (UCR_LINK_ALL), and the kernels need not look.
+        if (ucr_feature_light_links && mask != UCR_LINK_ALL && ucr_launch.linkAnyHit != 0u)
             flags |= OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
         else
         {
             flags |= OPTIX_RAY_FLAG_DISABLE_ANYHIT;
-            if (mask != UCR_LINK_ALL)
+            if (ucr_feature_light_links && mask != UCR_LINK_ALL)
             {
                 visible = 0u;
                 for (uint32_t bits = mask; bits != 0u; bits &= bits - 1u)
@@ -293,7 +302,15 @@ extern "C" __global__ void __raygen__ucr_film_pixel()
     aov.frame = ucr_launch.gathering != 0u ? &ucr_launch.aovs : nullptr;
 #endif
     aov.pixel = at.y * ucr_launch.frame.width + at.x;
-    ucr_film_pixel(ucr_launch.frame, ucr_launch.scene, tracer, textures, aov, ucr_launch.film, at.x, at.y);
+    ucr_film_pixel(ucr_launch.frame, ucr_launch.scene, tracer, textures, aov, ucr_launch.film, at.x, at.y, at.z,
+                   ucr_launch.together);
+}
+
+// The samples of a launch that had several, added to the film.
+extern "C" __global__ void __raygen__ucr_film_resolve()
+{
+    const uint3 at = optixGetLaunchIndex();
+    ucr_film_resolve(ucr_launch.frame, ucr_launch.film, ucr_launch.together, ucr_launch.samples, at.x, at.y);
 }
 
 // Path guiding (kernel/integrator/guiding.h): the grid emptied when the image starts again,

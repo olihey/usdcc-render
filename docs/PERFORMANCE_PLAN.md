@@ -15,7 +15,8 @@ image (1.04 to 1.21 times as fast on OptiX, 1.05 to 1.08 times on the CPU), and 
 to 1.20 times on OptiX), and approximate division and square roots are the default on OptiX (1.05 to 1.71
 times), and a scene's kernels keep nothing on a thread's stack and have denormal numbers as zero (1.06 to
 1.60 times); of phase 6 the launches of a call are waited for once and the film is copied only when it is read
-(1.02 to 1.25 times); the CPU's kernels are compiled for AVX2 with more inlining (1.03 to 1.07 times);
+(1.02 to 1.25 times), a launch traces several samples side by side and a scene's kernels have lost more code
+that they never ran (1.2 to 2.3 times together); the CPU's kernels are compiled for AVX2 with more inlining (1.03 to 1.07 times);
 the rest is a proposal. Numbers marked *measured* are from this renderer on an RTX 4090 (driver 621.47)
 and a Ryzen 9 9950X3D (16 cores, 32 threads); the others are the sources' own. Targets are goals, not
 predictions.
@@ -1024,11 +1025,55 @@ times), `m2_patterns` 0.159 → 0.130 (1.22), `chess_plain` at 1920×1080 3.40 �
 for most stages; runs differ by about 1%. The images and the samples taken are the same to the bit
 (`tests/batch_test.cpp`), but for path guiding, which differs between any two runs.
 
+**Several samples in a launch, and no code a scene does not run (built, 2026-12-27).** Two causes of what was
+left, both found by leaving something out of the kernels or the launch and timing the rest:
+
+- **A launch ends when its longest path does,** and most of the GPU is idle by then: at 720p a pixel cost up to
+  1.6 times what it did at 4K. A launch now has a thread for each of up to eight samples of each pixel. They
+  are kept, an image each, and added to the film in their order, so that the image is the same to the bit
+  (`ucr_film_resolve`, `kernel/film/film.h`). It takes a tenth to a fifth off a sample at 720p, less at 4K,
+  and up to 512 MB of the GPU's memory (`kTogetherBytes`); where that is not enough for eight, fewer go together.
+  A launch is kept under a tenth of a second (`kLaunchSeconds`), ends where the noise is looked at, and is one
+  sample while the two kernels of a scene are timed, and with AOVs, path guiding and firefly re-weighting.
+  `UCR_OPTIX_LAUNCH_SAMPLES` sets the number by hand.
+- **Code that no ray reaches costs every hit.** A triangle of clear glass out of sight took nine tenths of what
+  all the glass in sight did on `chess_textured`. A scene's kernels now have no code for light that meets
+  something inside a material where no material has a depth of transmission or subsurface
+  (`UCR_FEATURE_MEDIUM`, up to 22% of a sample), no loop around the path, which the second path of an open lens
+  needed and which is a launch of its own now (`UCR_FRAME_LENS_CENTRE`), none for a lens where the camera has
+  none (`UCR_FEATURE_LENS`), none for link masks where nothing is linked, and none for the debug views, which
+  the kernels for every scene render. These features are past 32 bits, which Metal's do not have.
+
+*Measured* at 1280×720, ms per sample, the faster of with and without reordering, the faster of two rounds:
+
+| Stage | Before | After | Faster |
+|---|---|---|---|
+| `m1_features` | 1.12 | 0.80 | 1.40 |
+| `m2_materials` | 2.51 | 1.75 | 1.44 |
+| `m2_patterns` | 0.116 | 0.097 | 1.20 |
+| `m3_lights` | 1.21 | 0.91 | 1.32 |
+| `guiding_room` | 1.60 | 1.23 | 1.31 |
+| `dispersion` | 4.10 | 2.42 | 1.69 |
+| `denoise_hard` | 0.76 | 0.53 | 1.45 |
+| `chess_plain` | 1.14 | 0.88 | 1.29 |
+| `chess_glass_metal` | 3.43 | 1.73 | 1.98 |
+| `chess_textured` | 3.03 | 1.34 | 2.25 |
+| `chess_textured_sss` | 4.68 | 3.74 | 1.25 |
+
+At 3840×2160 `chess_textured` went from 23.1 to 11.1 ms (2.1 times) and `chess_plain` from 9.0 to 7.6 (1.2). The
+images of all 11 stages are the same to the bit at 64 samples, and so
+are those of the debug views, the reference BSDF, the kernels for every scene and those with the features bound
+on the stages tried. `m2_materials` is 6% faster with the code for media in, which it does not run: that is the
+compiler's doing, and was left. All 69 tests pass on Windows with OptiX and the CPU. Metal has the same film code,
+not built or measured there; it and the CPU take samples as before.
+
 What was tried and not kept:
 
 | Tried | Result |
 |---|---|
-| Several samples in one launch | Without reordering, 16 samples took 0.45 times the speed on `denoise_hard` and 0.78 on `m2_materials`, and up to 1.5 times on others: neighbouring threads are at different samples. With reordering, which most of those others use, 0.93 to 1.13 times. One sample a launch is never slower than before |
+| Reordering after a path's first ray too | 2 to 14% on `m2_materials`, `chess_glass_metal`, `dispersion` and `chess_textured_sss`, but slower on others: it would have to be timed for each scene |
+| No light sample where a surface is nearly a mirror | 0 to 3% |
+| A loop over several samples in each thread of a launch | Without reordering, 16 samples took 0.45 times the speed on `denoise_hard` and 0.78 on `m2_materials`, and up to 1.5 times on others: neighbouring threads are at different samples. With reordering, which most of those others use, 0.93 to 1.13 times. One sample a launch is never slower than before |
 | One acceleration structure for all static meshes, transformed as it is built, with no instances | 0.89 times the speed on `chess_plain` and `m1_features`, 0.94 on `chess_glass_metal` |
 
 ### Alongside: the CPU (compiler and Embree settings measured)

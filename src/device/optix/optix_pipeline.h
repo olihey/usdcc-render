@@ -21,6 +21,7 @@ enum Program : uint32_t
     kAdaptiveError,
     kAdaptiveStop,
     kBlend,           // the film's first samples faded in over the last interactive frame
+    kFilmResolve,     // the samples of one launch added to the film
     kInteractive,     // an interactive frame (kernel/integrator/interactive.h)
     kPad,             // its layers' edges repeated to the denoiser's size
     kPresent,         // its denoised image to the film's
@@ -45,11 +46,11 @@ public:
     // value), which every launch of the pipeline then has to have: what kernels built to read the
     // features (UCR_OPTIX_BOUND_FEATURES) do for the others is left out.
     bool create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, bool curves,
-                bool interactive, std::string* why, const uint32_t* features = nullptr);
+                bool interactive, std::string* why, const uint64_t* features = nullptr);
     bool ready() const { return _pipeline != nullptr; }
-    // Runs program over width x height threads, reading the launch parameters at params.
+    // Runs program over width x height x depth threads, reading the launch parameters at params.
     bool launch(Program program, CUdeviceptr params, size_t bytes, unsigned width, unsigned height,
-                std::string* why) const;
+                std::string* why, unsigned depth = 1) const;
 
 private:
     OptixModule _module = nullptr;

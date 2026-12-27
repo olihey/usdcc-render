@@ -179,6 +179,17 @@ int main(int argc, char** argv)
         same(once, sized.finish(), "after another size");
     }
     {
+        // A debug view is shown whatever kernels render the image: a scene's own on OptiX have none.
+        Settings view = few;
+        view["ucr:debugView"] = VtValue(std::string("baseColor"));
+        const std::vector<char>& image = once.images.at("color");
+        const std::vector<char> shown = Renderer(scene, view, 2000, false, plain).finish().images.at("color");
+        size_t apart = 0;
+        for (size_t i = 0; i < std::min(image.size(), shown.size()); ++i)
+            apart += image[i] != shown[i];
+        check(shown.size() == image.size() && apart > image.size() / 10, "a debug view is not the image");
+    }
+    {
         // An unread image of a device that is no longer the one in use.
         Renderer switched(scene, few, 5, false, several);
         switched.step();

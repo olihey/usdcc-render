@@ -16,8 +16,9 @@ namespace {
 constexpr const char* kRayGeneration[kProgramCount] = {
     "__raygen__ucr_film_pixel",      "__raygen__ucr_guide_clear",    "__raygen__ucr_guide_build",
     "__raygen__ucr_reweight",        "__raygen__ucr_adaptive_error", "__raygen__ucr_adaptive_stop",
-    "__raygen__ucr_blend",           "__raygen__ucr_interactive",    "__raygen__ucr_pad",
-    "__raygen__ucr_present",         "__raygen__ucr_cache_gradient", "__raygen__ucr_cache_update",
+    "__raygen__ucr_blend",           "__raygen__ucr_film_resolve",   "__raygen__ucr_interactive",
+    "__raygen__ucr_pad",             "__raygen__ucr_present",        "__raygen__ucr_cache_gradient",
+    "__raygen__ucr_cache_update",
 };
 
 // What a call wrote to its log, after what went wrong.
@@ -43,7 +44,7 @@ Pipeline::~Pipeline()
 }
 
 bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kernels, bool moving, bool curves,
-                      bool interactive, std::string* why, const uint32_t* features)
+                      bool interactive, std::string* why, const uint64_t* features)
 {
     OptixModuleCompileOptions moduleOptions{};
     moduleOptions.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
@@ -55,7 +56,7 @@ bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kerne
     if (features)
     {
         bound.pipelineParamOffsetInBytes = offsetof(UcrOptixLaunch, features);
-        bound.sizeInBytes = sizeof(uint32_t);
+        bound.sizeInBytes = sizeof(UcrOptixLaunch::features);
         bound.boundValuePtr = features;
         bound.annotation = "the features of the scene and the frame";
         moduleOptions.boundValues = &bound;
@@ -191,7 +192,7 @@ bool Pipeline::create(OptixDeviceContext context, const std::vector<char>& kerne
 }
 
 bool Pipeline::launch(Program program, CUdeviceptr params, size_t bytes, unsigned width, unsigned height,
-                      std::string* why) const
+                      std::string* why, unsigned depth) const
 {
     if (width == 0 || height == 0)
         return true;
@@ -200,7 +201,7 @@ bool Pipeline::launch(Program program, CUdeviceptr params, size_t bytes, unsigne
         *why = std::string(kRayGeneration[program]) + " is not in this pipeline";
         return false;
     }
-    return optixOk(optixLaunch(_pipeline, 0, params, bytes, &_sbt[program], width, height, 1), "optixLaunch", why);
+    return optixOk(optixLaunch(_pipeline, 0, params, bytes, &_sbt[program], width, height, depth), "optixLaunch", why);
 }
 
 }  // namespace ucr::optix

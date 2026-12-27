@@ -29,6 +29,14 @@
 #include "kernel/util/math.h"
 #include "kernel/util/random.h"
 
+// Whether a path can meet something inside a material (UCR_FEATURE_MEDIUM), and whether the frame may
+// be one of the debug views.
+#ifndef ucr_feature_medium
+#define ucr_feature_medium true
+#endif
+#ifndef ucr_feature_debug_views
+#define ucr_feature_debug_views true
+#endif
 // Whether some material is hair: what a kernel for one scene knows (kernel/material/material_types.h),
 // others have it.
 #ifndef ucr_feature_hair
@@ -1710,7 +1718,8 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
     if (path.primary)
         path.scatterPoint = surface.position;  // what the camera sees, however the path fares here
 
-    if (params.debugView != UCR_DEBUG_VIEW_NONE && params.debugView != UCR_DEBUG_VIEW_SAMPLE_COUNT)
+    if (ucr_feature_debug_views && params.debugView != UCR_DEBUG_VIEW_NONE &&
+        params.debugView != UCR_DEBUG_VIEW_SAMPLE_COUNT)
     {
         UCR_STAT_END(ucr_stats_of(textures), UCR_STAT_END_OTHER, path.bounce);
         if (params.debugView == UCR_DEBUG_VIEW_SHADING_NORMAL)
@@ -2601,7 +2610,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         }
 
         // Scattering inside a volume, before the next surface.
-        if (ucr_feature_translucency && path.inVolume && openpbr_is_homogeneous_volume(path.volume))
+        if (ucr_feature_translucency && ucr_feature_medium && path.inVolume &&
+            openpbr_is_homogeneous_volume(path.volume))
         {
             const float tSurface = hit.hit ? hit.t : UCR_RAY_FAR;
             float tEvent = UCR_RAY_FAR;
