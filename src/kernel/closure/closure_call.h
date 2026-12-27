@@ -64,22 +64,33 @@ ucr_device_fn bool ucr_closure_coat_on_top(ucr_private const OpenPBR_PreparedBsd
 
 ucr_device_fn OpenPBR_DiffuseSpecular ucr_closure_value(ucr_private const OpenPBR_PreparedBsdf& bsdf, ucr_float3 wi)
 {
+#if defined(UCR_TARGET_METAL)
+    return ucr_openpbr_eval(bsdf, wi);
+#else
     if (UCR_OPENPBR_FEATURE_EnableSheenAndCoat && !UCR_OPENPBR_FEATURE_Fuzz)
         return openpbr_calculate_lobe_value(bsdf.fuzz_lobe.coating_lobe, bsdf.view_direction, wi);
     return openpbr_eval(bsdf, wi);
+#endif
 }
 
 ucr_device_fn float ucr_closure_pdf(ucr_private const OpenPBR_PreparedBsdf& bsdf, ucr_float3 wi)
 {
+#if defined(UCR_TARGET_METAL)
+    return ucr_openpbr_pdf(bsdf, wi);
+#else
     if (ucr_closure_coat_on_top(bsdf))
         return openpbr_calculate_lobe_pdf(bsdf.fuzz_lobe.coating_lobe, bsdf.view_direction, wi);
     return openpbr_pdf(bsdf, wi);
+#endif
 }
 
 ucr_device_fn void ucr_closure_sample(ucr_private const OpenPBR_PreparedBsdf& bsdf, ucr_float3 u,
                                       ucr_private ucr_float3& wi, ucr_private OpenPBR_DiffuseSpecular& weight,
                                       ucr_private float& pdf, ucr_private OpenPBR_BsdfLobeType& lobe)
 {
+#if defined(UCR_TARGET_METAL)
+    ucr_openpbr_sample(bsdf, u, wi, weight, pdf, lobe);
+#else
     if (ucr_closure_coat_on_top(bsdf))
     {
         if (!openpbr_sample_lobe(bsdf.fuzz_lobe.coating_lobe, u, bsdf.view_direction, wi, weight, pdf, lobe))
@@ -87,6 +98,7 @@ ucr_device_fn void ucr_closure_sample(ucr_private const OpenPBR_PreparedBsdf& bs
         return;
     }
     openpbr_sample(bsdf, u, wi, weight, pdf, lobe);
+#endif
 }
 
 UCR_CLOSURE_FN void ucr_closure(ucr_private const float* slots, UcrClosureQuery query,
@@ -98,8 +110,28 @@ UCR_CLOSURE_FN void ucr_closure(ucr_private const float* slots, UcrClosureQuery 
     inputs.specular_roughness = max(inputs.specular_roughness, query.minRoughness);
     inputs.coat_roughness = max(inputs.coat_roughness, query.minRoughness);
 
-    const OpenPBR_PreparedBsdf bsdf =
+    OpenPBR_PreparedBsdf bsdf =
         openpbr_prepare(inputs, query.throughput, query.rgbWavelengths, OpenPBR_VacuumIor, query.wo);
+#if defined(UCR_TARGET_METAL)
+    if (ucr_ablated(UCR_TWICE_PREPARE) && query.benchRuns)
+    {
+        // Benchmarks only (kernel/util/bench.h). Either result may be the one used, as far as the
+        // compiler knows, so it has to work both out in full.
+        const float one = query.benchOne;
+        float slotsAgain[UCR_SLOT_STORAGE];
+        for (uint32_t i = 0; i < UCR_SLOT_STORAGE; ++i)
+            slotsAgain[i] = slots[i] * one;
+        OpenPBR_ResolvedInputs inputsAgain = ucr_resolve_openpbr(slotsAgain);
+        inputsAgain.specular_roughness = inputs.specular_roughness * one;
+        inputsAgain.coat_roughness = inputs.coat_roughness * one;
+        inputsAgain.geometry_basis = inputs.geometry_basis;
+        inputsAgain.geometry_coat_basis = inputs.geometry_coat_basis;
+        const OpenPBR_PreparedBsdf again =
+            openpbr_prepare(inputsAgain, query.throughput * one, query.rgbWavelengths, OpenPBR_VacuumIor, query.wo * one);
+        if (query.benchAlways)
+            bsdf = again;
+    }
+#endif
     result.emission = bsdf.emission;
     result.volume = bsdf.volume;
     // Set whether asked for or not: what is left undefined on one way through costs a GPU's compiler
@@ -111,15 +143,46 @@ UCR_CLOSURE_FN void ucr_closure(ucr_private const float* slots, UcrClosureQuery 
     if ((query.wanted & UCR_CLOSURE_LIGHT) != 0u)
     {
         OpenPBR_DiffuseSpecular value = ucr_closure_value(bsdf, query.toLight);
+#if defined(UCR_TARGET_METAL)
+        if (ucr_ablated(UCR_TWICE_EVAL) && query.benchRuns)
+        {
+            const OpenPBR_DiffuseSpecular again = ucr_closure_value(bsdf, query.toLight * query.benchOne);
+            value.diffuse = (value.diffuse + again.diffuse) * 0.5f;
+            value.specular = (value.specular + again.specular) * 0.5f;
+        }
+#endif
         value.diffuse *= query.lightDiffuse;
         value.specular *= query.lightSpecular;
         result.light = value;
         if ((query.wanted & UCR_CLOSURE_LIGHT_PDF) != 0u &&
             ucr_luminance(openpbr_get_sum_of_diffuse_specular(value)) > 0.0f)
+        {
             result.lightPdf = ucr_closure_pdf(bsdf, query.toLight);
+#if defined(UCR_TARGET_METAL)
+            if (ucr_ablated(UCR_TWICE_PDF) && query.benchRuns)
+                result.lightPdf = (result.lightPdf + ucr_closure_pdf(bsdf, query.toLight * query.benchOne)) * 0.5f;
+#endif
+        }
     }
     if ((query.wanted & UCR_CLOSURE_SAMPLE) != 0u)
+    {
         ucr_closure_sample(bsdf, query.u, result.wi, result.scattered, result.pdf, result.lobe);
+#if defined(UCR_TARGET_METAL)
+        if (ucr_ablated(UCR_TWICE_SAMPLE) && query.benchRuns)
+        {
+            ucr_float3 wi = result.wi;
+            float pdf = 0.0f;
+            OpenPBR_BsdfLobeType lobe = OpenPBR_BsdfLobeTypeNone;
+            OpenPBR_DiffuseSpecular again = openpbr_make_zero_diffuse_specular();
+            ucr_closure_sample(bsdf, query.u * query.benchOne, wi, again, pdf, lobe);
+            result.wi = (result.wi + wi) * 0.5f;
+            result.pdf = (result.pdf + pdf) * 0.5f;
+            result.scattered.diffuse = (result.scattered.diffuse + again.diffuse) * 0.5f;
+            result.scattered.specular = (result.scattered.specular + again.specular) * 0.5f;
+            result.lobe = result.lobe | lobe;
+        }
+#endif
+    }
     else if ((query.wanted & UCR_CLOSURE_TOWARDS_U) != 0u)
     {
         result.wi = query.u;

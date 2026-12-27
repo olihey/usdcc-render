@@ -11,10 +11,12 @@
 
 #include "core/blue_noise.h"
 #include "device/metal/interactive.h"
+#include "device/metal/link_masks.h"
 #include "device/metal/pipelines.h"
 #include "device/scene_tables.h"
 #include "kernel/integrator/cache_types.h"
 #include "kernel/integrator/reuse_types.h"
+#include "kernel/integrator/survivors.h"
 
 #include "kernel/scene/scene_types.h"
 
@@ -26,7 +28,9 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -36,6 +40,47 @@
 
 namespace ucr {
 namespace {
+
+// The linking categories in another order: those that shadows ask for first, from bit 1 on, as only
+// they are looked for in the acceleration structure (link_masks.h). The kernels only compare the
+// masks of lights with those of what they light, so the order is all the same to them.
+class LinkOrder
+{
+public:
+    explicit LinkOrder(const SceneDesc& scene)
+    {
+        uint32_t shadows = 0;
+        for (const UcrLightGpu& light : scene.lights)
+            if (light.shadowLinkMask != UCR_LINK_ALL)
+                shadows |= light.shadowLinkMask & ~UCR_LINK_EVERYONE;
+        // What the camera does not see lacks UCR_LINK_EVERYONE. All other rays find it by the bit it has
+        // instead, the highest, which has to be in the first structure: that is the one they trace.
+        uint32_t hidden = 0;
+        for (const InstanceDesc& inst : scene.instances)
+            if ((inst.linkMask & UCR_LINK_EVERYONE) == 0u && inst.linkMask != 0u)
+                hidden |= 0x80000000u >> __builtin_clz(inst.linkMask);
+        shadows &= ~hidden;
+        _shadows = uint32_t(__builtin_popcount(hidden | shadows));
+        uint32_t first = 1, next = first + uint32_t(__builtin_popcount(hidden)), rest = _shadows + 1;
+        for (uint32_t bit = 1; bit < 32; ++bit)
+            _to[bit] = (hidden >> bit) & 1u ? first++ : (shadows >> bit) & 1u ? next++ : rest++;
+    }
+
+    uint32_t operator()(uint32_t mask) const
+    {
+        uint32_t out = mask & UCR_LINK_EVERYONE;
+        for (uint32_t rest = mask & ~UCR_LINK_EVERYONE; rest != 0u; rest &= rest - 1u)
+            out |= 1u << _to[__builtin_ctz(rest)];
+        return out;
+    }
+
+    // How many acceleration structures they take.
+    uint32_t groups() const { return std::max((_shadows + UCR_SHADOW_GROUP_BITS - 1u) / UCR_SHADOW_GROUP_BITS, 1u); }
+
+private:
+    uint32_t _to[32] = {};
+    uint32_t _shadows = 0;
+};
 
 // Slots of the argument table; they match [[buffer(n)]] of ucr_path_trace_kernel.
 enum : NSUInteger
@@ -242,6 +287,7 @@ public:
     InteractiveCaptureView interactiveCapture() const override;
     int64_t activePixels() const override { return _activePixels; }
     int backgroundWork() const override { return _pipelines.pending() + (_pendingInteractive ? 1 : 0); }
+    const FrameTiming* timing() const override { return _timed ? &_timing : nullptr; }
     size_t geometryBytes() const override
     {
         size_t bytes = 0;
@@ -264,7 +310,7 @@ private:
     bool buildBatch(std::vector<MeshBuild>& batch);
     bool buildInstances(const SceneDesc& scene);
     bool buildTextures(const SceneDesc& scene);
-    bool buildVolumes(const SceneDesc& scene);
+    bool buildVolumes(const SceneDesc& scene, const LinkOrder& links);
     bool resizeFilm(int width, int height);
     // The buffers and tables of the frame's AOVs, made again when it asks for others.
     bool prepareAovs(const FrameRequest& request);
@@ -273,6 +319,8 @@ private:
     // Encodes work with encode, commits it and waits for it.
     bool submit(void (^encode)(id<MTL4ComputeCommandEncoder> encoder));
     bool submitCommands(void (^encode)(id<MTL4CommandBuffer> commands));
+    bool startCapture();
+    void stopCapture();
     // The part of the frame's parameters and bindings every path tracer variant takes.
     UcrFrameParams frameParams(const FrameRequest& request) const
     {
@@ -299,6 +347,18 @@ private:
     id<MTLResidencySet> _residency = nil;
     id<MTLSharedEvent> _done = nil;
     uint64_t _doneValue = 0;
+
+    // Benchmarks (FrameRequest::profile): the last render's times; while _profiling, submitCommands
+    // asks the queue when the GPU started and ended. With profile 2 the passes of a frame write
+    // timestamps into _timestamps around themselves.
+    FrameTiming _timing;
+    bool _timed = false;
+    bool _profiling = false;
+    std::chrono::steady_clock::time_point _committed;
+    double _submitGpuMs = 0.0;
+    id<MTL4CounterHeap> _timestamps = nil;
+    // A .gputrace to capture the next submission into (FrameRequest::gpuTrace); empty for none.
+    std::string _captureTo;
 
     id<MTL4Compiler> _compiler = nil;
     id<MTLLibrary> _library = nil;
@@ -337,7 +397,9 @@ private:
     std::unordered_map<const VolumeDesc*, id<MTLBuffer>> _volumes;
     id<MTLBuffer> _volumeTable = nil;
     uint32_t _volumeCount = 0;
-    id<MTLAccelerationStructure> _tlas = nil;
+    // One, or one for each group of shadow linking collections and a table of them (link_masks.h).
+    std::vector<id<MTLAccelerationStructure>> _tlas;
+    id<MTLBuffer> _tlasTable = nil;
     uint32_t _instanceCount = 0;
 
     // The film. Shared storage: the CPU reads the finished images in place.
@@ -354,7 +416,11 @@ private:
     id<MTLBuffer> _accumHalf = nil;
     id<MTLBuffer> _pixelCount = nil;
     id<MTLBuffer> _belowThreshold = nil;
-    id<MTLBuffer> _activeCounter = nil;  // [0]: active pixels, [1]: active 8x8 tiles
+    // [0]: active pixels, [1]: active 8x8 tiles; from [2] the UCR_SURVIVOR_* numbers of
+    // kernel/integrator/survivors.h
+    id<MTLBuffer> _activeCounter = nil;
+    id<MTLBuffer> _survivors = nil;      // paths left for the deep bounces' dispatch (kernel/integrator/survivors.h)
+    int64_t _deepPaths = -1;             // in the deep bounces' dispatch of the image's last sample that had one
     id<MTLBuffer> _activeTiles = nil;    // packed (tileX | (tileY << 16)) of active 8x8 tiles
     id<MTLBuffer> _cascades = nil;       // optional firefly re-weighting cascades (film.h)
     int64_t _activePixels = -1;
@@ -461,7 +527,10 @@ bool MetalDevice::init(const DeviceOptions& options, std::string* reason)
         return false;
     // Pipelines compile from here on, while the scene is being read.
     id<MTL4Archive> archive = nil;
-    if (!options.kernelDirectory.empty())
+    // Not while Metal's capture layer is on (UCR_GPU_TRACE): looking pipelines up in an archive
+    // crashes in the driver then (macOS 26), so they are compiled.
+    const char* capture = std::getenv("MTL_CAPTURE_ENABLED");
+    if (!options.kernelDirectory.empty() && !(capture && capture[0] == '1'))
     {
         const std::string path = options.kernelDirectory + "/" + kPipelineArchiveName;
         NSURL* url = [NSURL fileURLWithPath:@(path.c_str())];
@@ -561,6 +630,7 @@ bool MetalDevice::submit(void (^encode)(id<MTL4ComputeCommandEncoder> encoder))
 
 bool MetalDevice::submitCommands(void (^encode)(id<MTL4CommandBuffer> commands))
 {
+    const bool capturing = !_captureTo.empty() && startCapture();
     // Every submission is waited for, so the allocator's memory is free to reuse.
     [_allocator reset];
     [_commandBuffer beginCommandBufferWithAllocator:_allocator];
@@ -568,9 +638,67 @@ bool MetalDevice::submitCommands(void (^encode)(id<MTL4CommandBuffer> commands))
     [_commandBuffer endCommandBuffer];
 
     id<MTL4CommandBuffer> buffers[] = {_commandBuffer};
-    [_queue commit:buffers count:1];
+    if (!_profiling)
+    {
+        [_queue commit:buffers count:1];
+        [_queue signalEvent:_done value:++_doneValue];
+        const bool ok = [_done waitUntilSignaledValue:_doneValue timeoutMS:kWaitTimeoutMs];
+        if (capturing)
+            stopCapture();
+        return ok;
+    }
+
+    // A benchmark's: the queue says when the GPU started on the commands and when it was done.
+    __block double gpuMs = 0.0;
+    dispatch_semaphore_t reported = dispatch_semaphore_create(0);
+    MTL4CommitOptions* options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        gpuMs = (feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0;
+        dispatch_semaphore_signal(reported);
+    }];
+    _committed = std::chrono::steady_clock::now();
+    [_queue commit:buffers count:1 options:options];
     [_queue signalEvent:_done value:++_doneValue];
-    return [_done waitUntilSignaledValue:_doneValue timeoutMS:kWaitTimeoutMs];
+    const bool ok = [_done waitUntilSignaledValue:_doneValue timeoutMS:kWaitTimeoutMs];
+    const bool told =
+        ok && dispatch_semaphore_wait(reported, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+    _submitGpuMs = told ? gpuMs : 0.0;
+    if (capturing)
+        stopCapture();
+    return ok;
+}
+
+bool MetalDevice::startCapture()
+{
+    // Xcode's GPU debugger opens the file: every command of the submission, to step through and to
+    // profile the kernels by line. The process has to start with MTL_CAPTURE_ENABLED=1.
+    MTLCaptureManager* manager = [MTLCaptureManager sharedCaptureManager];
+    NSString* path = [NSString stringWithUTF8String:_captureTo.c_str()];
+    _captureTo.clear();
+    if (![manager supportsDestination:MTLCaptureDestinationGPUTraceDocument])
+    {
+        NSLog(@"usdcc-render: no GPU trace: start the process with MTL_CAPTURE_ENABLED=1");
+        return false;
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    // The device's commands until stopCapture. (A capture scope of the Metal 4 queue is not one
+    // the capture layer takes, macOS 26.)
+    MTLCaptureDescriptor* descriptor = [MTLCaptureDescriptor new];
+    descriptor.captureObject = _device;
+    descriptor.destination = MTLCaptureDestinationGPUTraceDocument;
+    descriptor.outputURL = [NSURL fileURLWithPath:path];
+    NSError* error = nil;
+    if (![manager startCaptureWithDescriptor:descriptor error:&error])
+    {
+        NSLog(@"usdcc-render: no GPU trace: %@", error.localizedDescription);
+        return false;
+    }
+    return true;
+}
+
+void MetalDevice::stopCapture()
+{
+    [[MTLCaptureManager sharedCaptureManager] stopCapture];
 }
 
 bool MetalDevice::buildTextures(const SceneDesc& scene)
@@ -853,6 +981,7 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     std::vector<MTLIndirectAccelerationStructureMotionInstanceDescriptor> movingDescriptors;
     std::vector<float> motion;
     const bool moving = sceneMoves(scene);
+    const LinkOrder links(scene);
     const std::vector<UcrMaterialGpu> materials = materialTable(scene);
     instanceTable.reserve(scene.instances.size());
     (moving ? movingDescriptors.reserve(scene.instances.size()) : descriptors.reserve(scene.instances.size()));
@@ -867,13 +996,13 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
             continue;
         const double* m = inst.objectToWorld;
         instanceTable.push_back(instanceRecord(inst, materials.size()));
+        instanceTable.back().linkMask = links(inst.linkMask);
 
         if (moving)
         {
             MTLIndirectAccelerationStructureMotionInstanceDescriptor desc{};
             desc.options = MTLAccelerationStructureInstanceOptionOpaque |
                            MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
-            desc.mask = inst.linkMask;
             desc.userID = uint32_t(movingDescriptors.size());
             desc.accelerationStructureID = _meshes.at(scene.meshes[inst.mesh].get()).blas.gpuResourceID;
             desc.motionTransformsStartIndex = inst.motionOffset;
@@ -898,7 +1027,6 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
                 float(m[col * 4 + 0]), float(m[col * 4 + 1]), float(m[col * 4 + 2]));
         desc.options = MTLAccelerationStructureInstanceOptionOpaque |
                        MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
-        desc.mask = inst.linkMask;  // shadow rays of shadow-linked lights look for their category
         desc.intersectionFunctionTableOffset = 0;
         desc.userID = uint32_t(descriptors.size());
         desc.accelerationStructureID =
@@ -914,6 +1042,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_MATERIAL_ALL;
         if ((m.flags & UCR_MATERIAL_HAS_THIN_FILM) != 0u)
             _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
+        if (m.codeCount > 0u)
+            _sceneFeatures |= UCR_FEATURE_MATERIAL_CODE;
     }
     if ((_sceneFeatures & UCR_FEATURE_DISPERSION) != 0u)
         _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
@@ -921,6 +1051,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         _sceneFeatures |= UCR_FEATURE_CUTOUTS;
     if (moving)
         _sceneFeatures |= UCR_FEATURE_MOTION;
+    if (links.groups() > 1)
+        _sceneFeatures |= UCR_FEATURE_SHADOW_GROUPS;
     if (!scene.volumeInstances.empty())
         _sceneFeatures |= UCR_FEATURE_VOLUMES;
     for (const auto& mesh : scene.meshes)
@@ -940,6 +1072,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
             _sceneFeatures |= UCR_FEATURE_EMITTERS;
             break;
         }
+    if (scene.sampledLightCount - scene.infiniteLightCount > UCR_LIGHTS_TESTED_IN_TURN)
+        _sceneFeatures |= UCR_FEATURE_LIGHT_WALK;
 
     _meshTable =
         makeBuffer(meshTable.data(), meshTable.size() * sizeof(UcrMeshGpu), @"mesh table");
@@ -952,23 +1086,28 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     _materialConstants =
         makeBuffer(scene.materialConstants.data(),
                    scene.materialConstants.size() * sizeof(float), @"material constants");
-    _lightTable =
-        makeBuffer(scene.lights.data(),
-                   scene.lights.size() * sizeof(UcrLightGpu), @"lights");
+    std::vector<UcrLightGpu> lights = scene.lights;
+    for (UcrLightGpu& light : lights)
+    {
+        light.lightLinkMask = links(light.lightLinkMask);
+        light.shadowLinkMask = links(light.shadowLinkMask);
+    }
+    _lightTable = makeBuffer(lights.data(), lights.size() * sizeof(UcrLightGpu), @"lights");
     _lightData = makeBuffer(scene.lightData.data(), scene.lightData.size() * sizeof(float), @"light data");
     _lightTree = makeBuffer(scene.lightTree.data(), scene.lightTree.size() * sizeof(UcrLightTreeNodeGpu),
                             @"light tree");
     _emitters = makeBuffer(scene.emitters.data(), scene.emitters.size() * sizeof(UcrEmitterGpu), @"emitters");
     _instanceCount = uint32_t(instanceTable.size());
     _instanceMotion = makeBuffer(motion.data(), motion.size() * sizeof(float), @"instance motion");
-    if (!buildVolumes(scene))
+    if (!buildVolumes(scene, links))
         return false;
     std::vector<uint32_t> cryptoIds;
     cryptoIds.reserve(scene.instances.size() * UCR_CRYPTO_LAYERS);
     for (const InstanceDesc& inst : scene.instances)
         cryptoIds.insert(cryptoIds.end(), inst.cryptoIds, inst.cryptoIds + UCR_CRYPTO_LAYERS);
     _cryptoIds = makeBuffer(cryptoIds.data(), cryptoIds.size() * sizeof(uint32_t), @"cryptomatte ids");
-    _tlas = nil;
+    _tlas.clear();
+    _tlasTable = nil;
     _instanceDescriptors = nil;
     if (!_meshTable || !_instanceTable || !_materialTable || !_lightTable || !_lightData || !_lightTree || !_emitters ||
         !_cryptoIds || !_instanceMotion ||
@@ -983,13 +1122,23 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
 
     const size_t stride = moving ? sizeof(MTLIndirectAccelerationStructureMotionInstanceDescriptor)
                                  : sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
-    _instanceDescriptors =
-        makeBuffer(moving ? static_cast<const void*>(movingDescriptors.data()) : descriptors.data(),
-                   instanceTable.size() * stride, @"instance descriptors");
+    // The groups' descriptors one after the other, the same but for their masks.
+    const uint32_t groups = links.groups();
+    const size_t groupBytes = instanceTable.size() * stride;
+    _instanceDescriptors = makeBuffer(nullptr, groups * groupBytes, @"instance descriptors");
+    if (!_instanceDescriptors)
+        return false;
+    for (uint32_t g = 0; g < groups; ++g)
+    {
+        for (size_t i = 0; i < instanceTable.size(); ++i)
+            (moving ? movingDescriptors[i].mask : descriptors[i].mask) =
+                ucr_shadow_group_mask(instanceTable[i].linkMask, g);
+        std::memcpy(static_cast<char*>(_instanceDescriptors.contents) + g * groupBytes,
+                    moving ? static_cast<const void*>(movingDescriptors.data()) : descriptors.data(), groupBytes);
+    }
     MTL4InstanceAccelerationStructureDescriptor* descriptor =
         [MTL4InstanceAccelerationStructureDescriptor new];
-    descriptor.instanceDescriptorBuffer =
-        MTL4BufferRangeMake(_instanceDescriptors.gpuAddress, _instanceDescriptors.length);
+    descriptor.instanceDescriptorBuffer = MTL4BufferRangeMake(_instanceDescriptors.gpuAddress, groupBytes);
     descriptor.instanceDescriptorStride = stride;
     descriptor.instanceCount = instanceTable.size();
     descriptor.instanceDescriptorType = moving ? MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion
@@ -1004,23 +1153,42 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
 
     const MTLAccelerationStructureSizes sizes =
         [_device accelerationStructureSizesWithDescriptor:descriptor];
-    _tlas = [_device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
     id<MTLBuffer> scratch =
         [_device newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 16)
                              options:MTLResourceStorageModePrivate];
-    if (!_instanceDescriptors || !_tlas || !scratch)
+    if (!scratch)
+        return false;
+    std::vector<MTLResourceID> ids;
+    for (uint32_t g = 0; g < groups; ++g)
+    {
+        id<MTLAccelerationStructure> tlas =
+            [_device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+        if (!tlas)
+            return false;
+        _tlas.push_back(tlas);
+        ids.push_back(tlas.gpuResourceID);
+    }
+    if (groups > 1 &&
+        !(_tlasTable = makeBuffer(ids.data(), ids.size() * sizeof(MTLResourceID), @"acceleration structures")))
         return false;
 
     updateResidency();
     [_residency addAllocation:scratch];
     [_residency commit];
-    id<MTLAccelerationStructure> tlas = _tlas;
-    const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
-        [encoder buildAccelerationStructure:tlas
-                                 descriptor:descriptor
-                              scratchBuffer:MTL4BufferRangeMake(scratch.gpuAddress,
-                                                                scratch.length)];
-    });
+    // One submission each, so that they can share the scratch memory.
+    bool ok = true;
+    for (uint32_t g = 0; ok && g < groups; ++g)
+    {
+        id<MTLAccelerationStructure> tlas = _tlas[g];
+        descriptor.instanceDescriptorBuffer =
+            MTL4BufferRangeMake(_instanceDescriptors.gpuAddress + g * groupBytes, groupBytes);
+        ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+            [encoder buildAccelerationStructure:tlas
+                                     descriptor:descriptor
+                                  scratchBuffer:MTL4BufferRangeMake(scratch.gpuAddress,
+                                                                    scratch.length)];
+        });
+    }
     [_residency removeAllocation:scratch];
     [_residency commit];
     return ok;
@@ -1058,7 +1226,7 @@ bool MetalDevice::resizeFilm(int width, int height)
     const uint32_t totalTiles = std::max(1u, tilesX * tilesY);
     id<MTLBuffer> activeTiles = makeBuffer(nullptr, size_t(totalTiles) * sizeof(uint32_t), @"film active tiles");
     if (!_activeCounter)
-        _activeCounter = makeBuffer(nullptr, 2 * sizeof(uint32_t), @"film active counters");
+        _activeCounter = makeBuffer(nullptr, 16 * sizeof(uint32_t), @"film active counters");
     if (!accum || !color || !depth || !primId || !instanceId || !elementId || !accumHalf ||
         !pixelCount || !below || !activeTiles || !_activeCounter)
         return false;
@@ -1067,6 +1235,7 @@ bool MetalDevice::resizeFilm(int width, int height)
     _belowThreshold = below;
     _activeTiles = activeTiles;
     _cascades = nil;
+    _survivors = nil;
     _totalTileCount = totalTiles;
     _activeTileCount = totalTiles;
     _accum = accum;
@@ -1129,7 +1298,7 @@ bool MetalDevice::prepareAovs(const FrameRequest& request)
     return true;
 }
 
-bool MetalDevice::buildVolumes(const SceneDesc& scene)
+bool MetalDevice::buildVolumes(const SceneDesc& scene, const LinkOrder& links)
 {
     std::unordered_map<const VolumeDesc*, id<MTLBuffer>> volumes;
     for (const std::shared_ptr<const VolumeDesc>& volume : scene.volumes)
@@ -1159,6 +1328,7 @@ bool MetalDevice::buildVolumes(const SceneDesc& scene)
         UcrVolumeGpu gpu;
         if (!volumeRecord(volume, inst, &gpu))
             continue;
+        gpu.linkMask = links(inst.linkMask);
         gpu.index = reinterpret_cast<const uint32_t*>(at(volume.index));
         gpu.majorants = reinterpret_cast<const float*>(at(volume.majorants));
         gpu.data = reinterpret_cast<const uint16_t*>(at(volume.data));
@@ -1205,7 +1375,9 @@ void MetalDevice::updateResidency()
     add(_volumeTable);
     for (const auto& entry : _volumes)
         add(entry.second);
-    add(_tlas);
+    for (id<MTLAccelerationStructure> tlas : _tlas)
+        add(tlas);
+    add(_tlasTable);
     add(_accum);
     add(_color);
     add(_depth);
@@ -1218,6 +1390,7 @@ void MetalDevice::updateResidency()
     add(_activeCounter);
     add(_activeTiles);
     add(_cascades);
+    add(_survivors);
     add(_aovFrame);
     add(_aovFilm);
     add(_aovCrypto);
@@ -1254,8 +1427,10 @@ void MetalDevice::bindScene()
     [_arguments setAddress:_emitters.gpuAddress atIndex:kSlotEmitters];
     [_arguments setAddress:_instanceMotion.gpuAddress atIndex:kSlotMotion];
     [_arguments setAddress:_volumeTable.gpuAddress atIndex:kSlotVolumes];
-    if (_tlas)
-        [_arguments setResource:_tlas.gpuResourceID atBufferIndex:kSlotAccel];
+    if (_tlasTable)
+        [_arguments setAddress:_tlasTable.gpuAddress atIndex:kSlotAccel];
+    else if (!_tlas.empty())
+        [_arguments setResource:_tlas.front().gpuResourceID atBufferIndex:kSlotAccel];
 }
 bool MetalDevice::prepareInteractive(int width, int height, float scale)
 {
@@ -1516,8 +1691,10 @@ bool MetalDevice::render(const FrameRequest& request)
         !resizeFilm(request.width, request.height))
         return false;
 
+    _timed = false;
     if (request.interactive)
         return renderInteractive(request);
+    const auto renderStart = std::chrono::steady_clock::now();
 
     // An image without AOVs frees the memory of the one before that had some.
     const bool gathering = !request.aovs.empty() || request.cryptoMask != 0u;
@@ -1624,11 +1801,113 @@ bool MetalDevice::render(const FrameRequest& request)
 
     _gathers = gathering;
     _guided = guiding;
-    id<MTLComputePipelineState> pipeline =
-        _pipelines.pathTrace(_sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) |
-                             (gathering ? UCR_FEATURE_AOVS : 0u));
+    uint32_t wanted = _sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) | (gathering ? UCR_FEATURE_AOVS : 0u);
+    // A benchmark's choice of the materials' features. Dispersion needs the wavelengths.
+    wanted = (wanted | (request.featuresOn & UCR_FEATURE_MATERIAL_ALL)) & ~(request.featuresOff & UCR_FEATURE_MATERIAL_ALL);
+    if ((request.featuresOn & UCR_FEATURE_DISPERSION) != 0u)
+        wanted |= UCR_FEATURE_WAVELENGTHS;
+    uint32_t variant = wanted;
+    const uint32_t ablate = request.ablate & UCR_ABLATE_ALL;
+    // The deep bounces in a dispatch of their own (kernel/integrator/survivors.h), in bands of the
+    // image that one list has room for. Its two pipelines are asked for when the scene's own is
+    // there, and until they are too a sample is one dispatch: nothing waits for them.
+    const uint32_t bandStep = compactTiles ? UCR_SURVIVOR_CAPACITY / uint32_t(kGroupWidth * kGroupHeight)
+                                           : UCR_SURVIVOR_CAPACITY / uint32_t(_width) / uint32_t(kGroupHeight) *
+                                                 uint32_t(kGroupHeight);
+    const bool lightPaths = std::any_of(request.aovs.begin(), request.aovs.end(),
+                                        [](const UcrAovChannel& channel) { return channel.type == UCR_AOV_LPE; });
+    bool deepPass = request.deepPass && params.samplesPerPixel == 1u && params.maxBounces > UCR_SURVIVOR_BOUNCE &&
+                    !guiding && !lightPaths &&
+                    params.debugView == UCR_DEBUG_VIEW_NONE && bandStep > 0u;
+    const bool waits = request.exactPipeline || ablate != 0u;
+    id<MTLComputePipelineState> pipeline = nil, restPipeline = nil, gridPipeline = nil;
+    if (!deepPass && _survivors)
+    {
+        _survivors = nil;
+        updateResidency();
+        [_residency commit];
+    }
+    // Few paths are not worth it, and a sample has hardly more of them than the one before.
+    if (params.sampleIndex == 0)
+        _deepPaths = -1;
+    deepPass = deepPass && (_deepPaths < 0 || _deepPaths >= int64_t(request.deepPassMin));
+    if (deepPass && waits)
+    {
+        _pipelines.requestPathTrace(wanted, ablate);
+        _pipelines.requestPathTrace(wanted, ablate | UCR_SURVIVORS_REST);
+        pipeline = _pipelines.pathTrace(wanted, ablate | UCR_SURVIVORS_LIST, true, &variant);
+        restPipeline = _pipelines.pathTrace(wanted, ablate | UCR_SURVIVORS_REST, true);
+    }
+    else
+    {
+        pipeline = _pipelines.pathTrace(wanted, ablate, request.exactPipeline, &variant);
+        if (deepPass && variant == wanted)
+        {
+            id<MTLComputePipelineState> list = _pipelines.pathTraceIfReady(wanted, UCR_SURVIVORS_LIST);
+            restPipeline = _pipelines.pathTraceIfReady(wanted, UCR_SURVIVORS_REST);
+            if (list && restPipeline)
+                pipeline = list;
+            else
+                restPipeline = nil;
+        }
+    }
+    deepPass = deepPass && pipeline && restPipeline;
+    if (deepPass)
+    {
+        gridPipeline = _pipelines.plain(@"ucr_survivor_grid_kernel");
+        if (!_survivors)
+        {
+            const size_t entries = std::min(size_t(_width) * size_t(_height), size_t(UCR_SURVIVOR_CAPACITY));
+            static_assert(sizeof(UcrSurvivor) == 128, "survivors.h says how large the list is");
+            _survivors = makeBuffer(nullptr, entries * sizeof(UcrSurvivor), @"surviving paths");
+            updateResidency();
+            [_residency commit];
+        }
+        deepPass = gridPipeline && _survivors;
+    }
+    if (!deepPass && (restPipeline || !pipeline))
+        pipeline = _pipelines.pathTrace(wanted, ablate, request.exactPipeline, &variant);
     if (!pipeline)
         return false;
+    uint32_t* survivorNumbers = static_cast<uint32_t*>(_activeCounter.contents) + 2;
+    {
+        const uint64_t list = deepPass ? _survivors.gpuAddress : 0ull;
+        const uint64_t numbers = deepPass ? _activeCounter.gpuAddress + 2 * sizeof(uint32_t) : 0ull;
+        auto* frame = static_cast<UcrAovFrame*>(_aovFrame.contents);
+        std::memcpy(&frame->survivors, &list, sizeof(uint64_t));
+        std::memcpy(&frame->survivorNumbers, &numbers, sizeof(uint64_t));
+        std::fill(survivorNumbers, survivorNumbers + UCR_SURVIVOR_NUMBERS, 0u);
+        survivorNumbers[UCR_SURVIVOR_STEP] = bandStep;
+    }
+    const MTLGPUAddress survivorGrid = _activeCounter.gpuAddress + (2 + UCR_SURVIVOR_GRID) * sizeof(uint32_t);
+    // A benchmark's timestamps around each pass of the frame, on the GPU's own clock.
+    constexpr NSUInteger kMaxPasses = 7;
+    if (request.profile >= 2 && !_timestamps)
+    {
+        MTL4CounterHeapDescriptor* heap = [MTL4CounterHeapDescriptor new];
+        heap.type = MTL4CounterHeapTypeTimestamp;
+        heap.count = kMaxPasses + 1;
+        NSError* error = nil;
+        _timestamps = [_device newCounterHeapWithDescriptor:heap error:&error];
+        if (!_timestamps)
+            NSLog(@"usdcc-render: no GPU timestamps: %@", error.localizedDescription);
+    }
+    id<MTL4CounterHeap> stamps = request.profile >= 2 ? _timestamps : nil;
+    __block NSUInteger stampCount = 0;
+    const char* passNames[kMaxPasses] = {};
+    const char** passName = passNames;
+    // Before the first pass and after each: pass k is between stamps k and k + 1.
+    void (^stamp)(id<MTL4ComputeCommandEncoder>, const char*) = ^(id<MTL4ComputeCommandEncoder> encoder, const char* name) {
+        if (!stamps || stampCount > kMaxPasses)
+            return;
+        if (stampCount > 0)
+            passName[stampCount - 1] = name;
+        [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:stamps atIndex:stampCount++];
+    };
+    if (stamps)
+        [stamps invalidateCounterRange:NSMakeRange(0, kMaxPasses + 1)];
+    _profiling = request.profile > 0;
+    _captureTo = request.gpuTrace;
     const bool check = checksNoise(params);
     id<MTLComputePipelineState> errorPipeline = check ? _pipelines.plain(@"ucr_adaptive_error_kernel") : nil;
     id<MTLComputePipelineState> stopPipeline = check ? _pipelines.plain(@"ucr_adaptive_stop_kernel") : nil;
@@ -1666,6 +1945,7 @@ bool MetalDevice::render(const FrameRequest& request)
         MTLSizeMake(((NSUInteger(_width) + kGroupWidth - 1) / kGroupWidth) * kGroupWidth,
                     ((NSUInteger(_height) + kGroupHeight - 1) / kGroupHeight) * kGroupHeight, 1);
     const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+        stamp(encoder, "");
         if (guidePipeline)
         {
             [encoder setComputePipelineState:guidePipeline];
@@ -1674,35 +1954,106 @@ bool MetalDevice::render(const FrameRequest& request)
             [encoder barrierAfterEncoderStages:MTLStageDispatch
                            beforeEncoderStages:MTLStageDispatch
                          visibilityOptions:MTL4VisibilityOptionDevice];
+            stamp(encoder, "guide");
         }
         [encoder setComputePipelineState:pipeline];
         [encoder setArgumentTable:arguments];
-        [encoder dispatchThreads:traceGrid threadsPerThreadgroup:group];
+        const uint32_t whole = compactTiles ? uint32_t(_activeTileCount) : uint32_t(_height);
+        if (!deepPass)
+            [encoder dispatchThreads:traceGrid threadsPerThreadgroup:group];
+        for (uint32_t start = 0; deepPass && start < whole; start += bandStep)
+        {
+            void (^barrier)() = ^{
+                [encoder barrierAfterEncoderStages:MTLStageDispatch
+                               beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+            };
+            const NSUInteger band = std::min(bandStep, whole - start);
+            if (start > 0)
+            {
+                barrier();
+                [encoder setComputePipelineState:pipeline];
+            }
+            [encoder dispatchThreads:compactTiles ? MTLSizeMake(band * kGroupWidth, kGroupHeight, 1)
+                                                  : MTLSizeMake(NSUInteger(_width), band, 1)
+                threadsPerThreadgroup:group];
+            barrier();
+            // One band's passes are a benchmark's to tell apart; of several it gets the sum.
+            if (whole <= bandStep)
+                stamp(encoder, "pathTraceFirst");
+            [encoder setComputePipelineState:gridPipeline];
+            [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            barrier();
+            if (whole <= bandStep)
+                stamp(encoder, "survivorGrid");
+            [encoder setComputePipelineState:restPipeline];
+            [encoder dispatchThreadsWithIndirectBuffer:survivorGrid];
+        }
         if (blendPipeline || reweightPipeline)
         {
             [encoder barrierAfterEncoderStages:MTLStageDispatch
                            beforeEncoderStages:MTLStageDispatch
                              visibilityOptions:MTL4VisibilityOptionDevice];
+            stamp(encoder, "pathTrace");
             [encoder setComputePipelineState:blendPipeline ? blendPipeline : reweightPipeline];
             [encoder setArgumentTable:_presentArguments];
             [encoder dispatchThreads:grid threadsPerThreadgroup:group];
             [encoder setArgumentTable:arguments];
         }
+        const char* last = blendPipeline ? "blend" : reweightPipeline ? "reweight" : "pathTrace";
         if (!checking)
+        {
+            stamp(encoder, last);
             return;
+        }
         [encoder barrierAfterEncoderStages:MTLStageDispatch
                        beforeEncoderStages:MTLStageDispatch
                          visibilityOptions:MTL4VisibilityOptionDevice];
+        stamp(encoder, last);
         [encoder setComputePipelineState:errorPipeline];
         [encoder dispatchThreads:grid threadsPerThreadgroup:group];
         [encoder barrierAfterEncoderStages:MTLStageDispatch
                        beforeEncoderStages:MTLStageDispatch
                          visibilityOptions:MTL4VisibilityOptionDevice];
+        stamp(encoder, "adaptiveError");
         [encoder setComputePipelineState:stopPipeline];
         [encoder dispatchThreads:stopGrid threadsPerThreadgroup:group];
+        stamp(encoder, "adaptiveStop");
     });
+    _profiling = false;
+    _captureTo.clear();
     if (!ok)
         return false;
+    if (deepPass)
+        _deepPaths = int64_t(survivorNumbers[UCR_SURVIVOR_TOTAL]);
+    if (request.profile > 0)
+    {
+        _timing = FrameTiming{};
+        _timing.wallMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - renderStart).count();
+        // What render() did before the commands went to the GPU, the encoding included.
+        _timing.encodeMs = std::chrono::duration<double, std::milli>(_committed - renderStart).count();
+        _timing.gpuMs = _submitGpuMs;
+        _timing.variant = variant;
+        _timing.exactVariant = variant == wanted;
+        if (deepPass)
+            _timing.deepPaths = _deepPaths;
+        if (stamps && stampCount > 1)
+            if (NSData* data = [stamps resolveCounterRange:NSMakeRange(0, stampCount)])
+            {
+                const NSUInteger entry = [_device sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp];
+                const double msPerTick = 1000.0 / double([_device queryTimestampFrequency]);
+                const auto* bytes = static_cast<const uint8_t*>(data.bytes);
+                for (NSUInteger i = 0; i + 1 < stampCount && (i + 2) * entry <= data.length; ++i)
+                {
+                    MTL4TimestampHeapEntry from, to;
+                    std::memcpy(&from, bytes + i * entry, sizeof(from));
+                    std::memcpy(&to, bytes + (i + 1) * entry, sizeof(to));
+                    _timing.passes.push_back({passNames[i], double(to.timestamp - from.timestamp) * msPerTick});
+                }
+            }
+        _timed = true;
+    }
     if (checking)
     {
         const auto* counters = static_cast<const uint32_t*>(_activeCounter.contents);

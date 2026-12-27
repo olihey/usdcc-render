@@ -94,7 +94,7 @@
 #define UCR_FEATURE_EMITTERS 0x40u      // emissive triangles that are sampled as lights
 #define UCR_FEATURE_CUTOUTS 0x80u
 // All of the above: the variant that renders any scene.
-#define UCR_FEATURE_GENERIC 0x128ffu
+#define UCR_FEATURE_GENERIC 0xd28ffu
 // A frame feature rather than a scene one: the render setting ucr:pathGuiding.
 #define UCR_FEATURE_GUIDING 0x100u
 // And the frames shown while something moves: one sample a pixel at a lower resolution, with
@@ -115,23 +115,32 @@
 #define UCR_FEATURE_CACHE 0x8000u
 // Per-path stochastic RGB wavelengths for dispersion or thin-film iridescence (kernel/closure/wavelength.h).
 #define UCR_FEATURE_WAVELENGTHS 0x10000u
-#define UCR_FEATURE_COUNT 17u
+// More shadow linking collections than an instance mask has bits, on Metal (device/metal/link_masks.h).
+// Asked for exactly, as motion is: there are several acceleration structures.
+#define UCR_FEATURE_SHADOW_GROUPS 0x20000u
+// Materials with a program (kernel/material/material_eval.h), a scene feature. The interpreter costs a
+// scene that never runs it a fifth to a third of its time on Apple GPUs (docs/BENCHMARKS.md): its
+// registers are an array indexed at run time, which the whole kernel then pays for.
+#define UCR_FEATURE_MATERIAL_CODE 0x40000u
+// More local lights than are tested in turn (UCR_LIGHTS_TESTED_IN_TURN of scene_types.h): BSDF
+// rays find them by walking the light tree, a scene feature. The walk's code alone costs a kernel
+// with material programs 1 to 3%, so scenes with few lights are spared it.
+#define UCR_FEATURE_LIGHT_WALK 0x80000u
+#define UCR_FEATURE_COUNT 20u
 // Not of those, and no function constants of Metal's: the kernels the OptiX device compiles for a
 // scene shade with the fast BSDF (kernel/closure/bsdf.h), the render setting ucr:bsdf.
 #define UCR_FEATURE_FAST_BSDF 0x80000000u
 // The same, of the scene's lights: which types there are (a bit for each UCR_LIGHT_*), and whether
-// some light is shaped, some light or shadow is linked, and some light has a diffuse or specular
-// multiplier that is not 1. And whether there are points or curves a ray can start inside
-// (kernel/integrator/solids.h).
-#define UCR_FEATURE_LIGHT_TYPE(type) (0x20000u << (type))
-#define UCR_FEATURE_LIGHT_SHAPING 0x800000u
-#define UCR_FEATURE_LIGHT_LINKS 0x1000000u
-#define UCR_FEATURE_LIGHT_RESPONSE 0x2000000u
-#define UCR_FEATURE_SOLIDS 0x4000000u
-// And of its materials: some are hair (UCR_MATERIAL_HAIR), and some have a program (codeCount), whose
-// slots are in memory for the call.
-#define UCR_FEATURE_HAIR 0x8000000u
-#define UCR_FEATURE_PROGRAMS 0x10000000u
+// some light is shaped, some light or shadow is linked (or, as there are no more bits, something is hidden
+// from the camera or matte), and some light has a diffuse or specular multiplier that is not 1. And
+// whether there are points or curves a ray can start inside (kernel/integrator/solids.h).
+#define UCR_FEATURE_LIGHT_TYPE(type) (0x100000u << (type))
+#define UCR_FEATURE_LIGHT_SHAPING 0x4000000u
+#define UCR_FEATURE_LIGHT_LINKS 0x8000000u
+#define UCR_FEATURE_LIGHT_RESPONSE 0x10000000u
+#define UCR_FEATURE_SOLIDS 0x20000000u
+// And of its materials: some are hair (UCR_MATERIAL_HAIR).
+#define UCR_FEATURE_HAIR 0x40000000u
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 // From this bit on: which of the functions of kernels compiled for the scene is the material's program,
 // counted from 1 (device/optix/material_programs.h); 0 for none, and in every other kernel.

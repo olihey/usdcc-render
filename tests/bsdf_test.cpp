@@ -4,6 +4,8 @@
 //      - PDF integrates to 1 over the sphere (for non-delta BSDFs)
 //      - Directional-hemispherical reflectance matches uniform MC integral of openpbr_eval
 //      - Energy conservation (furnace <= 1.0, and == 1.0 for lossless white materials)
+//      - ucr_openpbr_eval, _pdf and _sample, which skip the coat and fuzz layers of a surface that
+//        has neither, give what OpenPBR's own do
 //   2. End-to-end rendered white furnace test via UsdImagingGL / hdUcr across open_pbr_surface,
 //      standard_surface (translated), and UsdPreviewSurface under a uniform white dome.
 //   3. Feature-constant specialization invariance: rendering a simple material with specialized
@@ -294,6 +296,60 @@ void runDirectBsdfTests(bool fast)
         if (bc.expectUnitFurnace)
             check(worstFurnaceErr < 0.03,
                   which + bc.name + " direct white furnace == 1 (err=" + std::to_string(worstFurnaceErr) + ")");
+    }
+}
+
+// The kernels' calls of the reference (ucr_openpbr_eval and so on), which leave out a coat and a fuzz
+// that are not there: they give OpenPBR's numbers.
+void runShortcutTests()
+{
+    const auto apart = [](vec3 a, vec3 b) {
+        double worst = 0.0;
+        for (int c = 0; c < 3; ++c)
+            worst = std::max(worst, std::fabs(double(a[c]) - double(b[c])) / std::max(1.0, std::fabs(double(a[c]))));
+        return worst;
+    };
+    for (const BsdfCase& bc : directCases())
+    {
+        double worst = 0.0;
+        bool bare = false;
+        for (float cosT : {0.95f, 0.5f, 0.2f})
+        {
+            const vec3 wo = vec3(std::sqrt(std::max(0.0f, 1.0f - cosT * cosT)), 0.0f, cosT);
+            const OpenPBR_PreparedBsdf prepared =
+                openpbr_prepare(bc.inputs, vec3(1.0f), OpenPBR_BaseRgbWavelengths_nm, OpenPBR_VacuumIor, wo);
+            bare = ucr_openpbr_is_bare(prepared);
+            Rng rng;
+            for (int i = 0; i < 16384; ++i)
+            {
+                const vec3 u = rng.next3();
+                vec3 wi, wiOurs;
+                OpenPBR_DiffuseSpecular w, wOurs;
+                float pdf = 0.0f, pdfOurs = 0.0f;
+                OpenPBR_BsdfLobeType lobe = OpenPBR_BsdfLobeTypeNone, lobeOurs = OpenPBR_BsdfLobeTypeNone;
+                openpbr_sample(prepared, u, wi, w, pdf, lobe);
+                ucr_openpbr_sample(prepared, u, wiOurs, wOurs, pdfOurs, lobeOurs);
+                double err = (pdf > 0.0f) != (pdfOurs > 0.0f) ? 1.0 : 0.0;
+                if (pdf > 0.0f && pdfOurs > 0.0f)
+                {
+                    err = lobe != lobeOurs ? 1.0 : 0.0;
+                    err = std::max(err, apart(wi, wiOurs));
+                    err = std::max(err, apart(openpbr_get_sum_of_diffuse_specular(w),
+                                              openpbr_get_sum_of_diffuse_specular(wOurs)));
+                    err = std::max(err, std::fabs(double(pdf) - double(pdfOurs)) / std::max(1.0, double(pdf)));
+                    if (!(lobe & OpenPBR_BsdfLobeTypeSpecular))
+                    {
+                        err = std::max(err, apart(openpbr_get_sum_of_diffuse_specular(openpbr_eval(prepared, wi)),
+                                                  openpbr_get_sum_of_diffuse_specular(ucr_openpbr_eval(prepared, wi))));
+                        const double p = openpbr_pdf(prepared, wi);
+                        err = std::max(err, std::fabs(p - double(ucr_openpbr_pdf(prepared, wi))) / std::max(1.0, p));
+                    }
+                }
+                worst = std::max(worst, err);
+            }
+        }
+        check(worst < 1e-4, std::string("bsdf ") + bc.name + " the kernel's calls give OpenPBR's, " +
+                                (bare ? "without" : "with") + " coat or fuzz (err=" + std::to_string(worst) + ")");
     }
 }
 
@@ -762,6 +818,8 @@ void runRenderedChiangHairFurnaceTest()
     vp.set("ucr:clampIndirect", VtValue(0.0f));
     vp.set("ucr:glossyFilter", VtValue(0.0f));
     vp.set("ucr:maxBounces", VtValue(12));
+    // The dome is as bright as the hair should be: seen beside it, it would count as hair.
+    vp.set("domeLightCameraVisibility", VtValue(false));
     auto frame = vp.at(2);
     const Image& color = frame.at("color");
     double sum = 0.0;
@@ -856,6 +914,7 @@ void runRenderedFastAgainstReferenceTest(bool always)
 int main(int argc, char** argv)
 {
     const bool syncOnly = argc > 1 && std::strcmp(argv[1], "--sync") == 0;
+    runShortcutTests();
     runFastAgainstReferenceTests();
     runRenderedFastAgainstReferenceTest(syncOnly);
     if (!syncOnly)

@@ -26,7 +26,8 @@ struct LightTree
     std::vector<uint32_t> trails;            // per emitter, the way down to its leaf
 };
 
-// The emitters' leaves hold their index into bounds.
-LightTree buildLightTree(const std::vector<LightBounds>& bounds);
+// The emitters' leaves hold their index into bounds. The first localLights of them are lights,
+// the rest emissive triangles.
+LightTree buildLightTree(const std::vector<LightBounds>& bounds, uint32_t localLights);
 
 }  // namespace ucr

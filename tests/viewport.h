@@ -9,6 +9,8 @@
 #include <pxr/base/tf/getenv.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/dictionary.h>
+#include <pxr/imaging/glf/simpleLight.h>
+#include <pxr/imaging/glf/simpleMaterial.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/usd/usd/stage.h>
@@ -107,6 +109,18 @@ public:
         if (std::string(setting) == "ucr:backend" && value.IsHolding<std::string>())
             _wanted = value.UncheckedGet<std::string>();
         _engine.SetRendererSetting(TfToken(setting), value);
+    }
+    // The active RenderPass and RenderSettings prims; empty for none.
+    void pass(const SdfPath& path) { _engine.SetActiveRenderPassPrimPath(path); }
+    void settings(const SdfPath& path) { _engine.SetActiveRenderSettingsPrimPath(path); }
+    // A dome of the application's, which is on no stage.
+    void appDome(bool on)
+    {
+        GlfSimpleLight dome;
+        dome.SetIsDomeLight(true);
+        dome.SetDiffuse(GfVec4f(1.0f));
+        _engine.SetLightingState(on ? GlfSimpleLightVector{dome} : GlfSimpleLightVector(), GlfSimpleMaterial(),
+                                 GfVec4f(0.0f));
     }
     // The camera, looking at the origin from eye.
     void look(const GfVec3d& eye)

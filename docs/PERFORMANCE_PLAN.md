@@ -573,7 +573,7 @@ code the scene does not run:
 
 - 240 bytes were the hair BSDF, in kernels for scenes without hair (now `UCR_FEATURE_HAIR`);
 - 356 were a material's inputs, the ray's differentials and the texture table, in memory for the call of
-  the material's program, where no material has one (now `UCR_FEATURE_PROGRAMS`);
+  the material's program, where no material has one (now `UCR_FEATURE_MATERIAL_CODE`);
 - and the path is set up to go on before the shadow ray is traced, not after, so nothing of the hit is kept
   for it. Alone this changes little.
 

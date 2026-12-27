@@ -41,7 +41,7 @@ if(DEFINED ENV{HOME})
 else()
     file(TO_CMAKE_PATH "$ENV{USERPROFILE}" _ucr_home)
 endif()
-set(UCR_PXR_ROOT "${_ucr_home}/deps/usd-onetbb" CACHE PATH "OpenUSD install to build against")
+set(UCR_PXR_ROOT "${_ucr_home}/deps/usd-26.11" CACHE PATH "OpenUSD install to build against")
 file(TO_CMAKE_PATH "${UCR_PXR_ROOT}" UCR_PXR_ROOT)
 # USD's own dependencies (oneTBB, MaterialX, OpenColorIO, ...) are installed beside it.
 list(PREPEND CMAKE_PREFIX_PATH "${UCR_PXR_ROOT}")

@@ -3,6 +3,7 @@
 // metal_device.mm.
 #include <metal_raytracing>
 
+#include "device/metal/link_masks.h"
 #include "device/metal/metal_textures.h"
 #include "kernel/compat/compat.h"
 #include "kernel/film/film.h"
@@ -23,6 +24,22 @@ using UcrMovingTriangleIntersector = intersector<triangle_data, instancing, prim
 using UcrMovingCurveIntersector =
     intersector<triangle_data, curve_data, instancing, primitive_motion, instance_motion>;
 constant bool ucr_feature_still = !ucr_feature_motion;
+// And one with more shadow linking collections than an instance mask has bits has several of them.
+struct UcrAccelEntry
+{
+    instance_acceleration_structure accel;
+};
+struct UcrMovingAccelEntry
+{
+    UcrMovingAccel accel;
+};
+constant bool ucr_feature_shadow_groups_fc [[function_constant(17)]];
+constant bool ucr_feature_shadow_groups =
+    is_function_constant_defined(ucr_feature_shadow_groups_fc) ? ucr_feature_shadow_groups_fc : false;
+constant bool ucr_accel_still = ucr_feature_still && !ucr_feature_shadow_groups;
+constant bool ucr_accel_moving = ucr_feature_motion && !ucr_feature_shadow_groups;
+constant bool ucr_accels_still = ucr_feature_still && ucr_feature_shadow_groups;
+constant bool ucr_accels_moving = ucr_feature_motion && ucr_feature_shadow_groups;
 constant bool ucr_feature_film = !ucr_feature_interactive;
 
 template <typename Intersector>
@@ -38,6 +55,9 @@ struct UcrMetalTracer
 {
     instance_acceleration_structure accel;
     UcrMovingAccel movingAccel;
+    // One for each group of shadow linking collections, in place of the above; the first is theirs.
+    device const UcrAccelEntry* accels;
+    device const UcrMovingAccelEntry* movingAccels;
     float time;
     bool empty;
     // The points and curves that are solid (kernel/integrator/solids.h): a sphere around them and
@@ -101,6 +121,20 @@ struct UcrMetalTracer
 private:
     void trace(ray r, uint32_t mask, bool any, thread UcrHit& hit) thread
     {
+        if (ucr_feature_shadow_groups)
+        {
+            // Other than all, a mask is one category's bit.
+            uint32_t group = 0u;
+            if (mask != UCR_LINK_ALL && mask > UCR_LINK_EVERYONE)
+            {
+                group = (ctz(mask) - 1u) / UCR_SHADOW_GROUP_BITS;
+                mask = ucr_shadow_group_mask(mask, group);
+            }
+            if (ucr_feature_motion)
+                movingAccel = movingAccels[group].accel;
+            else
+                accel = accels[group].accel;
+        }
         if (ucr_feature_motion && ucr_feature_curves)
         {
             UcrMovingCurveIntersector isect;
@@ -165,8 +199,10 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   device const UcrInstanceGpu* instances [[buffer(2)]],
                                   device const UcrMaterialGpu* materials [[buffer(3)]],
                                   device const UcrLightGpu* lights [[buffer(4)]],
-                                  instance_acceleration_structure accel [[buffer(5), function_constant(ucr_feature_still)]],
-                                  UcrMovingAccel movingAccel [[buffer(5), function_constant(ucr_feature_motion)]],
+                                  instance_acceleration_structure accel [[buffer(5), function_constant(ucr_accel_still)]],
+                                  UcrMovingAccel movingAccel [[buffer(5), function_constant(ucr_accel_moving)]],
+                                  device const UcrAccelEntry* accels [[buffer(5), function_constant(ucr_accels_still)]],
+                                  device const UcrMovingAccelEntry* movingAccels [[buffer(5), function_constant(ucr_accels_moving)]],
                                   device float4* accum [[buffer(6)]],
                                   device float4* color [[buffer(7)]],
                                   device float* depth [[buffer(8)]],
@@ -209,11 +245,21 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
                                   uint2 tid [[thread_position_in_threadgroup]])
 {
     uint2 gid = threadPos;
-    if (ucr_feature_film && (params.flags & UCR_FRAME_COMPACT_TILES) != 0u)
+    // The first of two dispatches takes a band of the image (kernel/integrator/survivors.h).
+    const uint32_t start = ucr_ablated(UCR_SURVIVORS_LIST) ? aovFrame.survivorNumbers[UCR_SURVIVOR_START] : 0u;
+    if (ucr_ablated(UCR_SURVIVORS_REST))
     {
-        const uint32_t packed = activeTiles[tgid.x];
+        // One thread for each path the first listed.
+        const uint32_t at = aovFrame.survivors[threadPos.x].pixel;
+        gid = uint2(at % params.width, at / params.width);
+    }
+    else if (ucr_feature_film && (params.flags & UCR_FRAME_COMPACT_TILES) != 0u)
+    {
+        const uint32_t packed = activeTiles[start + tgid.x];
         gid = uint2((packed & 0xffffu) * 8u + tid.x, (packed >> 16u) * 8u + tid.y);
     }
+    else if (ucr_ablated(UCR_SURVIVORS_LIST))
+        gid.y += start;
     if (gid.x >= params.width || gid.y >= params.height)
         return;
     const uint32_t pixel = gid.y * params.width + gid.x;
@@ -240,13 +286,24 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     textures.count = params.textureCount;
 
     UcrMetalTracer tracer;
-    if (ucr_feature_motion)
+    if (ucr_accels_moving)
+        tracer.movingAccels = movingAccels;
+    else if (ucr_accels_still)
+        tracer.accels = accels;
+    else if (ucr_feature_motion)
         tracer.movingAccel = movingAccel;
     else
         tracer.accel = accel;
     scene.motion = motionKeys;
     scene.volumes = volumes;
     scene.blueNoise = ucr_feature_film ? blueNoise : nullptr;
+    if (ucr_ablated(UCR_SURVIVORS_LIST | UCR_SURVIVORS_REST))
+    {
+        scene.survivors.list = aovFrame.survivors;
+        scene.survivors.numbers = aovFrame.survivorNumbers;
+        scene.survivors.pixel = pixel;
+        scene.survivors.entry = threadPos.x;
+    }
     scene.time = tracer.time = params.frameTime;
     tracer.empty = params.instanceCount == 0;
     tracer.solidCentre = float3(params.solidBounds[0], params.solidBounds[1], params.solidBounds[2]);
@@ -324,6 +381,24 @@ kernel void ucr_path_trace_kernel(constant UcrFrameParams& params [[buffer(0)]],
     film.pixelCount = pixelCount;
     film.cascades = aovFrame.cascades;
     ucr_film_pixel(params, scene, tracer, textures, aov, film, gid.x, gid.y);
+}
+
+// Between a sample's two dispatches (kernel/integrator/survivors.h): the grid of the second, one
+// thread for each path the first listed, and the start of the next band. The numbers are
+// UCR_SURVIVOR_*, after the two that adaptive sampling counts in.
+kernel void ucr_survivor_grid_kernel(device uint32_t* counters [[buffer(18)]])
+{
+    device uint32_t* numbers = counters + 2;
+    const uint32_t listed = numbers[UCR_SURVIVOR_LISTED];
+    numbers[UCR_SURVIVOR_LISTED] = 0u;
+    numbers[UCR_SURVIVOR_START] += numbers[UCR_SURVIVOR_STEP];
+    numbers[UCR_SURVIVOR_TOTAL] += listed;
+    numbers[UCR_SURVIVOR_GRID + 0u] = listed;
+    numbers[UCR_SURVIVOR_GRID + 1u] = 1u;
+    numbers[UCR_SURVIVOR_GRID + 2u] = 1u;
+    numbers[UCR_SURVIVOR_GRID + 3u] = 64u;
+    numbers[UCR_SURVIVOR_GRID + 4u] = 1u;
+    numbers[UCR_SURVIVOR_GRID + 5u] = 1u;
 }
 
 // Path guiding (kernel/integrator/guiding.h): the grid emptied when the image starts again,

@@ -1,0 +1,18 @@
+#usda 1.0
+(
+    doc = "Pixar's Kitchen Set from inside, lit by a white dome alone, as its file has it: 1457 meshes, 1788 instances, 7 million triangles, no textures. tools/bench/run.py fills in where the asset is."
+    metersPerUnit = 0.01
+    upAxis = "Z"
+    subLayers = [@{asset}@]
+)
+
+def Camera "BenchCamera"
+{
+    float2 clippingRange = (1, 100000)
+    float focalLength = 20
+    float horizontalAperture = 36
+    float verticalAperture = 20.25
+    double3 xformOp:translate = (330, -230, 170)
+    float3 xformOp:rotateXYZ = (80, 0, 50)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+}

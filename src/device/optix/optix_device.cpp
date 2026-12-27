@@ -778,7 +778,7 @@ bool OptixDevice::buildScene(std::string* why)
         if ((m.flags & UCR_MATERIAL_HAIR) != 0u)
             _sceneFeatures |= UCR_FEATURE_HAIR;
         if (m.codeCount > 0u)
-            _sceneFeatures |= UCR_FEATURE_PROGRAMS;
+            _sceneFeatures |= UCR_FEATURE_MATERIAL_CODE;
     }
     if ((_sceneFeatures & UCR_FEATURE_DISPERSION) != 0u)
         _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
@@ -814,6 +814,12 @@ bool OptixDevice::buildScene(std::string* why)
             _sceneFeatures |= UCR_FEATURE_EMITTERS;
             break;
         }
+    if (scene.sampledLightCount - scene.infiniteLightCount > UCR_LIGHTS_TESTED_IN_TURN)
+        _sceneFeatures |= UCR_FEATURE_LIGHT_WALK;
+    const auto isMatte = [](const auto& inst) { return inst.matte; };
+    if (scene.hidesFromCamera || std::any_of(scene.instances.begin(), scene.instances.end(), isMatte) ||
+        std::any_of(scene.volumeInstances.begin(), scene.volumeInstances.end(), isMatte))
+        _sceneFeatures |= UCR_FEATURE_LIGHT_LINKS;
     _materials = std::move(materials);
     if (verbose())
         std::fprintf(stderr, "usdcc-render: OptiX scene features 0x%x\n", _sceneFeatures);

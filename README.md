@@ -3,7 +3,7 @@
 A Hydra render delegate for OpenUSD: a path tracer with several backends, Metal first.
 The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes,
+**Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes, also those skinned by UsdSkel,
 subdivision surfaces with displacement, curves, points, OpenVDB volumes and
 implicit surfaces, point instancers and native instances, motion blur, depth of field, all UsdLux lights (rect, disk,
 sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes, a light tree,
@@ -38,16 +38,16 @@ xcodebuild -downloadComponent MetalToolchain
 ```
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUCR_PXR_ROOT=$HOME/deps/usd-onetbb
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUCR_PXR_ROOT=$HOME/deps/usd-26.11
 ```
 
 ```bash
 cmake --build build
 ```
 
-`UCR_PXR_ROOT` is the folder holding `pxrConfig.cmake`; the default is `~/deps/usd-onetbb`.
-For OpenUSD 26.11 use a second build folder, for example
-`-B build-26.11 -DUCR_PXR_ROOT=$HOME/deps/usd-26.11`.
+`UCR_PXR_ROOT` is the folder holding `pxrConfig.cmake`; the default is `~/deps/usd-26.11`.
+We build and test with OpenUSD 26.11. To use your own 26.08 install, point `UCR_PXR_ROOT` at it in
+a build folder of its own.
 The plugin is laid out in `build/plugin/usd` as USD expects, so it runs without installing.
 
 ### Windows
@@ -174,7 +174,7 @@ export PXR_PLUGINPATH_NAME=$PWD/build/plugin/usd
 ```
 
 ```bash
-PYTHONPATH=$HOME/deps/usd-onetbb/lib/python3.13/site-packages $HOME/deps/usd-onetbb/bin/usdrecord -r "usdcc Render" --camera /World/Camera --imageWidth 800 tests/scenes/m1_features.usda out.png
+PYTHONPATH=$HOME/deps/usd-26.11/lib/python3.13/site-packages $HOME/deps/usd-26.11/bin/usdrecord -r "usdcc Render" --camera /World/Camera --imageWidth 800 tests/scenes/m1_features.usda out.png
 ```
 
 ## Final frames
@@ -190,15 +190,33 @@ build/bin/ucr tests/scenes/m5_products.usda
 build/bin/ucr -c /World/Camera -r 1920x1080 -n 1024 -d color -a normal -a "lpe:C<RD>.*[LO]" -a cryptoObject -o frame.####.exr -f 1:10 scene.usda
 ```
 
+Render passes (`UsdRenderPass`) work through Hydra's active pass, so also in `usdrecord -rp` and
+usdcc: `prune` and `renderVisibility` take prims out, those outside `cameraVisibility` are not seen by
+the camera but still throw shadows and show in reflections, and those in `matte` are holes in the image,
+with alpha 0. A pass without lights has the default lighting. `ucr` renders one, several or all:
+
+```bash
+build/bin/ucr --pass /Render/hero --pass /Render/set -f 1:10 tests/scenes/render_passes.usda
+```
+
+Each has its own files: `shot.####.exr` becomes `shot_hero.####.exr`, or `"<pass>"` in a name says where
+the pass goes. `--all-passes` renders those that others have as `inputPasses` first, and leaves out other
+programs' (with a `fileName`) and other renderers'. `--list` shows them all; a pass's `command` is
+printed there and never run.
+
+A product can have `ucr:` settings of its own, over the settings prim's. `--set` goes over both.
+`deepRaster` products are written flat, with a warning.
+
 Subdivision surfaces are refined twice unless `--refine` says otherwise, or by their size on screen
-with `--set edgePixels=2`. Motion blur follows the camera's shutter.
+with `--set edgePixels=2`. Motion blur follows the camera's shutter. `--hide-dome` keeps dome lights out
+of the background, with alpha 0 there, but not out of the lighting and reflections.
 
 It finds the plugin beside itself (`build/plugin/usd`) unless `PXR_PLUGINPATH_NAME` names one.
 Applications get the same AOVs through Hydra:
 
 | AOV | |
 |---|---|
-| `color` | The image, premultiplied, alpha is coverage |
+| `color` | The image, premultiplied. Alpha is coverage: of the geometry, and of a dome light the camera sees |
 | `depth`, `cameraDepth` | Hydra's 0 to 1 depth, and the distance along the view axis |
 | `normal`, `Neye`, `albedo`, `primvars:<name>` | Of the first surface seen |
 | `primId`, `instanceId`, `elementId` | Hydra's ids |
@@ -224,7 +242,8 @@ which may show at their edges: render whole frames with it.
 
 `UCR_VERBOSE=1` logs the lights, materials and textures found, a summary of each scene rebuild
 and, once the image has all its samples, the time it took. `UCR_DUMP_MATERIALS=1` prints the
-bytecode of every compiled material.
+bytecode of every compiled material. `ucr --bench` and `tools/bench/run.py` measure where the time
+goes (docs/BENCHMARKS.md).
 
 ## Settings
 
@@ -238,6 +257,7 @@ bytecode of every compiled material.
 | `ucr:clampIndirect` | 10 | Largest channel one sample may add by indirect light, against fireflies (0 = off, unbiased). Darkens bright indirect light a little; 30 or more keeps more of it |
 | `ucr:fireflyReweight` | off | Asymptotically unbiased firefly re-weighting (Zirr et al. 2018): 5 logarithmic high-energy cascades corroborated over a 5×5 neighbourhood. Pair with `clampIndirect=0` to suppress fireflies without permanent clamp darkening (~3–4% cost) |
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
+| `ucr:deepPass` | on | Metal: the paths still alive before their fourth ray (bounce 3) are finished in a dispatch of their own. The image is the same to the bit; samples took 1 to 28% less time in the scenes measured (docs/BENCHMARKS.md). It starts once its pipelines are compiled, nothing waits for them, and takes 134 MB at most. Without effect with path guiding, light path expressions, debug views or `ucr:maxBounces` of 3 or less |
 | `ucr:pathGuiding` | off | Cosine-product vMF path guiding with indirect-only training, per-cell adaptive guiding probability, and adjoint-driven Russian roulette (ADRRS). ~30–35% faster to equal noise in rooms/slits and ~11% faster on `m3_lights`; off by default to preserve bit-identical determinism (design doc, §13.2) |
 | `ucr:bsdf` | `fast` | `fast`: Adobe's OpenPBR lobes and formulas without the parts and lobes a material lacks, held to the reference's numbers by `bsdf_test`; the same image but for rounding, for less time. `reference`: Adobe's OpenPBR BSDF as it comes, which `fast` is checked against. On OptiX `fast` is in the kernels compiled for a scene, on Metal there is none yet and it renders as `reference`. `UCR_BSDF` sets the default (`docs/PERFORMANCE_PLAN.md`, phase 3) |
 | `ucr:motionBlur` | on | Motion blur while the camera's shutter is open (`shutter:open`, `shutter:close`) |
@@ -262,7 +282,9 @@ that renders (`metal`, `optix` or `cpu`), which is the CPU's when the one asked 
 
 The environment variables `UCR_BACKEND` and `UCR_DEBUG_VIEW` set the defaults of `ucr:backend`
 and `ucr:debugView`. Hydra's `domeLightCameraVisibility` decides whether camera rays that miss
-show the dome (`usdrecord --enableDomeLightVisibility`). A scene without lights is lit by a white
+show the dome (`usdrecord --enableDomeLightVisibility`). Where they do, alpha is 1, so the image goes
+over a background as it looks; for an alpha that cuts out the objects, turn it off (`ucr --hide-dome`) or
+leave the dome out of a render pass's `cameraVisibility`. A scene without lights is lit by a white
 dome of radiance 1, as Storm lights it, but camera rays do not see that dome: they leave alpha 0,
 so the application's background shows through.
 
@@ -276,6 +298,9 @@ scattering) and by all others (hair included); volumes ignore them. Lights are n
 seen by camera rays. Emissive meshes are sampled as lights when their emission is constant;
 one-sided meshes from their front only. Applications such as `usdrecord` add a camera headlight
 of their own (a 0.53° distant light; `--disableCameraLight` turns it off).
+
+Of a prim's materials the active UsdRenderSettings prim's `materialBindingPurposes` chooses: by default
+the one bound for `full`, then the one for all purposes. A `preview` one is used when there is no other.
 
 `ucr:` attributes on the active UsdRenderSettings prim (stage metadata `renderSettingsPrimPath`
 or `usdrecord --renderSettingsPrimPath`) override these. The delegate reads that prim from the
@@ -291,7 +316,7 @@ Kitchen Set (https://openusd.org/files/Kitchen_set.zip, not in the repository) r
 instancing (not for shading: Storm's lighting is not physically based):
 
 ```bash
-for r in "usdcc Render" Storm; do $HOME/deps/usd-onetbb/bin/usdrecord -r "$r" --camera /World/Wide --imageWidth 800 tests/scenes/m1_features.usda "m1_${r// /_}.png"; done
+for r in "usdcc Render" Storm; do $HOME/deps/usd-26.11/bin/usdrecord -r "$r" --camera /World/Wide --imageWidth 800 tests/scenes/m1_features.usda "m1_${r// /_}.png"; done
 ```
 
 ## Checking M2
@@ -313,12 +338,15 @@ written by `tests/scenes/textures/make_textures.py`).
 emission, so they can be compared with Storm, which runs MaterialX's own GLSL:
 
 ```bash
-for r in "usdcc Render" Storm; do $HOME/deps/usd-onetbb/bin/usdrecord -r "$r" --camera /World/Camera --imageWidth 600 tests/scenes/m2_patterns.usda "pat_${r// /_}.png"; done
+for r in "usdcc Render" Storm; do $HOME/deps/usd-26.11/bin/usdrecord -r "$r" --camera /World/Camera --imageWidth 600 tests/scenes/m2_patterns.usda "pat_${r// /_}.png"; done
 ```
 
 ```bash
 python3 tests/scenes/compare_patterns.py pat_usdcc_Render.png pat_Storm.png Noise3d,Fractal3d,Cell,Worley,Noise2d,Rotate
 ```
+
+`render_pass_test` renders the collections of a render pass for every kind of prim against stages without
+the prim, and `exr_test` runs `ucr`'s pass options on `tests/scenes/render_passes.usda`.
 
 ## Checking M3
 
@@ -377,9 +405,9 @@ upscalers still being made) for both.
 
 In `ctest`: `lpe_test` compiles light path expressions and steps them along paths;
 `aov_test` renders AOVs and checks that light passes add up to the image, that Cryptomatte's
-coverage is the alpha and its manifest has every name, that tiles are parts of the whole image,
-and what denoising gains (when Open Image Denoise is found); `exr_test` runs `ucr` on
-`tests/scenes/m5_products.usda` and reads its files back.
+coverage is the alpha (with the dome hidden) and its manifest has every name, that tiles are parts of
+the whole image, and what denoising gains (when Open Image Denoise is found); `exr_test` runs `ucr` on
+`tests/scenes/m5_products.usda` and reads its files back, and those of a dome seen and hidden.
 
 ## Checking the denoised viewport
 

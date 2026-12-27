@@ -1,0 +1,168 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    endTimeCode = 2
+    metersPerUnit = 1
+    renderSettingsPrimPath = "/Render/Main"
+    startTimeCode = 1
+    upAxis = "Y"
+)
+
+# Render passes for ucr (tests/exr_test.cpp): "hero" and "set" hold each other out and add up to the
+# image, "comp" takes both in, "denoise" is another program's and "toon" another renderer's. "off",
+# "wrong", "blind" and the second "hero" are mistakes ucr has to name.
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float2 clippingRange = (0.1, 100)
+        float focalLength = 35
+        float3 xformOp:rotateXYZ = (-12, 0, 0)
+        double3 xformOp:translate = (0, 1.8, 6)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:angle = 2
+        float inputs:intensity = 3
+        bool inputs:normalize = 1
+        float3 xformOp:rotateXYZ = (-50, 30, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def Sphere "Hero"
+    {
+        color3f[] primvars:displayColor = [(0.8, 0.2, 0.1)]
+        double radius = 0.6
+        double3 xformOp:translate = (0, 0.6, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Xform "Set"
+    {
+        def Mesh "Floor"
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(-3, 0, 3), (3, 0, 3), (3, 0, -3), (-3, 0, -3)]
+            color3f[] primvars:displayColor = [(0.6, 0.6, 0.6)]
+            uniform token subdivisionScheme = "none"
+        }
+
+        def Cube "Block"
+        {
+            color3f[] primvars:displayColor = [(0.2, 0.3, 0.8)]
+            double size = 0.8
+            double3 xformOp:translate = (1.2, 0.4, -0.6)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+    }
+}
+
+def Scope "Render"
+{
+    def RenderSettings "Main"
+    {
+        rel camera = </World/Camera>
+        rel products = [</Render/Products/Shot>, </Render/Products/Low>]
+        uniform int2 resolution = (80, 60)
+        custom int ucr:maxSamples = 16
+        custom float ucr:noiseThreshold = 0
+    }
+
+    # No products: the image, through half of the window.
+    def RenderSettings "Bare"
+    {
+        rel camera = </World/Camera>
+        uniform float4 dataWindowNDC = (0.5, 0, 1, 1)
+        uniform int2 resolution = (80, 60)
+        custom int ucr:maxSamples = 4
+    }
+
+    def RenderSettings "Deep"
+    {
+        rel camera = </World/Camera>
+        rel products = </Render/Products/Deep>
+        uniform int2 resolution = (80, 60)
+    }
+
+    def Scope "Products"
+    {
+        def RenderProduct "Shot"
+        {
+            uniform token productName = "shot.####.exr"
+        }
+
+        def RenderProduct "Low"
+        {
+            uniform token productName = "low.####.exr"
+            custom int ucr:maxSamples = 4
+        }
+
+        def RenderProduct "Deep"
+        {
+            uniform token productName = "deep.exr"
+            uniform token productType = "deepRaster"
+        }
+    }
+
+    def RenderPass "comp"
+    {
+        rel inputPasses = [</Render/hero>, </Render/set>]
+        rel renderSource = </Render/Main>
+    }
+
+    def RenderPass "hero"
+    {
+        rel collection:matte:includes = </World/Set>
+        rel renderSource = </Render/Main>
+    }
+
+    def RenderPass "set"
+    {
+        rel collection:matte:includes = </World/Hero>
+        rel renderSource = </Render/Main>
+    }
+
+    def RenderPass "denoise"
+    {
+        uniform string[] command = ["denoiser", "--in", "shot"]
+        uniform asset fileName = @shot.denoise@
+        rel inputPasses = [</Render/hero>, </Render/set>]
+        uniform token passType = "denoise"
+    }
+
+    def RenderPass "toon" (
+        prepend apiSchemas = ["HydraRenderPassAPI"]
+    )
+    {
+        uniform token hydra:rendererName = "HdStormRendererPlugin"
+        rel renderSource = </Render/Main>
+    }
+
+    def RenderPass "off" (
+        active = false
+    )
+    {
+    }
+
+    def RenderPass "wrong"
+    {
+        rel renderSource = </World/Hero>
+    }
+
+    def RenderPass "blind"
+    {
+        rel collection:prune:includes = </World>
+        rel renderSource = </Render/Main>
+    }
+
+    def Scope "Other"
+    {
+        def RenderPass "hero"
+        {
+            rel renderSource = </Render/Main>
+        }
+    }
+}

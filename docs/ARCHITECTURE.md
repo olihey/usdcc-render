@@ -34,25 +34,23 @@ confirmed.
 - The **Metal toolchain** (27C47) is installed (`xcodebuild -downloadComponent MetalToolchain`,
   a separate download from Xcode). Kernels compile at build time into a metallib; without the
   toolchain the build falls back to compiling them from embedded source at start-up.
-- **Target: OpenUSD 26.11** (26.11.0 released 2026-10-20, 26.11.1 on 2026-10-21). What is
-  installed today is **OpenUSD 26.08** (`HD_API_VERSION 103`) at `~/deps/usd`, the build usdcc
-  uses, so the table below is 26.08's. 26.11 builds against VFX Reference Platform 2025: oneTBB by
-  default, newer OpenColorIO, OpenImageIO, OpenEXR and OpenVDB, OpenSubdiv 3.6 at least, no
-  Python 3.9/3.10. 27.02 deprecates classic TBB. Moving means rebuilding usdcc's deps (§15).
-  Until then the code must build against 26.08 too; the few 26.11-only calls (§4.3) sit behind
-  `PXR_VERSION` checks.
+- **OpenUSD 26.11** (`HD_API_VERSION 107`; 26.11.0 released 2026-10-20, 26.11.1 on 2026-10-21) at
+  `~/deps/usd-26.11` is what we build and test with. It follows VFX Reference Platform 2025: oneTBB
+  by default, OpenSubdiv 3.6 at least, no Python 3.9/3.10. 27.02 deprecates classic TBB.
+  Users may still build against their own **OpenUSD 26.08** (`HD_API_VERSION 103`), so any
+  26.11-only call (§4.3) sits behind a `PXR_VERSION` check. We no longer test 26.08 ourselves.
 
-| Library at `~/deps/usd` | Version | Use |
+| Library at `~/deps/usd-26.11` | Version | Use |
 |---|---|---|
 | MaterialX | 1.39.5 | Document handling, stdlib definitions, reference renders for tests |
 | OpenColorIO | 2.4.2 | Colour conversion. **ACES 2.0 built-in configs need 2.5** (§10) |
-| OpenImageIO | 2.5.16 | Texture loading, tiling, mip maps |
-| OpenEXR | 3.1.11 | Multi-part and deep output, Cryptomatte metadata |
+| OpenImageIO | 3.1.8 | Texture loading, tiling, mip maps |
+| OpenEXR | 3.3.6 | Multi-part and deep output, Cryptomatte metadata |
 | OpenSubdiv | 3.6.1 | Subdivision surfaces |
 | Embree | 4.3.3 | CPU backend traversal |
-| TBB | 2020.3 (classic) | Threading on the host. 26.11 defaults to oneTBB; we write against oneTBB's API, which `~/deps/usd-onetbb` (26.08) already lets us test |
-| `include/openpbr` | OpenPBR 1.1 | Adobe's BSDF: evaluate, sample, pdf; targets C++, MSL, CUDA, GLSL, Slang |
-| `include/oqmc` | OpenQMC | Sobol, PMJ, lattice samplers and their blue-noise variants |
+| oneTBB | 2021.12 | Threading on the host. Our earlier 26.08 checks used oneTBB as well; classic TBB is untested |
+| OpenPBR BSDF (ours, `src/third_party/openpbr`) | OpenPBR 1.1 | Adobe's BSDF: evaluate, sample, pdf; targets C++, MSL, CUDA, GLSL, Slang |
+| OpenQMC (ours, `src/third_party/oqmc`) | | Sobol, PMJ, lattice samplers and their blue-noise variants |
 | OpenVDB, OSL | OpenVDB in the installs used here, without NanoVDB; no OSL | Volumes use our own bricks (§4.7) |
 | OIDN | absent | Must be added (2.5.x or later) |
 
@@ -583,6 +581,25 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   split, which keeps the BSDF and the ray queries in different kernels, is the next step for
   this.
 
+- **The deep bounces' own dispatch, as built** (`kernel/integrator/survivors.h`, `ucr:deepPass`, on
+  by default, Metal). In the megakernel the threads of paths that ended wait for the few that go
+  on. So a sample's first dispatch stops each path before the ray of bounce 3 and puts it in a list
+  (128 bytes), a kernel of one thread makes an indirect dispatch of the list's length, and the
+  second dispatch has one thread for each path in it. Both are the path tracer's kernel, as two
+  function constant variants, and the image is that of one dispatch to the bit
+  (`deep_pass_test`).
+  - Not listed, and finished in the first dispatch: paths inside a medium, in a cut-out, with
+    wavelengths of their own, or whose denoising guides follow a mirror or clear glass. With path
+    guiding, light path expressions, a debug view or a bounce limit of 3 or less a sample is one
+    dispatch.
+  - A render never waits for the two variants: they are asked for once the scene's own pipeline is
+    there, and samples are one dispatch until they are compiled.
+  - The list has 2^20 places (134 MB). A larger image is traced in bands of at most as many pixels,
+    one after the other with the one list; with compacted tiles the bands are of tiles. A path is
+    listed once at most, so the list is never full and the kernel has no code for that case, which
+    cost 2 to 7%.
+  - When a sample had fewer than 4096 paths in the second dispatch, the image's others are one.
+
 ### 7.2 Light transport
 
 - Unidirectional path tracing, next event estimation (one light per vertex), MIS with the power
@@ -609,7 +626,11 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   sampled through a map of at most 1024×512 texels of luminance × cos(latitude) laid out along
   a generalised Hilbert curve, so one random number walks it in order and the next jitters in
   the texel. Constant domes are left to BSDF sampling. HDR values above the half-float range
-  keep 32-bit textures (a sun in an HDRI otherwise becomes infinite).
+  keep 32-bit textures (a sun in an HDRI otherwise becomes infinite). Where a camera ray sees a dome,
+  alpha is 1, as Storm, PrismRT, Cycles and Arnold have it: with 0, blending the premultiplied image
+  would add the dome to the background. Domes the camera does not see (`domeLightCameraVisibility`, a
+  render pass's `cameraVisibility`, the default dome) leave 0. So alpha is Cryptomatte's coverage only
+  where no dome is seen.
 - **Light tree** (`core/light_tree.cpp`, `kernel/light/light_tree.h`): one emitter per leaf —
   each local light, each triangle of a constant-emission material (emissive triangles of
   one-sided meshes emit from their front only; two-sided meshes from both) — split at the
@@ -618,14 +639,35 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   tree's root by an importance of their own; the pick pdf is recomputed at BSDF hits for MIS.
   Scenes specialise the path tracer by function constants for the light kinds they have (local
   lights, dome texture, emissive triangles, cut-outs), so scenes without them pay nothing.
-  Not yet: emissive triangles of textured emission, BVH traversal for BSDF rays (they test
-  every local light, fine for tens), several emitters per leaf, automatic on/off.
+  BSDF rays find the local lights they pass through the same tree where a scene has more than
+  eight of them: the spheres round its nodes' bounds, walked without a stack (each node says where to go on when it
+  is missed or done), passing over subtrees that hold only triangles. Up to eight are tested in
+  turn, which costs less than the walk, and their kernel is built without it
+  (`UCR_FEATURE_LIGHT_WALK`). With 1024 lights the walk took a sample from 195 ms to 23 ms
+  (docs/BENCHMARKS.md).
+  Not yet: emissive triangles of textured emission, several emitters per leaf, automatic on/off.
 - **Light linking** through Hydra's `HdsiLightLinkingSceneIndex` (`hydra/lightLinkingSceneIndexPlugin.cpp`):
-  each light or shadow link collection gets a bit (up to 31); instances carry the bits of
-  their categories, also as their Metal instance mask. A light reaches a surface when the
-  masks share a bit; shadow rays of a shadow-linked light only see its collection, and such a
-  light is left to next event estimation alone (BSDF rays would see other occluders). Emissive
-  triangles are not linked.
+  each light or shadow link collection gets a bit (up to 31, on every backend); instances carry the
+  bits of their categories. A light reaches a surface when the masks share a bit, which the kernel
+  compares; shadow rays of a shadow-linked light only see its collection, and such a light is left to
+  next event estimation alone (BSDF rays would see other occluders). Emissive triangles are not linked.
+  Metal's instance masks have 8 bits, one of them for everyone, and only shadow rays need the others. So
+  the Metal device renumbers the categories with those of shadow links first (`LinkOrder` in
+  `metal_device.mm`). A scene with up to 7 of them has one instance acceleration structure and the kernel
+  it would have without linking. One with more has the structure once for every 7, at most 5, which
+  differ in the instances' masks alone, and a kernel variant whose shadow rays take the one with their
+  light's collection (`UCR_FEATURE_SHADOW_GROUPS`, `device/metal/link_masks.h`): memory and build time of
+  the instances, not the meshes, grow with it, tracing stays with the hardware's masks. OptiX filters in
+  an any-hit program instead (§5.2); Embree compares all 32 bits.
+- **Render passes** (`hydra/renderPassSceneIndexPlugin.cpp`, docs/RENDER_PASS_PLAN.md): the scene index
+  makes prims outside `renderVisibility` invisible, and marks those outside `cameraVisibility` or in
+  `matte`. A prim hidden from the camera gives up `UCR_LINK_EVERYONE` in its `linkMask`, for the first bit
+  no link collection has (on Metal that is numbered before those of shadow links, so that the first
+  acceleration structure, which rays for everything take, has it). Only when there is such a prim do camera rays trace with
+  `UCR_LINK_EVERYONE` as their mask
+  (`UCR_FRAME_CAMERA_MASK`); all others keep `UCR_LINK_ALL`. A path whose first surface or
+  medium is matte (`UCR_INSTANCE_MATTE`) ends there with alpha 0: depth, ids, positions and normals are
+  written, colour, albedo and Cryptomatte are not.
 - **ReSTIR DI, as built** (`kernel/integrator/reuse.h`, `ucr:interactiveReuse`, on): the first surface of
   interactive frames chooses its light sample among 4 new ones from the light tree and what the last
   frame kept for the same point and one near it (16 pixels, similar normal, plane and roughness), in one
@@ -789,6 +831,16 @@ HdMaterialNetwork2
   `src/third_party/openpbr` with MSL shims in `kernel/closure/openpbr.h`. Its four feature
   toggles (coat and fuzz, dispersion, translucency, metallic) are Metal function constants; the
   path-trace pipeline is specialised for the features the scene's materials use and cached.
+  Whether any material has a program is such a feature too (`UCR_FEATURE_MATERIAL_CODE`): the
+  interpreter's registers are an array indexed at run time, and a kernel that holds it is a fifth
+  to a third slower on Apple GPUs even where no path runs a program.
+  On Metal every OpenPBR function is inlined (a pragma around the include): the compiler keeps a
+  function with two call sites out of line, and a call costs an Apple GPU far more than the code
+  it saves. Path guiding, which evaluates the BSDF a second time, was twice as slow in a scene of
+  glass for it. The compiled kernels are two to three times the size. There the path tracer calls OpenPBR through
+  `ucr_openpbr_eval`, `_pdf` and `_sample`, which take a surface with neither coat nor fuzz
+  straight to the base lobes: OpenPBR nests fuzz over coat over the base and evaluates each layer
+  whatever its weight. The other backends have the fast BSDF below for such surfaces.
 - **Two BSDFs** behind the render setting `ucr:bsdf`, which the path tracer reaches through
   `kernel/closure/bsdf.h`. `reference` is Adobe's code as it comes and what is correct. `fast`,
   the default, is the reference's layers from the prepared BSDF up (prepare, coat, fuzz), compiled
@@ -1056,7 +1108,9 @@ Each has paid off elsewhere and is to be measured again on Metal:
 
 ## 13. Benchmarks
 
-A harness in `tools/bench` from the start:
+The harness is `tools/bench` with `ucr --bench` (docs/BENCHMARKS.md): the time of every sample on the
+GPU and on the host, what each part of the path tracer costs by leaving it out, and counts of what
+the paths do. What it is to grow into:
 
 - **Scenes**: the Khronos glTF sample models converted to USD, ALab, Kitchen Set, the MaterialX example
   materials, a large instancing scene, a many-lights scene, a volume scene.
@@ -1162,8 +1216,8 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 
 | # | Content | Done when |
 |---|---|---|
-| M0 | CMake project that builds against OpenUSD 26.08 (`~/deps/usd`, `~/deps/usd-onetbb`) and 26.11, plugin loads in usdview and usdcc, Metal toolchain installed, CI build | Delegate is listed and renders a constant colour |
-| | **State 2026-12-18:** builds against `usd-onetbb` (26.08) and `usd-26.11` with no warnings; listed and rendering through `usdrecord`, Metal and CPU giving identical pixels. Kernels compiled offline into `ucr_kernels.metallib`. `ucr:` settings from the active RenderSettings prim. Open: load in usdcc, CI | |
+| M0 | CMake project that builds against OpenUSD 26.08 and 26.11, plugin loads in usdview and usdcc, Metal toolchain installed, CI build | Delegate is listed and renders a constant colour |
+| | **State 2026-12-18:** builds against 26.08 (with oneTBB) and 26.11 with no warnings; listed and rendering through `usdrecord`, Metal and CPU giving identical pixels. Kernels compiled offline into `ucr_kernels.metallib`. `ucr:` settings from the active RenderSettings prim. Open: load in usdcc, CI | |
 | M1 | Meshes, instancing, camera, dome + distant lights, UsdPreviewSurface constants, `color`/`depth`/`primId` AOVs, GPU render buffer, progressive accumulation. Megakernel and wavefront drivers measured | Kitchen Set renders interactively in usdcc; driver choice made with numbers |
 | | **State 2026-12-18:** path-traced megakernel on Metal hardware ray tracing (one primitive acceleration structure per mesh, kept while the mesh is unchanged; instance acceleration structure rebuilt per scene change). Scene read from the terminal scene index by an observer (`src/hydra/sceneObserver.cpp`): meshes (triangulated, authored vertex/uniform/face-varying normals, smooth normals for subdivision surfaces), implicit surfaces via a scene index plugin, point instancers and native instances including nesting, invisible ids, visibility and guide/proxy purpose. UsdPreviewSurface, `ND_standard_surface` and `ND_open_pbr_surface` constants (a connected input takes its texture's fallback), displayColor otherwise. Dome (constant colour) and distant lights with UsdLux units. `color` (alpha is coverage), `depth`, `primId`, `instanceId`, `elementId`; progressive accumulation within a per-call time budget; `domeLightCameraVisibility`. Matches Storm's geometry, camera and instancing on `tests/scenes/m1_features.usda`; 40 000 instances of an 8 192-triangle mesh at 1920×1401: 3.97 ms per sample at up to 8 bounces on an M5 Pro. Kitchen Set through `usdrecord`: 1788 meshes (1462 unique in `Kitchen_set_instanced.usd`), 1280×934 at 2.2 ms per sample, same pixels on 26.08 and 26.11. Builds against 26.11 with no warnings. `ucr:` settings now come from the active RenderSettings prim via the scene globals (works on both versions; the Bprim alone did not). Open: Kitchen Set interactively in usdcc, GPU render buffer handoff, wavefront driver for the comparison, AOVs other than colour checked only through debug views (usdrecord writes colour alone), CPU backend shows the dome colour only (tracing is M7) | |
 | M2 | Material compiler: IR, bytecode, MSL generation, OpenPBR closure, textures with colour spaces, MaterialX stdlib nodes | MaterialX examples match the reference renders |
@@ -1189,9 +1243,8 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 1. **Minimum hardware.** Apple9+ only (M3 and later), or a Metal 3 path for M1/M2 without
    intersection function buffers and MetalFX denoising?
 2. **Name.** Working names: plugin `HdUcrRendererPlugin`, settings namespace `ucr`.
-3. **Moving usdcc to OpenUSD 26.11**, which brings oneTBB and the VFX Reference Platform 2025
-   libraries; which OpenColorIO version that pins (2.5 is needed for ACES 2.0) is not yet
-   checked. OIDN has to be added either way. usdcc owns the OpenUSD build.
+3. **OpenColorIO 2.5**, which ACES 2.0 needs: the OpenUSD 26.11 install has 2.4.2. OIDN has to be
+   added too. usdcc owns the OpenUSD build.
 4. **Working colour space default** (ACEScg vs lin_rec709), agreed with usdcc.
 5. **Repository**: public like usdcc, or private? Licence?
 
@@ -1238,8 +1291,8 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 - Hydra getting started guide: https://openusd.org/dev/api/_page__hydra__getting__started__guide.html
 - OpenUSD changelog: https://raw.githubusercontent.com/PixarAnimationStudios/OpenUSD/release/CHANGELOG.md
 - hdPrman Riley scene index observer (experimental): https://openusd.org/dev/api/class_hd_prman___riley_conversion_scene_index_plugin.html
-- Local headers: `~/deps/usd/include/pxr/imaging/hd/{renderer,rendererPlugin,renderDelegate,sceneIndexPluginRegistry,aov,renderBuffer,renderSettingsSchema,materialNetworkInterface}.h`, `hdsi/*`, `hdMtlx/hdMtlx.h`, `hdx/colorCorrectionTask.h`, `usd/usd/colorSpaceAPI.h`, `base/gf/colorSpace.h`
+- Local headers: `~/deps/usd-26.11/include/pxr/imaging/hd/{renderer,rendererPlugin,renderDelegate,sceneIndexPluginRegistry,aov,renderBuffer,renderSettingsSchema,materialNetworkInterface}.h`, `hdsi/*`, `hdMtlx/hdMtlx.h`, `hdx/colorCorrectionTask.h`, `usd/usd/colorSpaceAPI.h`, `base/gf/colorSpace.h`
 - UsdPreviewSurface spec: https://openusd.org/release/spec_usdpreviewsurface.html
 - Cryptomatte: https://github.com/Psyop/Cryptomatte ; Cycles accumulation: https://github.com/blender/cycles/blob/main/src/kernel/film/cryptomatte_passes.h
 - OCIO 2.5: https://opencolorio.readthedocs.io/en/latest/releases/ocio_2_5.html
-- Adobe OpenPBR BSDF: `~/deps/usd/include/openpbr/README.md`, https://github.com/adobe/openpbr-bsdf
+- Adobe OpenPBR BSDF: `src/third_party/openpbr/README.md`, https://github.com/adobe/openpbr-bsdf

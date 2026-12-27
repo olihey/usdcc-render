@@ -8,6 +8,10 @@
 #include <pxr/usd/usdGeom/pointInstancer.h>
 #include <pxr/usd/usdGeom/points.h>
 #include <pxr/usd/usdGeom/xform.h>
+#include <pxr/usd/usdSkel/animation.h>
+#include <pxr/usd/usdSkel/bindingAPI.h>
+#include <pxr/usd/usdSkel/root.h>
+#include <pxr/usd/usdSkel/skeleton.h>
 
 namespace {
 
@@ -116,6 +120,28 @@ int main()
         };
         compare("a subdivision surface", cage);
     }
+    // Its points come from a computation, not from the mesh: without one that is run there is no
+    // mesh at all, and the stills are as empty as the blurred image.
+    compare("a skinned mesh, one joint pulling its right side", [](const UsdStageRefPtr& stage) {
+        UsdSkelRoot::Define(stage, SdfPath("/Root"));
+        const VtTokenArray joints{TfToken("held"), TfToken("pulled")};
+        const VtMatrix4dArray identities{GfMatrix4d(1.0), GfMatrix4d(1.0)};
+        UsdSkelSkeleton skeleton = UsdSkelSkeleton::Define(stage, SdfPath("/Root/Skeleton"));
+        skeleton.CreateJointsAttr(VtValue(joints));
+        skeleton.CreateBindTransformsAttr(VtValue(identities));
+        skeleton.CreateRestTransformsAttr(VtValue(identities));
+        UsdSkelAnimation animation = UsdSkelAnimation::Define(stage, SdfPath("/Root/Animation"));
+        animation.CreateJointsAttr(VtValue(joints));
+        animation.CreateRotationsAttr(VtValue(VtQuatfArray{GfQuatf(1.0f), GfQuatf(1.0f)}));
+        animation.CreateScalesAttr(VtValue(VtVec3hArray{GfVec3h(1.0f), GfVec3h(1.0f)}));
+        animation.CreateTranslationsAttr().Set(VtVec3fArray{{0, 0, 0}, {-1, -1, 0}}, 0.0);
+        animation.GetTranslationsAttr().Set(VtVec3fArray{{0, 0, 0}, {2, 1.5f, 0}}, 2.0);
+        UsdSkelBindingAPI::Apply(skeleton.GetPrim()).CreateAnimationSourceRel().AddTarget(SdfPath("/Root/Animation"));
+        UsdSkelBindingAPI binding = UsdSkelBindingAPI::Apply(quad(stage, "/Root/Quad", 0.8f).GetPrim());
+        binding.CreateSkeletonRel().AddTarget(SdfPath("/Root/Skeleton"));
+        binding.CreateJointIndicesPrimvar(false, 1).Set(VtIntArray{0, 1, 1, 0});
+        binding.CreateJointWeightsPrimvar(false, 1).Set(VtFloatArray{1, 1, 1, 1});
+    });
     compare("a curve", [](const UsdStageRefPtr& stage) {
         UsdGeomBasisCurves curves = UsdGeomBasisCurves::Define(stage, SdfPath("/Curve"));
         curves.CreateCurveVertexCountsAttr(VtValue(VtIntArray{4}));

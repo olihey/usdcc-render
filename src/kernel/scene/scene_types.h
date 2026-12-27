@@ -84,14 +84,18 @@ struct UcrInstanceGpu
     // The light tree emitter of its first triangle when its material's emission is sampled
     // (triangle t is emitter emitterOffset + t); UCR_NO_EMITTER otherwise.
     uint32_t emitterOffset;
-    // Bit 0, and a bit for each light or shadow linking category it is in (UCR_LINK_*); also
-    // its instance mask in the acceleration structure.
+    // Bit 0, and a bit for each light or shadow linking category it is in (UCR_LINK_*); its instance
+    // mask in the acceleration structure is made of it.
     uint32_t linkMask;
     // Its transforms over the shutter (UcrSceneView::motion); 1 when it stays where it is.
     uint32_t motionKeys;
     uint32_t motionOffset;
-    uint32_t pad2;
+    uint32_t flags;  // UCR_INSTANCE_*
 };
+
+// What it covers of the camera's view is a hole in the image: no colour, alpha 0 (a render pass's
+// matte). All else meets it as it is. Volumes have it too (UcrVolumeGpu::flags).
+#define UCR_INSTANCE_MATTE 0x1u
 
 // Light linking: an instance's linkMask has UCR_LINK_EVERYONE and the bits of its categories;
 // a light reaches it, or it shadows a light, when their masks share a bit.
@@ -112,6 +116,7 @@ struct UcrInstanceGpu
 
 #define UCR_LIGHT_SHAPED 0x1u  // focus, cone or IES shaping applies
 #define UCR_LIGHT_IES 0x2u     // an IES profile in the light data (core/ies.h)
+#define UCR_LIGHT_CAMERA_HIDDEN 0x4u  // a dome camera rays do not see
 
 struct UcrLightGpu
 {
@@ -158,6 +163,10 @@ struct UcrLightGpu
 // emit in (a cone of normals round axis spread by thetaO, each emitting up to thetaE past its
 // normal; kept as cosines and sines) and their power.
 #define UCR_TREE_LEAF 0x80000000u
+#define UCR_TREE_END 0xffffffffu
+// More local lights than this are found through the light tree's bounds by the rays that pass
+// them; up to it, testing each costs less than the walk.
+#define UCR_LIGHTS_TESTED_IN_TURN 8u
 
 struct UcrLightTreeNodeGpu
 {
@@ -169,6 +178,11 @@ struct UcrLightTreeNodeGpu
     float sinThetaO;
     float cosThetaE;
     uint32_t child;  // internal: the left child, the right one follows; leaf: UCR_TREE_LEAF | emitter
+    // For the rays that look for the lights they pass (ucr_lights_along_ray): the node to go on with
+    // when this one's bounds are missed or its subtree is done, UCR_TREE_END after the last; and
+    // how many local lights (not triangles, which are geometry) are below it.
+    uint32_t skip;
+    uint32_t lights;
 };
 
 // What a leaf holds: a light, or a triangle of an emissive mesh with its emitted radiance.
@@ -206,6 +220,8 @@ struct UcrVolumeGpu
     int32_t primId;
     int32_t instanceId;
     uint32_t linkMask;
+    uint32_t flags;  // UCR_INSTANCE_*
+    uint32_t pad0;
 };
 
 // What the colour AOV shows instead of the rendered image, for checking the scene.
@@ -231,7 +247,9 @@ struct UcrVolumeGpu
 #define UCR_FRAME_CAPTURE 0x20u
 // Surfaces are shaded by the fast BSDF, not the reference one (kernel/closure/bsdf.h): the render
 // setting ucr:bsdf. For kernels that have both.
-#define UCR_FRAME_FAST_BSDF 0x40u
+#define UCR_FRAME_FAST_BSDF 0x80u
+// Something is hidden from the camera: its rays only meet what has UCR_LINK_EVERYONE.
+#define UCR_FRAME_CAMERA_MASK 0x40u
 
 // The path guiding grid (kernel/integrator/guiding.h): cells of the hash table and the
 // direction bins of each (16 x 16 over the sphere).

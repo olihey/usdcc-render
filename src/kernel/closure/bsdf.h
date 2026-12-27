@@ -24,6 +24,7 @@
 #include "kernel/closure/wavelength.h"
 #include "kernel/material/material_types.h"
 #include "kernel/scene/scene_types.h"
+#include "kernel/util/bench.h"
 #include "kernel/util/math.h"
 
 #if defined(__METAL_VERSION__) && !defined(UCR_BSDF_ONE)
@@ -59,6 +60,10 @@ struct UcrClosureQuery
     float lightDiffuse, lightSpecular;  // the light's multipliers
     ucr_float3 u;
     uint32_t wanted;  // UCR_CLOSURE_*
+#if defined(UCR_TARGET_METAL)
+    float benchOne;  // ucr_bench_one, ucr_bench_runs and ucr_bench_always (kernel/util/bench.h)
+    bool benchRuns, benchAlways;
+#endif
 };
 struct UcrClosureResult
 {
@@ -75,7 +80,10 @@ struct UcrClosureResult
 // The reference, over the parts the scene has.
 #define UCR_CLOSURE_FN ucr_device_fn
 #if defined(__METAL_VERSION__)
+// Inlined, as OpenPBR is (kernel/closure/openpbr.h says why).
+#pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
 #include "kernel/closure/closure_call.h"
+#pragma clang attribute pop
 #else
 namespace ucr_reference {
 #include "kernel/closure/closure_call.h"

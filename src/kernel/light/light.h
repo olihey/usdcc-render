@@ -22,6 +22,7 @@ constant bool ucr_feature_local_lights_fc [[function_constant(4)]];
 constant bool ucr_feature_dome_texture_fc [[function_constant(5)]];
 constant bool ucr_feature_emitters_fc [[function_constant(6)]];
 constant bool ucr_feature_cutouts_fc [[function_constant(7)]];
+constant bool ucr_feature_light_walk_fc [[function_constant(19)]];
 constant bool ucr_feature_local_lights =
     is_function_constant_defined(ucr_feature_local_lights_fc) ? ucr_feature_local_lights_fc : true;
 constant bool ucr_feature_dome_texture =
@@ -30,6 +31,8 @@ constant bool ucr_feature_emitters =
     is_function_constant_defined(ucr_feature_emitters_fc) ? ucr_feature_emitters_fc : true;
 constant bool ucr_feature_cutouts =
     is_function_constant_defined(ucr_feature_cutouts_fc) ? ucr_feature_cutouts_fc : true;
+constant bool ucr_feature_light_walk =
+    is_function_constant_defined(ucr_feature_light_walk_fc) ? ucr_feature_light_walk_fc : true;
 #else
 #ifndef ucr_feature_local_lights
 #define ucr_feature_local_lights true
@@ -42,6 +45,9 @@ constant bool ucr_feature_cutouts =
 #endif
 #ifndef ucr_feature_cutouts
 #define ucr_feature_cutouts true
+#endif
+#ifndef ucr_feature_light_walk
+#define ucr_feature_light_walk true
 #endif
 #endif
 // What the kernels OptiX compiles for a scene leave out besides (UCR_FEATURE_LIGHT_*).

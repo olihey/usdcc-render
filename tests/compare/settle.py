@@ -3,7 +3,7 @@
 time, for each stage, as `interactive_test --settle` prints it. This is what the phases of
 docs/CONVERGENCE_PLAN.md are judged by.
 
-  settle.py --build build-26.11 [--against other/plugin/usd] [--references dir] \\
+  settle.py --build build [--against other/plugin/usd] [--references dir] \\
       tests/scenes/m3_lights.usda "tests/scenes/denoise_hard.usda --lens --time 1" ...
 
 Words after a stage's path are options of interactive_test for that stage. --against measures another build's

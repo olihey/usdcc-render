@@ -116,6 +116,7 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Glossy filter (0 = off)", HdUcrSettingsTokens->glossyFilter, VtValue(1.0f)},
         {"Path guiding", HdUcrSettingsTokens->pathGuiding, VtValue(false)},
         {"BSDF (reference, fast)", HdUcrSettingsTokens->bsdf, VtValue(bsdf)},
+        {"Deep bounces in a pass of their own (faster, same image)", HdUcrSettingsTokens->deepPass, VtValue(true)},
         {"Motion blur (as the camera's shutter)", HdUcrSettingsTokens->motionBlur, VtValue(true)},
         {"Depth of field (as the camera's f-stop and focus distance)", HdUcrSettingsTokens->depthOfField, VtValue(true)},
         {"Edge length of refined surfaces in pixels (0 = as the complexity)", HdUcrSettingsTokens->edgePixels,
@@ -175,6 +176,8 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     stats["denoisedSamples"] = VtValue(int(progress.denoisedSamples));
     if (progress.aovMetadata)
         stats["aovMetadata"] = VtValue(*progress.aovMetadata);
+    if (progress.bench)
+        stats["bench"] = VtValue(*progress.bench);
     if (progress.capture)
     {
         stats["interactiveCapture"] = VtValue(*progress.capture);

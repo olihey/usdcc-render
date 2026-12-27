@@ -1,0 +1,67 @@
+#usda 1.0
+(
+    doc = "The Kitchen Set from inside with the lights a shot would have: a sun through the windows, a lamp, and two soft boxes. Light sampling and shadow rays in production geometry. tools/bench/run.py fills in where the asset is."
+    metersPerUnit = 0.01
+    upAxis = "Z"
+    subLayers = [@{asset}@]
+)
+
+def Camera "BenchCamera"
+{
+    float2 clippingRange = (1, 100000)
+    float focalLength = 20
+    float horizontalAperture = 36
+    float verticalAperture = 20.25
+    double3 xformOp:translate = (330, -230, 170)
+    float3 xformOp:rotateXYZ = (80, 0, 50)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+}
+
+def Xform "BenchLights"
+{
+    def DomeLight "Sky"
+    {
+        color3f inputs:color = (0.6, 0.75, 1)
+        float inputs:intensity = 0.4
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:angle = 1
+        float inputs:intensity = 6
+        bool inputs:normalize = 1
+        color3f inputs:color = (1, 0.92, 0.8)
+        float3 xformOp:rotateXYZ = (50, 0, 115)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def SphereLight "Lamp"
+    {
+        float inputs:radius = 8
+        float inputs:intensity = 60
+        color3f inputs:color = (1, 0.85, 0.6)
+        double3 xformOp:translate = (60, -40, 255)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def RectLight "SoftBoxDoor"
+    {
+        float inputs:width = 150
+        float inputs:height = 150
+        float inputs:intensity = 4
+        double3 xformOp:translate = (340, -100, 200)
+        float3 xformOp:rotateXYZ = (70, 0, 90)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def RectLight "SoftBoxFront"
+    {
+        float inputs:width = 200
+        float inputs:height = 120
+        float inputs:intensity = 3
+        color3f inputs:color = (0.8, 0.9, 1)
+        double3 xformOp:translate = (100, -245, 220)
+        float3 xformOp:rotateXYZ = (65, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+}

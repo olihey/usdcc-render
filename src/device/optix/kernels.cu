@@ -36,10 +36,12 @@ static __forceinline__ __device__ unsigned int ucr_optix_features();  // of ucr_
 #define ucr_feature_light_type(type) UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_TYPE(type))
 #define ucr_feature_light_shaping UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_SHAPING)
 #define ucr_feature_light_links UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_LINKS)
+#define ucr_feature_camera_visibility UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_LINKS)
 #define ucr_feature_light_response UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_RESPONSE)
 #define ucr_feature_solids UCR_OPTIX_HAS(UCR_FEATURE_SOLIDS)
 #define ucr_feature_hair UCR_OPTIX_HAS(UCR_FEATURE_HAIR)
-#define ucr_feature_programs UCR_OPTIX_HAS(UCR_FEATURE_PROGRAMS)
+#define ucr_feature_material_code UCR_OPTIX_HAS(UCR_FEATURE_MATERIAL_CODE)
+#define ucr_feature_light_walk UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_WALK)
 // A scene's own kernels are for frames with AOVs or for those without (OptixDevice::variant), and do
 // not look: with a frame that may be null carried across the traces, OptiX 621.47 compiled kernels that
 // took it for null in some samples, whose light was then in no AOV.

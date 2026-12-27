@@ -31,6 +31,7 @@ class HdCamera;
     ((clampIndirect, "ucr:clampIndirect")) \
     ((fireflyReweight, "ucr:fireflyReweight")) \
     ((glossyFilter, "ucr:glossyFilter"))  \
+    ((deepPass, "ucr:deepPass")) \
     ((pathGuiding, "ucr:pathGuiding"))    \
     ((bsdf, "ucr:bsdf"))                  \
     ((seed, "ucr:seed"))                  \
@@ -135,6 +136,7 @@ public:
         std::shared_ptr<const VtDictionary> aovMetadata;  // null without any
         double denoiseMs = 0.0;
         uint32_t denoisedSamples = 0;  // of the denoised image that is shown; 0 without one
+        std::shared_ptr<const VtDictionary> bench;  // a benchmark's times and counts; null otherwise
         // ucr:interactiveCapture: the last interactive frame as it was traced
         // (ucr::InteractiveCaptureView), UCR_INTERACTIVE_CAPTURE_FLOATS a pixel, ids as floats.
         std::shared_ptr<const VtFloatArray> capture;
