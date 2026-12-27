@@ -16,6 +16,7 @@
 #include "kernel/closure/wavelength.h"
 #include "kernel/compat/compat.h"
 #include "kernel/film/aov.h"
+#include "kernel/film/film_types.h"
 #include "kernel/integrator/cache.h"
 #include "kernel/integrator/guiding.h"
 #include "kernel/integrator/reuse.h"
@@ -105,6 +106,11 @@ struct UcrPrimaryAovs
     // is not the sample.
     bool mayGather;
     bool gathered;
+    // Depth and ids go to the film, at pixel, where the camera ray hits (ucr_write_first_hit): kept until the
+    // path ends, every sample of a GPU would carry them through all its bounces, and one writes them.
+    // Without a film they are left here.
+    ucr_private const UcrFilm* film;
+    uint32_t pixel;
     float depth;  // clip-space depth mapped to [0, 1]; 1 where nothing is hit
     int32_t primId;
     int32_t instanceId;
@@ -121,6 +127,24 @@ struct UcrPrimaryAovs
     float specularHitDistance;  // how far what the first surface reflects is; 0 if it scatters
     float noiseFree;  // 1 where one sample shows all there is: the dome, surfaces that only glow
 };
+
+// Depth and ids of what the camera sees.
+ucr_device_fn void ucr_write_first_hit(ucr_private UcrPrimaryAovs& aovs, float depth, int32_t primId,
+                                       int32_t instanceId, int32_t elementId)
+{
+    if (aovs.film)
+    {
+        aovs.film->depth[aovs.pixel] = depth;
+        aovs.film->primId[aovs.pixel] = primId;
+        aovs.film->instanceId[aovs.pixel] = instanceId;
+        aovs.film->elementId[aovs.pixel] = elementId;
+        return;
+    }
+    aovs.depth = depth;
+    aovs.primId = primId;
+    aovs.instanceId = instanceId;
+    aovs.elementId = elementId;
+}
 
 // The share of white light from everywhere a GGX lobe of normal reflectance f0 sends to the
 // viewer (Karis' fit, "Physically Based Shading on Mobile").
@@ -843,6 +867,7 @@ ucr_device_fn bool ucr_light_on_ray(ucr_private const UcrSceneView& scene, ucr_p
 {
     t = 0.0f;
     pdf = 0.0f;
+    L = ucr_make_float3(0.0f, 0.0f, 0.0f);  // on every way through, as UcrLightSample in ucr_shade_hit
     // Light linking; a shadow-linked light is left to next event estimation, whose shadow
     // rays see only the instances that shadow it, unless that cannot sample the direction.
     if (ucr_feature_light_links &&
@@ -2009,9 +2034,14 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
         // traced once the BSDF is no longer needed, so its large state is not live across a
         // ray query.
         float pickPdf = 0.0f, reciprocal = 0.0f;  // of the light for the weight against BSDF rays, and of the sample
+        // Set whether or not a light is sampled: what is set on some ways through a bounce alone, a compiler
+        // keeps from the bounce before, and a thread carries it across the ray.
         UcrLightSample ls;
         ls.pdf = 0.0f;
         ls.delta = false;
+        ls.distance = UCR_LIGHT_INFINITE;
+        ls.direction = ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
+        ls.diffuse = ls.specular = 1.0f;
         if (!last && params.infiniteLightCount + params.emitterCount > 0u && !ucr_ablated(UCR_ABLATE_NO_NEE))
         {
             path.rng.dimension = bounceBase + 0u;
@@ -2415,14 +2445,15 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         aovs.alpha = s.alpha;
         rayDiff.valid = false;
         path.primary = false;
-        ucr_rng_drop_blue_noise(path.rng);
     }
 
     while (path.bounce <= params.maxBounces)
     {
         // Screen-space blue noise only correlates on primary/first-bounce surfaces; drop the
         // table lookup on deeper bounces to avoid L1 cache pressure without losing quality.
-        if (path.bounce == 2u)
+        // From the sample's own state each time: changed once and kept, a thread would carry it.
+        path.rng = rng;
+        if (path.bounce >= 2u)
             ucr_rng_drop_blue_noise(path.rng);
         if (ucr_ablated(UCR_SURVIVORS_LIST) && path.bounce == UCR_SURVIVOR_BOUNCE && aovs.mayGather && !path.inVolume &&
             !path.hasRgbWavelengths && path.segmentStart == 0.0f && !(ucr_feature_aovs && seen.guides.on))
@@ -2456,6 +2487,10 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         const uint32_t bounceBase = 16u + path.bounce * 16u;
         UCR_STAT_AT(ucr_stats_of(tracer), rays, path.bounce);
         const uint32_t rayMask = path.primary ? cameraMask : UCR_LINK_ALL;
+        // Where the path was last is for lights at a place. (The normal is for distant ones as well, which
+        // share the samples with a dome by it.)
+        if (!ucr_feature_local_lights && !ucr_feature_emitters)
+            path.scatterPoint = ucr_make_float3(0.0f, 0.0f, 0.0f);
         UcrHit hit = tracer.intersect(path.origin, path.direction, UCR_RAY_FAR, rayMask);
         if (ucr_ablated(UCR_TWICE_TRACE) && ucr_bench_runs(params))
         {
@@ -2525,10 +2560,8 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 if (writeAovs)
                 {
                     float clipW = 1.0f;
-                    aovs.depth =
-                        clamp(0.5f * ucr_transform_point_rows(params.worldToClip, at, clipW).z + 0.5f, 0.0f, 1.0f);
-                    aovs.primId = medium.primId;
-                    aovs.instanceId = medium.instanceId;
+                    const float z = ucr_transform_point_rows(params.worldToClip, at, clipW).z;
+                    ucr_write_first_hit(aovs, clamp(0.5f * z + 0.5f, 0.0f, 1.0f), medium.primId, medium.instanceId, -1);
                 }
                 if (ucr_feature_interactive)
                 {
@@ -2717,11 +2750,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             {
                 float clipW = 1.0f;
                 const ucr_float3 clip = ucr_transform_point_rows(params.worldToClip, path.scatterPoint, clipW);
-                aovs.depth = clamp(0.5f * clip.z + 0.5f, 0.0f, 1.0f);
                 const UcrInstanceGpu inst = scene.instances[hit.instance];
-                aovs.primId = inst.primId;
-                aovs.instanceId = inst.instanceId;
-                aovs.elementId = scene.meshes[inst.mesh].faceIds[hit.primitive];
+                ucr_write_first_hit(aovs, clamp(0.5f * clip.z + 0.5f, 0.0f, 1.0f), inst.primId, inst.instanceId,
+                                    scene.meshes[inst.mesh].faceIds[hit.primitive]);
             }
         }
         if (becomes == UCR_HIT_SHOWN)

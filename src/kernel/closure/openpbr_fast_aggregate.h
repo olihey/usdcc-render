@@ -75,6 +75,14 @@ ucr_device_fn bool ucr_fast_has_colour(const vec3 colour)
 
 // What the reference's prepare calls for each lobe, with the reference's arguments.
 
+// A lobe the material does not have, which nothing reads. It is set all the same: what a bounce sets on some
+// ways through alone, a compiler keeps from the bounce before, and a thread carries it across the ray.
+template <typename Lobe>
+ucr_device_fn void ucr_fast_no_lobe(Lobe& lobe)
+{
+    lobe = Lobe{};
+}
+
 ucr_device_fn void openpbr_initialize_lobe(UcrFastDielectricMmsLobe& lobe, const vec3 normal_ff, const vec3 view_direction,
                                            const float alpha, const float eta_t_over_eta_i, const vec3 scale_refl,
                                            const vec3 scale_trans)
@@ -82,6 +90,8 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastDielectricMmsLobe& lobe, const
     lobe.present = ucr_fast_has_colour(scale_refl) || ucr_fast_has_colour(scale_trans);
     if (lobe.present)
         openpbr_initialize_lobe(lobe.lobe, normal_ff, view_direction, alpha, eta_t_over_eta_i, scale_refl, scale_trans);
+    else
+        ucr_fast_no_lobe(lobe.lobe);
 }
 
 ucr_device_fn void openpbr_initialize_lobe(UcrFastMetalMmsLobe& lobe, const vec3 normal_ff, const vec3 view_direction,
@@ -90,6 +100,8 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastMetalMmsLobe& lobe, const vec3
     lobe.present = ucr_fast_has_colour(scale);
     if (lobe.present)
         openpbr_initialize_lobe(lobe.lobe, normal_ff, view_direction, alpha, scale);
+    else
+        ucr_fast_no_lobe(lobe.lobe);
 }
 
 ucr_device_fn void openpbr_initialize_lobe(UcrFastDiffuseLobe& lobe, const vec3 normal_ff, const vec3 view_direction,
@@ -100,6 +112,8 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastDiffuseLobe& lobe, const vec3 
     if (lobe.present)
         openpbr_initialize_lobe(lobe.lobe, normal_ff, view_direction, diffuse_albedo, diffuse_roughness, specular_alpha,
                                 specular_eta_t_over_eta_i);
+    else
+        ucr_fast_no_lobe(lobe.lobe);
 }
 
 ucr_device_fn void openpbr_initialize_lobe(UcrFastThinWallSpecularTransLobe& lobe, const vec3 normal_ff,
@@ -109,6 +123,8 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastThinWallSpecularTransLobe& lob
     lobe.present = UCR_OPENPBR_FEATURE_ThinWalled && ucr_fast_has_colour(trans_color);
     if (lobe.present)
         openpbr_initialize_lobe(lobe.lobe, normal_ff, microfacet_distr, trans_color);
+    else
+        ucr_fast_no_lobe(lobe.lobe);
 }
 
 ucr_device_fn void openpbr_initialize_lobe(UcrFastThinWallDiffuseTransLobe& lobe, const vec3 normal_ff,
@@ -120,6 +136,8 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastThinWallDiffuseTransLobe& lobe
     if (lobe.present)
         openpbr_initialize_lobe(lobe.lobe, normal_ff, view_direction, diffuse_albedo, diffuse_roughness, specular_alpha,
                                 specular_eta_t_over_eta_i);
+    else
+        ucr_fast_no_lobe(lobe.lobe);
 }
 
 // The specular lobe is always there. The others are there by the parts the kind of material has
