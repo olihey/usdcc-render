@@ -37,6 +37,47 @@
 // rounded ones take longer.
 #define ucr_fast_sqrt(x) __nvvm_sqrt_approx_f(x)
 #define ucr_fast_rsqrt(x) __nvvm_rsqrt_approx_f(x)
+// CUDA's sin and cos bring the code that reduces huge angles with every use, and seven words of a thread's
+// memory for it. These are the same steps with the same numbers without that code, so to the bit the same
+// up to 105615, and of no use beyond; the angles here are a few turns. The names are taken over as macros,
+// for the vendored sources use them too; of a call only, so std::sin stays.
+__forceinline__ float ucr_sine_of_quarter(float x, int more)
+{
+    const int turns = __float2int_rn(x * __int_as_float(0x3f22f983));  // quarter turns, by 2 / pi
+    const float t = float(turns);
+    float r = fmaf(t, __int_as_float(0xbfc90fda), x);  // less pi / 2 each, in three parts
+    r = fmaf(t, __int_as_float(0xb3a22168), r);
+    r = fmaf(t, __int_as_float(0xa7c234c5), r);
+    const int quarter = turns + more;
+    const bool cosine = (quarter & 1) != 0;
+    const float s = r * r, first = cosine ? 1.0f : r;
+    float p = cosine ? fmaf(__int_as_float(0x37cbac00), s, __int_as_float(0xbab607ed)) : __int_as_float(0xb94d4153);
+    p = fmaf(p, s, cosine ? __int_as_float(0x3d2aaabb) : __int_as_float(0x3c0885e4));
+    p = fmaf(p, s, cosine ? __int_as_float(0xbeffffff) : __int_as_float(0xbe2aaaa8));
+    p = fmaf(p, fmaf(s, first, 0.0f), first);
+    return (quarter & 2) != 0 ? fmaf(p, -1.0f, 0.0f) : p;
+}
+__forceinline__ float ucr_sin(float x)
+{
+    return ucr_sine_of_quarter(x, 0);
+}
+__forceinline__ float ucr_cos(float x)
+{
+    return ucr_sine_of_quarter(x, 1);
+}
+__forceinline__ vec3 ucr_sin(vec3 v)
+{
+    return vec3(ucr_sin(v.x), ucr_sin(v.y), ucr_sin(v.z));
+}
+__forceinline__ vec3 ucr_cos(vec3 v)
+{
+    return vec3(ucr_cos(v.x), ucr_cos(v.y), ucr_cos(v.z));
+}
+#define sin(x) ucr_sin(x)
+#define cos(x) ucr_cos(x)
+// Of an angle of any size, which a material's program may ask for.
+#define ucr_wide_sin(x) sinf(x)
+#define ucr_wide_cos(x) cosf(x)
 #define ucr_global
 #define ucr_constant const
 #define ucr_private

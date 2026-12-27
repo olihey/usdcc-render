@@ -44,6 +44,7 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 | `optix_curves_test` … `optix_volume_test` | the feature tests on OptiX, beside the `cpu_*` ones | `gpu` |
 | `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs, with exact division and square roots | `gpu` |
 | `cuda_parity_approximate_test` | the same with the approximate ones OptiX renders with (Floating point, below) | `gpu` |
+| `kernel_stack_test` | the kernels OptiX compiles for a scene keep nothing on a thread's stack; compiles, but runs nothing on a GPU | |
 
 `ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s Windows and
 `linux-x64` rows run on GitHub's runners, which build the OptiX kernels but cannot run them, and all
@@ -182,6 +183,14 @@ such a change takes the CPU's anywhere from 0.12 to 0.95.
 So `cuda_parity_test` compiles the functions with exact division, which tests that both sides have the
 same mathematics, and `cuda_parity_approximate_test` as they are rendered with. The second leaves out up
 to 2% of the evaluations as ill-conditioned, by the test above, and holds the rest to the same limits.
+
+Numbers below 1.2e-38 are zero on OptiX (`--ftz=true`; `UCR_CUDA_DENORMALS` keeps them), as fast math has
+them on Metal. The CPU keeps them. `cuda_parity_test` keeps them too, with the exact division.
+
+`sin` and `cos` on OptiX are CUDA's without its reduction of angles beyond 105615 (`kernel/compat/cuda.h`),
+to the bit the same below. A material's own sine and cosine nodes, whose angles may be of any size, have
+CUDA's. (`sinpi` of the angle over π rounds once more, and `cuda_parity_test` failed with it: 0.31% of the
+OpenPBR evaluations were more than 1e-4 off.)
 
 Comparing backends does not see an error they share. `light_sampling_test` compares the solid angles of
 lights, from 1 sr to 1e-9 sr, with double precision, and `light_test` rendered irradiance with sums done by

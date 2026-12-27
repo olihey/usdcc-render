@@ -13,6 +13,9 @@ using namespace metal;
 // As kernel/compat/cuda.h has them.
 #define ucr_fast_sqrt(x) sqrt(x)
 #define ucr_fast_rsqrt(x) (1.0f / sqrt(x))
+// Sine and cosine of an angle of any size, which a material's program may ask for (compat/cuda.h).
+#define ucr_wide_sin(x) sin(x)
+#define ucr_wide_cos(x) cos(x)
 #define ucr_global device
 #define ucr_constant constant
 #define ucr_private thread

@@ -143,8 +143,8 @@ ucr_device_fn float ucr_mat_unary(uint32_t op, float x)
     case UCR_OP_SQRT: return sqrt(x);
     case UCR_OP_EXP: return exp(x);
     case UCR_OP_LN: return log(x);
-    case UCR_OP_SIN: return sin(x);
-    case UCR_OP_COS: return cos(x);
+    case UCR_OP_SIN: return ucr_wide_sin(x);
+    case UCR_OP_COS: return ucr_wide_cos(x);
     case UCR_OP_TAN: return tan(x);
     case UCR_OP_ASIN: return asin(x);
     case UCR_OP_ACOS: return acos(x);
@@ -242,9 +242,12 @@ ucr_device_inline_fn void ucr_material_step(uint32_t op, uint32_t w, uint32_t d,
     {
         const float x = r[a][0], y = r[b][0];
         const bool take = op == UCR_OP_SELECT_GT ? x > y : (op == UCR_OP_SELECT_GE ? x >= y : x == y);
-        const uint32_t s = take ? c : e;
+        // Both values, then one of them: a register chosen at run time would put them all in memory.
         for (uint32_t k = 0; k < 4; ++k)
-            t[k] = r[s][k];
+        {
+            const float yes = r[c][k], no = r[e][k];
+            t[k] = take ? yes : no;
+        }
         break;
     }
     case UCR_OP_DOT:
