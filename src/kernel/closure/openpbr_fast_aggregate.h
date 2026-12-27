@@ -207,75 +207,15 @@ ucr_device_fn OpenPBR_BsdfLobeType openpbr_get_lobe_type(const OpenPBR_Aggregate
     return result;
 }
 
-// The value and the pdf of every lobe but one (skip: its index, or none), added to what is there.
-// One walk for the two, which the sampling below wants together.
-ucr_device_fn void ucr_fast_add_lobes(const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
-                                      const vec3 light_direction, const int skip, const bool with_value,
-                                      const bool with_pdf, OpenPBR_DiffuseSpecular& value, float& pdf)
+// Whether the material has a lobe, by its index: one that is not there weighs nothing and is not picked,
+// but for rounding.
+ucr_device_fn bool ucr_fast_has_lobe(const OpenPBR_AggregateLobe& lobe, const int index)
 {
-    if (skip != OpenPBR_SpecularLobeIndex)
-    {
-        if (with_value)
-            value = openpbr_add_diffuse_specular(
-                value, openpbr_calculate_lobe_value(lobe.specular_lobe, view_direction, light_direction));
-        if (with_pdf)
-            pdf += lobe.lobe_weights[OpenPBR_SpecularLobeIndex] *
-                   openpbr_calculate_lobe_pdf(lobe.specular_lobe, view_direction, light_direction);
-    }
-    if (UCR_FAST_DIELECTRIC_MMS(lobe) && skip != OpenPBR_DielectricMMSLobeIndex)
-    {
-        if (with_value)
-            value = openpbr_add_diffuse_specular(
-                value, openpbr_calculate_lobe_value(lobe.dielectric_mms_lobe.lobe, view_direction, light_direction));
-        if (with_pdf)
-            pdf += lobe.lobe_weights[OpenPBR_DielectricMMSLobeIndex] *
-                   openpbr_calculate_lobe_pdf(lobe.dielectric_mms_lobe.lobe, view_direction, light_direction);
-    }
-    if (UCR_FAST_METAL_MMS(lobe) && skip != OpenPBR_MetalMMSLobeIndex)
-    {
-        if (with_value)
-            value = openpbr_add_diffuse_specular(
-                value, openpbr_calculate_lobe_value(lobe.metal_mms_lobe.lobe, view_direction, light_direction));
-        if (with_pdf)
-            pdf += lobe.lobe_weights[OpenPBR_MetalMMSLobeIndex] *
-                   openpbr_calculate_lobe_pdf(lobe.metal_mms_lobe.lobe, view_direction, light_direction);
-    }
-    if (lobe.diffuse_lobe.present && skip != OpenPBR_DiffuseLobeIndex)
-    {
-        if (with_value)
-            value = openpbr_add_diffuse_specular(
-                value, openpbr_calculate_lobe_value(lobe.diffuse_lobe.lobe, view_direction, light_direction));
-        if (with_pdf)
-            pdf += lobe.lobe_weights[OpenPBR_DiffuseLobeIndex] *
-                   openpbr_calculate_lobe_pdf(lobe.diffuse_lobe.lobe, view_direction, light_direction);
-    }
-    if (UCR_FAST_THIN_WALL(lobe.thin_wall_specular_trans_lobe) && skip != OpenPBR_ThinWallSpecularTransLobeIndex)
-    {
-        if (with_value)
-            value = openpbr_add_diffuse_specular(
-                value, openpbr_calculate_lobe_value(lobe.thin_wall_specular_trans_lobe.lobe, view_direction, light_direction));
-        if (with_pdf)
-            pdf += lobe.lobe_weights[OpenPBR_ThinWallSpecularTransLobeIndex] *
-                   openpbr_calculate_lobe_pdf(lobe.thin_wall_specular_trans_lobe.lobe, view_direction, light_direction);
-    }
-    if (UCR_FAST_THIN_WALL(lobe.thin_wall_diffuse_trans_lobe) && skip != OpenPBR_ThinWallDiffuseTransLobeIndex)
-    {
-        if (with_value)
-            value = openpbr_add_diffuse_specular(
-                value, openpbr_calculate_lobe_value(lobe.thin_wall_diffuse_trans_lobe.lobe, view_direction, light_direction));
-        if (with_pdf)
-            pdf += lobe.lobe_weights[OpenPBR_ThinWallDiffuseTransLobeIndex] *
-                   openpbr_calculate_lobe_pdf(lobe.thin_wall_diffuse_trans_lobe.lobe, view_direction, light_direction);
-    }
-}
-
-ucr_device_fn OpenPBR_DiffuseSpecular openpbr_calculate_lobe_value(const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
-                                                                   const vec3 light_direction)
-{
-    OpenPBR_DiffuseSpecular result = openpbr_make_zero_diffuse_specular();
-    float unused = 0.0f;
-    ucr_fast_add_lobes(lobe, view_direction, light_direction, OpenPBR_InvalidLobeIndex, true, false, result, unused);
-    return result;
+    return index == OpenPBR_SpecularLobeIndex || (index == OpenPBR_DielectricMMSLobeIndex && UCR_FAST_DIELECTRIC_MMS(lobe)) ||
+           (index == OpenPBR_MetalMMSLobeIndex && UCR_FAST_METAL_MMS(lobe)) ||
+           (index == OpenPBR_DiffuseLobeIndex && lobe.diffuse_lobe.present) ||
+           (index == OpenPBR_ThinWallSpecularTransLobeIndex && UCR_FAST_THIN_WALL(lobe.thin_wall_specular_trans_lobe)) ||
+           (index == OpenPBR_ThinWallDiffuseTransLobeIndex && UCR_FAST_THIN_WALL(lobe.thin_wall_diffuse_trans_lobe));
 }
 
 ucr_device_fn float openpbr_estimate_lobe_contribution(const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
@@ -287,80 +227,94 @@ ucr_device_fn float openpbr_estimate_lobe_contribution(const OpenPBR_AggregateLo
     return result;
 }
 
+// The value and the pdf of all the lobes, or one of the two; what is not asked for is zero.
+ucr_device_fn void ucr_fast_value_and_pdf(const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
+                                          const vec3 light_direction, const bool with_value, const bool with_pdf,
+                                          OpenPBR_DiffuseSpecular& value, float& pdf)
+{
+    value = openpbr_make_zero_diffuse_specular();
+    pdf = 0.0f;
+    if (with_value)
+        value = openpbr_add_diffuse_specular(
+            value, openpbr_calculate_lobe_value(lobe.specular_lobe, view_direction, light_direction));
+    if (with_pdf)
+        pdf += lobe.lobe_weights[OpenPBR_SpecularLobeIndex] *
+               openpbr_calculate_lobe_pdf(lobe.specular_lobe, view_direction, light_direction);
+    if (UCR_FAST_DIELECTRIC_MMS(lobe))
+    {
+        if (with_value)
+            value = openpbr_add_diffuse_specular(
+                value, openpbr_calculate_lobe_value(lobe.dielectric_mms_lobe.lobe, view_direction, light_direction));
+        if (with_pdf)
+            pdf += lobe.lobe_weights[OpenPBR_DielectricMMSLobeIndex] *
+                   openpbr_calculate_lobe_pdf(lobe.dielectric_mms_lobe.lobe, view_direction, light_direction);
+    }
+    if (UCR_FAST_METAL_MMS(lobe))
+    {
+        if (with_value)
+            value = openpbr_add_diffuse_specular(
+                value, openpbr_calculate_lobe_value(lobe.metal_mms_lobe.lobe, view_direction, light_direction));
+        if (with_pdf)
+            pdf += lobe.lobe_weights[OpenPBR_MetalMMSLobeIndex] *
+                   openpbr_calculate_lobe_pdf(lobe.metal_mms_lobe.lobe, view_direction, light_direction);
+    }
+    if (lobe.diffuse_lobe.present)
+    {
+        if (with_value)
+            value = openpbr_add_diffuse_specular(
+                value, openpbr_calculate_lobe_value(lobe.diffuse_lobe.lobe, view_direction, light_direction));
+        if (with_pdf)
+            pdf += lobe.lobe_weights[OpenPBR_DiffuseLobeIndex] *
+                   openpbr_calculate_lobe_pdf(lobe.diffuse_lobe.lobe, view_direction, light_direction);
+    }
+    if (UCR_FAST_THIN_WALL(lobe.thin_wall_specular_trans_lobe))
+    {
+        if (with_value)
+            value = openpbr_add_diffuse_specular(
+                value, openpbr_calculate_lobe_value(lobe.thin_wall_specular_trans_lobe.lobe, view_direction, light_direction));
+        if (with_pdf)
+            pdf += lobe.lobe_weights[OpenPBR_ThinWallSpecularTransLobeIndex] *
+                   openpbr_calculate_lobe_pdf(lobe.thin_wall_specular_trans_lobe.lobe, view_direction, light_direction);
+    }
+    if (UCR_FAST_THIN_WALL(lobe.thin_wall_diffuse_trans_lobe))
+    {
+        if (with_value)
+            value = openpbr_add_diffuse_specular(
+                value, openpbr_calculate_lobe_value(lobe.thin_wall_diffuse_trans_lobe.lobe, view_direction, light_direction));
+        if (with_pdf)
+            pdf += lobe.lobe_weights[OpenPBR_ThinWallDiffuseTransLobeIndex] *
+                   openpbr_calculate_lobe_pdf(lobe.thin_wall_diffuse_trans_lobe.lobe, view_direction, light_direction);
+    }
+    const float total_weight = openpbr_estimate_lobe_contribution(lobe, view_direction, vec3(1.0f));
+    pdf = total_weight > 0.0f ? pdf / total_weight : 0.0f;
+}
+
+// What the reference's layers above name of an aggregate. The fast BSDF asks it for both at once, and
+// samples without them (kernel/closure/openpbr_fast_sample.h).
+ucr_device_fn OpenPBR_DiffuseSpecular openpbr_calculate_lobe_value(const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
+                                                                   const vec3 light_direction)
+{
+    OpenPBR_DiffuseSpecular value;
+    float unused;
+    ucr_fast_value_and_pdf(lobe, view_direction, light_direction, true, false, value, unused);
+    return value;
+}
+
 ucr_device_fn float openpbr_calculate_lobe_pdf(const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
                                                const vec3 light_direction)
 {
-    OpenPBR_DiffuseSpecular unused = openpbr_make_zero_diffuse_specular();
-    float sum = 0.0f;
-    ucr_fast_add_lobes(lobe, view_direction, light_direction, OpenPBR_InvalidLobeIndex, false, true, unused, sum);
-    const float total_weight = openpbr_estimate_lobe_contribution(lobe, view_direction, vec3(1.0f));
-    return total_weight > 0.0f ? sum / total_weight : 0.0f;
+    OpenPBR_DiffuseSpecular unused;
+    float pdf;
+    ucr_fast_value_and_pdf(lobe, view_direction, light_direction, false, true, unused, pdf);
+    return pdf;
 }
 
-// Given a view direction, sample a light direction, evaluate the throughput and pdf for this
-// direction, and return whether a sample was successfully generated. Output arguments are only
-// set when the function returns true.
-ucr_device_fn bool openpbr_sample_lobe(const OpenPBR_AggregateLobe& lobe, const vec3 rand, const vec3 view_direction,
-                                       vec3& light_direction, OpenPBR_DiffuseSpecular& weight, float& pdf,
-                                       OpenPBR_BsdfLobeType& sampled_type)
+// Never called: there so that those layers compile.
+ucr_device_fn bool openpbr_sample_lobe(const OpenPBR_AggregateLobe&, const vec3, const vec3, vec3& light_direction,
+                                       OpenPBR_DiffuseSpecular& weight, float& pdf, OpenPBR_BsdfLobeType& sampled_type)
 {
-    float rand_x = rand.x;
-    float selected_lobe_weight;
-    float total_weight;
-    const int selected_lobe_index = openpbr_select_lobe(lobe, rand_x, selected_lobe_weight, total_weight);
-
-    if (selected_lobe_index == OpenPBR_InvalidLobeIndex)
-    {
-        openpbr_clear_lobe_sampling_output(light_direction, weight, pdf, sampled_type);
-        return false;
-    }
-
-    const vec3 remapped_rand = vec3(rand_x, rand.y, rand.z);
-
-    // A lobe that is not there weighs nothing and is not picked; were it, there is no sample.
-    bool valid_sample = false;
-    if (selected_lobe_index == OpenPBR_SpecularLobeIndex)
-        valid_sample =
-            openpbr_sample_lobe(lobe.specular_lobe, remapped_rand, view_direction, light_direction, weight, pdf, sampled_type);
-    else if (selected_lobe_index == OpenPBR_DielectricMMSLobeIndex && UCR_FAST_DIELECTRIC_MMS(lobe))
-        valid_sample = openpbr_sample_lobe(lobe.dielectric_mms_lobe.lobe, remapped_rand, view_direction, light_direction,
-                                           weight, pdf, sampled_type);
-    else if (selected_lobe_index == OpenPBR_MetalMMSLobeIndex && UCR_FAST_METAL_MMS(lobe))
-        valid_sample = openpbr_sample_lobe(lobe.metal_mms_lobe.lobe, remapped_rand, view_direction, light_direction, weight,
-                                           pdf, sampled_type);
-    else if (selected_lobe_index == OpenPBR_DiffuseLobeIndex && lobe.diffuse_lobe.present)
-        valid_sample = openpbr_sample_lobe(lobe.diffuse_lobe.lobe, remapped_rand, view_direction, light_direction, weight,
-                                           pdf, sampled_type);
-    else if (selected_lobe_index == OpenPBR_ThinWallSpecularTransLobeIndex && UCR_FAST_THIN_WALL(lobe.thin_wall_specular_trans_lobe))
-        valid_sample = openpbr_sample_lobe(lobe.thin_wall_specular_trans_lobe.lobe, remapped_rand, view_direction,
-                                           light_direction, weight, pdf, sampled_type);
-    else if (selected_lobe_index == OpenPBR_ThinWallDiffuseTransLobeIndex && UCR_FAST_THIN_WALL(lobe.thin_wall_diffuse_trans_lobe))
-        valid_sample = openpbr_sample_lobe(lobe.thin_wall_diffuse_trans_lobe.lobe, remapped_rand, view_direction,
-                                           light_direction, weight, pdf, sampled_type);
-
-    if (!valid_sample)
-    {
-        openpbr_clear_lobe_sampling_output(light_direction, weight, pdf, sampled_type);
-        return false;
-    }
-
-    // Compute overall weight and pdf with all matched lobes.
-    if (!bool(sampled_type & OpenPBR_BsdfLobeTypeSpecular))
-    {
-        OpenPBR_DiffuseSpecular bsdf_cos = openpbr_scale_diffuse_specular(weight, pdf);
-        pdf *= selected_lobe_weight;
-        ucr_fast_add_lobes(lobe, view_direction, light_direction, selected_lobe_index, true, true, bsdf_cos, pdf);
-
-        pdf /= total_weight;                                            // PDF takes all lobes into account.
-        weight = openpbr_scale_diffuse_specular(bsdf_cos, 1.0f / pdf);  // Weight takes all lobes into account.
-    }
-    else
-    {
-        // A delta lobe's weight is not combined with the other lobes'.
-        weight = openpbr_scale_diffuse_specular(weight, total_weight / selected_lobe_weight);
-    }
-
-    return true;
+    openpbr_clear_lobe_sampling_output(light_direction, weight, pdf, sampled_type);
+    return false;
 }
 
 #undef UCR_FAST_DIELECTRIC_MMS

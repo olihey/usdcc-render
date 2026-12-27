@@ -277,7 +277,7 @@ bool KernelCompiler::find(const std::string& kernelDirectory, std::string* why)
     return true;
 }
 
-bool KernelCompiler::compile(uint32_t features, uint64_t kinds, const std::string& programs, bool reorder,
+bool KernelCompiler::compile(uint32_t features, uint64_t kinds, bool called, const std::string& programs, bool reorder,
                              std::vector<char>* ptx, bool* cached, std::string* why)
 {
     const fs::path sources(_sources);
@@ -310,8 +310,8 @@ bool KernelCompiler::compile(uint32_t features, uint64_t kinds, const std::strin
     if (!programs.empty())
         std::snprintf(materials, sizeof(materials), "_%016llx",
                       static_cast<unsigned long long>(hash(0xcbf29ce484222325ull, programs)));
-    std::snprintf(name, sizeof(name), "%s_%08x_%llx%s%s.ptx", _key.c_str(), features,
-                  static_cast<unsigned long long>(kinds), materials, reorder ? "_reorder" : "");
+    std::snprintf(name, sizeof(name), "%s_%08x_%llx%s%s%s.ptx", _key.c_str(), features,
+                  static_cast<unsigned long long>(kinds), called ? "" : "_inlined", materials, reorder ? "_reorder" : "");
     const fs::path kept = _cache.empty() ? fs::path() : fs::path(_cache) / name;
     if (!kept.empty() && readFile(kept, ptx) && !ptx->empty())
     {
@@ -342,7 +342,10 @@ bool KernelCompiler::compile(uint32_t features, uint64_t kinds, const std::strin
         options.push_back(define);
     }
     if (count > 0)
+    {
         options.push_back("-DUCR_BSDF_KINDS=" + std::to_string(count));
+        options.push_back(called ? "-DUCR_CLOSURES_CALLED=1" : "-DUCR_CLOSURES_CALLED=0");
+    }
     if (!programs.empty())
         options.push_back("-DUCR_SCENE_PROGRAMS");  // the materials' own code (material_programs.h)
     options.push_back("-DUCR_CUDA_FORCE_INLINE");

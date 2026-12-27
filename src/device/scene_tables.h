@@ -25,6 +25,10 @@ bool sceneHasCutouts(const std::vector<UcrMaterialGpu>& materials);
 // byte for each from the lowest on, 0x80 and its UCR_PART_*. A kind with less comes before one with
 // more, and every material's parts are in some kind. At most 8: beyond that, like ones become one.
 uint64_t bsdfKinds(const std::vector<UcrMaterialGpu>& materials);
+// Whether kernels with those kinds are to call the closures of the large ones (UCR_PARTS_LARGE), and the hit
+// with them, or to have it all inlined. Inlined is faster, by up to two fifths, but each copy takes longer to
+// compile and leaves less to gain: with eight of them nothing, for 19 seconds instead of 8.
+bool bsdfKindsCalled(uint64_t kinds);
 // Whether kernels with some kinds do for materials of others.
 bool bsdfKindsCover(uint64_t kinds, uint64_t wanted);
 

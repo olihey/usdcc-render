@@ -110,11 +110,13 @@ static __forceinline__ __device__ UcrOptixTextures ucr_called_textures()
 #define ucr_may_have(bits) UCR_OPTIX_HAS(bits)
 // A hit is a call (ucr_shade_hit) where a closure is one. Around closures that are not, the call costs
 // more than it saves: up to a quarter of a sample.
-#if UCR_BSDF_ONE
+#if UCR_BSDF_ONE && defined(UCR_CLOSURES_CALLED) && !UCR_CLOSURES_CALLED
+#define UCR_HIT_CALLED 0u  // the scene's are inlined, large as they are
+#elif UCR_BSDF_ONE
 #define UCR_HIT_CALLED                                                                                            \
     ((UCR_BSDF_KIND_0 | UCR_BSDF_KIND_1 | UCR_BSDF_KIND_2 | UCR_BSDF_KIND_3 | UCR_BSDF_KIND_4 | UCR_BSDF_KIND_5 | \
       UCR_BSDF_KIND_6 | UCR_BSDF_KIND_7) &                                                                        \
-     UCR_PARTS_CALLED)
+     UCR_PARTS_LARGE)
 #else
 #define UCR_HIT_CALLED ((UCR_OPTIX_FEATURES) & (UCR_FEATURE_COAT_FUZZ | UCR_FEATURE_TRANSLUCENCY))
 #endif

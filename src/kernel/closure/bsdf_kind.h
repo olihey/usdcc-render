@@ -24,13 +24,21 @@
 #define UCR_OPENPBR_FEATURE_ThinWalled (((UCR_BSDF_KIND_PARTS) & UCR_PART_THIN_WALLED) != 0u)
 
 // A kind with a coat, fuzz or light passing through is a function that is called, where calls are
-// (compat/cuda.h): what it needs is then no part of what a thread carries. The others are small
-// enough that a call would cost more.
+// (compat/cuda.h) and the kernels are to have them (UCR_CLOSURES_CALLED): what it needs is then no part
+// of what a thread carries, and a hit does not pay for the code of the others. Else it is inlined, with
+// one copy of its evaluation (kernel/closure/openpbr_fast_sample.h). Kinds without are small enough that
+// a call would cost more, and so would the turns.
 #undef UCR_CLOSURE_FN
-#if ((UCR_BSDF_KIND_PARTS) & UCR_PARTS_CALLED) != 0u
+#undef UCR_CLOSURE_IN_TURN
+#define UCR_CLOSURE_IN_TURN 0
+#if ((UCR_BSDF_KIND_PARTS) & UCR_PARTS_LARGE) != 0u && (!defined(UCR_CLOSURES_CALLED) || UCR_CLOSURES_CALLED)
 #define UCR_CLOSURE_FN ucr_device_call_fn
 #else
 #define UCR_CLOSURE_FN ucr_device_fn
+#if ((UCR_BSDF_KIND_PARTS) & UCR_PARTS_LARGE) != 0u
+#undef UCR_CLOSURE_IN_TURN
+#define UCR_CLOSURE_IN_TURN 1
+#endif
 #endif
 
 #undef OPENPBR_REFLECTION_TRANSMISSION_COEFFICIENT_STRUCTS_H
@@ -48,7 +56,12 @@ namespace UCR_BSDF_KIND {
 
 #include "third_party/openpbr/openpbr_api.h"
 
+#include "kernel/closure/openpbr_fast_sample.h"
+
+#define UCR_CLOSURE_FAST
 #include "kernel/closure/closure_call.h"
+#undef UCR_CLOSURE_FAST
+#undef UCR_FAST_MOST_WEIGHT
 }  // namespace UCR_BSDF_KIND
 
 #undef UCR_BSDF_KIND

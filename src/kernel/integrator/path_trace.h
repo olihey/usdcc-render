@@ -1613,8 +1613,8 @@ struct UcrNext
 #define UCR_HIT_MATTE 5u    // it ends at a matte surface: a hole in the image
 
 // A path's hit: its surface, material, light sample and closure, and the path set up to go on. All of
-// that is some hundred numbers, none of which is needed once it returns; so on OptiX, where a closure is
-// a call, this is one too (UCR_HIT_CALLED), and they are on the stack of a function that has returned
+// that is some hundred numbers, none of which is needed once it returns; so on OptiX, in a scene whose
+// closures are calls, this is one too (UCR_HIT_CALLED), and they are on the stack of a function that has returned
 // before the next ray is traced. A thread carries its stack across every ray: 256 bytes more of it cost
 // 1 to 3 ms a sample (docs/PERFORMANCE_PLAN.md, phase 1).
 #ifndef ucr_device_hit_fn

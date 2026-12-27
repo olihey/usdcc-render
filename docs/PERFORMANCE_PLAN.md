@@ -6,7 +6,9 @@ in one function that is called where materials are dear (up to 1.48 times), and 
 scene's kernels with and without reordering and keeps the faster (up to 1.76 times); of phase 3 a fast
 BSDF is built beside the reference one on OptiX and the CPU, with the reference's numbers but for
 rounding, compiled for each kind of material, and is the default (step A, then kinds and less to carry:
-up to 2.7 times more on OptiX, but 0.8 on one stage, and 1.25 to 1.6 times on the CPU); phase 4, code for
+up to 2.7 times more on OptiX, but 0.8 on one stage, and 1.25 to 1.6 times on the CPU), and draws its
+direction before it evaluates anything (1.0 to 1.6 times on the stages on OptiX, 2.7 on car paint,
+nothing on the CPU); phase 4, code for
 each material and the GPU's texture units, is built on OptiX (up to 1.45 times on the textured stages, 2
 to 5 times on two with programs on plain materials); of phase 5 light sampling costs less, with the same
 image (1.04 to 1.21 times as fast on OptiX, 1.05 to 1.08 times on the CPU), and picking a light too (up
@@ -292,7 +294,8 @@ carries: 2464 → 928 bytes on `m1_features`, 3296 → 1728 on `chess_textured`,
   `denoise_hard` takes 5.9 ms for 2.6, `chess_plain` 6.2 for 4.7, `guiding_room` 12.3 for 10.2.
   Nothing a scene is known by before it renders says which.
 
-**Built: both kernels, timed.** Where there is a compiler the device makes a second pipeline for a
+**Built: both kernels, timed** (what counts was changed on 2026-12-27, below). Where there is a compiler
+the device makes a second pipeline for a
 scene, of kernels that reorder, once the first is there (in the background; with
 `UCR_OPTIX_SPECIALISE=wait` before the first sample). The film's launches then go to the two in turn:
 one launch each that is not counted, then rounds of one, the other, the other, the one, so that samples
@@ -327,6 +330,12 @@ renders with them untimed; `UCR_VERBOSE=1` prints what was chosen and both times
   and while the timing runs half the launches are the slower kernel's, six launches at the least.
 - **Tests:** the 22 OptiX tests pass with every scene timed (`UCR_OPTIX_SPECIALISE=wait`), and the
   parity, AOV and light tests as they run by default.
+- **Changed 2026-12-27: nothing counts before the GPU is awake.** After the seconds a scene's kernels take to
+  compile, the GPU has gone to its lowest clocks (210 MHz for 2745), and the timing was over before it had
+  left them. A scene's first render could then keep the slower kernels: 2.68 ms a sample for 1.48 on a
+  scene of car paint, in two of three first renders. Now the launches of the first 0.25 s do not count, and
+  neither does what came before a round that took less than 0.8 of those until then. Two of two first
+  renders since chose right.
 - This table's runs read 5 to 8% faster than the table above where nothing changed (`m1_features` 5.6
   and 5.17): another day's state of the machine, not looked into. Compare within a table.
 
@@ -341,7 +350,8 @@ renders with them untimed; `UCR_VERBOSE=1` prints what was chosen and both times
   to its shadow ray another, `UcrNext`; the function gets both by address, the hit as five numbers, and for
   the scene what the device makes it from again. The 272 bytes of slots and the closure's query and
   result are on its own stack, which is gone before the next ray.
-- **It is called only where a closure is a call** (a coat, fuzz or transmission). Called around plain
+- **It is called only where a closure is a call** (then: a coat, fuzz or transmission; since 2026-12-27 only in
+  scenes with more than six such kinds, phase 3). Called around plain
   closures it cost `m2_patterns` 0.27 ms of 0.71, since the path then has to be in memory. Inlined, the
   rest of the change still gains there.
 - **A cut-out's opacity is a called function too** (`ucr_opacity_at`): a shadow ray through a material with
@@ -550,7 +560,8 @@ CPU, Ryzen 9 9950X3D, the faster of two runs each:
   can, and where there is none the input is written as the constant zero (`closure_call.h`).
 - **A hit asks once.** Value and pdf towards the light and the next direction come from one call, so
   that a kind can be one function. Kinds with a coat, fuzz or transmission are called: inlined,
-  `chess_glass_metal` takes 13.6 ms for 11.7. A plain one is inlined: called it costs 2 ms more. There is one
+  `chess_glass_metal` takes 13.6 ms for 11.7 (no longer so with the direction drawn first, below). A plain
+  one is inlined: called it costs 2 ms more. There is one
   plain kind a scene: two copies of it, with metal and without, cost `guiding_room` 0.2 ms and
   `m3_lights` 0.5.
 - **Found: OpenPBR's fuzz layer is of use where there is no fuzz.** Where the layers below it have nothing to
@@ -625,7 +636,75 @@ CPU, Ryzen 9 9950X3D, two runs each, which agree to 1%:
 
 All 56 tests pass on Windows with OptiX and the CPU. Nothing of this was built or run on Metal.
 
-**Built: staying in sync** (as it was for step A; what the kinds changed is above).
+**Built: the direction first** (2026-12-27).
+
+- **Found: Adobe's sampler holds the evaluation many times over.** Each lobe that can be picked draws its
+  direction and then has the value and the pdf of all the other lobes worked out behind it, in code of its own:
+  18,900 lines of PTX for a kind with coat and glass, and 770 to 880 bytes of stack. That is why such a
+  closure had to be a call, and the hit around it.
+- **So `fast` picks the lobe, draws the direction, and evaluates once** (`kernel/closure/openpbr_fast_sample.h`).
+  The lobe picked and the direction are worked out by the reference's own functions from the same random
+  numbers. Value and pdf then come from the code that answers for the light, one time for all lobes. The stack
+  is 28 bytes.
+- **It is not the reference's arithmetic any more, only its result.** The reference takes the value of the
+  lobe it drew from the half vector it drew; we work the half vector out from the direction. For a very smooth
+  surface the two round differently. The tests now ask for the reference's lobe and direction, and for the
+  density and value the reference itself gives for that direction, within 2e-5. Over two sets of 288,000
+  comparisons, one of them with roughness up to 0.1, none differs. The weights of the samples, summed over a
+  set, are 4e-5 from the reference's on ordinary materials and 3e-5 on smooth ones.
+- **Found: a mirror seen within a hundredth of a degree of edge-on has no density left to divide by.** The
+  reference's own pdf loses the lobe to rounding there, and value over pdf came to 1e11. Above 100 the sample
+  is given weight one, which is what such a mirror reflects.
+- **And that has to go by the light the path still has of each colour.** Behind dispersive glass a path has one
+  colour left, and a direction drawn for it may rightly weigh a million for the others. Asked of every
+  colour alike the limit took 0.13% of the light from a dispersive sphere. The comparison of images found it
+  (`cpu_bsdf_test`), not that of single samples, whose paths had some of every colour; they now have paths of
+  one colour, and glass that spreads colours widely.
+- **Large kinds are inlined now**, with one evaluation in a loop of two turns, the light's and the
+  sample's, and so is the hit. Called, the same code is up to 1.35 times as slow (`denoise_hard`), and no
+  stage is faster for it. Each inlined kind takes the compiler longer: at eight large kinds the
+  sample time is the same and NVRTC takes 19 s for 8, so with more than six they are called, as before
+  (`bsdfKindsCalled`, `device/scene_tables.h`). `UCR_OPTIX_CLOSURES=called` or `=inlined` sets it by hand.
+- What is kept for exactness and costs: a coated kind without fuzz still samples the fuzz where nothing else
+  is left (above). That is 13% of a scene of car paint. As a call it is slower still, and drawing by the
+  cosine there instead would give 5% back for directions that are not the reference's.
+
+ms per sample, before and after in one sitting, as rendered by default (reordering timed):
+
+| Stage | Before | After | × |
+|---|---|---|---|
+| `m1_features` | 1.27 | 1.21 | 1.05 |
+| `m2_materials` | 3.72 | 3.33 | 1.12 |
+| `m2_patterns` | 0.127 | 0.128 | 0.99 |
+| `m3_lights` | 1.82 | 1.58 | 1.15 |
+| `guiding_room` | 2.00 | 1.82 | 1.10 |
+| `dispersion` | 7.26 | 5.64 | 1.29 |
+| `denoise_hard` | 1.01 | 0.90 | 1.12 |
+| `chess_plain` | 1.30 | 1.24 | 1.05 |
+| `chess_glass_metal` | 6.44 | 4.00 | 1.61 |
+| `chess_textured` | 5.20 | 4.81 | 1.08 |
+| `chess_textured_sss` | 7.37 | 6.29 | 1.17 |
+| car paint and glass (not a stage) | 4.04 | 1.48 | 2.72 |
+
+- Every stage is faster but `m2_patterns`, which has no such material and is the same. A scene's first
+  quarter of a second goes to waking the GPU for the timing (phase 1): 2000 samples of that stage, which
+  take 0.26 s, take 0.03 s more.
+- **The image is the same but for rounding.** On seven stages, the car paint and two scenes made for this
+  (roughness 0 to 0.3; eighteen materials of eight large kinds) at 200 samples, 99.6% of the pixels or more are within 0.001 and the mean
+  within 0.0006%. Another seed moves the mean by up to 0.13%.
+- **The CPU gains nothing**: 61 to 121 ms a sample before and 62 to 122 after, 0.3 to 1.6% slower on the four stages
+  timed. There a lobe that is not picked costs no time.
+- Kernels with two or more large kinds take longer to compile: `chess_textured_sss` 7.4 s for 3.8, `m2_materials`
+  5.3 for 3.2, twice (with and without reordering), then from the cache.
+- **The kernels for every scene and a scene's own are a little further apart**, since the first have the
+  reference: about 20 of 3.7 million values of `m2_materials` and `m1_features` differ by more than 0.1% at
+  64 samples, where it was 0 and 6, and the mean by 2e-7. A render in the default mode starts on the one and
+  goes on with the other. `aov_test` compares two such renders value for value and noticed. It now has the
+  reference in both, and `optix_aov_test` the fast BSDF with `UCR_OPTIX_SPECIALISE=wait`, with the limits
+  they had.
+- **Tests:** all 67 pass on Windows with OptiX and the CPU. Not built or run on Metal, which has the reference.
+
+**Built: staying in sync** (as it was for step A; what the kinds and the direction changed is above).
 
 - The reference stays in `third_party/openpbr`, untouched and pinned to an upstream version. Taking a
   new version is a bump and a run of the tests. `fast` follows the reference's aggregate, which is 300
@@ -662,9 +741,7 @@ All 56 tests pass on Windows with OptiX and the CPU. Nothing of this was built o
 
 - Metal: `fast` as a function constant, and the two tests there. Nothing of this phase was built or
   run on Metal, and its kernels read the reference through the same interface as before.
-- Step A as it was planned had more in it: one flat struct, and value and pdf in one pass. Not built.
-  Values and pdfs are 3 to 16% of a sample (above), so one pass for both can gain less than that, and
-  what the GPU pays for is the code that is there more than the work that is done.
+- Step A as it was planned had one flat struct in it. Not built.
 - MaterialX's translation of `standard_surface` marks a coat and a fuzz on materials that have neither:
   it mixes two zeros by a varying weight, which the material compiler now folds. Other graphs may still
   leave a part in that nothing uses; the test per hit then sends them to the right kind, but the scene's

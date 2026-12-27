@@ -156,9 +156,10 @@
 #define UCR_PART_THIN_FILM 0x20u
 #define UCR_PART_THIN_WALLED 0x40u
 #define UCR_PART_ALL 0x7fu
-// A kind with one of these is a function that is called (kernel/closure/bsdf_kind.h). Those without are
-// compiled into the path tracer, where every copy costs the others: a scene has one kind for them all.
-#define UCR_PARTS_CALLED (UCR_PART_COAT | UCR_PART_FUZZ | UCR_PART_TRANSLUCENCY)
+// A kind with one of these is large, and can be a function that is called (kernel/closure/bsdf_kind.h).
+// Those without are always compiled into the path tracer, where every copy costs the others: a scene has
+// one kind for them all.
+#define UCR_PARTS_LARGE (UCR_PART_COAT | UCR_PART_FUZZ | UCR_PART_TRANSLUCENCY)
 
 // What a volume's program writes instead of a surface's slots (MaterialCompiler::compileVolume).
 #define UCR_VOLUME_SLOT_ABSORPTION 0
