@@ -1514,7 +1514,14 @@ bool MetalDevice::prepareCache()
 
 bool MetalDevice::renderInteractive(const FrameRequest& request)
 {
-    if (!prepareInteractive(request.width, request.height, request.interactiveScale))
+    bool ready = prepareInteractive(request.width, request.height, request.interactiveScale);
+    if (!ready && request.interactiveCapture)
+    {
+        // A capture waits for the scaler, which takes a second or more to make the first time.
+        dispatch_group_wait(_background, DISPATCH_TIME_FOREVER);
+        ready = prepareInteractive(request.width, request.height, request.interactiveScale);
+    }
+    if (!ready)
         return false;
     const bool reuse = request.interactiveReuse && samplesLights() && prepareReuse();
     const bool cache = request.interactiveCache && prepareCache();
