@@ -402,7 +402,11 @@ backend starts (`device/optix/cuda_api.h`), so one build runs on machines with a
   they took 66 s, which a first image would have waited for. The interactive one compiles on a thread
   of its own when frames are first wanted, and until it is there changes go to the film. No fused multiply-adds, no fast math (`UCR_CUDA_FMAD`,
   `UCR_CUDA_FAST_MATH` turn them on), but approximate division and square roots (`UCR_CUDA_EXACT_DIVISION`
-  for exact ones).
+  for exact ones), and denormal numbers are zero (`UCR_CUDA_DENORMALS` keeps them). A scene's kernels keep
+  nothing on a thread's stack, but for closures that are called and materials' own sines, which
+  `kernel_stack_test` checks: no array indexed by what is known at run
+  time only, no choice between two arrays, and `sin` and `cos` without the reduction of huge angles
+  (`kernel/compat/cuda.h`).
 - **Rays.** `OptixTracer` is `optixTraverse` on a hit object, read with the hit object getters; there
   are no closest-hit or miss programs, since the kernels reconstruct the surface themselves. Two of
   OptiX's getters (triangle barycentrics, curve parameter) are not `volatile` in its headers, which let

@@ -272,8 +272,11 @@ ucr_device_fn bool ucr_primvar_at(UcrMeshGpu mesh, uint32_t name, uint32_t primi
     ucr_primvar_corner(pv, primitive, 1, i1, b);
     ucr_primvar_corner(pv, primitive, 2, i2, c);
     const float w = 1.0f - u - v;
-    for (uint32_t k = 0; k < pv.width; ++k)
-        out[k] = a[k] * w + b[k] * u + c[k] * v;
+    // Not up to the width: arrays read at places only known at run time are kept in memory by the OptiX
+    // kernels, not in registers (tests/kernel_stack_test.cpp).
+    for (uint32_t k = 0; k < 4u; ++k)
+        if (k < pv.width)
+            out[k] = a[k] * w + b[k] * u + c[k] * v;
     return true;
 }
 

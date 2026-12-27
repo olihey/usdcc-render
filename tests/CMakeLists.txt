@@ -419,6 +419,19 @@ if(UCR_ENABLE_OPTIX)
     set_tests_properties(cuda_parity_test cuda_parity_approximate_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
     set_target_properties(cuda_parity_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+    # That the kernels compiled for a scene have nothing on a thread's stack. It compiles them as the
+    # OptiX device does, which needs no GPU, but an NVRTC for this processor.
+    if(NOT UCR_NVRTC_PYTHON)
+        add_executable(kernel_stack_test kernel_stack_test.cpp
+            "${PROJECT_SOURCE_DIR}/src/device/optix/kernel_compiler.cpp"
+            "${PROJECT_SOURCE_DIR}/src/device/optix/material_programs.cpp")
+        target_include_directories(kernel_stack_test SYSTEM PRIVATE "${UCR_OPTIX_INCLUDE}" ${CUDAToolkit_INCLUDE_DIRS})
+        target_link_libraries(kernel_stack_test PRIVATE ucr_kernel ${CMAKE_DL_LIBS})
+        add_dependencies(kernel_stack_test ucr_optix_kernels)
+        add_test(NAME kernel_stack_test COMMAND kernel_stack_test "${UCR_PLUGIN_DIR}/hdUcr/resources")
+        set_tests_properties(kernel_stack_test PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
     # OptiX against the CPU, and the tests of each feature on OptiX by name, as on the CPU above.
     if(UCR_EMBREE_INCLUDE AND UCR_EMBREE_LIBRARY)
         add_test(NAME optix_parity_test COMMAND parity_test --test optix "${_scenes}")

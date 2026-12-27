@@ -446,6 +446,8 @@ In `ctest`, with the label `gpu` (`ctest -LE gpu` leaves them out): `cuda_parity
 sampler, the BSDFs, light sampling, texture filtering and the material programs on the GPU and on
 the CPU from the same inputs and compares the results, and skips by itself without an NVIDIA GPU;
 `cuda_parity_approximate_test` does so with the approximate division and square roots that OptiX renders with;
+`kernel_stack_test`, which needs no GPU, compiles kernels as OptiX does for a scene and checks that they
+keep nothing on a thread's stack, which costs time and changes no image;
 `optix_parity_test` renders every test scene, every AOV, curves and points, motion blur, depth of
 field, textures, re-weighting, adaptive sampling, volumes, hair and the hazards of hardware traversal
 on OptiX and on the CPU with the same random numbers; `optix_converged_test` compares them converged,

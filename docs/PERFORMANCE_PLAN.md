@@ -13,7 +13,8 @@ each material and the GPU's texture units, is built on OptiX (up to 1.45 times o
 to 5 times on two with programs on plain materials); of phase 5 light sampling costs less, with the same
 image (1.04 to 1.21 times as fast on OptiX, 1.05 to 1.08 times on the CPU), and picking a light too (up
 to 1.20 times on OptiX), and approximate division and square roots are the default on OptiX (1.05 to 1.71
-times); of phase 6 the launches of a call are waited for once and the film is copied only when it is read
+times), and a scene's kernels keep nothing on a thread's stack and have denormal numbers as zero (1.06 to
+1.60 times); of phase 6 the launches of a call are waited for once and the film is copied only when it is read
 (1.02 to 1.25 times); the CPU's kernels are compiled for AVX2 with more inlining (1.03 to 1.07 times);
 the rest is a proposal. Numbers marked *measured* are from this renderer on an RTX 4090 (driver 621.47)
 and a Ryzen 9 9950X3D (16 cores, 32 threads); the others are the sources' own. Targets are goals, not
@@ -939,6 +940,50 @@ All kernels alike matters: in a first trial only the kernels compiled for a scen
 kernels for every scene and two renders changed over at different samples. With both alike they pass with
 their limits as they were, and a render that waits for its scene's kernels repeats to the last bit.
 [PARITY.md](PARITY.md) has what it does to single evaluations.
+
+**Nothing on the stack, and denormals as zero (built 2026-12-27).** The kernels compiled for a scene still had
+28 to 256 bytes of arrays in a thread's memory, where registers would do. Three things put them there:
+
+- `ucr_primvar_at` went over the elements up to the primvar's width, which is known at run time only;
+- a material's select step read one of two registers, chosen at run time;
+- every `sin` and `cos` came with CUDA's code for angles beyond 105615, which has seven words of memory and
+  never runs here. `kernel/compat/cuda.h` has the same steps without it, to the bit the same for every
+  smaller angle (all 2.4 billion compared).
+
+None of it is left, but where a material's own nodes ask for a sine or cosine or where closures are called.
+`kernel_stack_test` compiles three such kernels and fails if some comes back. Denormal numbers, those
+below 1.2e-38, are now zero (`--ftz=true`), which alone took 9% off `chess_glass_metal` and 14% off
+`m3_lights`; `UCR_CUDA_DENORMALS=ON` keeps them. Both together, *measured* at 1280×720, ms per sample, the
+faster of with and without reordering, one round:
+
+| Stage | Before | After | Faster |
+|---|---|---|---|
+| `m1_features` | 1.21 | 1.14 | 1.06 |
+| `m2_materials` | 3.34 | 2.51 | 1.33 |
+| `m2_patterns` | 0.131 | 0.112 | 1.17 |
+| `m3_lights` | 1.59 | 1.21 | 1.31 |
+| `guiding_room` | 1.82 | 1.61 | 1.13 |
+| `dispersion` | 5.66 | 4.10 | 1.38 |
+| `denoise_hard` | 0.89 | 0.77 | 1.16 |
+| `chess_plain` | 1.24 | 1.16 | 1.07 |
+| `chess_glass_metal` | 4.01 | 3.45 | 1.16 |
+| `chess_textured` | 4.82 | 3.01 | 1.60 |
+| `chess_textured_sss` | 6.30 | 4.68 | 1.35 |
+
+The images of all 11 stages are the same to the bit at 512 samples. On the CPU so are those of the seven
+stages tried, and the time is the same within 1.2%.
+`chess_textured` gains from reordering now, which it lost by before. All 68 tests pass on Windows with OptiX
+and the CPU. Metal has the new primvar and select steps too, not built or measured there.
+
+What was tried and not kept:
+
+| Tried | Result |
+|---|---|
+| `sinpi` and `cospi` of the angle over π | As fast, but it rounds the angle once more: 0.31% of the OpenPBR evaluations in `cuda_parity_test` were more than 1e-4 off, 0.07% now, 0.2% allowed |
+| The texture coordinates and edges a hit has read already, used again for the texture's footprint | 1 to 3% on three textured stages, none on `m2_materials` |
+| All of `--use_fast_math` | About 9% more on `chess_glass_metal` and `m3_lights`, most of it from fused multiply-adds, which move single evaluations beyond the parity limits |
+| Threads ordered by the material they hit | No gain, as before |
+| Several light candidates at a vertex, one kept by what it would add (resampling), in final frames | At equal noise 1.65 times on `m3_lights` with four and 1.2 on `m1_features` with two, but 0.7 on car paint under a dome and small lights, for a reason not found |
 
 To do:
 
