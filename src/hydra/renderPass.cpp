@@ -605,8 +605,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         std::copy(viewToClip.data(), viewToClip.data() + 16, request.viewToClip);
         if (!render())
         {
-            // With capture the backend may not be ready yet (Metal makes its upscaler in the
-            // background): the next call tries again.
+            // A capture has only this one frame to show: the next call tries again.
             if (capture)
                 _converged = false;
             else
