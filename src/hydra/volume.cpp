@@ -209,6 +209,7 @@ struct VoxelEnv
     void normal(uint32_t, float* out) { out[0] = out[1] = out[3] = 0.0f, out[2] = 1.0f; }
     void tangent(uint32_t, float* out) { out[1] = out[2] = out[3] = 0.0f, out[0] = 1.0f; }
     void bitangent(uint32_t, float* out) { out[0] = out[2] = out[3] = 0.0f, out[1] = 1.0f; }
+    void viewDirection(uint32_t, float* out) { out[0] = out[1] = out[3] = 0.0f, out[2] = -1.0f; }
     float time() { return 0.0f; }
     void transform(uint32_t, uint32_t, uint32_t, float*) {}
 };

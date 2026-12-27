@@ -79,6 +79,12 @@ target_link_libraries(displacement_test PRIVATE usdImagingGL usd usdGeom usdShad
 add_dependencies(displacement_test hdUcr)
 set_target_properties(displacement_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# Meshes with several materials, by GeomSubsets.
+add_executable(face_groups_test face_groups_test.cpp)
+target_link_libraries(face_groups_test PRIVATE usdImagingGL usd usdGeom usdShade)
+add_dependencies(face_groups_test hdUcr)
+set_target_properties(face_groups_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # Curves and points against the shapes they stand for.
 add_executable(render_pass_test render_pass_test.cpp)
 target_link_libraries(render_pass_test PRIVATE usdImagingGL glf usd usdGeom usdLux usdRender usdShade)
@@ -92,7 +98,7 @@ set_target_properties(curves_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # Motion blur against the average of still frames.
 add_executable(motion_test motion_test.cpp)
-target_link_libraries(motion_test PRIVATE usdImagingGL usd usdGeom usdSkel)
+target_link_libraries(motion_test PRIVATE usdImagingGL usd usdGeom usdShade usdSkel)
 add_dependencies(motion_test hdUcr)
 set_target_properties(motion_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
@@ -279,6 +285,7 @@ add_test(NAME aov_test COMMAND aov_test "${_scenes}")
 add_test(NAME mesh_sharing_test COMMAND mesh_sharing_test)
 add_test(NAME subdivision_test COMMAND subdivision_test)
 add_test(NAME displacement_test COMMAND displacement_test)
+add_test(NAME face_groups_test COMMAND face_groups_test)
 add_test(NAME render_pass_test COMMAND render_pass_test)
 add_test(NAME curves_test COMMAND curves_test)
 add_test(NAME motion_test COMMAND motion_test)
@@ -286,7 +293,7 @@ add_test(NAME dof_test COMMAND dof_test)
 add_test(NAME bsdf_test COMMAND bsdf_test)
 add_test(NAME shading_env_test COMMAND shading_env_test)
 add_test(NAME lookdev_test COMMAND lookdev_test)
-set(_auto_tests render_pass_test exr_test aov_test mesh_sharing_test subdivision_test displacement_test curves_test
+set(_auto_tests render_pass_test exr_test aov_test mesh_sharing_test subdivision_test displacement_test face_groups_test curves_test
     motion_test dof_test bsdf_test shading_env_test lookdev_test)
 if(TARGET volume_test)
     add_test(NAME volume_test COMMAND volume_test)
@@ -326,6 +333,7 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
     endif()
     add_test(NAME cpu_render_pass_test COMMAND render_pass_test)
     add_test(NAME cpu_curves_test COMMAND curves_test)
+    add_test(NAME cpu_face_groups_test COMMAND face_groups_test)
     add_test(NAME cpu_motion_test COMMAND motion_test)
     add_test(NAME cpu_dof_test COMMAND dof_test)
     add_test(NAME cpu_light_test COMMAND light_test)
@@ -334,7 +342,7 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
     add_test(NAME cpu_bsdf_test COMMAND bsdf_test)
     add_test(NAME cpu_shading_env_test COMMAND shading_env_test)
     add_test(NAME cpu_lookdev_test COMMAND lookdev_test)
-    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test)
+    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test)
     if(TARGET volume_test)
         add_test(NAME cpu_volume_test COMMAND volume_test)
         list(APPEND _cpu_tests cpu_volume_test)
@@ -433,9 +441,10 @@ if(UCR_ENABLE_OPTIX)
     add_test(NAME optix_mesh_sharing_test COMMAND mesh_sharing_test)
     add_test(NAME optix_subdivision_test COMMAND subdivision_test)
     add_test(NAME optix_displacement_test COMMAND displacement_test)
+    add_test(NAME optix_face_groups_test COMMAND face_groups_test)
     set(_optix_tests optix_render_pass_test optix_curves_test optix_motion_test optix_dof_test optix_light_test optix_aov_test
         optix_bsdf_test optix_shading_env_test optix_lookdev_test optix_exr_test optix_mesh_sharing_test
-        optix_subdivision_test optix_displacement_test)
+        optix_subdivision_test optix_displacement_test optix_face_groups_test)
     if(TARGET volume_test)
         add_test(NAME optix_volume_test COMMAND volume_test)
         list(APPEND _optix_tests optix_volume_test)

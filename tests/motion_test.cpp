@@ -7,7 +7,11 @@
 #include <pxr/usd/usdGeom/cube.h>
 #include <pxr/usd/usdGeom/pointInstancer.h>
 #include <pxr/usd/usdGeom/points.h>
+#include <pxr/usd/usdGeom/subset.h>
 #include <pxr/usd/usdGeom/xform.h>
+#include <pxr/usd/usdShade/material.h>
+#include <pxr/usd/usdShade/materialBindingAPI.h>
+#include <pxr/usd/usdShade/shader.h>
 #include <pxr/usd/usdSkel/animation.h>
 #include <pxr/usd/usdSkel/bindingAPI.h>
 #include <pxr/usd/usdSkel/root.h>
@@ -110,6 +114,24 @@ int main()
         UsdGeomMesh mesh = quad(stage, "/Quad", 0.8f);
         mesh.GetPointsAttr().Set(VtVec3fArray{{-2, -1, 0}, {0, -1, 0}, {0, 1, 0}, {-2, 1, 0}}, 0.0);
         mesh.GetPointsAttr().Set(VtVec3fArray{{0, -1, 0}, {2, -1, 1}, {2, 1.5f, 0}, {0, 1, 1}}, 2.0);
+    });
+    compare("a mesh of two materials that moves and changes shape", [](const UsdStageRefPtr& stage) {
+        UsdGeomMesh mesh = quad(stage, "/Quad", 0.8f);
+        mesh.GetFaceVertexCountsAttr().Set(VtIntArray{4, 4});
+        mesh.GetFaceVertexIndicesAttr().Set(VtIntArray{0, 1, 4, 3, 1, 2, 5, 4});
+        mesh.GetPointsAttr().Set(VtVec3fArray{{-2, -1, 0}, {-1, -1, 0}, {0, -1, 0}, {-2, 1, 0}, {-1, 1, 0}, {0, 1, 0}}, 0.0);
+        mesh.GetPointsAttr().Set(VtVec3fArray{{0, -1, 0}, {1, -1, 0}, {2, -1, 1}, {0, 1, 1}, {1, 1.5f, 0}, {2, 1, 0}}, 2.0);
+        UsdGeomXformOp op = mesh.AddTranslateOp();
+        op.Set(GfVec3d(0, -0.5, 0), 0.0);
+        op.Set(GfVec3d(0, 0.5, 0), 2.0);
+        UsdShadeMaterial material = UsdShadeMaterial::Define(stage, SdfPath("/Dark"));
+        UsdShadeShader surface = UsdShadeShader::Define(stage, SdfPath("/Dark/Surface"));
+        surface.CreateIdAttr().Set(TfToken("UsdPreviewSurface"));
+        surface.CreateInput(TfToken("diffuseColor"), SdfValueTypeNames->Color3f).Set(GfVec3f(0.05f, 0.2f, 0.1f));
+        material.CreateSurfaceOutput().ConnectToSource(surface.CreateOutput(TfToken("surface"), SdfValueTypeNames->Token));
+        UsdShadeMaterialBindingAPI::Apply(
+            UsdGeomSubset::CreateGeomSubset(mesh, TfToken("right"), UsdGeomTokens->face, {1}).GetPrim())
+            .Bind(material);
     });
     {
         const Build cage = [](const UsdStageRefPtr& stage) {

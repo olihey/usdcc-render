@@ -143,6 +143,8 @@ struct PointEnv
     void normal(uint32_t, float* out) { Put(n, out); }
     void tangent(uint32_t, float* out) { Put(t, out); }
     void bitangent(uint32_t, float* out) { Put(b, out); }
+    // Nobody looks at a shape while it is made: as from straight above.
+    void viewDirection(uint32_t, float* out) { Put(-n, out); }
     float time() { return 0.0f; }
     void transform(uint32_t, uint32_t, uint32_t, float*) {}
 };
@@ -154,7 +156,8 @@ GfVec3f At(std::vector<float> const& values, size_t i)
 
 }  // namespace
 
-void HdUcrDisplace(HdUcrDisplacement const& displacement, ucr::MeshArrays* mesh)
+void HdUcrDisplace(std::vector<std::shared_ptr<const HdUcrDisplacement>> const& displacements,
+                   HdUcrFaceParts const* parts, ucr::MeshArrays* mesh)
 {
     const std::vector<uint32_t>& triangles = mesh->triangles;
     const size_t corners = triangles.size(), vertices = mesh->positions.size() / 3;
@@ -173,6 +176,13 @@ void HdUcrDisplace(HdUcrDisplacement const& displacement, ucr::MeshArrays* mesh)
         for (size_t c = 0; c < corners; ++c)
             around[next[triangles[c]]++] = uint32_t(c);
     }
+
+    const auto partAt = [&](size_t corner) { return parts ? parts->Of(mesh->faceIds[corner / 3]) : 0; };
+    // The displacement of the part a corner is in; null for none.
+    const auto displacementAt = [&](size_t corner) -> const HdUcrDisplacement* {
+        const int32_t part = partAt(corner);
+        return part >= 0 && size_t(part) < displacements.size() ? displacements[size_t(part)].get() : nullptr;
+    };
 
     // Tangents along the texture coordinates, a triangle's and then the mean of those at a vertex.
     const auto st = std::find_if(mesh->primvars.begin(), mesh->primvars.end(), [](ucr::MeshArrays::Primvar const& p) {
@@ -198,19 +208,33 @@ void HdUcrDisplace(HdUcrDisplacement const& displacement, ucr::MeshArrays* mesh)
         });
     }
 
-    const Textures textures(displacement.textures);
-    const ucr::CompiledMaterial& program = displacement.program;
+    std::vector<Textures> textures;  // of each part
+    for (const auto& displacement : displacements)
+        textures.emplace_back(displacement ? displacement->textures : std::vector<ucr::TextureDesc>());
     std::vector<float> moved(mesh->positions);
+    std::vector<uint8_t> displaced(vertices, 0);
     WorkParallelForN(vertices, [&](size_t begin, size_t end) {
         PointEnv env;
         env.mesh = mesh;
-        env.textures = &textures;
         for (size_t v = begin; v < end; ++v)
         {
             if (first[v] == first[v + 1])
                 continue;
             env.vertex = uint32_t(v);
+            // The first side that shows decides.
             env.corner = around[first[v]];
+            for (uint32_t i = first[v]; i < first[v + 1]; ++i)
+                if (partAt(around[i]) != HdUcrFaceParts::kHidden)
+                {
+                    env.corner = around[i];
+                    break;
+                }
+            const HdUcrDisplacement* displacement = displacementAt(env.corner);
+            if (!displacement)
+                continue;
+            displaced[v] = 1;
+            const ucr::CompiledMaterial& program = displacement->program;
+            env.textures = &textures[size_t(partAt(env.corner))];
             env.p = At(mesh->positions, v);
             env.n = env.t = GfVec3f(0.0f);
             for (uint32_t i = first[v]; i < first[v + 1]; ++i)
@@ -252,6 +276,19 @@ void HdUcrDisplace(HdUcrDisplacement const& displacement, ucr::MeshArrays* mesh)
     WorkParallelForN(vertices, [&](size_t begin, size_t end) {
         for (size_t v = begin; v < end; ++v)
         {
+            // Around parts that keep their shape the normals are still right.
+            if (std::none_of(around.begin() + first[v], around.begin() + first[v + 1], [&](uint32_t corner) {
+                    const uint32_t* triangle = &triangles[corner / 3 * 3];
+                    return displaced[triangle[0]] || displaced[triangle[1]] || displaced[triangle[2]];
+                }))
+            {
+                for (uint32_t i = first[v]; i < first[v + 1]; ++i)
+                {
+                    const size_t at = mesh->normalsPerCorner ? around[i] : v;
+                    std::copy_n(&mesh->normals[at * 3], 3, &normals[at * 3]);
+                }
+                continue;
+            }
             if (!mesh->normalsPerCorner)
             {
                 GfVec3f sum(0.0f);

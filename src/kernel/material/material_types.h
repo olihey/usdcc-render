@@ -253,6 +253,7 @@ struct UcrInstr
 #define UCR_OP_NORMAL 71
 #define UCR_OP_TANGENT 72
 #define UCR_OP_BITANGENT 73
+#define UCR_OP_VIEWDIRECTION 74  // the way the ray that met the surface goes, from the eye on camera rays
 #define UCR_OP_PRIMVAR 75     // imm: primvar name id; a: fallback
 #define UCR_OP_TIME 76
 #define UCR_OP_TRANSFORM 77   // a between spaces; imm: kind | from << 4 | to << 8

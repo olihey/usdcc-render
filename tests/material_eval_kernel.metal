@@ -60,6 +60,10 @@ struct UcrTestGpuEnv
     {
         out[0] = 0.0f; out[1] = 0.83205029f; out[2] = -0.55470020f; out[3] = 0.0f;
     }
+    void viewDirection(uint32_t, thread float* out) thread
+    {
+        out[0] = 0.48f; out[1] = -0.6f; out[2] = -0.64f; out[3] = 0.0f;
+    }
     float time() thread { return timeCode; }
     void transform(uint32_t, uint32_t, uint32_t, thread float*) thread {}
 };
