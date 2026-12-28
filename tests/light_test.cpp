@@ -5,11 +5,16 @@
 #include "engine.h"
 
 #include <pxr/base/gf/half.h>
+#include <pxr/base/gf/vec3d.h>
+#include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4d.h>
 #include <pxr/base/tf/token.h>
+#include <pxr/base/vt/array.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/usd/sdf/layer.h>
+#include <pxr/usd/sdf/types.h>
+#include <pxr/usd/usd/attribute.h>
 #include <pxr/usd/usd/prim.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usdImaging/usdImagingGL/engine.h>
@@ -19,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <vector>
 #include <string>
 
@@ -78,6 +84,8 @@ def Xform "World"
 
 // The mean red value of the colour AOV once converged.
 bool gGuiding = false;  // ucr:pathGuiding for the next render
+// Done to the next render's stage once it has an image: the value is that of the image after it.
+std::function<void(const UsdStageRefPtr&)> gEdit;
 
 double render(const std::string& light, const std::string& name)
 {
@@ -105,12 +113,17 @@ double render(const std::string& light, const std::string& name)
     UsdImagingGLRenderParams params;
     if (gShutter)
         params.frame = UsdTimeCode(1.0);
-    const auto start = std::chrono::steady_clock::now();
-    while (std::chrono::steady_clock::now() - start < std::chrono::seconds(60))
+    for (int image = 0; image < (gEdit ? 2 : 1); ++image)
     {
-        engine.Render(stage->GetPseudoRoot(), params);
-        if (engine.IsConverged())
-            break;
+        if (image == 1)
+            gEdit(stage);
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < std::chrono::seconds(60))
+        {
+            engine.Render(stage->GetPseudoRoot(), params);
+            if (engine.IsConverged())
+                break;
+        }
     }
     HdRenderBuffer* buffer = engine.GetAovRenderBuffer(HdAovTokens->color);
     if (!buffer)
@@ -735,6 +748,56 @@ int main(int argc, char** argv)
         expect("shadow linking, 31, moving", linked(31, false) + moved(blocker), 11 * one);
         expect("shadow linking, 31, moving curve", linked(31, false) + moved(curve), 11 * one);
         gShutter = false;
+    }
+
+    // Lights that are instanced: one for each instance, where the instance puts it and of its size.
+    {
+        // A sphere light of radius r at p lights the origin of the plane by pi (r / |p|)^2 cos.
+        const auto sphere = [](double r, double x, double y) {
+            const double d2 = x * x + y * y;
+            return kPi * r * r / d2 * y / std::sqrt(d2);
+        };
+        const std::string lamp = "        def SphereLight \"Light\"\n        {\n            float inputs:radius = 0.3\n"
+                                 "            double3 xformOp:translate = (0, 2, 0)\n"
+                                 "            uniform token[] xformOpOrder = [\"xformOp:translate\"]\n        }\n";
+        // The second instance is twice the size: its light is twice as far up and as large.
+        const std::string instancer = "    def PointInstancer \"Lamps\"\n    {\n"
+                                      "        rel prototypes = </World/Lamps/Lamp>\n"
+                                      "        int[] protoIndices = [0, 0]\n"
+                                      "        point3f[] positions = [(1, 0, 0), (-1, 0, 0)]\n"
+                                      "        float3[] scales = [(1, 1, 1), (2, 2, 2)]\n"
+                                      "        def Xform \"Lamp\"\n        {\n" + lamp + "        }\n    }";
+        const double two = sphere(0.3, 1.0, 2.0) + sphere(0.6, 1.0, 4.0);
+        expect("lights of a point instancer", instancer, two);
+        expectRough("lights of a point instancer", instancer, two);
+
+        const auto instance = [](const char* name, double x) {
+            return std::string("    def Xform \"") + name + "\" (\n        inherits = </World/_Lamp>\n"
+                   "        instanceable = true\n    )\n    {\n        double3 xformOp:translate = (" +
+                   std::to_string(x) + ", 0, 0)\n        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }\n";
+        };
+        expect("lights of native instances",
+               "    class Xform \"_Lamp\"\n    {\n" + lamp + "    }\n" + instance("A", 1.0) + instance("B", -1.5),
+               sphere(0.3, 1.0, 2.0) + sphere(0.3, 1.5, 2.0));
+
+        // The instancer moves: its lights go with it, without the scene being read again.
+        gEdit = [](const UsdStageRefPtr& stage) {
+            stage->GetPrimAtPath(SdfPath("/World/Lamps"))
+                .CreateAttribute(TfToken("xformOp:translate"), SdfValueTypeNames->Double3)
+                .Set(GfVec3d(2.0, 0.0, 0.0));
+            stage->GetPrimAtPath(SdfPath("/World/Lamps"))
+                .CreateAttribute(TfToken("xformOpOrder"), SdfValueTypeNames->TokenArray)
+                .Set(VtTokenArray{TfToken("xformOp:translate")});
+        };
+        expect("lights of a moved instancer", instancer, sphere(0.3, 3.0, 2.0) + sphere(0.6, 1.0, 4.0));
+        // And one of its instances.
+        gEdit = [](const UsdStageRefPtr& stage) {
+            stage->GetPrimAtPath(SdfPath("/World/Lamps"))
+                .GetAttribute(TfToken("positions"))
+                .Set(VtVec3fArray{GfVec3f(0.0f, 0.0f, 0.0f), GfVec3f(-1.0f, 0.0f, 0.0f)});
+        };
+        expect("lights of moved instances", instancer, sphere(0.3, 0.0, 2.0) + sphere(0.6, 1.0, 4.0));
+        gEdit = nullptr;
     }
 
     domes();
