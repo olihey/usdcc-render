@@ -179,7 +179,10 @@ without USD.
      (`usdrecord --renderer`). An application has to set it itself as it starts.
 5. **Instancing.** We get `instancer` prims with prototypes and instance indices, not flattened
    copies. This maps directly onto Metal: one primitive acceleration structure per prototype,
-   instance acceleration structures above, nested for point instancers.
+   instance acceleration structures above, nested for point instancers. A light under an
+   instancer, of a point instancer's prototype or of a native instance, is a light for each
+   instance, placed and sized by it; they share the prim's links, group and IES profile, and go
+   with the instancer when it moves (`light_test`).
 6. **Materials per face** (`hydra/faceParts.h`). A mesh whose `GeomSubset`s bind materials is traced as
    one mesh for each material, its parts. It is refined, displaced and given its normals whole and cut up
    last, so no border shows, and a part is an instance like any other: the kernels know nothing of it.

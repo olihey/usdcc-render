@@ -328,10 +328,59 @@ GfVec3f TexelRgb(ucr::TextureImage const& image, const uint8_t* pixels, size_t i
     return GfVec3f(texel[0], texel[1], texel[2]);
 }
 
+// A light's IES profile as the kernel reads it (core/ies.h): where its candela are in the lights'
+// data, and their mean. Read once for a light prim, whose instances share it.
+struct IesShape
+{
+    bool valid = false;
+    uint32_t dataOffset = 0, width = 0, height = 0;
+    float angleScale = 0.0f, mean = 1.0f;
+};
+
+IesShape ReadIes(HdContainerDataSourceHandle const& light, std::vector<float>* lightData)
+{
+    IesShape shape;
+    const auto param = [&](TfToken const& name) {
+        float v = 0.0f;
+        ToFloat(SampledValue(light->Get(name)), &v);
+        return v;
+    };
+    const VtValue iesFile = SampledValue(light->Get(HdLightTokens->shapingIesFile));
+    if (!iesFile.IsHolding<SdfAssetPath>())
+        return shape;
+    const SdfAssetPath& asset = iesFile.UncheckedGet<SdfAssetPath>();
+    const std::string path = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
+    if (path.empty())
+        return shape;
+    std::string text, error;
+    if (std::shared_ptr<ArAsset> file = ArGetResolver().OpenAsset(ArResolvedPath(path)))
+        if (std::shared_ptr<const char> bytes = file->GetBuffer())
+            text.assign(bytes.get(), file->GetSize());
+    ucr::IesProfile profile;
+    if (text.empty())
+        TF_WARN("usdcc Render: cannot read IES profile %s", path.c_str());
+    else if (!ucr::parseIes(text, &profile, &error))
+        TF_WARN("usdcc Render: IES profile %s: %s", path.c_str(), error.c_str());
+    else
+    {
+        if (profile.photometricType != 1)
+            TF_WARN("usdcc Render: IES profile %s is not type C photometry; read as type C", path.c_str());
+        const ucr::IesGrid grid = ucr::bakeIes(profile, param(HdLightTokens->shapingIesNormalize) != 0.0f);
+        shape.valid = true;
+        shape.dataOffset = uint32_t(lightData->size());
+        shape.width = uint32_t(grid.width);
+        shape.height = uint32_t(grid.height);
+        shape.angleScale = param(HdLightTokens->shapingIesAngleScale);
+        shape.mean = float(grid.mean);
+        lightData->insert(lightData->end(), grid.values.begin(), grid.values.end());
+    }
+    return shape;
+}
+
 // A distant, rect, disk, sphere or cylinder light as the kernel samples it (kernel/light/light.h).
 // Sizes take the transform's scale; a sphere scaled unevenly stays a sphere of the mean radius.
 bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, GfMatrix4d const& xf,
-               UcrLightGpu* gpu, std::vector<float>* lightData)
+               IesShape const& ies, UcrLightGpu* gpu)
 {
     const auto param = [&](TfToken const& name, float fallback) {
         float v = fallback;
@@ -464,36 +513,14 @@ bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, Gf
 
     // An IES profile: candela scale the radiance, divided by their mean over the directions
     // the profile covers with normalize on (core/ies.h).
-    const VtValue iesFile = SampledValue(light->Get(HdLightTokens->shapingIesFile));
-    if (iesFile.IsHolding<SdfAssetPath>())
+    if (ies.valid)
     {
-        const SdfAssetPath& asset = iesFile.UncheckedGet<SdfAssetPath>();
-        const std::string path = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
-        if (!path.empty())
-        {
-            std::string text, error;
-            if (std::shared_ptr<ArAsset> file = ArGetResolver().OpenAsset(ArResolvedPath(path)))
-                if (std::shared_ptr<const char> bytes = file->GetBuffer())
-                    text.assign(bytes.get(), file->GetSize());
-            ucr::IesProfile profile;
-            if (text.empty())
-                TF_WARN("usdcc Render: cannot read IES profile %s", path.c_str());
-            else if (!ucr::parseIes(text, &profile, &error))
-                TF_WARN("usdcc Render: IES profile %s: %s", path.c_str(), error.c_str());
-            else
-            {
-                if (profile.photometricType != 1)
-                    TF_WARN("usdcc Render: IES profile %s is not type C photometry; read as type C", path.c_str());
-                const ucr::IesGrid grid = ucr::bakeIes(profile, param(HdLightTokens->shapingIesNormalize, 0.0f) != 0.0f);
-                gpu->flags |= UCR_LIGHT_SHAPED | UCR_LIGHT_IES;
-                gpu->dataOffset = uint32_t(lightData->size());
-                gpu->mapWidth = uint32_t(grid.width);
-                gpu->mapHeight = uint32_t(grid.height);
-                gpu->iesAngleScale = param(HdLightTokens->shapingIesAngleScale, 0.0f);
-                lightData->insert(lightData->end(), grid.values.begin(), grid.values.end());
-                gpu->power *= float(grid.mean);
-            }
-        }
+        gpu->flags |= UCR_LIGHT_SHAPED | UCR_LIGHT_IES;
+        gpu->dataOffset = ies.dataOffset;
+        gpu->mapWidth = ies.width;
+        gpu->mapHeight = ies.height;
+        gpu->iesAngleScale = ies.angleScale;
+        gpu->power *= ies.mean;
     }
     return gpu->power > 0.0f;
 }
@@ -1836,7 +1863,12 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
         old = material;
     }
 
-    if (_lightsEdited)
+    // Lights go with the instancers they are under.
+    const bool lightsEdited =
+        _lightsEdited || (!_movedInstancers.empty() &&
+                          std::any_of(_lightPrims.begin(), _lightPrims.end(),
+                                      [&](SdfPath const& path) { return _InstancerMoved(path, 0); }));
+    if (lightsEdited)
     {
         _building->lights.clear();
         _building->lightData.clear();
@@ -1850,7 +1882,7 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
     if (_building->textures.size() != textures || _linkBits.size() != categories ||
         _building->materialCode.size() > 2 * _rebuiltCodeSize + 4096)
         return false;
-    if (_lightsEdited)
+    if (lightsEdited)
         _FinishLights();
     else if (emittersChanged)
         _BuildLightTree(_building.get());
@@ -1863,7 +1895,7 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
         _ReadVolumes(renderIndex);
         // While the timeline plays, fields that may change are dirty in every frame. An image of the
         // same volumes goes on.
-        if (_movedMeshes.empty() && _movedInstancers.empty() && _editedMaterials.empty() && !_lightsEdited &&
+        if (_movedMeshes.empty() && _movedInstancers.empty() && _editedMaterials.empty() && !lightsEdited &&
             _building->volumes == _scene->volumes && _building->volumeInstances == _scene->volumeInstances)
         {
             _building.reset();
@@ -1872,7 +1904,7 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
     }
 
     _building->version = ++_version;
-    if (_lightsEdited || volumes || !_editedMaterials.empty())
+    if (lightsEdited || volumes || !_editedMaterials.empty())
         _building->shadingVersion = ++_shadingVersion;
     _scene = std::move(_building);
     return true;
@@ -1989,24 +2021,16 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
         if (!light)
             return true;
         const GfVec3f emission = LightEmission(light);
-        // The dome's frame: its rotation, without scale. Lat-long maps only, +Y up.
-        const GfMatrix4d xf = PrimTransform(prim.dataSource);
-        GfVec3d axisX = xf.TransformDir(GfVec3d(1.0, 0.0, 0.0));
-        GfVec3d axisY = xf.TransformDir(GfVec3d(0.0, 1.0, 0.0));
-        GfVec3d axisZ = xf.TransformDir(GfVec3d(0.0, 0.0, 1.0));
-        if (axisX.Normalize() <= 0.0 || axisY.Normalize() <= 0.0 || axisZ.Normalize() <= 0.0)
+        // A dome for each place the prim is in, as for the lights below; each is turned as its instance is.
+        const std::vector<Placement>& placements = _Placements(path, 0);
+        if (placements.empty())
             return true;
         UcrLightGpu gpu{};
         gpu.type = UCR_LIGHT_DOME;
         gpu.flags = PassFlag(prim.dataSource, HdUcrRenderPassTokens->cameraHidden) ? UCR_LIGHT_CAMERA_HIDDEN : 0u;
         gpu.texture = UCR_LIGHT_NO_TEXTURE;
         for (int c = 0; c < 3; ++c)
-        {
-            gpu.axisU[c] = float(axisX[c]);
-            gpu.axisV[c] = float(axisY[c]);
-            gpu.normal[c] = float(axisZ[c]);
             gpu.radiance[c] = emission[c];
-        }
         gpu.coneAngle = gpu.coneSmoothStart = float(M_PI);
         SetLightMultipliers(light, &gpu);
         gpu.power = Luminance(emission) * 4.0f * float(M_PI);
@@ -2028,13 +2052,28 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
                         path.c_str(), format.GetText());
             gpu.texture = SceneResources(&_building->textures).textureId(path, "auto");
         }
-        else
-            for (int c = 0; c < 3; ++c)
-                _building->domeRadiance[c] += emission[c];
         gpu.lightLinkMask = _LinkMask(light, HdTokens->lightLink);
         gpu.shadowLinkMask = _LinkMask(light, HdTokens->shadowLink);
         gpu.group = _LightGroup(light);
-        _building->lights.push_back(gpu);
+        for (const Placement& placement : placements)
+        {
+            // The dome's frame: its rotation, without scale. Lat-long maps only, +Y up.
+            GfVec3d axisX = placement.first.TransformDir(GfVec3d(1.0, 0.0, 0.0));
+            GfVec3d axisY = placement.first.TransformDir(GfVec3d(0.0, 1.0, 0.0));
+            GfVec3d axisZ = placement.first.TransformDir(GfVec3d(0.0, 0.0, 1.0));
+            if (axisX.Normalize() <= 0.0 || axisY.Normalize() <= 0.0 || axisZ.Normalize() <= 0.0)
+                continue;
+            for (int c = 0; c < 3; ++c)
+            {
+                gpu.axisU[c] = float(axisX[c]);
+                gpu.axisV[c] = float(axisY[c]);
+                gpu.normal[c] = float(axisZ[c]);
+            }
+            if (gpu.texture == UCR_LIGHT_NO_TEXTURE)
+                for (int c = 0; c < 3; ++c)
+                    _building->domeRadiance[c] += emission[c];
+            _building->lights.push_back(gpu);
+        }
         return true;
     }
     if (prim.primType == HdPrimTypeTokens->distantLight ||
@@ -2049,12 +2088,30 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
             HdContainerDataSource::Cast(prim.dataSource->Get(HdLightSchemaTokens->light));
         if (!light)
             return true;
-        UcrLightGpu gpu{};
-        if (MakeLight(prim.primType, light, PrimTransform(prim.dataSource), &gpu, &_building->lightData))
+        // A light for each place the prim is in: its own, or those of the instances it is part of,
+        // of a point instancer or of native instancing. They share what the prim says and its profile.
+        const std::vector<Placement>& placements = _Placements(path, 0);
+        if (placements.empty())
+            return true;
+        const IesShape ies = ReadIes(light, &_building->lightData);
+        // Of the first that gives light: one that gives none takes no link bit and names no group.
+        uint32_t lightLinkMask = 0, shadowLinkMask = 0, group = 0;
+        bool any = false;
+        for (const Placement& placement : placements)
         {
-            gpu.lightLinkMask = _LinkMask(light, HdTokens->lightLink);
-            gpu.shadowLinkMask = _LinkMask(light, HdTokens->shadowLink);
-            gpu.group = _LightGroup(light);
+            UcrLightGpu gpu{};
+            if (!MakeLight(prim.primType, light, placement.first, ies, &gpu))
+                continue;
+            if (!any)
+            {
+                lightLinkMask = _LinkMask(light, HdTokens->lightLink);
+                shadowLinkMask = _LinkMask(light, HdTokens->shadowLink);
+                group = _LightGroup(light);
+                any = true;
+            }
+            gpu.lightLinkMask = lightLinkMask;
+            gpu.shadowLinkMask = shadowLinkMask;
+            gpu.group = group;
             _building->lights.push_back(gpu);
         }
         return true;
