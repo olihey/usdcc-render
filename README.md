@@ -458,6 +458,9 @@ numbers and compares them pixel by pixel ([docs/PARITY.md](docs/PARITY.md)); `cp
 `cpu_aov_test`, `cpu_volume_test` and `cpu_medium_test` are the tests above on the CPU backend. They need the Embree that
 OpenUSD installs when it is built with it; without one the CPU backend shows domes only.
 
+Before a change that can touch Metal merges, `python3 tools/check_metal.py` on a Mac with Metal 4 builds,
+runs every Metal test and fails unless Metal rendered them; CI has no such Mac.
+
 ## Checking OptiX
 
 In `ctest`, with the label `gpu` (`ctest -LE gpu` leaves them out): `cuda_parity_test` runs the
