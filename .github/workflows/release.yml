@@ -427,7 +427,7 @@ jobs:
           UCR_VIEWPORT_DENOISE: '0'
         run: |
           ctest --test-dir build --output-on-failure --timeout 600 \
-            -R '^(embedded_kernels_test|material_tests|lpe_test|render_stats_test|golden_test|exr_test|mesh_sharing_test|subdivision_test|displacement_test|cpu_(curves|motion|dof|light|aov|bsdf|shading_env|lookdev|volume)_test)$'
+            -R '^(embedded_kernels_test|material_tests|renderer_hints_test|lpe_test|render_stats_test|golden_test|exr_test|mesh_sharing_test|subdivision_test|displacement_test|cpu_(curves|motion|dof|light|aov|bsdf|shading_env|lookdev|volume|interactive_blocks)_test)$'
 
       # How far this platform's CPU is from the Windows goldens, image by image: what docs/PARITY.md
       # records.
