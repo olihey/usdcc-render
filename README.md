@@ -356,6 +356,9 @@ for r in "usdcc Render" Storm; do $HOME/deps/usd-26.11/bin/usdrecord -r "$r" --c
 python3 tests/scenes/compare_patterns.py pat_usdcc_Render.png pat_Storm.png Noise3d,Fractal3d,Cell,Worley,Noise2d,Rotate
 ```
 
+`embedded_kernels_test` compiles the kernels as `UCR_METAL_KERNELS=SOURCE` embeds them, whichever way the
+build itself has them, with Metal's run-time compiler.
+
 `render_pass_test` renders the collections of a render pass for every kind of prim against stages without
 the prim, and `exr_test` runs `ucr`'s pass options on `tests/scenes/render_passes.usda`.
 

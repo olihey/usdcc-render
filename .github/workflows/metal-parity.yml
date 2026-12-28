@@ -93,10 +93,10 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES=arm64
           cmake --build build --parallel
 
-      - name: Run MaterialX oracle, testsuite & texture sampler parity
+      - name: Run embedded kernels, MaterialX oracle, testsuite & texture sampler parity
         run: |
           ctest --test-dir build --output-on-failure --timeout 600 \
-            -R '^(material_tests|texture_parity_test|material_oracle_test|material_testsuite_test|lpe_test)$'
+            -R '^(embedded_kernels_test|material_tests|texture_parity_test|material_oracle_test|material_testsuite_test|lpe_test)$'
 
       - name: Run CPU vs Metal parity & paired rendering tests
         env:

@@ -82,6 +82,22 @@ if(UCR_ENABLE_METAL)
     target_compile_options(ucr_device PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
     target_link_libraries(ucr_device PUBLIC "-framework Metal" "-framework MetalFX" "-framework Foundation")
 
+    # The kernels as one source string, with every quoted include inlined: what SOURCE compiles at run
+    # time. Under OFFLINE only embedded_kernels_test builds it, so that it is known to compile there too.
+    set(_kernel_header "${CMAKE_CURRENT_BINARY_DIR}/generated/ucr_metal_kernel_source.h")
+    add_custom_command(
+        OUTPUT "${_kernel_header}"
+        COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/cmake/embed_kernel.py"
+                "${_kernel_entry}" "${_kernel_header}" ucrMetalKernelSource
+                "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS "${_kernel_entry}" "${PROJECT_SOURCE_DIR}/cmake/embed_kernel.py"
+        DEPFILE "${_kernel_header}.d"
+        COMMENT "Embedding Metal kernel source"
+        VERBATIM
+    )
+    add_custom_target(ucr_metal_kernel_source DEPENDS "${_kernel_header}")
+    set(UCR_METAL_KERNEL_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated" PARENT_SCOPE)
+
     if(UCR_METAL_KERNELS STREQUAL "OFFLINE")
         # Kernels compiled at build time into a metallib beside plugInfo.json, so shader errors
         # stop the build and nothing is compiled on the first render.
@@ -129,19 +145,8 @@ if(UCR_ENABLE_METAL)
         add_dependencies(ucr_device ucr_metallib)
         target_compile_definitions(ucr_device PRIVATE UCR_METAL_KERNELS_OFFLINE=1)
     else()
-        # Without the Metal toolchain, kernels are compiled at run time from a source string
-        # with every quoted include inlined.
-        set(_kernel_header "${CMAKE_CURRENT_BINARY_DIR}/generated/ucr_metal_kernel_source.h")
-        add_custom_command(
-            OUTPUT "${_kernel_header}"
-            COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/cmake/embed_kernel.py"
-                    "${_kernel_entry}" "${_kernel_header}" ucrMetalKernelSource
-                    "${CMAKE_CURRENT_SOURCE_DIR}"
-            DEPENDS "${_kernel_entry}" "${PROJECT_SOURCE_DIR}/cmake/embed_kernel.py"
-            DEPFILE "${_kernel_header}.d"
-            COMMENT "Embedding Metal kernel source"
-            VERBATIM
-        )
+        # Without the Metal toolchain, kernels are compiled at run time from that source string.
+        add_dependencies(ucr_device ucr_metal_kernel_source)
         target_sources(ucr_device PRIVATE "${_kernel_header}")
         target_include_directories(ucr_device PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
         target_compile_definitions(ucr_device PRIVATE UCR_METAL_KERNELS_SOURCE=1)
