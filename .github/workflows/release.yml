@@ -445,7 +445,7 @@ jobs:
           UCR_VIEWPORT_DENOISE: '0'
         run: |
           $plugin = "$env:RUNNER_TEMP\install\plugin\usd"
-          foreach ($file in 'hdUcr.dll', 'hdUcr\resources\plugInfo.json', 'hdUcr\resources\ucr_kernels.ptx', 'hdUcr\resources\ucr_interactive.ptx') {
+          foreach ($file in 'hdUcr.dll', 'hdUcr\resources\plugInfo.json', 'hdUcr\resources\rendererHints.json', 'hdUcr\resources\ucr_kernels.ptx', 'hdUcr\resources\ucr_interactive.ptx') {
             if (-not (Test-Path "$plugin\$file")) { throw "The install has no $file" }
           }
           # The same on x64 and on Arm.
@@ -470,6 +470,7 @@ jobs:
           fi
           test -f "$RUNNER_TEMP/install/plugin/usd/$library"
           test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/plugInfo.json"
+          test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/rendererHints.json"
           cp -R "$RUNNER_TEMP/install/plugin/usd/." "$USD_INSTALL/plugin/usd/"
           pxr_python=""
           for candidate in "$USD_INSTALL"/lib/site-packages "$USD_INSTALL"/lib/python "$USD_INSTALL"/lib/python*/site-packages; do
