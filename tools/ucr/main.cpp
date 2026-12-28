@@ -5,6 +5,7 @@
 #include "core/aov.h"
 #include "output/exr_writer.h"
 
+#include <pxr/base/arch/env.h>
 #include <pxr/base/arch/systemInfo.h>
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/range2f.h>
@@ -1157,6 +1158,12 @@ int run(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+    // UsdSkelImaging takes the authored normals of a skinned mesh away and skins them only where this
+    // is set, which it is not by default: a polygon mesh then shades flat. It reads it once, so it is
+    // said first of all. A value the user set stays (ArchSetEnv's own switch for that sets nothing
+    // on Windows).
+    if (!ArchHasEnv("USDSKELIMAGING_ENABLE_NORMAL_COMPUTATIONS"))
+        ArchSetEnv("USDSKELIMAGING_ENABLE_NORMAL_COMPUTATIONS", "1", true);
     try
     {
         return run(argc, argv);
