@@ -114,41 +114,58 @@ bool HdUcrRenderBuffer::_Contains(GfRect2i const& region) const
            region.GetMaxX() < int(_width) && region.GetMaxY() < int(_height);
 }
 
-void HdUcrRenderBuffer::WriteFloats(const float* source, GfRect2i const& region, int components)
+void HdUcrRenderBuffer::WriteFloats(const float* source, GfRect2i const& region, int components, int block)
 {
-    if (!source || !_Contains(region))
+    if (!source || !_Contains(region) || block < 1)
         return;
     const HdFormat componentFormat = HdGetComponentFormat(_format);
     const size_t componentCount = HdGetComponentCount(_format);
     const size_t componentSize = HdDataSizeOfFormat(componentFormat);
     const size_t pixelSize = componentCount * componentSize;
     const size_t width = size_t(region.GetWidth());
+    const size_t step = size_t(block);
+    const size_t sourceWidth = (width + step - 1) / step;
 
     // By rows, on all cores: this runs every frame.
     WorkParallelForN(size_t(region.GetHeight()), [&](size_t begin, size_t end) {
         for (size_t row = begin; row < end; ++row)
         {
-            const float* from = source + row * width * size_t(components);
+            const float* from = source + row / step * sourceWidth * size_t(components);
             uint8_t* to = _data.data() +
                           ((size_t(region.GetMinY()) + row) * _width + size_t(region.GetMinX())) * pixelSize;
-            if (componentFormat == HdFormatFloat32 && componentCount == size_t(components))
+            // The rows of a block after its first are that one again.
+            if (row % step != 0 && row > begin)
+            {
+                std::memcpy(to, to - size_t(_width) * pixelSize, width * pixelSize);
+                continue;
+            }
+            if (step == 1 && componentFormat == HdFormatFloat32 && componentCount == size_t(components))
             {
                 std::memcpy(to, from, width * pixelSize);
                 continue;
             }
-            for (size_t x = 0; x < width; ++x, from += components, to += pixelSize)
+            for (size_t x = 0; x < width; ++x, to += pixelSize)
+            {
+                // And so are the pixels of a block after its first.
+                if (x % step != 0)
+                {
+                    std::memcpy(to, to - pixelSize, pixelSize);
+                    continue;
+                }
+                const float* pixel = from + x / step * size_t(components);
                 for (size_t c = 0; c < componentCount; ++c)
                 {
-                    const float value = c < size_t(components) ? from[c] : (c == 3 ? 1.0f : 0.0f);
+                    const float value = c < size_t(components) ? pixel[c] : (c == 3 ? 1.0f : 0.0f);
                     StoreComponent(to + c * componentSize, componentFormat, value);
                 }
+            }
         }
     });
 }
 
-void HdUcrRenderBuffer::WriteInts(const int32_t* source, GfRect2i const& region)
+void HdUcrRenderBuffer::WriteInts(const int32_t* source, GfRect2i const& region, int block)
 {
-    if (!source || !_Contains(region))
+    if (!source || !_Contains(region) || block < 1)
         return;
     if (HdGetComponentFormat(_format) != HdFormatInt32)
     {
@@ -157,13 +174,16 @@ void HdUcrRenderBuffer::WriteInts(const int32_t* source, GfRect2i const& region)
     }
     const size_t componentCount = HdGetComponentCount(_format);
     const size_t width = size_t(region.GetWidth());
+    const size_t step = size_t(block);
+    const size_t sourceWidth = (width + step - 1) / step;
     for (size_t row = 0; row < size_t(region.GetHeight()); ++row)
     {
         int32_t* to = reinterpret_cast<int32_t*>(_data.data()) +
                       ((size_t(region.GetMinY()) + row) * _width + size_t(region.GetMinX())) * componentCount;
+        const int32_t* from = source + row / step * sourceWidth;
         for (size_t x = 0; x < width; ++x)
             for (size_t c = 0; c < componentCount; ++c)
-                to[x * componentCount + c] = c == 0 ? source[row * width + x] : 0;
+                to[x * componentCount + c] = c == 0 ? from[x / step] : 0;
     }
 }
 

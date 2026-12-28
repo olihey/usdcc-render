@@ -396,9 +396,9 @@ With the same random numbers the test scenes differ from Metal in at most 0.13% 
 32 samples), but the difference falls as noise does, fourfold for 16 times the samples, and the averages
 are the same to four digits. It takes 200 ms per sample there (1280×934, 18 threads) to Metal's 15-18.
 
-Known limits: no frames while navigating (it traces interactive frames only for the parity test, as
-they were traced); a ray that runs exactly in the plane between two segments of a curve can pass
-between them.
+Known limits: no denoised frames while navigating, only the film in blocks of pixels (§11.1; it
+traces interactive frames only for the parity test, as they were traced); a ray that runs exactly in
+the plane between two segments of a curve can pass between them.
 
 ### 5.2 The OptiX backend
 
@@ -466,8 +466,8 @@ backend starts (`device/optix/cuda_api.h`), so one build runs on machines with a
   other way enters. Hair needs none of it (its BSDF has the inside of the fibre).
 - **Interactive frames** (`optix_interactive.cpp`, §11.1). The frame is Metal's: one sample a pixel
   from `kernel/integrator/interactive.h`, with light sample reuse and the radiance cache when asked
-  for. OptiX's temporal denoiser takes MetalFX's place: `TEMPORAL_UPSCALE2X` at
-  `ucr:interactiveScale` 0.5, `TEMPORAL_AOV` above it, and the present program scales the rest
+  for. OptiX's temporal denoiser takes MetalFX's place: `TEMPORAL_UPSCALE2X` from
+  `ucr:interactivePixelSize` 2 on, `TEMPORAL_AOV` at 1, and the present program scales the rest
   bilinearly. It is given colour, albedo (diffuse plus specular), normals in camera space, flow from
   the frame before to this one and its trustworthiness (one minus the reactive mask), its layers
   top-down. It is told no jitter, so its frames take a random point in each pixel, Metal's a Halton
@@ -1008,7 +1008,7 @@ Not built: motion vectors as an AOV, deep output, and Cryptomatte's manifest as 
 
 | | Interactive | Final frame |
 |---|---|---|
-| Resolution | 50-67% while navigating, full when still | Full |
+| Resolution | One pixel for each block of 1 to 16 (`ucr:interactivePixelSize`) while navigating, full when still | Full |
 | Samples | 1 spp per frame, accumulating when still; adaptive (`ucr:noiseThreshold`) | Adaptive, to a noise threshold (`ucr:noiseThreshold`, `ucr:minSamples`) |
 | Denoiser | MetalFX denoised upscaler (Metal) or OptiX's temporal denoiser (OptiX) while moving, OIDN when still | OIDN 2.5+, per lobe optionally |
 | Lights | Light tree + ReSTIR DI | Light tree, MIS |
@@ -1030,12 +1030,24 @@ miss it and compile on first use. An archive lookup of the generic path tracer t
 compile 2.2 s. The system's own cache serves later starts.
 
 **Interactive frames** (`device/metal/interactive.h`). When the view or the scene of an image on
-screen changes, the pass shows one sample per pixel at `ucr:interactiveScale` through
-`MTL4FXTemporalDenoisedScaler`, and 8 more such frames once nothing moves. Then the film starts
-at full resolution and fades in over the last interactive frame during its first 32 samples (fewer
-if pixels may stop earlier), so nothing pops and the finished image is the film's alone. The
-scaler compiles pipelines of its own, over a second the first time, so it is made in the
-background; until it is there, changes go to the film.
+screen changes, the pass shows one sample for each block of `ucr:interactivePixelSize` pixels
+through `MTL4FXTemporalDenoisedScaler` (made for the largest ratio MetalFX supports, if that is
+less), and 8 more such frames once nothing moves. Then the film starts at full resolution and fades
+in over the last interactive frame during its first 32 samples (fewer if pixels may stop earlier),
+so nothing pops and the finished image is the film's alone. The scaler compiles pipelines of its
+own, over a second the first time, so it is made in the background; until it is there, changes go
+to the film.
+
+**Blocks of pixels** (`hydra/renderPass.cpp`). Where a change has no interactive frame (they are
+off, the backend is the CPU, the scaler is not there yet, or an AOV is asked for that they do not
+have), the film shows it at the same pixel size: one sample of a film that many times smaller in
+width and height, each of its pixels written to a block of the buffers, every AOV with it. A block
+frame costs a share of a sample, 1/256 at 16, so the pass halves the blocks within the same call
+for as long as the next, at four times the last one's time, fits in `ucr:frameBudgetMs`: a scene
+that renders fast shows small blocks or none, a heavy one stays responsive. Once nothing changes
+the blocks halve from call to call, and after the last the film starts at its own size from sample
+0, so the finished image is that of a fresh render. No backend knows of it: a block frame is a
+film of another size and `ndcScale`.
 
 An interactive frame has colour, depth and ids. Where an application asks for more, changes go to the
 film too, so that its AOVs are never of another view. With `ucr:interactiveLightPaths` it says that

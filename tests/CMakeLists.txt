@@ -432,7 +432,10 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
     add_test(NAME cpu_shading_env_test COMMAND shading_env_test)
     add_test(NAME cpu_lookdev_test COMMAND lookdev_test)
     add_test(NAME cpu_medium_test COMMAND medium_test)
-    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_shapes_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test)
+    # A change shown in blocks of pixels, at a size that is no whole number of them.
+    add_test(NAME cpu_interactive_blocks_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --blocks --size 322x182)
+    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_shapes_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test cpu_interactive_blocks_test)
     if(TARGET volume_test)
         add_test(NAME cpu_volume_test COMMAND volume_test)
         list(APPEND _cpu_tests cpu_volume_test)
@@ -453,8 +456,11 @@ if(UCR_ENABLE_METAL)
              --prim /World/RedPlastic --set interactiveCache=1)
     add_test(NAME interactive_instancer_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
+    # Without the denoised frames: the film in blocks of pixels.
+    add_test(NAME interactive_blocks_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --blocks --size 322x182)
     ucr_test_env(latency_test interactive_test interactive_lights_test interactive_instancer_test
-        interactive_cache_test ENV UCR_VIEWPORT_DENOISE=0)
+        interactive_cache_test interactive_blocks_test ENV UCR_VIEWPORT_DENOISE=0)
     add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
     add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)
     # These two hold one render to another, so both wait for the scene's own pipeline (as _auto_env).
@@ -626,9 +632,12 @@ if(UCR_ENABLE_OPTIX)
              COMMAND interactive_test "${_scenes}/m3_lights.usda" --size 600x360)
     add_test(NAME optix_interactive_light_paths_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --light-paths)
+    # Without the denoised frames: the film in blocks of pixels.
+    add_test(NAME optix_interactive_blocks_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --blocks --size 322x182)
     set(_optix_interactive optix_latency_test optix_interactive_test optix_interactive_lights_test
         optix_interactive_cache_test optix_interactive_instancer_test optix_interactive_odd_size_test
-        optix_interactive_light_paths_test)
+        optix_interactive_light_paths_test optix_interactive_blocks_test)
     ucr_test_env(${_optix_interactive} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
     # OIDN on its default device, which is its CUDA one beside an NVIDIA GPU.
     if(_oidn)

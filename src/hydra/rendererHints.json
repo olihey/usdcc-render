@@ -57,7 +57,7 @@
       "name": "Viewport:While Navigating",
       "keys": [
         "ucr:interactiveDenoise",
-        "ucr:interactiveScale",
+        "ucr:interactivePixelSize",
         "ucr:interactiveReuse",
         "ucr:interactiveCache"
       ]
@@ -160,13 +160,13 @@
     },
     "ucr:interactiveDenoise": {
       "label": "Denoised Frames",
-      "help": "Shows frames of one sample, denoised and upscaled, while the camera or the scene changes. Not on the CPU."
+      "help": "Shows frames of one sample, denoised and upscaled, while the camera or the scene changes. Not on the CPU. Without them a change shows in blocks of pixels."
     },
-    "ucr:interactiveScale": {
-      "label": "Resolution",
-      "help": "The resolution of those frames, as a share of the viewport's. 0.67 is sharper than 0.5 and takes about 45% more time per frame.",
-      "min": 0.5,
-      "max": 1
+    "ucr:interactivePixelSize": {
+      "label": "Pixel Size",
+      "help": "1, 2, 4, 8 or 16: how many pixels across and high one traced pixel stands for while the camera or the scene changes. Denoised frames are upscaled from that. Without them the image shows in blocks, which halve as far as Time per Frame allows and on while nothing moves. 1: no blocks.",
+      "min": 1,
+      "max": 16
     },
     "ucr:interactiveReuse": {
       "label": "Reuse Light Samples",
