@@ -97,9 +97,11 @@ void check(const char* name, int w, int h, const std::function<double(int, int)>
         const float s = (float(texel % w) + across) / float(w), t = (float(texel / w) + u1) / float(h);
         other += textures.s != s || textures.t != t;
         black += !(weight[texel] > 0.0);
-        // What the map says of where the sample is: the pole apart, never 0.
+        // What the map says of where the sample is: the pole apart, never 0. But for rounding: the kernel has
+        // the sine of the angle too, and macOS's function for both rounds one cosine in 80 differently.
         const float cosLat = std::cos((t - 0.5f) * UCR_PI);
-        pdfOff += sample.pdf != ucr_dome_map_pdf(dome, data.data(), s, t, cosLat) ||
+        const float pdf = ucr_dome_map_pdf(dome, data.data(), s, t, cosLat);
+        pdfOff += !(std::fabs(sample.pdf - pdf) <= 5e-7f * pdf) ||
                   (cosLat > 1e-6f && !(sample.pdf > 0.0f) && weight[ucr_dome_texel(dome, s, t)] > 0.0);
         // And of a ray along its direction, away from the edges of texels, which that is rounded across,
         // and from the poles, where a cosine has few digits.
