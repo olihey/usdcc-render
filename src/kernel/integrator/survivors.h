@@ -22,7 +22,8 @@
 
 #define UCR_SURVIVOR_TWO_SIDED 0x1u
 #define UCR_SURVIVOR_KIND_SHIFT 1u  // UCR_RESPONSE_*, two bits
-#define UCR_SURVIVOR_PASS_SHIFT 3u  // cut-outs passed so far
+#define UCR_SURVIVOR_LAMPS_SAMPLED 0x8u
+#define UCR_SURVIVOR_PASS_SHIFT 4u  // cut-outs passed so far
 
 // What ucr_path_trace carries from one bounce to the next, for a path that may be listed.
 struct UcrSurvivor

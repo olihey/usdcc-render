@@ -4,13 +4,18 @@
 //     bright or too dark, on every backend alike, so comparing backends does not see it.
 //   - A ray along a sampled direction hits the light and gets the pdf the sample had, which multiple
 //     importance sampling needs.
-#include "kernel/light/light.h"
+// And the choice of a light (kernel/light/light_tree.h): each is picked as often as the pick says, which is
+// what multiple importance sampling works out for it, for scenes on both sides of
+// UCR_LIGHTS_WEIGHED_IN_TURN.
+#include "core/light_tree.h"
+#include "kernel/light/light_tree.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <vector>
 
 namespace {
 
@@ -161,10 +166,112 @@ void check(Kind kind, const char* name, double angle)
     failures += !ok;
 }
 
+// Emitters of random size and place, some of which light their front alone, and distant lights, seen from random
+// points, some of them inside the bounds of a light.
+void checkChoice(uint32_t emitters, uint32_t infinite)
+{
+    constexpr int kScenes = 60, kPicks = 20000;
+    double worstShare = 0.0, worstPdf = 0.0, worstSum = 0.0;
+    int wrongPairs = 0, unlit = 0;
+    for (int scene = 0; scene < kScenes; ++scene)
+    {
+        std::vector<ucr::LightBounds> bounds(emitters);
+        for (ucr::LightBounds& b : bounds)
+        {
+            const Vec c = direction() * uniform(0.5, 6.0);
+            const Vec half = {std::pow(10.0, uniform(-2.0, 0.5)), std::pow(10.0, uniform(-2.0, 0.0)), 0.05};
+            store(c - half, b.bboxMin);
+            store(c + half, b.bboxMax);
+            store(direction(), b.axis);
+            const bool front = uniform(0.0, 1.0) < 0.5;
+            b.thetaO = front ? 0.0f : float(kPi);
+            b.thetaE = float(kPi) / 2.0f;
+            b.energy = float(std::pow(10.0, uniform(-1.0, 1.0)));
+        }
+        const ucr::LightTree tree = ucr::buildLightTree(bounds, emitters);
+        std::vector<UcrLightGpu> lights(infinite + emitters);
+        std::vector<UcrEmitterGpu> table(emitters);
+        for (uint32_t i = 0; i < infinite; ++i)
+        {
+            lights[i].type = UCR_LIGHT_DISTANT;
+            store(direction(), lights[i].normal);
+            lights[i].oneMinusCosHalfAngle = 1e-3f;
+            lights[i].power = float(uniform(0.01, 0.3));
+        }
+        for (uint32_t e = 0; e < emitters; ++e)
+        {
+            table[e].light = infinite + e;
+            table[e].trail = tree.trails[e];
+        }
+        UcrLightPicker picker;
+        picker.lights = lights.data();
+        picker.nodes = tree.nodes.data();
+        picker.emitters = table.data();
+        picker.infiniteCount = infinite;
+        picker.emitterCount = emitters;
+        const Vec at = direction() * uniform(0.0, 5.0), up = direction();
+        const ucr_float3 p = ucr_make_float3(float(at.x), float(at.y), float(at.z));
+        const ucr_float3 n = ucr_make_float3(float(up.x), float(up.y), float(up.z));
+        const bool twoSided = scene % 3 == 2;
+
+        std::vector<double> share(infinite + emitters, 0.0), pdf(infinite + emitters, 0.0);
+        double sum = 0.0;
+        for (uint32_t l = 0; l < infinite + emitters; ++l)
+        {
+            pdf[l] = l < infinite ? ucr_infinite_pick_pdf(picker, l, p, n, twoSided)
+                                  : ucr_emitter_pick_pdf(picker, l - infinite, p, n, twoSided);
+            sum += pdf[l];
+        }
+        for (int i = 0; i < kPicks; ++i)
+        {
+            const float u = (float(i) + 0.5f) / float(kPicks);
+            const UcrLightPick pick = ucr_pick_light(picker, p, n, twoSided, u);
+            if (!(pick.pdf > 0.0f))
+                continue;
+            share[pick.light] += 1.0 / kPicks;
+            worstPdf = std::max(worstPdf, std::fabs(double(pick.pdf) / pdf[pick.light] - 1.0));
+            if (twoSided || !ucr_few_emitters(picker))
+                continue;
+            // Two at once are the two one by one, but where rounding puts the bound between two lights.
+            UcrLightPick first, second;
+            ucr_pick_two_of_few(picker, p, n, u, first, second);
+            wrongPairs += first.light != ucr_pick_light(picker, p, n, false, 0.5f * u).light;
+            wrongPairs += second.light != ucr_pick_light(picker, p, n, false, 0.5f + 0.5f * u).light;
+        }
+        if (sum == 0.0)
+        {
+            ++unlit;
+            continue;
+        }
+        // The tree can lead to where nothing lights the point; those picks are none at all.
+        double picked = 0.0;
+        for (size_t l = 0; l < share.size(); ++l)
+        {
+            worstShare = std::max(worstShare, std::fabs(share[l] - pdf[l]));
+            picked += share[l];
+        }
+        worstSum = std::max(worstSum, std::fabs(picked - sum));
+        if (ucr_few_emitters(picker))
+            worstSum = std::max(worstSum, std::fabs(sum - 1.0));
+    }
+    // On its way down the tree a pick has the right child's share as 1 less the left one's, which is short of
+    // digits where the left has nearly all.
+    const bool few = emitters >= UCR_LIGHTS_WEIGHED_FROM && emitters <= UCR_LIGHTS_WEIGHED_IN_TURN;
+    const bool ok = worstShare < 2e-3 && worstPdf < (few ? 1e-6 : 1e-3) && worstSum < 2e-3 && wrongPairs <= kScenes &&
+                    unlit < kScenes / 2;
+    std::printf("%s a choice of %u emitters and %u distant lights: picked %.1e off their pdf at most, which is %.1e off "
+                "that of a hit; %.1e off in all; %d of the pairs others than one by one; %d points unlit\n",
+                ok ? "ok  " : "FAIL", emitters, infinite, worstShare, worstPdf, worstSum, wrongPairs, unlit);
+    failures += !ok;
+}
+
 }  // namespace
 
 int main()
 {
+    for (const uint32_t emitters : {1u, 2u, 3u, 5u, 8u, 9u, 40u})
+        for (const uint32_t infinite : {0u, 2u})
+            checkChoice(emitters, infinite);
     for (const double angle : {1.0, 1e-1, 1e-2, 1e-3, 1.5e-4, 5e-5, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9})
     {
         check(kRect, "rect", angle);

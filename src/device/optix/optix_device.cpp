@@ -907,6 +907,8 @@ bool OptixDevice::buildScene(std::string* why)
         }
     if (hasLightChoice(scene))
         _sceneFeatures |= UCR_FEATURE_LIGHT_CHOICE;
+    if (scene.emitters.size() >= UCR_LIGHTS_WEIGHED_FROM && scene.emitters.size() <= UCR_LIGHTS_WEIGHED_IN_TURN)
+        _sceneFeatures |= UCR_FEATURE_FEW_EMITTERS;
     if (scene.sampledLightCount - scene.infiniteLightCount > UCR_LIGHTS_TESTED_IN_TURN)
         _sceneFeatures |= UCR_FEATURE_LIGHT_WALK;
     const auto isMatte = [](const auto& inst) { return inst.matte; };

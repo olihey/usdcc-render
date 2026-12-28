@@ -1110,6 +1110,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         _sceneFeatures |= UCR_FEATURE_SOLIDS;
     if (hasLightChoice(scene))
         _sceneFeatures |= UCR_FEATURE_LIGHT_CHOICE;
+    if (scene.emitters.size() >= UCR_LIGHTS_WEIGHED_FROM && scene.emitters.size() <= UCR_LIGHTS_WEIGHED_IN_TURN)
+        _sceneFeatures |= UCR_FEATURE_FEW_EMITTERS;
     // Something hidden from the camera or matte goes by the bit of the links, as there are no more.
     const auto isMatte = [](const auto& inst) { return inst.matte; };
     if (scene.hidesFromCamera || std::any_of(scene.instances.begin(), scene.instances.end(), isMatte) ||

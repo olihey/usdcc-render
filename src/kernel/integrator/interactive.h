@@ -24,6 +24,19 @@ struct UcrInteractiveSample
     int32_t elementId;
 };
 
+// Where a point of an instance was in the last frame: in the instance's place then, if the same prim is
+// still at that index, or else where it is now.
+ucr_device_fn ucr_float3 ucr_point_before(ucr_constant UcrFrameParams& params, UcrSceneView scene,
+                                          ucr_global const UcrInstanceGpu* previousInstances, uint32_t instance,
+                                          ucr_float3 objectPosition, ucr_float3 position)
+{
+    if (instance >= params.previousInstanceCount)
+        return position;
+    const UcrInstanceGpu now = scene.instances[instance], then = previousInstances[instance];
+    return now.primId == then.primId && now.instanceId == then.instanceId ? ucr_instance_point(then, objectPosition)
+                                                                          : position;
+}
+
 template <typename Tracer, typename Textures>
 ucr_device_fn UcrInteractiveSample ucr_interactive_pixel(ucr_constant UcrFrameParams& params, UcrSceneView scene,
                                                          ucr_private Tracer& tracer, ucr_private Textures& textures,
@@ -62,21 +75,24 @@ ucr_device_fn UcrInteractiveSample ucr_interactive_pixel(ucr_constant UcrFramePa
     aovs.roughness = 1.0f;
     aovs.specularHitDistance = 0.0f;
     aovs.noiseFree = 1.0f;
+    aovs.mirror = aovs.mirrored = false;
     ucr_float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, true, aovs, aov, 0.0f, rayDiff);
     if (!ucr_is_finite(l))
         l = ucr_make_float3(0.0f, 0.0f, 0.0f);
 
-    // Where this point was in the last frame: the camera then, and its instance's place then if the
-    // same prim is still at that index.
-    ucr_float3 before = aovs.position;
-    if (aovs.instance < params.previousInstanceCount)
+    ucr_float3 point = aovs.position;
+    ucr_float3 before = ucr_point_before(params, scene, previousInstances, aovs.instance, aovs.objectPosition, point);
+    if (aovs.mirrored)
     {
-        const UcrInstanceGpu now = scene.instances[aovs.instance], then = previousInstances[aovs.instance];
-        if (now.primId == then.primId && now.instanceId == then.instanceId)
-            before = ucr_instance_point(then, aovs.objectPosition);
+        // What a mirror shows moves as its image behind the mirror does.
+        const ucr_float3 n = aovs.mirrorNormal, seen = aovs.mirroredPosition;
+        const ucr_float3 seenBefore =
+            ucr_point_before(params, scene, previousInstances, aovs.mirroredInstance, aovs.mirroredObjectPosition, seen);
+        before = seenBefore - n * (2.0f * dot(seenBefore - before, n));
+        point = seen - n * (2.0f * dot(seen - point, n));
     }
     float w = 1.0f, beforeW = 1.0f;
-    const ucr_float3 clip = ucr_transform_point_rows(params.worldToClip, aovs.position, w);
+    const ucr_float3 clip = ucr_transform_point_rows(params.worldToClip, point, w);
     const ucr_float3 beforeClip = ucr_transform_point_rows(params.previousWorldToClip, before, beforeW);
     float motionX = (beforeClip.x - clip.x) / params.ndcScale[0];
     float motionY = (beforeClip.y - clip.y) / params.ndcScale[1];

@@ -343,7 +343,7 @@ and nothing waits for a pipeline, so the first samples are one dispatch. Median 
 
 What OptiX's kernels for a scene leave out, Metal's pipeline for a scene leaves out too: the types of
 light it has none of, shaping, linking and camera visibility, a light's multipliers, points and curves
-as solids, hair, media, a choice between lights and debug views (bits of one more function constant),
+as solids, hair, media, a choice between lights, few emitters and debug views (bits of one more function constant),
 and it has the fast BSDF
 for the kinds of the scene's materials, four at most, in place of the reference
 (`docs/PERFORMANCE_PLAN.md`, phase 3). The pipeline for every scene keeps all of it, with the reference.
