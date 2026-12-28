@@ -78,6 +78,8 @@ __forceinline__ vec3 ucr_cos(vec3 v)
 // Of an angle of any size, which a material's program may ask for.
 #define ucr_wide_sin(x) sinf(x)
 #define ucr_wide_cos(x) cosf(x)
+// A struct a function only reads (compat/cpu.h).
+#define ucr_in(T) T
 #define ucr_global
 #define ucr_constant const
 #define ucr_private

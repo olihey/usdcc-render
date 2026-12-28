@@ -73,7 +73,12 @@ or `usdrecord`, put the install's `lib` and `bin` folders on `PATH`.
 
 On x64, Linux too, the plugin needs a CPU with AVX2 (Intel's since 2013 and AMD's since 2015, but for some
 low-end ones), and says so where there is none. `-DUCR_CPU_AVX2=OFF` builds it for every x64 CPU: CPU renders
-take 3 to 5% longer, with the same images to the bit.
+take 5 to 26% longer (with `clang-cl`), with the same images to the bit.
+
+On Windows the CPU backend's kernels are compiled by `clang-cl` where CMake finds one: "C++ Clang tools for
+Windows" in the Visual Studio of the build, LLVM's own install, or the one `-DUCR_CLANG_CL=C:/path/to/clang-cl.exe`
+names. It renders 1.1 to 1.4 times as fast as with MSVC, with the same images to the bit. Without one, or
+with `-DUCR_CPU_CLANG=OFF`, MSVC compiles them as it does the rest; CMake's output says which it is.
 
 With the CUDA toolkit (12.x, for its NVRTC) and the OptiX 9.1 headers,
 `-DUCR_OPTIX_ROOT=C:/path/to/optix` (the folder that holds `include/optix.h`; the `OPTIX_ROOT`

@@ -45,6 +45,7 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 | `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs, with exact division and square roots | `gpu` |
 | `cuda_parity_approximate_test` | the same with the approximate ones OptiX renders with (Floating point, below) | `gpu` |
 | `optix_launch_samples_test` | several samples in one OptiX launch against one call a sample, the same to the bit | `gpu` |
+| `cpu_simd_test` | what the CPU backend has written for AVX2 (texture filtering, light tree weights, 16-bit floats) against the code of every target, the same to the bit | |
 | `kernel_stack_test` | the kernels OptiX compiles for a scene keep nothing on a thread's stack; compiles, but runs nothing on a GPU | |
 
 `ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s Windows and
@@ -162,7 +163,7 @@ two images, their difference ×8 and its checks, and an index of them (`UCR_PARI
 
 | | multiply-add contraction | division and square roots | fast math |
 |---|---|---|---|
-| CPU, MSVC | no (`/fp:precise`) | exact | no |
+| CPU, MSVC, and `clang-cl` for the kernels | no (`/fp:precise`; `-ffp-contract=off`), the same images to the bit | exact | no |
 | CPU, clang and gcc | no: `-ffp-contract=off`, so that every platform's CPU rounds alike | exact | no |
 | OptiX (NVRTC) | no: `--fmad=false` (`UCR_CUDA_FMAD`) | approximate, off by a last bit or two (`UCR_CUDA_EXACT_DIVISION` for exact) | no (`UCR_CUDA_FAST_MATH`) |
 | Metal | yes | approximate | `-ffast-math` |

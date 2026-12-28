@@ -16,6 +16,8 @@ using namespace metal;
 // Sine and cosine of an angle of any size, which a material's program may ask for (compat/cuda.h).
 #define ucr_wide_sin(x) sin(x)
 #define ucr_wide_cos(x) cos(x)
+// A struct a function only reads (compat/cpu.h).
+#define ucr_in(T) T
 #define ucr_global device
 #define ucr_constant constant
 #define ucr_private thread
