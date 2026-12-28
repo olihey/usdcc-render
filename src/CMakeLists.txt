@@ -316,12 +316,15 @@ target_compile_definitions(hdUcr PRIVATE MFB_PACKAGE_NAME=hdUcr MFB_ALT_PACKAGE_
 # Relative to the plugin root, which is the resources folder's parent.
 set(PLUG_INFO_LIBRARY_PATH "../hdUcr${CMAKE_SHARED_LIBRARY_SUFFIX}")
 configure_file(hydra/plugInfo.json.in "${UCR_PLUGIN_DIR}/hdUcr/resources/plugInfo.json" @ONLY)
+# The settings in groups, for usdcc: its pack of this plugin names every file of this name.
+configure_file(hydra/rendererHints.json "${UCR_PLUGIN_DIR}/hdUcr/resources/rendererHints.json" COPYONLY)
 # USD reads <dir>/plugInfo.json for every folder on PXR_PLUGINPATH_NAME; this one only points
 # at the plugin's own. It is not installed: an OpenUSD install's plugin/usd has its own.
 file(WRITE "${UCR_PLUGIN_DIR}/plugInfo.json" "{ \"Includes\": [ \"*/resources/\" ] }\n")
 
 install(TARGETS hdUcr LIBRARY DESTINATION plugin/usd RUNTIME DESTINATION plugin/usd)
 install(FILES "${UCR_PLUGIN_DIR}/hdUcr/resources/plugInfo.json"
+              "${UCR_PLUGIN_DIR}/hdUcr/resources/rendererHints.json"
         DESTINATION plugin/usd/hdUcr/resources)
 if(UCR_OPTIX_KERNELS)
     install(FILES ${UCR_OPTIX_KERNELS} DESTINATION plugin/usd/hdUcr/resources)

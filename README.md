@@ -284,6 +284,11 @@ goes (docs/BENCHMARKS.md).
 | `ucr:denoise` | `off` | Denoise the finished image with Open Image Denoise: `color`, or `all` for light path AOVs too. Alpha and data AOVs stay as they are |
 | `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal`, `baseColor`, or `sampleCount` (samples taken as a fraction of `ucr:maxSamples`) in place of the image |
 
+`src/hydra/rendererHints.json` lays these out for usdcc, which has the format (its `docs/done/RENDERER_HINTS.md`):
+groups, labels, descriptions, ranges and choices. It is installed beside `plugInfo.json`, where usdcc's pack
+of this plugin finds it; other applications list the settings as the delegate gives them. A new setting goes
+in there too: `renderer_hints_test` fails for one that is in no group.
+
 Progress is in the render stats (`HdRenderDelegate::GetRenderStats`, `UsdImagingGLEngine::GetRenderStats`):
 `progressText` ("95/256": samples taken of `maxSamples`, for an application to show as it is),
 `samples` and `maxSamples`, `percentDone` (0-100; 100 once
