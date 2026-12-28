@@ -107,7 +107,7 @@ private:
         VtDoubleArray call, wall, encode, gpu;
         VtDoubleArray deepPaths;  // FrameTiming::deepPaths, not a time
         std::vector<std::pair<std::string, VtDoubleArray>> passes;
-        uint32_t variant = 0;
+        uint64_t variant = 0;
         bool exactVariant = true;
         int inexactSamples = 0;  // samples a stand-in pipeline rendered
     };

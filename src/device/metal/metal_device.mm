@@ -363,9 +363,37 @@ private:
     id<MTL4Compiler> _compiler = nil;
     id<MTLLibrary> _library = nil;
     PipelineCache _pipelines;
-    uint32_t _sceneFeatures = UCR_FEATURE_GENERIC;
+    // What the scene built uses (UCR_FEATURE_*, the OptiX device's among them), and the kinds of its
+    // materials for the fast BSDF (bsdfKinds).
+    uint64_t _sceneFeatures = UCR_FEATURE_METAL_GENERIC & ~UCR_FEATURE_DEBUG_VIEWS;
+    uint32_t _materialKinds = 0;
     bool _gathers = false;  // the last image had AOVs beside its colour: so will the next
     bool _guided = false;   // the last image used path guiding: pre-request its specialised variant
+    // And of the last frame: a debug view, the fast BSDF (ucr:bsdf). The next is taken to be like it
+    // where a variant is asked for ahead of its frame.
+    bool _debugView = false;
+    bool _fastBsdf = true;
+
+    void noteFrame(const UcrFrameParams& params, const FrameRequest& request)
+    {
+        _debugView = params.debugView != UCR_DEBUG_VIEW_NONE;
+        _fastBsdf = request.fastBsdf;
+    }
+    // The path tracer variant for the scene and a frame like the last one, with more features of a frame.
+    // The fast BSDF is the film's: interactive frames have the reference, as the OptiX device's have.
+    //
+    // The lens is in every variant, whatever the camera. Without it the first of the deep pass's two
+    // dispatches (kernel/integrator/survivors.h) lost the alpha of a whole threadgroup in an image's
+    // first sample, now and then: about one in ten thousand of them with AOVs, and in other places from
+    // run to run. Deciding either of the lens's two branches in ucr_film_pixel when the kernel runs was
+    // enough to end it, and so was reading the alpha once more, so it is taken to be the compiler's.
+    // deep_pass_bands_test renders enough threadgroups to see it come back.
+    PathTraceUses uses(uint64_t frame) const
+    {
+        const bool film = (frame & UCR_FEATURE_INTERACTIVE) == 0u;
+        return {_sceneFeatures | frame | UCR_FEATURE_LENS | (_debugView ? UCR_FEATURE_DEBUG_VIEWS : 0ull),
+                film && _fastBsdf ? _materialKinds : 0u};
+    }
     bool _sceneHasCutouts = false;
     SolidExtent _solids;  // points and curves whose walls rays search for from inside (solids.h)
 
@@ -1037,11 +1065,16 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     _sceneFeatures = 0;
     _sceneHasCutouts = sceneHasCutouts(materials);
     _solids = solidExtent(scene, materials);
+    _materialKinds = uint32_t(bsdfKinds(materials, UCR_METAL_BSDF_KINDS));
     for (const UcrMaterialGpu& m : materials)
     {
         _sceneFeatures |= (m.flags >> UCR_MATERIAL_FEATURE_SHIFT) & UCR_FEATURE_MATERIAL_ALL;
         if ((m.flags & UCR_MATERIAL_HAS_THIN_FILM) != 0u)
             _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
+        if ((m.flags & UCR_MATERIAL_HAIR) != 0u)
+            _sceneFeatures |= UCR_FEATURE_HAIR;
+        if ((m.flags & UCR_MATERIAL_HAS_MEDIUM) != 0u)
+            _sceneFeatures |= UCR_FEATURE_MEDIUM;
         if (m.codeCount > 0u)
             _sceneFeatures |= UCR_FEATURE_MATERIAL_CODE;
     }
@@ -1065,7 +1098,25 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
             _sceneFeatures |= UCR_FEATURE_LOCAL_LIGHTS;
         if (l.type == UCR_LIGHT_DOME && l.texture != UCR_LIGHT_NO_TEXTURE)
             _sceneFeatures |= UCR_FEATURE_DOME_TEXTURE;
+        _sceneFeatures |= UCR_FEATURE_LIGHT_TYPE(l.type);
+        if ((l.flags & UCR_LIGHT_SHAPED) != 0u)
+            _sceneFeatures |= UCR_FEATURE_LIGHT_SHAPING;
+        if (l.lightLinkMask != UCR_LINK_ALL || l.shadowLinkMask != UCR_LINK_ALL)
+            _sceneFeatures |= UCR_FEATURE_LIGHT_LINKS;
+        if (l.diffuse != 1.0f || l.specular != 1.0f)
+            _sceneFeatures |= UCR_FEATURE_LIGHT_RESPONSE;
     }
+    if (_solids.reach > 0.0f)
+        _sceneFeatures |= UCR_FEATURE_SOLIDS;
+    if (hasLightChoice(scene))
+        _sceneFeatures |= UCR_FEATURE_LIGHT_CHOICE;
+    if (scene.emitters.size() >= UCR_LIGHTS_WEIGHED_FROM && scene.emitters.size() <= UCR_LIGHTS_WEIGHED_IN_TURN)
+        _sceneFeatures |= UCR_FEATURE_FEW_EMITTERS;
+    // Something hidden from the camera or matte goes by the bit of the links, as there are no more.
+    const auto isMatte = [](const auto& inst) { return inst.matte; };
+    if (scene.hidesFromCamera || std::any_of(scene.instances.begin(), scene.instances.end(), isMatte) ||
+        std::any_of(scene.volumeInstances.begin(), scene.volumeInstances.end(), isMatte))
+        _sceneFeatures |= UCR_FEATURE_LIGHT_LINKS;
     for (const UcrEmitterGpu& e : scene.emitters)
         if (e.light == UCR_NO_EMITTER)
         {
@@ -1204,8 +1255,7 @@ bool MetalDevice::buildScene()
             return false;
     }
     _builtVersion = _scene->version;
-    _pipelines.requestPathTrace(_sceneFeatures | (_gathers ? UCR_FEATURE_AOVS : 0u) |
-                                (_guided ? UCR_FEATURE_GUIDING : 0u));
+    _pipelines.requestPathTrace(uses((_gathers ? UCR_FEATURE_AOVS : 0u) | (_guided ? UCR_FEATURE_GUIDING : 0u)));
     return true;
 }
 
@@ -1434,12 +1484,12 @@ void MetalDevice::bindScene()
 }
 bool MetalDevice::prepareInteractive(int width, int height, float scale)
 {
-    _pipelines.requestPathTrace(UCR_FEATURE_GENERIC | UCR_FEATURE_INTERACTIVE);
-    _pipelines.requestPathTrace(_sceneFeatures | UCR_FEATURE_INTERACTIVE);
+    _pipelines.requestPathTrace({UCR_FEATURE_METAL_GENERIC | UCR_FEATURE_INTERACTIVE, 0u});
+    _pipelines.requestPathTrace(uses(UCR_FEATURE_INTERACTIVE));
     if (samplesLights())
     {
-        _pipelines.requestPathTrace(UCR_FEATURE_GENERIC | UCR_FEATURE_INTERACTIVE | UCR_FEATURE_REUSE);
-        _pipelines.requestPathTrace(_sceneFeatures | UCR_FEATURE_INTERACTIVE | UCR_FEATURE_REUSE);
+        _pipelines.requestPathTrace({UCR_FEATURE_METAL_GENERIC | UCR_FEATURE_INTERACTIVE | UCR_FEATURE_REUSE, 0u});
+        _pipelines.requestPathTrace(uses(UCR_FEATURE_INTERACTIVE | UCR_FEATURE_REUSE));
     }
     if (_pendingInteractive && _pendingInteractive->done)
     {
@@ -1514,6 +1564,7 @@ bool MetalDevice::prepareCache()
 
 bool MetalDevice::renderInteractive(const FrameRequest& request)
 {
+    noteFrame(frameParams(request), request);
     bool ready = prepareInteractive(request.width, request.height, request.interactiveScale);
     if (!ready && request.interactiveCapture)
     {
@@ -1526,8 +1577,8 @@ bool MetalDevice::renderInteractive(const FrameRequest& request)
     const bool reuse = request.interactiveReuse && samplesLights() && prepareReuse();
     const bool cache = request.interactiveCache && prepareCache();
     id<MTLComputePipelineState> pipeline =
-        _pipelines.pathTrace(_sceneFeatures | UCR_FEATURE_INTERACTIVE | (reuse ? UCR_FEATURE_REUSE : 0u) |
-                             (cache ? UCR_FEATURE_CACHE : 0u));
+        _pipelines.pathTrace(uses(UCR_FEATURE_INTERACTIVE | (reuse ? UCR_FEATURE_REUSE : 0u) |
+                                  (cache ? UCR_FEATURE_CACHE : 0u)));
     id<MTLComputePipelineState> gradient = cache ? _pipelines.plain(@"ucr_cache_gradient_kernel") : nil;
     id<MTLComputePipelineState> update = cache ? _pipelines.plain(@"ucr_cache_update_kernel") : nil;
     id<MTLComputePipelineState> present = _pipelines.plain(@"ucr_present_kernel");
@@ -1808,12 +1859,17 @@ bool MetalDevice::render(const FrameRequest& request)
 
     _gathers = gathering;
     _guided = guiding;
-    uint32_t wanted = _sceneFeatures | (guiding ? UCR_FEATURE_GUIDING : 0u) | (gathering ? UCR_FEATURE_AOVS : 0u);
-    // A benchmark's choice of the materials' features. Dispersion needs the wavelengths.
-    wanted = (wanted | (request.featuresOn & UCR_FEATURE_MATERIAL_ALL)) & ~(request.featuresOff & UCR_FEATURE_MATERIAL_ALL);
+    noteFrame(params, request);
+    PathTraceUses wanted = uses((guiding ? UCR_FEATURE_GUIDING : 0u) | (gathering ? UCR_FEATURE_AOVS : 0u));
+    // A benchmark's choice of the materials' features, which are the reference BSDF's: the fast one
+    // goes by the kinds of the scene's materials. Dispersion needs the wavelengths.
+    if (((request.featuresOn | request.featuresOff) & UCR_FEATURE_MATERIAL_ALL) != 0u)
+        wanted.kinds = 0u;
+    wanted.features = (wanted.features | (request.featuresOn & UCR_FEATURE_MATERIAL_ALL)) &
+                      ~uint64_t(request.featuresOff & UCR_FEATURE_MATERIAL_ALL);
     if ((request.featuresOn & UCR_FEATURE_DISPERSION) != 0u)
-        wanted |= UCR_FEATURE_WAVELENGTHS;
-    uint32_t variant = wanted;
+        wanted.features |= UCR_FEATURE_WAVELENGTHS;
+    PathTraceUses variant = wanted;
     const uint32_t ablate = request.ablate & UCR_ABLATE_ALL;
     // The deep bounces in a dispatch of their own (kernel/integrator/survivors.h), in bands of the
     // image that one list has room for. Its two pipelines are asked for when the scene's own is
@@ -2041,7 +2097,7 @@ bool MetalDevice::render(const FrameRequest& request)
         // What render() did before the commands went to the GPU, the encoding included.
         _timing.encodeMs = std::chrono::duration<double, std::milli>(_committed - renderStart).count();
         _timing.gpuMs = _submitGpuMs;
-        _timing.variant = variant;
+        _timing.variant = variant.features;
         _timing.exactVariant = variant == wanted;
         if (deepPass)
             _timing.deepPaths = _deepPaths;

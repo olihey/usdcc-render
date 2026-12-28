@@ -317,7 +317,14 @@ if(TARGET volume_test)
     add_test(NAME volume_test COMMAND volume_test)
     list(APPEND _auto_tests volume_test)
 endif()
-ucr_test_env(${_auto_tests} ENV UCR_VIEWPORT_DENOISE=0)
+# On Metal a scene's own pipeline has the fast BSDF, and the one for every scene, which renders until that
+# is compiled, the reference one, as on OptiX: two renders of one thing differ in the odd path by when the
+# pipeline was there. Here a render waits for it (UCR_BENCH_EXACT), and an image is the same every time.
+set(_auto_env UCR_VIEWPORT_DENOISE=0)
+if(UCR_ENABLE_METAL)
+    list(APPEND _auto_env UCR_BENCH_EXACT=1)
+endif()
+ucr_test_env(${_auto_tests} ENV ${_auto_env})
 # The image with AOVs is held to the one without, value for value. On OptiX a render starts on the kernels for
 # every scene, which have the reference BSDF, and may go on with the scene's own at any sample; the fast BSDF
 # rounds otherwise and sends the odd path another way. So here the scene's have the reference too, and
@@ -423,6 +430,11 @@ if(UCR_ENABLE_METAL)
     ucr_test_env(deep_pass_test deep_pass_bands_test ENV UCR_VIEWPORT_DENOISE=0 UCR_PROFILE=1 UCR_DEEP_PASS_MIN=0)
     ucr_test_env(deep_pass_few_test ENV UCR_VIEWPORT_DENOISE=0 UCR_PROFILE=1)
     ucr_test_env(deep_pass_background_test ENV UCR_VIEWPORT_DENOISE=0 UCR_PROFILE=1 UCR_BENCH_EXACT=0 UCR_DEEP_PASS_MIN=0)
+
+    # The fast BSDF against the reference one (ucr:bsdf) in the pipelines that have it on Metal: a scene's
+    # own, which UCR_BENCH_EXACT renders with from the first sample (optix_bsdf_sync_test is the same below).
+    add_test(NAME metal_bsdf_sync_test COMMAND bsdf_test --sync)
+    ucr_test_env(metal_bsdf_sync_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=metal UCR_BENCH_EXACT=1)
 endif()
 
 # The kernels as CUDA against the CPU, function by function (docs/ARCHITECTURE.md §5). It needs an

@@ -3,9 +3,35 @@
 // metal_device.mm.
 #include <metal_raytracing>
 
+#include "kernel/compat/compat.h"
+#include "kernel/material/material_types.h"
+
+// What a scene and a frame use beyond the features that are a function constant each (UCR_FEATURE_*
+// from UCR_FEATURE_COUNT on): the types of its lights, whether any is shaped, linked or has multipliers,
+// hair, media, points and curves to start inside, a lens, a debug view. One number, whose bits they are.
+// Ahead of every header of the kernels: each has its own switch where none is defined yet, as the OptiX
+// device's kernels have (device/optix/kernels.cu). Code a scene never runs is not free where it is
+// compiled in: without these a sample of a scene lit by a dome takes a quarter longer
+// (docs/BENCHMARKS.md).
+constant uint ucr_more_features_fc [[function_constant(UCR_METAL_CONSTANT_MORE)]];
+constant uint ucr_more_features =
+    is_function_constant_defined(ucr_more_features_fc) ? ucr_more_features_fc : 0xffffffffu;
+#define UCR_METAL_HAS(bits) ((ucr_more_features & uint((bits) >> UCR_FEATURE_COUNT)) != 0u)
+#define ucr_feature_light_type(type) UCR_METAL_HAS(UCR_FEATURE_LIGHT_TYPE(type))
+#define ucr_feature_light_shaping UCR_METAL_HAS(UCR_FEATURE_LIGHT_SHAPING)
+#define ucr_feature_light_links UCR_METAL_HAS(UCR_FEATURE_LIGHT_LINKS)
+#define ucr_feature_camera_visibility UCR_METAL_HAS(UCR_FEATURE_LIGHT_LINKS)
+#define ucr_feature_light_response UCR_METAL_HAS(UCR_FEATURE_LIGHT_RESPONSE)
+#define ucr_feature_solids UCR_METAL_HAS(UCR_FEATURE_SOLIDS)
+#define ucr_feature_hair UCR_METAL_HAS(UCR_FEATURE_HAIR)
+#define ucr_feature_medium UCR_METAL_HAS(UCR_FEATURE_MEDIUM)
+#define ucr_feature_lens UCR_METAL_HAS(UCR_FEATURE_LENS)
+#define ucr_feature_light_choice UCR_METAL_HAS(UCR_FEATURE_LIGHT_CHOICE)
+#define ucr_feature_few_emitters UCR_METAL_HAS(UCR_FEATURE_FEW_EMITTERS)
+#define ucr_feature_debug_views UCR_METAL_HAS(UCR_FEATURE_DEBUG_VIEWS)
+
 #include "device/metal/link_masks.h"
 #include "device/metal/metal_textures.h"
-#include "kernel/compat/compat.h"
 #include "kernel/film/film.h"
 #include "kernel/integrator/interactive.h"
 #include "kernel/integrator/solids.h"
@@ -77,8 +103,9 @@ struct UcrMetalTracer
         // do: the wall it leaves through, which a ray coming the other way enters (solids.h). The
         // search is of the whole scene, but the forward one has found every triangle and every
         // wall entered before its hit; it skips the surface it starts on.
-        const float far = ucr_solid_search_from(solidCentre, solidRadius, solidReach, origin, direction,
-                                                hit.hit ? hit.t : tMax);
+        const float far = ucr_feature_solids ? ucr_solid_search_from(solidCentre, solidRadius, solidReach, origin,
+                                                                     direction, hit.hit ? hit.t : tMax)
+                                             : 0.0f;
         if (far > 0.0f)
         {
             const float3 start = origin + direction * far;
@@ -115,6 +142,8 @@ struct UcrMetalTracer
         trace(ray(origin, direction, 0.0f, tMax), mask, true, hit);
         if (hit.hit)
             return true;
+        if (!ucr_feature_solids)
+            return false;
         const float far = ucr_solid_search_from(solidCentre, solidRadius, solidReach, origin, direction, tMax);
         if (!(far > 0.0f))
             return false;

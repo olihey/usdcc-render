@@ -28,10 +28,13 @@
 // of what a thread carries, and a hit does not pay for the code of the others. Else it is inlined, with
 // one copy of its evaluation (kernel/closure/openpbr_fast_sample.h). Kinds without are small enough that
 // a call would cost more, and so would the turns.
+// Metal has no calls, and knows a kind's parts only when a pipeline is made: all of them are inlined.
 #undef UCR_CLOSURE_FN
 #undef UCR_CLOSURE_IN_TURN
 #define UCR_CLOSURE_IN_TURN 0
-#if ((UCR_BSDF_KIND_PARTS) & UCR_PARTS_LARGE) != 0u && (!defined(UCR_CLOSURES_CALLED) || UCR_CLOSURES_CALLED)
+#if defined(__METAL_VERSION__) && !defined(UCR_BSDF_ONE)
+#define UCR_CLOSURE_FN ucr_device_fn
+#elif ((UCR_BSDF_KIND_PARTS) & UCR_PARTS_LARGE) != 0u && (!defined(UCR_CLOSURES_CALLED) || UCR_CLOSURES_CALLED)
 #define UCR_CLOSURE_FN ucr_device_call_fn
 #else
 #define UCR_CLOSURE_FN ucr_device_fn

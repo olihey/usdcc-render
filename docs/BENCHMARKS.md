@@ -106,6 +106,8 @@ materials do not use it. That is not only code that sits there: OpenPBR evaluate
 weight 0 as it does any other. Without one the scene uses, that part of its look is gone, as with
 an ablation.
 
+Such a render has the reference BSDF: the fast one is compiled for the kinds of material the scene has.
+
 The suite's `openpbr` set runs all of these.
 
 ### What the paths do: counts
@@ -336,6 +338,50 @@ and nothing waits for a pipeline, so the first samples are one dispatch. Median 
   took 0.07 ms longer, 12%. So an image whose last sample had fewer than 4096 goes back to one
   dispatch, which is also what adaptive sampling's last pixels get.
 - **The list is 134 MB at most**, whatever the resolution: 3840×2160 is traced in eight bands.
+
+### A scene's own pipeline: what it has no code for, and the fast BSDF
+
+What OptiX's kernels for a scene leave out, Metal's pipeline for a scene leaves out too: the types of
+light it has none of, shaping, linking and camera visibility, a light's multipliers, points and curves
+as solids, hair, media, a choice between lights, few emitters and debug views (bits of one more function constant),
+and it has the fast BSDF
+for the kinds of the scene's materials, four at most, in place of the reference
+(`docs/PERFORMANCE_PLAN.md`, phase 3). The pipeline for every scene keeps all of it, with the reference.
+
+GPU ms a sample, 1280×720, 96 samples, median of five runs, the two builds in turn on a quiet machine
+(M5 Pro; spread below 2.1%):
+
+| scene | before | scene's own pipeline | |
+|---|---|---|---|
+| `m1_features` | 7.13 | 5.10 | 1.40x |
+| `m2_materials` | 16.76 | 10.37 | 1.62x |
+| `m2_patterns` | 1.35 | 1.15 | 1.17x |
+| `m3_lights` | 8.01 | 5.93 | 1.35x |
+| `guiding_room` | 7.84 | 5.76 | 1.36x |
+| `dispersion` | 33.49 | 21.91 | 1.53x |
+| `denoise_hard` | 7.72 | 6.89 | 1.12x |
+| Kitchen Set | 6.68 | 5.14 | 1.30x |
+| Kitchen Set, lit | 10.57 | 8.80 | 1.20x |
+
+- **Code a scene never runs is not free.** Each half alone, as a prototype: without the unused code
+  `m1_features` took 5.63 ms and `guiding_room` 6.17 (from 7.12 and 7.82), with the fast BSDF alone 6.56
+  and 6.54, with both 5.30 and 5.74.
+- **The image is the reference's but for rounding and the odd path.** At 64 samples and 640×360, 0 to
+  0.15% of the values differ from the build before in the seven test scenes, 0.3% and 1.2% in the two
+  kitchens, with the same mean to five digits. `metal_bsdf_sync_test` holds nine materials to the
+  reference.
+- **An image that began on the pipeline for every scene differs from one that did not** in those
+  paths, where before it differed in rounding: the tests that compare two renders wait for the scene's
+  own (`UCR_BENCH_EXACT=1`).
+- **Interactive frames have the reference BSDF**, as on OptiX, and the rest.
+- **The lens is in every pipeline.** Without it, the first of the deep pass's two dispatches lost the
+  alpha of a whole threadgroup in an image's first sample, about once in ten thousand threadgroups
+  with AOVs and in other places every run. No cause was found in the source: deciding either of the
+  lens's branches when the kernel runs ended it, and so did reading the alpha once more.
+  `deep_pass_bands_test` renders an image large enough to see it. It costs nothing that could be measured.
+- **`rsqrt` for the light pick's square roots changed nothing** (5.928 and 5.929 ms in `m3_lights`):
+  the rest of OptiX's cheaper pick is shared code, which Metal ran already.
+- The library of kernels is 6.2 MB (4.7 before), the archive with the pipelines for every scene 87 MB (94).
 
 ## Environment
 

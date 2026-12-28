@@ -331,7 +331,7 @@ int partsCost(uint32_t parts)
 
 }  // namespace
 
-uint64_t bsdfKinds(const std::vector<UcrMaterialGpu>& materials)
+uint64_t bsdfKinds(const std::vector<UcrMaterialGpu>& materials, size_t most)
 {
     std::vector<uint32_t> kinds;
     uint32_t plain = 0u;  // the parts of all the plain ones, which are one kind
@@ -351,7 +351,7 @@ uint64_t bsdfKinds(const std::vector<UcrMaterialGpu>& materials)
     }
     if (hasPlain || kinds.empty())
         kinds.push_back(plain);
-    while (kinds.size() > 8)
+    while (kinds.size() > most)
     {
         // The two whose hits lose least by sharing their code.
         size_t a = 0, b = 1;

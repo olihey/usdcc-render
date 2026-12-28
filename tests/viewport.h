@@ -71,9 +71,10 @@ inline double most(const std::map<std::string, Image>& a, const std::map<std::st
     return d;
 }
 
-// Two renders of one thing are the same but for rounding, not to the bit: Metal swaps its generic
-// pipeline for the scene's specialised one once that is compiled, at any sample, and the two round
-// differently.
+// Two renders of one thing are the same but for rounding, not to the bit: Metal's pipeline for a
+// scene rounds differently from one for another. The tests wait for the scene's own
+// (UCR_BENCH_EXACT, tests/CMakeLists.txt): the one for every scene, which renders until then, has
+// the reference BSDF and sends the odd path another way.
 constexpr double kRounding = 1e-5;
 
 template <typename T>

@@ -851,9 +851,10 @@ void runRenderedChiangHairFurnaceTest()
 // another way. So only where a render gives the same image every time: on the
 // CPU, and on a GPU that renders with the kernels for the scene from the first sample
 // (always: the test was started with --sync for that, as optix_bsdf_sync_test is with
-// UCR_OPTIX_SPECIALISE=wait). A GPU that starts with the kernels for every scene and goes on with
-// the scene's own when they are compiled gives images that differ in a few paths from run to run,
-// whichever BSDF, and on OptiX the fast BSDF is in the scene's kernels alone.
+// UCR_OPTIX_SPECIALISE=wait and metal_bsdf_sync_test with UCR_BENCH_EXACT=1). A GPU that starts with
+// the kernels for every scene and goes on with the scene's own when they are compiled gives images
+// that differ in a few paths from run to run, whichever BSDF, and on OptiX and Metal the fast BSDF is
+// in the scene's kernels alone.
 void runRenderedFastAgainstReferenceTest(bool always)
 {
     struct RenderedCase

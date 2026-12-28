@@ -85,7 +85,8 @@ void compare(const Case& c, const std::string& scenes)
 }
 
 // More pixels than the list has places: two bands and a rest that is no multiple of a threadgroup.
-std::vector<float> renderLarge(const std::string& file, bool deepPass, float noiseThreshold, std::vector<double>* deep)
+std::vector<float> renderLarge(const std::string& file, bool deepPass, float noiseThreshold, std::vector<double>* deep,
+                               bool aovs = false)
 {
     constexpr int kWidth = 1500, kHeight = 1405;
     UsdStageRefPtr stage = UsdStage::Open(file);
@@ -100,7 +101,8 @@ std::vector<float> renderLarge(const std::string& file, bool deepPass, float noi
     engine.SetRendererSetting(TfToken("ucr:deepPass"), VtValue(deepPass));
     engine.SetCameraPath(SdfPath("/World/Camera"));
     engine.SetRenderViewport(GfVec4d(0, 0, kWidth, kHeight));
-    engine.SetRendererAovs({HdAovTokens->color});
+    engine.SetRendererAovs(aovs ? TfTokenVector{HdAovTokens->color, HdAovTokens->depth, HdAovTokens->normal}
+                                : TfTokenVector{HdAovTokens->color});
     UsdImagingGLRenderParams params;
     for (int i = 0; i < 100000 && (i == 0 || !engine.IsConverged()); ++i)
         engine.Render(stage->GetPseudoRoot(), params);
@@ -136,6 +138,20 @@ void testBands(const std::string& scenes)
         check(!off.empty() && off[0] < 0.0 && off.size() == on.size(),
               name + ": as many samples (" + std::to_string(off.size()) + ")");
         check(!one.empty() && one == two, name + ": the same to the bit");
+    }
+    // And with AOVs, which is as many threadgroups as it takes to see one of them lose its alpha in
+    // the first sample: a kernel without the lens did, about once in ten thousand of them
+    // (MetalDevice::uses, device/metal/metal_device.mm).
+    for (int i = 0; i < 2; ++i)
+    {
+        std::vector<double> off, on;
+        const std::vector<float> one = renderLarge(scenes + "/guiding_room.usda", false, 0.0f, &off, true);
+        const std::vector<float> two = renderLarge(scenes + "/guiding_room.usda", true, 0.0f, &on, true);
+        size_t differ = 0;
+        for (size_t v = 0; v < one.size() && v < two.size(); ++v)
+            differ += one[v] != two[v];
+        check(!one.empty() && one.size() == two.size() && differ == 0,
+              "bands, with AOVs: the same to the bit (" + std::to_string(differ) + " values differ)");
     }
 }
 
