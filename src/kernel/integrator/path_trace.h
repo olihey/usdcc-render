@@ -1486,6 +1486,11 @@ ucr_device_fn UcrLightSample ucr_better_light(ucr_constant UcrFrameParams& param
     ls.diffuse = ls.specular = 1.0f;
     pickPdf = 0.0f;
     float sum = 0.0f, target = 0.0f;
+    // As a loop, Apple's compiler gets it wrong in the kernels of the deep bounces' pass (survivors.h):
+    // now and then groups of 32 pixels had other values, in another place every time (deep_pass_test).
+#if defined(UCR_TARGET_METAL)
+    _Pragma("clang loop unroll(full)")
+#endif
     for (uint32_t i = 0u; i < 2u; ++i)
     {
         UCR_STAT(ucr_stats_of(textures), lightSamples);
