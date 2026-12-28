@@ -1169,7 +1169,12 @@ noise is the time of a sample times its variance, against before:
 
 A sample on the CPU takes 1.10 to 1.20 times as long on the five stages tried. The images are as bright as before with
 `ucr:clampIndirect` at 0, to 0.05%. With the clamp at its default they are up to 0.3% brighter, as there is less
-for it to cut. Metal has both changes, not built or measured there. Tried and not kept:
+for it to cut.
+
+Metal has both changes. There the loop over the two lights has to be unrolled: as a loop, the two pipelines of
+`ucr:deepPass` gave other values in groups of 32 pixels now and then (a tenth of `dispersion`'s pixels in a
+render, none with one dispatch), with fast math and without. The source reads nothing that is not set, and unrolling
+it is all it takes, so it looks like a fault of Apple's compiler. Tried and not kept:
 
 | Tried | Result |
 |---|---|

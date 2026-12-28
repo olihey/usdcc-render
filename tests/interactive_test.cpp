@@ -60,20 +60,25 @@ struct Image
 };
 
 // Mean squared error after a tone curve, so that highlights do not outweigh the rest.
+// Only within `region` of it: from and to, across and up, 0 to 1.
+double region[4] = {0.0, 0.0, 1.0, 1.0};
 double error(const Image& a, const Image& b)
 {
     if (a.rgba.size() != b.rgba.size() || a.rgba.empty())
         return 1e9;
     const auto curve = [](float x) { return double(std::max(x, 0.0f)) / (1.0 + std::max(x, 0.0f)); };
     double sum = 0.0;
+    size_t count = 0;
     for (size_t i = 0; i < a.rgba.size(); ++i)
     {
-        if (i % 4 == 3)
+        const double x = (double(i / 4 % size_t(width)) + 0.5) / width, y = (double(i / 4 / size_t(width)) + 0.5) / height;
+        if (i % 4 == 3 || x < region[0] || y < region[1] || x > region[2] || y > region[3])
             continue;
+        ++count;
         const double d = curve(a.rgba[i]) - curve(b.rgba[i]);
         sum += d * d;
     }
-    return sum / double(a.rgba.size() / 4 * 3);
+    return sum / double(std::max<size_t>(count, 1));
 }
 
 void write(const Image& image, const std::string& name)
@@ -200,6 +205,7 @@ int main(int argc, char** argv)
 {
     std::string stagePath, camera = "/World/Camera", primPath, references;
     int measured = 0;
+    double playFrom = std::nan(""), atMost = 0.0;
     double settled = 0.0;
     bool denoised = false, noDenoiser = false, lens = false, lightPaths = false;
     for (int i = 1; i < argc; ++i)
@@ -223,6 +229,12 @@ int main(int argc, char** argv)
             lens = true;
         else if (arg == "--time" && i + 1 < argc)
             timeCode = UsdTimeCode(std::atof(argv[++i]));
+        else if (arg == "--play" && i + 1 < argc)
+            timeCode = UsdTimeCode(playFrom = std::atof(argv[++i]));
+        else if (arg == "--at-most" && i + 1 < argc)
+            atMost = std::atof(argv[++i]);
+        else if (arg == "--region" && i + 1 < argc)
+            std::sscanf(argv[++i], "%lf,%lf,%lf,%lf", &region[0], &region[1], &region[2], &region[3]);
         else if (arg == "--light-paths")
             lightPaths = true;
         else if (arg == "--no-denoiser")
@@ -243,7 +255,8 @@ int main(int argc, char** argv)
     if (!cam)
     {
         std::fprintf(stderr, "usage: interactive_test <stage> [--camera path] [--size WxH] [--prim path] [--dump prefix]\n"
-                             "                        [--set name=number]... [--measure frames [--references prefix]]\n"
+                             "                        [--set name=number]... [--measure frames [--references prefix]\n"
+                             "                            [--play from] [--at-most error]] [--region x0,y0,x1,y1]\n"
                              "                        [--settle seconds [--references prefix] [--lens] [--time code]]\n"
                              "                        [--denoised | --no-denoiser | --light-paths]\n");
         return 2;
@@ -272,7 +285,7 @@ int main(int argc, char** argv)
         }
     }
 
-    GfFrustum frustum = cam.GetCamera(UsdTimeCode::Default()).GetFrustum();
+    GfFrustum frustum = cam.GetCamera(timeCode).GetFrustum();
     const GfRange2d window = frustum.GetWindow();
     frustum.SetWindow(GfRange2d(GfVec2d(window.GetMin()[0], window.GetMin()[0] * height / width),
                                 GfVec2d(window.GetMax()[0], window.GetMax()[0] * height / width)));
@@ -517,14 +530,22 @@ int main(int argc, char** argv)
     if (measured > 0)
     {
         // One frame first that asks for what only these settings need.
-        live.camera(orbit(0.01), projection);
+        // With --play the camera stands still and the time goes on.
+        const bool plays = !std::isnan(playFrom);
+        const auto look = [&](Viewport& viewport, int i) {
+            if (plays)
+                timeCode = UsdTimeCode(playFrom + i);
+            else
+                viewport.camera(orbit(i ? double(i) : 0.01), projection);
+        };
+        look(live, 0);
         live.frame();
         live.waitUntilReady();
         std::vector<double> times;
         std::vector<std::pair<int, Image>> shown;
         for (int i = 1; i <= measured; ++i)
         {
-            live.camera(orbit(i), projection);
+            look(live, i);
             const auto start = std::chrono::steady_clock::now();
             live.frame();
             times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
@@ -532,6 +553,7 @@ int main(int argc, char** argv)
                 shown.emplace_back(i, live.image());
         }
         Viewport converged(stage, kReferenceSamples, false);
+        converged.camera(view, projection);
         double sum = 0.0, light = 0.0, expected = 0.0;
         for (const auto& [i, image] : shown)
         {
@@ -545,7 +567,7 @@ int main(int argc, char** argv)
                 std::fclose(kept);
             if (!have)
             {
-                converged.camera(orbit(i), projection);
+                look(converged, i);
                 converged.converge();
                 reference = converged.image();
                 if (FILE* keep = references.empty() ? nullptr : std::fopen(file.c_str(), "wb"))
@@ -570,7 +592,12 @@ int main(int argc, char** argv)
         std::sort(times.begin(), times.end());
         std::printf("error %.6f over %zu frames, brightness %.4f of the converged, %.2f ms a frame\n",
                     sum / double(shown.size()), shown.size(), light / expected, times[times.size() / 2]);
-        return 0;
+        if (atMost > 0.0 && !(sum <= atMost * double(shown.size())))
+        {
+            std::printf("FAIL more than %.6f\n", atMost);
+            ++failures;
+        }
+        return failures ? 1 : 0;
     }
 
     const auto compare = [&](const std::string& name, const GfMatrix4d& atView, const std::function<void(int)>& move) {

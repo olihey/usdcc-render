@@ -1,0 +1,170 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+    startTimeCode = 0
+    endTimeCode = 48
+)
+
+# What a floor that is a mirror shows while things move over it: one that moves as a whole, one that
+# bends, and one that stands still.
+
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float focalLength = 35
+        float2 clippingRange = (0.1, 1000)
+        double3 xformOp:translate = (0, 3.2, 11)
+        float xformOp:rotateX = -14
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+    def Mesh "Floor" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/Looks/Mirror>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-20, 0, -20), (-20, 0, 20), (20, 0, 20), (20, 0, -20)]
+        uniform token subdivisionScheme = "none"
+    }
+
+    def Mesh "Wall" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/Looks/Grey>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-20, 0, -4), (20, 0, -4), (20, 20, -4), (-20, 20, -4)]
+        uniform token subdivisionScheme = "none"
+    }
+
+    def Xform "Slides"
+    {
+        double3 xformOp:translate.timeSamples = {0: (-4, 0, 0), 48: (4, 0, 0)}
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Cube "Low" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            rel material:binding = </World/Looks/Red>
+            double size = 1
+            double3 xformOp:translate = (0, 0.9, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Cube "High" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            rel material:binding = </World/Looks/Glow>
+            double size = 0.6
+            double3 xformOp:translate = (0, 1.9, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+    }
+
+    def Mesh "Bends" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/Looks/Blue>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        uniform bool doubleSided = 1
+        point3f[] points.timeSamples = {
+            0: [(-3, 0.3, -2), (-2, 0.3, -2), (-3, 3, -2), (-4, 3, -2)],
+            48: [(-3, 0.3, -2), (-2, 0.3, -2), (3, 3, -2), (2, 3, -2)],
+        }
+        uniform token subdivisionScheme = "none"
+    }
+
+    def Sphere "Stands" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/Looks/Green>
+        double radius = 0.6
+        double3 xformOp:translate = (2.6, 0.8, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:intensity = 9000
+        float inputs:angle = 1
+        float3 xformOp:rotateXYZ = (-40, 25, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def DomeLight "Sky"
+    {
+        color3f inputs:color = (0.55, 0.65, 0.8)
+        float inputs:intensity = 0.4
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Mirror"
+        {
+            token outputs:surface.connect = </World/Looks/Mirror/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0, 0, 0)
+                int inputs:useSpecularWorkflow = 1
+                color3f inputs:specularColor = (0.5, 0.5, 0.5)
+                float inputs:roughness = 0
+                token outputs:surface
+            }
+        }
+        def Material "Grey"
+        {
+            token outputs:surface.connect = </World/Looks/Grey/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.4, 0.4, 0.4)
+                float inputs:roughness = 0.8
+                token outputs:surface
+            }
+        }
+        def Material "Red"
+        {
+            token outputs:surface.connect = </World/Looks/Red/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.8, 0.1, 0.05)
+                float inputs:roughness = 0.6
+                token outputs:surface
+            }
+        }
+        def Material "Blue"
+        {
+            token outputs:surface.connect = </World/Looks/Blue/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.05, 0.2, 0.8)
+                float inputs:roughness = 0.6
+                token outputs:surface
+            }
+        }
+        def Material "Green"
+        {
+            token outputs:surface.connect = </World/Looks/Green/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.1, 0.7, 0.15)
+                float inputs:roughness = 0.6
+                token outputs:surface
+            }
+        }
+        def Material "Glow"
+        {
+            token outputs:surface.connect = </World/Looks/Glow/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0, 0, 0)
+                color3f inputs:emissiveColor = (1.5, 1.1, 0.1)
+                token outputs:surface
+            }
+        }
+    }
+}
