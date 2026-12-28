@@ -14,6 +14,12 @@
                         "loadWithRenderer": "usdcc Render",
                         "priority": 0
                     },
+                    "HdUcr_ConvertedGeometrySceneIndexPlugin": {
+                        "bases": ["HdSceneIndexPlugin"],
+                        "displayName": "Turns tet meshes and NURBS into meshes and curves for usdcc Render",
+                        "loadWithRenderer": "usdcc Render",
+                        "priority": 0
+                    },
                     "HdUcr_ImplicitSurfaceSceneIndexPlugin": {
                         "bases": ["HdSceneIndexPlugin"],
                         "displayName": "Turns implicit surfaces into meshes for usdcc Render",

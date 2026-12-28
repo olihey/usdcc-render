@@ -255,6 +255,7 @@ add_library(hdUcr SHARED
     hydra/renderPass.cpp
     hydra/renderBuffer.cpp
     hydra/renderSettings.cpp
+    hydra/convertedGeometrySceneIndexPlugin.cpp
     hydra/curves.cpp
     hydra/displacement.cpp
     hydra/faceParts.cpp
