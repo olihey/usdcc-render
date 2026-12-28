@@ -996,6 +996,11 @@ if pixels may stop earlier), so nothing pops and the finished image is the film'
 scaler compiles pipelines of its own, over a second the first time, so it is made in the
 background; until it is there, changes go to the film.
 
+An interactive frame has colour, depth and ids. Where an application asks for more, changes go to the
+film too, so that its AOVs are never of another view. With `ucr:interactiveLightPaths` it says that
+light paths can wait: they are empty, alpha included, until the film's colour is on screen. usdcc's
+viewport takes reflected light away under lines in mirrors that way, and must stay quick meanwhile.
+
 What the scaler is given, each convention checked by error against converged images:
 - Colour, clip depth (0 near), motion in traced pixels from this frame to the last one (camera and
   instance transforms), rows top-down. Wrong signs of the jitter cost 1.5-2.5 dB, of the motion 4 dB.

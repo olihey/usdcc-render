@@ -43,6 +43,7 @@ class HdCamera;
     ((interactiveScale, "ucr:interactiveScale")) \
     ((interactiveReuse, "ucr:interactiveReuse")) \
     ((interactiveCache, "ucr:interactiveCache")) \
+    ((interactiveLightPaths, "ucr:interactiveLightPaths")) \
     ((interactiveCapture, "ucr:interactiveCapture")) \
     ((viewportDenoise, "ucr:viewportDenoise")) \
     ((denoise, "ucr:denoise"))            \

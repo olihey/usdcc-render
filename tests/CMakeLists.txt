@@ -384,6 +384,12 @@ if(UCR_ENABLE_METAL)
     add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
     add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)
     ucr_test_env(viewport_denoise_test)
+    # Frames while navigating for an application that asks for a light path and can wait for it.
+    add_test(NAME interactive_light_paths_test COMMAND interactive_test "${_scenes}/m1_features.usda" --light-paths)
+    ucr_test_env(interactive_light_paths_test ENV UCR_VIEWPORT_DENOISE=0)
+    add_test(NAME viewport_denoise_light_paths_test COMMAND interactive_test "${_scenes}/m1_features.usda"
+             --light-paths --denoised)
+    ucr_test_env(viewport_denoise_light_paths_test)
     # A library that is there but is no denoiser.
     ucr_test_env(viewport_without_denoiser_test
         ENV "UCR_OIDN_LIBRARY=${UCR_PXR_ROOT}/lib/libusd_tf.dylib")
@@ -531,8 +537,11 @@ if(UCR_ENABLE_OPTIX)
     # A size whose half is no whole number of the denoiser's blocks (__raygen__ucr_pad).
     add_test(NAME optix_interactive_odd_size_test
              COMMAND interactive_test "${_scenes}/m3_lights.usda" --size 600x360)
+    add_test(NAME optix_interactive_light_paths_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --light-paths)
     set(_optix_interactive optix_latency_test optix_interactive_test optix_interactive_lights_test
-        optix_interactive_cache_test optix_interactive_instancer_test optix_interactive_odd_size_test)
+        optix_interactive_cache_test optix_interactive_instancer_test optix_interactive_odd_size_test
+        optix_interactive_light_paths_test)
     ucr_test_env(${_optix_interactive} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
     # OIDN on its default device, which is its CUDA one beside an NVIDIA GPU.
     if(_oidn)
