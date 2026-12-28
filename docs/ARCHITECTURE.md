@@ -159,9 +159,24 @@ without USD.
    implicit surface (sphere, cylinder, cone, capsule kept native as procedural primitives where
    it pays), material binding resolving (purposes full, preview), node identifier resolving,
    material primvar transfer, unbound material pruning, velocity motion resolving, light linking,
-   render settings filtering (namespace `ucr`), NURBS approximating, and our own material filter
-   that flattens MaterialX node graphs. Render pass pruning is our own plugin on 26.08 only: 26.11
+   render settings filtering (namespace `ucr`), tet mesh conversion, NURBS approximating, and our
+   own material filter that flattens MaterialX node graphs. Render pass pruning is our own plugin on 26.08 only: 26.11
    registers one for every renderer (and removed Storm's and hdPrman's own).
+   - **Tet meshes and NURBS** (`hydra/convertedGeometrySceneIndexPlugin.h`) are OpenUSD's own
+     conversions, with their limits. A tet mesh is drawn where its `surfaceFaceVertexIndices` are
+     authored, in flat triangles: OpenUSD calls that surface a subdivision surface, which we would
+     refine into something round, so we say it is none. A NURBS patch is the subdivision surface of
+     its control points and NURBS curves the lines through theirs, whatever their knots and
+     weights. `shapes_test` checks each against the mesh or curve it stands for.
+   - **Skinned meshes** (`hydra/extComputationSceneIndexPlugin.h`) get their points from an ext
+     computation, which `HdSiExtComputationPrimvarPruningSceneIndex` presents as a primvar.
+     UsdSkelImaging takes their authored normals away and skins them only where
+     `USDSKELIMAGING_ENABLE_NORMAL_COMPUTATIONS` is set, which it is not by default: a polygon mesh
+     then shades flat. It reads the setting once, as its library loads, which is when a process
+     makes its first engine. `ucr` sets it as it starts, and so does `shapes_test`, which checks
+     the normals against a mesh posed by hand. Our plugin sets it as it loads, unless the user has
+     set it: that is in time only where the first engine is made with this renderer
+     (`usdrecord --renderer`). An application has to set it itself as it starts.
 5. **Instancing.** We get `instancer` prims with prototypes and instance indices, not flattened
    copies. This maps directly onto Metal: one primitive acceleration structure per prototype,
    instance acceleration structures above, nested for point instancers.

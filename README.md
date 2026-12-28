@@ -4,8 +4,8 @@ A Hydra render delegate for OpenUSD: a path tracer with several backends, Metal 
 The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 **Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes, also those skinned by UsdSkel,
-subdivision surfaces with displacement, curves, points, OpenVDB volumes and
-implicit surfaces, point instancers and native instances, motion blur, depth of field, all UsdLux lights (rect, disk,
+subdivision surfaces with displacement, curves, points, OpenVDB volumes,
+implicit surfaces, tet meshes and NURBS as OpenUSD approximates them, point instancers and native instances, motion blur, depth of field, all UsdLux lights (rect, disk,
 sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes, a light tree,
 light and shadow linking, OpenQMC sampling, denoised frames while navigating, and for final
 frames AOVs with light path expressions, Cryptomatte, denoising by Open Image Denoise and
@@ -292,7 +292,9 @@ sampling has not stopped), `totalClockTime` in seconds, `converged`, and `backen
 that renders (`metal`, `optix` or `cpu`), which is the CPU's when the one asked for could not start.
 
 The environment variables `UCR_BACKEND` and `UCR_DEBUG_VIEW` set the defaults of `ucr:backend`
-and `ucr:debugView`. Hydra's `domeLightCameraVisibility` decides whether camera rays that miss
+and `ucr:debugView`. OpenUSD's `USDSKELIMAGING_ENABLE_NORMAL_COMPUTATIONS=1` gives skinned meshes
+their authored normals, without which polygon meshes shade flat: `ucr` sets it for itself, an
+application has to as it starts. Hydra's `domeLightCameraVisibility` decides whether camera rays that miss
 show the dome (`usdrecord --enableDomeLightVisibility`). Where they do, alpha is 1, so the image goes
 over a background as it looks; for an alpha that cuts out the objects, turn it off (`ucr --hide-dome`) or
 leave the dome out of a render pass's `cameraVisibility`. A scene without lights is lit by a white
