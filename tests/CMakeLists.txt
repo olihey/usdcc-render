@@ -212,6 +212,16 @@ add_dependencies(exr_test ucr)
 set_target_properties(exr_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 if(UCR_ENABLE_METAL)
+    # The kernels as UCR_METAL_KERNELS=SOURCE embeds them, whichever way this build has them: nothing
+    # else compiles them before a user's machine does. Needs no Metal toolchain and no Metal 4 GPU.
+    add_executable(embedded_kernels_test embedded_kernels_test.mm)
+    target_compile_options(embedded_kernels_test PRIVATE -fobjc-arc)
+    target_include_directories(embedded_kernels_test PRIVATE "${UCR_METAL_KERNEL_SOURCE_DIR}")
+    target_link_libraries(embedded_kernels_test PRIVATE "-framework Metal" "-framework Foundation")
+    add_dependencies(embedded_kernels_test ucr_metal_kernel_source)
+    add_test(NAME embedded_kernels_test COMMAND embedded_kernels_test)
+    ucr_test_env(embedded_kernels_test NO_PLUGIN)
+
     if(UCR_METAL_KERNELS STREQUAL "OFFLINE")
         # Direct CPU vs Metal texture-sampler parity across all 9 formats, 4x4 address modes, and UDIMs.
         set(_tex_parity_air "${CMAKE_CURRENT_BINARY_DIR}/texture_parity_kernel.air")

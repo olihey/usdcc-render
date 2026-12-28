@@ -5,8 +5,11 @@ compiler, which has no include path. A file is inlined wherever it is included, 
 a branch the preprocessor skips (OpenPBR picks its interop header by #if) does not stop the same
 file from being included elsewhere; files with #pragma once get a generated include guard, and
 unguarded files (OpenPBR includes some several times under different macros) are inlined each
-time. A guarded file already inlined outside any #if is not inlined again. Angle-bracket includes (<metal_stdlib>) are left
-as they are.
+time. A guarded file already inlined outside any #if is not inlined again, unless its guard has been
+taken away since: an #undef of it asks for another copy, as the fast BSDF does for each kind of
+material (kernel/closure/bsdf_kind.h). Angle-bracket includes (<metal_stdlib>) are left as they are.
+
+tests/embedded_kernels_test.mm compiles what comes out.
 
 Usage: embed_kernel.py <entry .metal> <output .h> <symbol> <include dir>...
 """
@@ -29,6 +32,7 @@ def resolve(name, current, include_dirs):
 
 IF = re.compile(r"^\s*#\s*if")
 ENDIF = re.compile(r"^\s*#\s*endif")
+UNDEF = re.compile(r"^\s*#\s*undef\s+(\w+)")
 
 
 def guard_name(path):
@@ -36,22 +40,25 @@ def guard_name(path):
 
 
 def classic_guard(lines):
-    """True when the file is wrapped in #ifndef X / #define X ... #endif."""
+    """X when the file is wrapped in #ifndef X / #define X ... #endif, else None."""
     text = re.sub(r"/\*.*?\*/", "", "".join(lines), flags=re.S)
     code = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("//")]
-    return (len(code) >= 3 and code[0].startswith("#ifndef") and code[1].startswith("#define")
-            and code[-1].startswith("#endif"))
+    if (len(code) >= 3 and code[0].startswith("#ifndef") and code[1].startswith("#define")
+            and code[-1].startswith("#endif")):
+        return code[0].split()[1]
+    return None
 
 
 def expand(path, include_dirs, seen, deps, out, depth=0):
-    """depth: #if nesting around this include, not counting files' own include guards."""
+    """seen: the files whose guard is set by now whatever the #ifs say, and its name.
+    depth: #if nesting around this include, not counting files' own include guards."""
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     once = any(PRAGMA_ONCE.match(l) for l in lines)
     guarded = classic_guard(lines)
     if (once or guarded) and path in seen:
         return  # already inlined unconditionally; its guard would skip it anyway
     if (once or guarded) and depth == 0:
-        seen.add(path)
+        seen[path] = guarded or guard_name(path)
     if path not in deps:
         deps.append(path)
     out.append(f"// begin {path.name}\n")
@@ -65,6 +72,10 @@ def expand(path, include_dirs, seen, deps, out, depth=0):
             level += 1
         elif ENDIF.match(line):
             level -= 1
+        undef = UNDEF.match(line)
+        if undef:
+            for file in [f for f, guard in seen.items() if guard == undef.group(1)]:
+                del seen[file]
         match = INCLUDE.match(line)
         if match:
             inner = depth + max(level - (1 if guarded else 0), 0)
@@ -85,7 +96,7 @@ def main():
     include_dirs = [Path(p).resolve() for p in sys.argv[4:]]
 
     parts, deps = [], []
-    expand(entry, include_dirs, set(), deps, parts)
+    expand(entry, include_dirs, {}, deps, parts)
     source = "".join(parts)
 
     # A raw string literal has a length limit in some compilers, so the source goes in as
