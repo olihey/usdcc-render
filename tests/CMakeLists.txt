@@ -41,6 +41,14 @@ add_test(NAME render_stats_test
 ucr_test_env(render_stats_test ENV UCR_VIEWPORT_DENOISE=0)
 set_target_properties(render_stats_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# The settings as usdcc lays them out (src/hydra/rendererHints.json) against those the delegate lists.
+add_executable(renderer_hints_test renderer_hints_test.cpp)
+target_link_libraries(renderer_hints_test PRIVATE hd js plug)
+add_dependencies(renderer_hints_test hdUcr)
+add_test(NAME renderer_hints_test COMMAND renderer_hints_test)
+ucr_test_env(renderer_hints_test ENV UCR_BACKEND=cpu)
+set_target_properties(renderer_hints_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # UsdLux lights against irradiance computed by hand, direct lighting only.
 add_executable(light_test light_test.cpp)
 target_link_libraries(light_test PRIVATE usdImagingGL usd)
