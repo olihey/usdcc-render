@@ -856,6 +856,14 @@ HdMaterialNetwork2
   `src/third_party/openpbr` with MSL shims in `kernel/closure/openpbr.h`. Its four feature
   toggles (coat and fuzz, dispersion, translucency, metallic) are Metal function constants; the
   path-trace pipeline is specialised for the features the scene's materials use and cached.
+  So are what else a scene may be without, as on OptiX (`UCR_FEATURE_*` from the light types on:
+  shaping, linking and camera visibility, a light's diffuse and specular multipliers, points and
+  curves as solids, hair, media, debug views; one constant holds them as bits), and the kinds of its
+  materials, for which the scene's pipeline has the fast BSDF (`kernel/closure/bsdf.h`). The pipeline
+  for every scene, which renders until the scene's own is compiled, has all of the features and the
+  reference BSDF, so an image that began on it differs from one that did not in the odd path, as on
+  OptiX; `UCR_BENCH_EXACT=1` waits for the scene's own. The lens is in every pipeline
+  (`MetalDevice::uses` says why).
   Whether any material has a program is such a feature too (`UCR_FEATURE_MATERIAL_CODE`): the
   interpreter's registers are an array indexed at run time, and a kernel that holds it is a fifth
   to a third slower on Apple GPUs even where no path runs a program.

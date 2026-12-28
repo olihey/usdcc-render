@@ -472,7 +472,10 @@ either.
   hold the one that was asked for, and no hit pays for the choice. The kernels for every scene hold
   the reference, and the hand-over to the scene's own is the one that was there (below).
 - **CPU:** one branch per hit, from the frame (`UCR_FRAME_FAST_BSDF`).
-- **Metal:** the reference alone, as before. To do.
+- **Metal:** a function constant (`UCR_METAL_CONSTANT_KINDS`): the kinds of the scene's materials, at
+  most four, and 0 for the reference. The pipeline compiled for a scene holds the fast BSDF for those
+  kinds, with all of it inlined; the pipeline for every scene and interactive frames hold the reference
+  (`docs/BENCHMARKS.md`, "A scene's own pipeline").
 - Not a build option: the tests below need both in one binary.
 - **Found:** a kernel must hold one prepared BSDF. A struct with both in it raised what an OptiX thread
   carries across a trace from 928 to 2400-2528 bytes and `m1_features` from 5.2 to 7.5 ms per sample,
@@ -744,8 +747,8 @@ ms per sample, before and after in one sitting, as rendered by default (reorderi
 
 **To do.**
 
-- Metal: `fast` as a function constant, and the two tests there. Nothing of this phase was built or
-  run on Metal, and its kernels read the reference through the same interface as before.
+- Metal has `fast` as a function constant since, and `metal_bsdf_sync_test`. The rest of this phase was
+  not built or run there.
 - Step A as it was planned had one flat struct in it. Not built.
 - MaterialX's translation of `standard_surface` marks a coat and a fuzz on materials that have neither:
   it mixes two zeros by a varying weight, which the material compiler now folds. Other graphs may still

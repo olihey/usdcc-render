@@ -17,9 +17,11 @@
 // Both label their lobes alike, for light path expressions. Which one a kernel has is known when
 // it is compiled where that can be (UCR_BSDF_ONE: 0 the reference, 1 the fast one): the OptiX
 // kernels for a scene hold the one that was asked for (UCR_FEATURE_FAST_BSDF), and of the fast one
-// the kinds of the scene's materials (device/scene_tables.h); those for every scene and Metal's hold
-// the reference. Without UCR_BSDF_ONE a kernel has both, and reads which to use for each hit from
-// the frame (UCR_FRAME_FAST_BSDF): the CPU's, which has the kinds below.
+// the kinds of the scene's materials (device/scene_tables.h); those for every scene hold the
+// reference. Without UCR_BSDF_ONE a kernel has both. The CPU's reads which to use for each hit from
+// the frame (UCR_FRAME_FAST_BSDF), and has the kinds below. Metal's has it as a function constant,
+// which is also the kinds of the scene's materials: a pipeline keeps the reference or the fast one
+// for those kinds, and no code of the other (device/metal/pipelines.h).
 #pragma once
 
 #include "kernel/closure/openpbr.h"
@@ -29,13 +31,23 @@
 #include "kernel/util/bench.h"
 #include "kernel/util/math.h"
 
-#if defined(__METAL_VERSION__) && !defined(UCR_BSDF_ONE)
-#define UCR_BSDF_ONE 0  // the fast one is not built for Metal yet
-#endif
-
 // Whether a hit's closure is the fast one, where the path tracer asks.
-#ifdef UCR_BSDF_ONE
+#if defined(UCR_BSDF_ONE)
 #define ucr_feature_fast_bsdf (UCR_BSDF_ONE != 0)
+#elif defined(__METAL_VERSION__)
+// The kinds as bsdfKinds packs them (device/scene_tables.h): a byte for each, 0x80 and its parts;
+// 0 for the reference. There is room for UCR_METAL_BSDF_KINDS, each compiled with every part: what a
+// pipeline's kinds lack is left out when it is made.
+constant uint ucr_bsdf_kinds_fc [[function_constant(UCR_METAL_CONSTANT_KINDS)]];
+constant uint ucr_bsdf_kinds = is_function_constant_defined(ucr_bsdf_kinds_fc) ? ucr_bsdf_kinds_fc : 0u;
+#define ucr_feature_fast_bsdf (ucr_bsdf_kinds != 0u)
+#define UCR_BSDF_KINDS UCR_METAL_BSDF_KINDS
+#define UCR_BSDF_KIND_COUNT \
+    (((ucr_bsdf_kinds >> 7) & 1u) + ((ucr_bsdf_kinds >> 15) & 1u) + ((ucr_bsdf_kinds >> 23) & 1u) + (ucr_bsdf_kinds >> 31))
+#define UCR_BSDF_KIND_0 (ucr_bsdf_kinds & 0x7fu)
+#define UCR_BSDF_KIND_1 ((ucr_bsdf_kinds >> 8) & 0x7fu)
+#define UCR_BSDF_KIND_2 ((ucr_bsdf_kinds >> 16) & 0x7fu)
+#define UCR_BSDF_KIND_3 ((ucr_bsdf_kinds >> 24) & 0x7fu)
 #else
 #define ucr_feature_fast_bsdf ((params.flags & UCR_FRAME_FAST_BSDF) != 0u)
 #endif
@@ -84,13 +96,10 @@ struct UcrClosureResult
 #if defined(__METAL_VERSION__)
 // Inlined, as OpenPBR is (kernel/closure/openpbr.h says why).
 #pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
-#include "kernel/closure/closure_call.h"
-#pragma clang attribute pop
-#else
+#endif
 namespace ucr_reference {
 #include "kernel/closure/closure_call.h"
 }  // namespace ucr_reference
-#endif
 
 #if !defined(UCR_BSDF_ONE) || UCR_BSDF_ONE
 // The kinds of material the fast BSDF is compiled for: UCR_BSDF_KINDS of them, up to 8, with the
@@ -105,6 +114,10 @@ namespace ucr_reference {
 #define UCR_BSDF_KIND_4 (UCR_PART_COAT | UCR_PART_METAL)
 #define UCR_BSDF_KIND_5 (UCR_PART_COAT | UCR_PART_TRANSLUCENCY | UCR_PART_METAL)
 #define UCR_BSDF_KIND_6 UCR_PART_ALL
+#endif
+// How many of them a kernel uses: all it has, but where the kinds are known later than that.
+#ifndef UCR_BSDF_KIND_COUNT
+#define UCR_BSDF_KIND_COUNT UCR_BSDF_KINDS
 #endif
 #define UCR_BSDF_KIND ucr_kind_0
 #define UCR_BSDF_KIND_PARTS UCR_BSDF_KIND_0
@@ -170,34 +183,34 @@ ucr_device_fn void ucr_closure_by_kind(ucr_private const float* slots, ucr_priva
                                        ucr_private UcrClosureResult& result)
 {
     const uint32_t parts = ucr_closure_parts(slots);
-    if (UCR_BSDF_KINDS == 1 || (parts & ~uint32_t(UCR_BSDF_KIND_0)) == 0u)
+    if (UCR_BSDF_KIND_COUNT == 1 || (parts & ~uint32_t(UCR_BSDF_KIND_0)) == 0u)
         return ucr_kind_0::ucr_closure(slots, query, result);
 #if UCR_BSDF_KINDS > 1
-    if (UCR_BSDF_KINDS == 2 || (parts & ~uint32_t(UCR_BSDF_KIND_1)) == 0u)
+    if (UCR_BSDF_KIND_COUNT == 2 || (parts & ~uint32_t(UCR_BSDF_KIND_1)) == 0u)
         return ucr_kind_1::ucr_closure(slots, query, result);
 #endif
 #if UCR_BSDF_KINDS > 2
-    if (UCR_BSDF_KINDS == 3 || (parts & ~uint32_t(UCR_BSDF_KIND_2)) == 0u)
+    if (UCR_BSDF_KIND_COUNT == 3 || (parts & ~uint32_t(UCR_BSDF_KIND_2)) == 0u)
         return ucr_kind_2::ucr_closure(slots, query, result);
 #endif
 #if UCR_BSDF_KINDS > 3
-    if (UCR_BSDF_KINDS == 4 || (parts & ~uint32_t(UCR_BSDF_KIND_3)) == 0u)
+    if (UCR_BSDF_KIND_COUNT == 4 || (parts & ~uint32_t(UCR_BSDF_KIND_3)) == 0u)
         return ucr_kind_3::ucr_closure(slots, query, result);
 #endif
 #if UCR_BSDF_KINDS > 4
-    if (UCR_BSDF_KINDS == 5 || (parts & ~uint32_t(UCR_BSDF_KIND_4)) == 0u)
+    if (UCR_BSDF_KIND_COUNT == 5 || (parts & ~uint32_t(UCR_BSDF_KIND_4)) == 0u)
         return ucr_kind_4::ucr_closure(slots, query, result);
 #endif
 #if UCR_BSDF_KINDS > 5
-    if (UCR_BSDF_KINDS == 6 || (parts & ~uint32_t(UCR_BSDF_KIND_5)) == 0u)
+    if (UCR_BSDF_KIND_COUNT == 6 || (parts & ~uint32_t(UCR_BSDF_KIND_5)) == 0u)
         return ucr_kind_5::ucr_closure(slots, query, result);
 #endif
 #if UCR_BSDF_KINDS > 6
-    if (UCR_BSDF_KINDS == 7 || (parts & ~uint32_t(UCR_BSDF_KIND_6)) == 0u)
+    if (UCR_BSDF_KIND_COUNT == 7 || (parts & ~uint32_t(UCR_BSDF_KIND_6)) == 0u)
         return ucr_kind_6::ucr_closure(slots, query, result);
 #endif
 #if UCR_BSDF_KINDS > 7
-    if (UCR_BSDF_KINDS == 8 || (parts & ~uint32_t(UCR_BSDF_KIND_7)) == 0u)
+    if (UCR_BSDF_KIND_COUNT == 8 || (parts & ~uint32_t(UCR_BSDF_KIND_7)) == 0u)
         return ucr_kind_7::ucr_closure(slots, query, result);
 #endif
 }
@@ -215,3 +228,7 @@ ucr_device_fn void ucr_closure_at(bool fast, ucr_private const float* slots, ucr
     ucr_closure(slots, query, result);
 #endif
 }
+
+#if defined(__METAL_VERSION__)
+#pragma clang attribute pop
+#endif

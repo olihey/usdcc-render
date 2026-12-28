@@ -139,8 +139,8 @@ struct FrameTiming
     double encodeMs = 0.0;  // of that, before the commands were handed to the GPU
     double gpuMs = 0.0;     // what the GPU itself reports, start to end; 0 where it does not
     // The path tracer's pipeline that ran: its UCR_FEATURE_* bits, and whether it is the one
-    // compiled for just the scene's features rather than a more general stand-in.
-    uint32_t variant = 0;
+    // compiled for just what the scene uses rather than a more general stand-in.
+    uint64_t variant = 0;
     bool exactVariant = true;
     // Paths whose deep bounces had a dispatch of their own (FrameRequest::deepPass); -1 when the
     // sample was one dispatch.

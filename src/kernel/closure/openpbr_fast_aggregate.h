@@ -78,12 +78,12 @@ ucr_device_fn bool ucr_fast_has_colour(const vec3 colour)
 // A lobe the material does not have, which nothing reads. It is set all the same: what a bounce sets on some
 // ways through alone, a compiler keeps from the bounce before, and a thread carries it across the ray.
 template <typename Lobe>
-ucr_device_fn void ucr_fast_no_lobe(Lobe& lobe)
+ucr_device_fn void ucr_fast_no_lobe(ucr_private Lobe& lobe)
 {
     lobe = Lobe{};
 }
 
-ucr_device_fn void openpbr_initialize_lobe(UcrFastDielectricMmsLobe& lobe, const vec3 normal_ff, const vec3 view_direction,
+ucr_device_fn void openpbr_initialize_lobe(ucr_private UcrFastDielectricMmsLobe& lobe, const vec3 normal_ff, const vec3 view_direction,
                                            const float alpha, const float eta_t_over_eta_i, const vec3 scale_refl,
                                            const vec3 scale_trans)
 {
@@ -94,7 +94,7 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastDielectricMmsLobe& lobe, const
         ucr_fast_no_lobe(lobe.lobe);
 }
 
-ucr_device_fn void openpbr_initialize_lobe(UcrFastMetalMmsLobe& lobe, const vec3 normal_ff, const vec3 view_direction,
+ucr_device_fn void openpbr_initialize_lobe(ucr_private UcrFastMetalMmsLobe& lobe, const vec3 normal_ff, const vec3 view_direction,
                                            const float alpha, const vec3 scale)
 {
     lobe.present = ucr_fast_has_colour(scale);
@@ -104,7 +104,7 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastMetalMmsLobe& lobe, const vec3
         ucr_fast_no_lobe(lobe.lobe);
 }
 
-ucr_device_fn void openpbr_initialize_lobe(UcrFastDiffuseLobe& lobe, const vec3 normal_ff, const vec3 view_direction,
+ucr_device_fn void openpbr_initialize_lobe(ucr_private UcrFastDiffuseLobe& lobe, const vec3 normal_ff, const vec3 view_direction,
                                            const vec3 diffuse_albedo, const float diffuse_roughness,
                                            const float specular_alpha, const float specular_eta_t_over_eta_i)
 {
@@ -116,7 +116,7 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastDiffuseLobe& lobe, const vec3 
         ucr_fast_no_lobe(lobe.lobe);
 }
 
-ucr_device_fn void openpbr_initialize_lobe(UcrFastThinWallSpecularTransLobe& lobe, const vec3 normal_ff,
+ucr_device_fn void openpbr_initialize_lobe(ucr_private UcrFastThinWallSpecularTransLobe& lobe, const vec3 normal_ff,
                                            const OpenPBR_AnisotropicGGXSmithVNDFMicrofacetDistribution microfacet_distr,
                                            const vec3 trans_color)
 {
@@ -127,7 +127,7 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastThinWallSpecularTransLobe& lob
         ucr_fast_no_lobe(lobe.lobe);
 }
 
-ucr_device_fn void openpbr_initialize_lobe(UcrFastThinWallDiffuseTransLobe& lobe, const vec3 normal_ff,
+ucr_device_fn void openpbr_initialize_lobe(ucr_private UcrFastThinWallDiffuseTransLobe& lobe, const vec3 normal_ff,
                                            const vec3 view_direction, const vec3 diffuse_albedo,
                                            const float diffuse_roughness, const float specular_alpha,
                                            const float specular_eta_t_over_eta_i)
@@ -149,7 +149,7 @@ ucr_device_fn void openpbr_initialize_lobe(UcrFastThinWallDiffuseTransLobe& lobe
 #define UCR_FAST_METAL_MMS(aggregate) (OPENPBR_GET_SPECIALIZATION_CONSTANT(EnableMetallic) && (aggregate).metal_mms_lobe.present)
 
 // Assumes that child lobes have already been initialized.
-ucr_device_fn void openpbr_initialize_lobe(OpenPBR_AggregateLobe& lobe, const vec3 view_direction, const vec3 path_throughput)
+ucr_device_fn void openpbr_initialize_lobe(ucr_private OpenPBR_AggregateLobe& lobe, const vec3 view_direction, const vec3 path_throughput)
 {
     lobe.lobe_weights[OpenPBR_SpecularLobeIndex] =
         openpbr_estimate_lobe_contribution(lobe.specular_lobe, view_direction, path_throughput);
@@ -174,8 +174,8 @@ ucr_device_fn void openpbr_initialize_lobe(OpenPBR_AggregateLobe& lobe, const ve
 }
 
 // The lobe a random number picks, as the reference picks it: in the same order, from the same sums.
-ucr_device_fn int openpbr_select_lobe(const OpenPBR_AggregateLobe& lobe, float& rand, float& selected_lobe_weight,
-                                      float& total_weight)
+ucr_device_fn int openpbr_select_lobe(ucr_private const OpenPBR_AggregateLobe& lobe, ucr_private float& rand, ucr_private float& selected_lobe_weight,
+                                      ucr_private float& total_weight)
 {
     total_weight = 0.0f;
     for (int lobe_index = 0; lobe_index < OpenPBR_NumBaseLobes; ++lobe_index)
@@ -209,7 +209,7 @@ ucr_device_fn int openpbr_select_lobe(const OpenPBR_AggregateLobe& lobe, float& 
     return OpenPBR_NumBaseLobes - 1;
 }
 
-ucr_device_fn OpenPBR_BsdfLobeType openpbr_get_lobe_type(const OpenPBR_AggregateLobe& lobe)
+ucr_device_fn OpenPBR_BsdfLobeType openpbr_get_lobe_type(ucr_private const OpenPBR_AggregateLobe& lobe)
 {
     OpenPBR_BsdfLobeType result = OpenPBR_BsdfLobeTypeNone;
 
@@ -227,7 +227,7 @@ ucr_device_fn OpenPBR_BsdfLobeType openpbr_get_lobe_type(const OpenPBR_Aggregate
 
 // Whether the material has a lobe, by its index: one that is not there weighs nothing and is not picked,
 // but for rounding.
-ucr_device_fn bool ucr_fast_has_lobe(const OpenPBR_AggregateLobe& lobe, const int index)
+ucr_device_fn bool ucr_fast_has_lobe(ucr_private const OpenPBR_AggregateLobe& lobe, const int index)
 {
     return index == OpenPBR_SpecularLobeIndex || (index == OpenPBR_DielectricMMSLobeIndex && UCR_FAST_DIELECTRIC_MMS(lobe)) ||
            (index == OpenPBR_MetalMMSLobeIndex && UCR_FAST_METAL_MMS(lobe)) ||
@@ -236,7 +236,7 @@ ucr_device_fn bool ucr_fast_has_lobe(const OpenPBR_AggregateLobe& lobe, const in
            (index == OpenPBR_ThinWallDiffuseTransLobeIndex && UCR_FAST_THIN_WALL(lobe.thin_wall_diffuse_trans_lobe));
 }
 
-ucr_device_fn float openpbr_estimate_lobe_contribution(const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
+ucr_device_fn float openpbr_estimate_lobe_contribution(ucr_private const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
                                                        const vec3 path_throughput)
 {
     float result = 0.0f;
@@ -246,9 +246,9 @@ ucr_device_fn float openpbr_estimate_lobe_contribution(const OpenPBR_AggregateLo
 }
 
 // The value and the pdf of all the lobes, or one of the two; what is not asked for is zero.
-ucr_device_fn void ucr_fast_value_and_pdf(const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
+ucr_device_fn void ucr_fast_value_and_pdf(ucr_private const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
                                           const vec3 light_direction, const bool with_value, const bool with_pdf,
-                                          OpenPBR_DiffuseSpecular& value, float& pdf)
+                                          ucr_private OpenPBR_DiffuseSpecular& value, ucr_private float& pdf)
 {
     value = openpbr_make_zero_diffuse_specular();
     pdf = 0.0f;
@@ -309,7 +309,7 @@ ucr_device_fn void ucr_fast_value_and_pdf(const OpenPBR_AggregateLobe& lobe, con
 
 // What the reference's layers above name of an aggregate. The fast BSDF asks it for both at once, and
 // samples without them (kernel/closure/openpbr_fast_sample.h).
-ucr_device_fn OpenPBR_DiffuseSpecular openpbr_calculate_lobe_value(const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
+ucr_device_fn OpenPBR_DiffuseSpecular openpbr_calculate_lobe_value(ucr_private const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
                                                                    const vec3 light_direction)
 {
     OpenPBR_DiffuseSpecular value;
@@ -318,7 +318,7 @@ ucr_device_fn OpenPBR_DiffuseSpecular openpbr_calculate_lobe_value(const OpenPBR
     return value;
 }
 
-ucr_device_fn float openpbr_calculate_lobe_pdf(const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
+ucr_device_fn float openpbr_calculate_lobe_pdf(ucr_private const OpenPBR_AggregateLobe& lobe, const vec3 view_direction,
                                                const vec3 light_direction)
 {
     OpenPBR_DiffuseSpecular unused;
@@ -328,8 +328,8 @@ ucr_device_fn float openpbr_calculate_lobe_pdf(const OpenPBR_AggregateLobe& lobe
 }
 
 // Never called: there so that those layers compile.
-ucr_device_fn bool openpbr_sample_lobe(const OpenPBR_AggregateLobe&, const vec3, const vec3, vec3& light_direction,
-                                       OpenPBR_DiffuseSpecular& weight, float& pdf, OpenPBR_BsdfLobeType& sampled_type)
+ucr_device_fn bool openpbr_sample_lobe(ucr_private const OpenPBR_AggregateLobe&, const vec3, const vec3, ucr_private vec3& light_direction,
+                                       ucr_private OpenPBR_DiffuseSpecular& weight, ucr_private float& pdf, ucr_private OpenPBR_BsdfLobeType& sampled_type)
 {
     openpbr_clear_lobe_sampling_output(light_direction, weight, pdf, sampled_type);
     return false;

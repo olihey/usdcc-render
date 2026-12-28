@@ -76,9 +76,7 @@ constant bool ucr_feature_metallic =
 // path guiding, which evaluates the BSDF a second time, took 191 ms a sample instead of 96 in a
 // scene of glass (docs/BENCHMARKS.md). The compiled kernels are two to three times the size.
 #pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
-// The reference alone, as it comes: the fast BSDF is not built for Metal yet.
-#include "third_party/openpbr/openpbr.h"
-#else
+#endif
 // What third_party/openpbr/openpbr.h includes, in its order, but for the layers from the prepared
 // BSDF up (openpbr_api.h, impl/openpbr_bsdf.h, the fuzz and the coat), which hold the lobes below
 // them by type. Those are compiled more than once, each time in a namespace of its own, since a call
@@ -130,7 +128,6 @@ namespace ucr_reference {
 #include "third_party/openpbr/openpbr_api.h"
 }  // namespace ucr_reference
 using namespace ucr_reference;
-#endif
 
 // A surface with neither coat nor fuzz. OpenPBR nests its lobes, fuzz over coat over the base, and
 // evaluates each layer whatever its weight: at weight 0 the two outer ones cost Metal a seventh of a

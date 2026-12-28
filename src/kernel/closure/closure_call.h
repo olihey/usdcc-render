@@ -64,7 +64,7 @@ ucr_device_fn bool ucr_closure_coat_on_top(ucr_private const OpenPBR_PreparedBsd
 
 ucr_device_fn OpenPBR_DiffuseSpecular ucr_closure_value(ucr_private const OpenPBR_PreparedBsdf& bsdf, ucr_float3 wi)
 {
-#if defined(UCR_TARGET_METAL)
+#if defined(UCR_TARGET_METAL) && !defined(UCR_CLOSURE_FAST)
     return ucr_openpbr_eval(bsdf, wi);
 #else
     if (UCR_OPENPBR_FEATURE_EnableSheenAndCoat && !UCR_OPENPBR_FEATURE_Fuzz)
@@ -75,7 +75,7 @@ ucr_device_fn OpenPBR_DiffuseSpecular ucr_closure_value(ucr_private const OpenPB
 
 ucr_device_fn float ucr_closure_pdf(ucr_private const OpenPBR_PreparedBsdf& bsdf, ucr_float3 wi)
 {
-#if defined(UCR_TARGET_METAL)
+#if defined(UCR_TARGET_METAL) && !defined(UCR_CLOSURE_FAST)
     return ucr_openpbr_pdf(bsdf, wi);
 #else
     if (ucr_closure_coat_on_top(bsdf))
@@ -88,7 +88,7 @@ ucr_device_fn void ucr_closure_sample(ucr_private const OpenPBR_PreparedBsdf& bs
                                       ucr_private ucr_float3& wi, ucr_private OpenPBR_DiffuseSpecular& weight,
                                       ucr_private float& pdf, ucr_private OpenPBR_BsdfLobeType& lobe)
 {
-#if defined(UCR_TARGET_METAL)
+#if defined(UCR_TARGET_METAL) && !defined(UCR_CLOSURE_FAST)
     ucr_openpbr_sample(bsdf, u, wi, weight, pdf, lobe);
 #else
     if (ucr_closure_coat_on_top(bsdf))
