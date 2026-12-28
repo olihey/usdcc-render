@@ -26,6 +26,7 @@ constant uint ucr_more_features =
 #define ucr_feature_hair UCR_METAL_HAS(UCR_FEATURE_HAIR)
 #define ucr_feature_medium UCR_METAL_HAS(UCR_FEATURE_MEDIUM)
 #define ucr_feature_lens UCR_METAL_HAS(UCR_FEATURE_LENS)
+#define ucr_feature_light_choice UCR_METAL_HAS(UCR_FEATURE_LIGHT_CHOICE)
 #define ucr_feature_debug_views UCR_METAL_HAS(UCR_FEATURE_DEBUG_VIEWS)
 
 #include "device/metal/link_masks.h"
@@ -122,6 +123,14 @@ struct UcrMetalTracer
         }
         return hit;
     }
+
+    // For the steps of a walk inside a material: other backends sort threads by what they hit, here
+    // there is nothing to sort.
+    UcrHit intersectUnsorted(float3 origin, float3 direction, float tMax) thread
+    {
+        return intersect(origin, direction, tMax);
+    }
+    void sort(thread UcrHit&) thread {}
 
     bool occluded(float3 origin, float3 direction, float tMax, uint32_t mask) thread
     {

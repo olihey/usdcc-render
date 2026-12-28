@@ -42,6 +42,13 @@ struct CpuTracer
         hit.hit = from.hit;
         return hit;
     }
+    // For the steps of a walk inside a material: other backends sort threads by what they hit, here
+    // there is nothing to sort.
+    UcrHit intersectUnsorted(ucr_float3 origin, ucr_float3 direction, float tMax)
+    {
+        return intersect(origin, direction, tMax);
+    }
+    void sort(UcrHit&) {}
     bool occluded(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask)
     {
         const float o[3] = {origin.x, origin.y, origin.z}, d[3] = {direction.x, direction.y, direction.z};

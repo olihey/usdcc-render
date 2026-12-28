@@ -436,6 +436,14 @@ std::vector<UcrTextureGpu> textureTable(const SceneDesc& scene, std::vector<cons
     return table;
 }
 
+bool hasLightChoice(const SceneDesc& scene)
+{
+    if (scene.infiniteLightCount + scene.emitters.size() > 1u)
+        return true;
+    // The infinite lights come first, and of the domes only those with an image are among them.
+    return scene.infiniteLightCount == 1u && scene.lights[0].type == UCR_LIGHT_DOME;
+}
+
 UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, const SceneCounts& counts)
 {
     UcrFrameParams params{};
@@ -478,7 +486,8 @@ UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, 
     const bool domeSeen = request.domeVisibleToCamera && !(scene && scene->domeIsDefault);
     params.flags = (domeSeen ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u) | (counts.cutouts ? UCR_FRAME_HAS_CUTOUTS : 0u) |
                    (request.fastBsdf ? UCR_FRAME_FAST_BSDF : 0u) |
-                   (scene && scene->hidesFromCamera ? UCR_FRAME_CAMERA_MASK : 0u);
+                   (scene && scene->hidesFromCamera ? UCR_FRAME_CAMERA_MASK : 0u) |
+                   (scene && hasLightChoice(*scene) ? UCR_FRAME_LIGHT_CHOICE : 0u);
     params.textureCount = counts.textures;
     params.noiseThreshold = std::max(request.noiseThreshold, 0.0f);
     params.minSamples = std::max<uint32_t>(request.minSamples, 2);

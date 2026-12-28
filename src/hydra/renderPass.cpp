@@ -313,6 +313,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     std::vector<UcrAovChannel> channels;
     uint32_t cryptoMask = 0;
     bool asked = false;  // for more than an interactive frame has
+    // An application may say that it can do without light paths while something moves.
+    const bool pathsCanWait =
+        _renderDelegate->GetRenderSetting<bool>(HdUcrSettingsTokens->interactiveLightPaths, false);
     const auto channelOf = [&](ucr::AovName const& aov, std::string const& name) {
         const auto found = std::find(filmAovs.begin(), filmAovs.end(), name);
         if (found != filmAovs.end())
@@ -340,7 +343,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         if (names[i].kind == ucr::AovName::Kind::Channel)
         {
             bindingChannels[i] = channelOf(names[i], name);
-            asked = true;
+            asked = asked || names[i].type != UCR_AOV_LPE || !pathsCanWait;
         }
         else if (names[i].kind == ucr::AovName::Kind::Crypto)
         {
@@ -371,7 +374,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     std::vector<std::string> gathered = filmAovs;
     gathered.push_back("cryptomatte " + std::to_string(cryptoMask));
 
-    const std::shared_ptr<ucr::Device> device = _renderDelegate->AcquireDevice();
+    // The device starts while the scene is read: neither needs the other.
+    _renderDelegate->StartDevice();
     HdCamera const* camera = renderPassState->GetCamera();
     const HdUcrShutter shutter = _renderDelegate->GetShutter(camera);
     // The projection maps the data window to NDC [-1, 1], as Storm's viewport does.
@@ -392,6 +396,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const std::string workingColorSpace = _renderDelegate->GetRenderingColorSpace();
     std::shared_ptr<const ucr::SceneDesc> scene =
         _renderDelegate->GetScene(GetRenderIndex(), cryptoMask != 0u, shutter, _refinedView, workingColorSpace);
+    const std::shared_ptr<ucr::Device> device = _renderDelegate->AcquireDevice();
     device->setScene(scene);
     const auto deviceStart = std::chrono::steady_clock::now();
     device->prepareScene();
@@ -799,7 +804,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         TfToken const& aov = bindings[i].aovName;
         const bool sameSize = int(buffer->GetWidth()) == bufferWidth && int(buffer->GetHeight()) == bufferHeight;
         const bool color = sameSize && aov == HdAovTokens->color;
-        if (color && hold)
+        const bool lightPath = sameSize && bindingChannels[i] < channels.size() &&
+                               channels[bindingChannels[i]].type == UCR_AOV_LPE;
+        if ((color || lightPath) && hold)
         {
             buffer->SetConverged(_converged);
             continue;
@@ -812,6 +819,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         else if (color)
             later(buffer, ucr::kFilmColor,
                   [buffer, region](ucr::FilmView const& film) { buffer->WriteFloats(film.color, region, 4); });
+        else if (lightPath && interactiveFrame)
+            buffer->Fill(VtValue(GfVec4f(0.0f)));  // no coverage either: nothing is known here
         else if (sameSize && aov == HdAovTokens->depth)
             later(buffer, ucr::kFilmIds,
                   [buffer, region](ucr::FilmView const& film) { buffer->WriteFloats(film.depth, region, 1); });

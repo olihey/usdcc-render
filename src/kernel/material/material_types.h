@@ -148,9 +148,11 @@
 #define UCR_FEATURE_MEDIUM 0x100000000ull
 // The frame's camera has a lens rather than a pinhole, a frame feature as guiding is.
 #define UCR_FEATURE_LENS 0x200000000ull
+// And whether there is a choice between lights (UCR_FRAME_LIGHT_CHOICE).
+#define UCR_FEATURE_LIGHT_CHOICE 0x400000000ull
 // The frame may be a debug view, the Metal device's: its kernels for a scene's own frames have no code
 // for one, as the OptiX device's have none (device/optix/kernels.cu).
-#define UCR_FEATURE_DEBUG_VIEWS 0x400000000ull
+#define UCR_FEATURE_DEBUG_VIEWS 0x800000000ull
 // Metal's function constants after the first UCR_FEATURE_COUNT, which are a feature each: the features
 // from UCR_FEATURE_COUNT on as the bits of one number, and the kinds of the scene's materials for the fast
 // BSDF (bsdfKinds of device/scene_tables.h, at most UCR_METAL_BSDF_KINDS; 0 for the reference).
@@ -162,7 +164,7 @@
 #define UCR_FEATURE_METAL_GENERIC                                                                                \
     (0x3f00000ull | UCR_FEATURE_GENERIC | UCR_FEATURE_LIGHT_SHAPING | UCR_FEATURE_LIGHT_LINKS |                  \
      UCR_FEATURE_LIGHT_RESPONSE | UCR_FEATURE_SOLIDS | UCR_FEATURE_HAIR | UCR_FEATURE_MEDIUM | UCR_FEATURE_LENS | \
-     UCR_FEATURE_DEBUG_VIEWS)
+     UCR_FEATURE_LIGHT_CHOICE | UCR_FEATURE_DEBUG_VIEWS)
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 // From this bit on: which of the functions of kernels compiled for the scene is the material's program,
 // counted from 1 (device/optix/material_programs.h); 0 for none, and in every other kernel.

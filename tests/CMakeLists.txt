@@ -49,6 +49,12 @@ add_test(NAME light_test COMMAND light_test)
 ucr_test_env(light_test ENV UCR_VIEWPORT_DENOISE=0)
 set_target_properties(light_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# The inside of materials against a walk in double precision.
+add_executable(medium_test medium_test.cpp)
+target_link_libraries(medium_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade)
+add_dependencies(medium_test hdUcr)
+set_target_properties(medium_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # Interactive latencies against the budgets of docs/ARCHITECTURE.md §11.
 add_executable(latency_test latency_test.cpp)
 target_link_libraries(latency_test PRIVATE usdImagingGL usd usdGeom usdShade)
@@ -304,8 +310,9 @@ add_test(NAME dof_test COMMAND dof_test)
 add_test(NAME bsdf_test COMMAND bsdf_test)
 add_test(NAME shading_env_test COMMAND shading_env_test)
 add_test(NAME lookdev_test COMMAND lookdev_test)
+add_test(NAME medium_test COMMAND medium_test)
 set(_auto_tests render_pass_test exr_test aov_test mesh_sharing_test subdivision_test displacement_test face_groups_test curves_test
-    motion_test dof_test bsdf_test shading_env_test lookdev_test)
+    motion_test dof_test bsdf_test shading_env_test lookdev_test medium_test)
 if(TARGET volume_test)
     add_test(NAME volume_test COMMAND volume_test)
     list(APPEND _auto_tests volume_test)
@@ -365,7 +372,8 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
     add_test(NAME cpu_bsdf_test COMMAND bsdf_test)
     add_test(NAME cpu_shading_env_test COMMAND shading_env_test)
     add_test(NAME cpu_lookdev_test COMMAND lookdev_test)
-    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test)
+    add_test(NAME cpu_medium_test COMMAND medium_test)
+    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test)
     if(TARGET volume_test)
         add_test(NAME cpu_volume_test COMMAND volume_test)
         list(APPEND _cpu_tests cpu_volume_test)
@@ -391,6 +399,12 @@ if(UCR_ENABLE_METAL)
     add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
     add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)
     ucr_test_env(viewport_denoise_test)
+    # Frames while navigating for an application that asks for a light path and can wait for it.
+    add_test(NAME interactive_light_paths_test COMMAND interactive_test "${_scenes}/m1_features.usda" --light-paths)
+    ucr_test_env(interactive_light_paths_test ENV UCR_VIEWPORT_DENOISE=0)
+    add_test(NAME viewport_denoise_light_paths_test COMMAND interactive_test "${_scenes}/m1_features.usda"
+             --light-paths --denoised)
+    ucr_test_env(viewport_denoise_light_paths_test)
     # A library that is there but is no denoiser.
     ucr_test_env(viewport_without_denoiser_test
         ENV "UCR_OIDN_LIBRARY=${UCR_PXR_ROOT}/lib/libusd_tf.dylib")
@@ -479,13 +493,14 @@ if(UCR_ENABLE_OPTIX)
     add_test(NAME optix_bsdf_test COMMAND bsdf_test)
     add_test(NAME optix_shading_env_test COMMAND shading_env_test)
     add_test(NAME optix_lookdev_test COMMAND lookdev_test)
+    add_test(NAME optix_medium_test COMMAND medium_test)
     add_test(NAME optix_exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${_scenes}/m5_products.usda")
     add_test(NAME optix_mesh_sharing_test COMMAND mesh_sharing_test)
     add_test(NAME optix_subdivision_test COMMAND subdivision_test)
     add_test(NAME optix_displacement_test COMMAND displacement_test)
     add_test(NAME optix_face_groups_test COMMAND face_groups_test)
     set(_optix_tests optix_render_pass_test optix_curves_test optix_motion_test optix_dof_test optix_light_test optix_aov_test
-        optix_bsdf_test optix_shading_env_test optix_lookdev_test optix_exr_test optix_mesh_sharing_test
+        optix_bsdf_test optix_shading_env_test optix_lookdev_test optix_medium_test optix_exr_test optix_mesh_sharing_test
         optix_subdivision_test optix_displacement_test optix_face_groups_test)
     if(TARGET volume_test)
         add_test(NAME optix_volume_test COMMAND volume_test)
@@ -543,8 +558,11 @@ if(UCR_ENABLE_OPTIX)
     # A size whose half is no whole number of the denoiser's blocks (__raygen__ucr_pad).
     add_test(NAME optix_interactive_odd_size_test
              COMMAND interactive_test "${_scenes}/m3_lights.usda" --size 600x360)
+    add_test(NAME optix_interactive_light_paths_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --light-paths)
     set(_optix_interactive optix_latency_test optix_interactive_test optix_interactive_lights_test
-        optix_interactive_cache_test optix_interactive_instancer_test optix_interactive_odd_size_test)
+        optix_interactive_cache_test optix_interactive_instancer_test optix_interactive_odd_size_test
+        optix_interactive_light_paths_test)
     ucr_test_env(${_optix_interactive} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
     # OIDN on its default device, which is its CUDA one beside an NVIDIA GPU.
     if(_oidn)

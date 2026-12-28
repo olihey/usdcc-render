@@ -155,6 +155,39 @@ int main()
         std::printf("FAIL an image without texels has levels\n");
         ++failures;
     }
+    // Levels made ahead are those made when they are asked for, go to the first who asks, and are not kept
+    // for other texels.
+    {
+        ucr::TextureImage image;
+        image.width = 37;
+        image.height = 20;
+        image.format = ucr::TextureImage::Format::Rgba8Srgb;
+        const auto texels = [&](int step) {
+            std::vector<uint8_t> bytes(size_t(image.width) * size_t(image.height) * 4);
+            for (size_t i = 0; i < bytes.size(); ++i)
+                bytes[i] = uint8_t(i * size_t(step) >> 3);
+            return bytes;
+        };
+        const auto same = [](const std::vector<ucr::TextureImage::MipLevel>& a,
+                             const std::vector<ucr::TextureImage::MipLevel>& b) {
+            bool equal = a.size() == b.size();
+            for (size_t i = 0; i < a.size() && equal; ++i)
+                equal = a[i].width == b[i].width && a[i].height == b[i].height && a[i].pixels == b[i].pixels;
+            return equal;
+        };
+        image.setPixels(texels(7));
+        const auto wanted = ucr::buildTextureMipChain(image);
+        image.prepareMipChain();
+        const auto ahead = ucr::buildTextureMipChain(image), again = ucr::buildTextureMipChain(image);
+        image.prepareMipChain();
+        image.setPixels(texels(5));
+        const bool dropped = !image.takeMipChain();
+        if (wanted.empty() || !same(wanted, ahead) || !same(wanted, again) || !dropped)
+        {
+            std::printf("FAIL levels made ahead\n");
+            ++failures;
+        }
+    }
     std::printf("mip chain: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

@@ -1108,6 +1108,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
     }
     if (_solids.reach > 0.0f)
         _sceneFeatures |= UCR_FEATURE_SOLIDS;
+    if (hasLightChoice(scene))
+        _sceneFeatures |= UCR_FEATURE_LIGHT_CHOICE;
     // Something hidden from the camera or matte goes by the bit of the links, as there are no more.
     const auto isMatte = [](const auto& inst) { return inst.matte; };
     if (scene.hidesFromCamera || std::any_of(scene.instances.begin(), scene.instances.end(), isMatte) ||

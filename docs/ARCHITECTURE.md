@@ -622,10 +622,14 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
 
 ### 7.2 Light transport
 
-- Unidirectional path tracing, next event estimation (one light per vertex), MIS with the power
-  heuristic. Volumetric surfaces (transmission or subsurface, not thin-walled) run OpenPBR's
-  homogeneous random walk inside. Shadow rays take an any-hit query first; in scenes with
-  cut-outs a blocked one is traced again through them, multiplying their transparencies.
+- Unidirectional path tracing, next event estimation (one shadow ray per vertex), MIS with the power
+  heuristic. Where there is a choice of lights, or a dome with an image, the light is the better of two on
+  surfaces that let nothing through (`ucr_better_light`): drawn from the light tree and taken in proportion to
+  what the surface would reflect of them without shadows. Volumetric surfaces (transmission or subsurface, not
+  thin-walled) run OpenPBR's homogeneous random walk inside, in a loop of its own (`ucr_walk_medium`): from the
+  first scattering to the surface the light leaves through is one bounce, however often it is scattered.
+  Lights inside the material are met by the walk, dimmed by the way there. Shadow rays take an any-hit
+  query first; in scenes with cut-outs a blocked one is traced again through them, multiplying their transparencies.
 - **Lights, as built in M3** (`kernel/light/`, `hydra/sceneObserver.cpp`). UsdLux rect, disk,
   sphere (radius 0: a point light), cylinder, distant and dome lights, and emissive triangles.
   Lights are not geometry: camera rays do not see them, other rays add their emission weighted
@@ -858,7 +862,8 @@ HdMaterialNetwork2
   path-trace pipeline is specialised for the features the scene's materials use and cached.
   So are what else a scene may be without, as on OptiX (`UCR_FEATURE_*` from the light types on:
   shaping, linking and camera visibility, a light's diffuse and specular multipliers, points and
-  curves as solids, hair, media, debug views; one constant holds them as bits), and the kinds of its
+  curves as solids, hair, media, a choice between lights, debug views; one constant holds them as
+  bits), and the kinds of its
   materials, for which the scene's pipeline has the fast BSDF (`kernel/closure/bsdf.h`). The pipeline
   for every scene, which renders until the scene's own is compiled, has all of the features and the
   reference BSDF, so an image that began on it differs from one that did not in the odd path, as on
@@ -1003,6 +1008,11 @@ at full resolution and fades in over the last interactive frame during its first
 if pixels may stop earlier), so nothing pops and the finished image is the film's alone. The
 scaler compiles pipelines of its own, over a second the first time, so it is made in the
 background; until it is there, changes go to the film.
+
+An interactive frame has colour, depth and ids. Where an application asks for more, changes go to the
+film too, so that its AOVs are never of another view. With `ucr:interactiveLightPaths` it says that
+light paths can wait: they are empty, alpha included, until the film's colour is on screen. usdcc's
+viewport takes reflected light away under lines in mirrors that way, and must stay quick meanwhile.
 
 What the scaler is given, each convention checked by error against converged images:
 - Colour, clip depth (0 near), motion in traced pixels from this frame to the last one (camera and

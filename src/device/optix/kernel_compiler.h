@@ -29,7 +29,7 @@ class KernelCompiler
 {
 public:
     // Finds the sources in kernelDirectory/kernels, NVRTC and OptiX's headers; false, with what
-    // is missing. Loads nothing yet.
+    // is missing. Reads the sources for the name kernels are kept under, but loads nothing yet.
     bool find(const std::string& kernelDirectory, std::string* why);
     // The kernels for features as PTX, from the cache or compiled now; cached says which. reorder:
     // the ones that reorder threads after a trace. One call at a time, from any thread.

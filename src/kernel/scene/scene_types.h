@@ -257,6 +257,9 @@ struct UcrVolumeGpu
 #define UCR_FRAME_FAST_BSDF 0x80u
 // Something is hidden from the camera: its rays only meet what has UCR_LINK_EVERYONE.
 #define UCR_FRAME_CAMERA_MASK 0x40u
+// There is a choice between lights for next event estimation: more than one, or a dome with an image,
+// whose directions are as good as many.
+#define UCR_FRAME_LIGHT_CHOICE 0x200u
 
 // The path guiding grid (kernel/integrator/guiding.h): cells of the hash table and the
 // direction bins of each (16 x 16 over the sphere).

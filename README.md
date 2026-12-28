@@ -258,7 +258,7 @@ goes (docs/BENCHMARKS.md).
 | `ucr:maxSamples` | 256 | Samples per pixel; the image is converged after these |
 | `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off), with 8×8 tile compaction on Metal and 16×16-tile denoiser-aware early stopping in denoised viewports. Lower is cleaner and slower; 0.01 is a final-frame level |
 | `ucr:minSamples` | 16 | Samples every pixel takes before adaptive sampling may stop it |
-| `ucr:maxBounces` | 8 | Path length |
+| `ucr:maxBounces` | 8 | Path length. All the scattering inside a material counts as one bounce |
 | `ucr:clampIndirect` | 10 | Largest channel one sample may add by indirect light, against fireflies (0 = off, unbiased). Darkens bright indirect light a little; 30 or more keeps more of it |
 | `ucr:fireflyReweight` | off | Asymptotically unbiased firefly re-weighting (Zirr et al. 2018): 5 logarithmic high-energy cascades corroborated over a 5×5 neighbourhood. Pair with `clampIndirect=0` to suppress fireflies without permanent clamp darkening (~3–4% cost) |
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
@@ -274,6 +274,7 @@ goes (docs/BENCHMARKS.md).
 | `ucr:interactiveScale` | 0.5 | Resolution of those frames, 0.5 to 1. 0.67 is sharper and costs about 45% more per frame |
 | `ucr:interactiveReuse` | on | Those frames choose their light samples among the last frame's too (ReSTIR): 26-67% less error where lights are sampled, for about 1 ms |
 | `ucr:interactiveCache` | off | Experiment: those frames' paths end at a small neural network that learns the light as you move. Better in some scenes, worse in others (design doc, §11.4) |
+| `ucr:interactiveLightPaths` | off | For applications, and in no list of settings: those frames also where light path AOVs are asked for. They have none, so until the film takes over these AOVs are black with an alpha of 0. Otherwise an AOV beside the colour, the depth and the ids leaves such frames out, and all are the film's |
 | `ucr:viewportDenoise` | on | A still viewport shows the image denoised by Open Image Denoise while it converges, and at the end. Final renders are not touched: those of applications that give no graphics device or set Hydra's `enableInteractive` to false. Only colour changes. `UCR_VIEWPORT_DENOISE=0` in the environment makes off the default (usdcc remembers the defaults a plugin had, so switch it off in its render settings) |
 | `ucr:denoise` | `off` | Denoise the finished image with Open Image Denoise: `color`, or `all` for light path AOVs too. Alpha and data AOVs stay as they are |
 | `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal`, `baseColor`, or `sampleCount` (samples taken as a fraction of `ucr:maxSamples`) in place of the image |
@@ -432,14 +433,14 @@ back gives the cage to the bit.
 
 In `ctest`, each against shapes or values worked out by hand, or against what a fresh scene gives after
 an edit: `curves_test`, `displacement_test` (also `ucr:edgePixels`), `motion_test` (against the average
-of still frames), `dof_test` (against a thin lens) and `volume_test`, which writes the OpenVDB files it reads. What is supported
-and what is not is in the design doc, §4.4 to §4.8.
+of still frames), `dof_test` (against a thin lens), `volume_test`, which writes the OpenVDB files it reads,
+and `medium_test` (the inside of materials, against a walk in double precision). What is supported and what is not is in the design doc, §4.4 to §4.8.
 
 ## Checking M7
 
 In `ctest`: `metal_parity_test` renders the test scenes on the CPU and on Metal with the same random
 numbers and compares them pixel by pixel ([docs/PARITY.md](docs/PARITY.md)); `cpu_curves_test`, `cpu_motion_test`, `cpu_dof_test`, `cpu_light_test`,
-`cpu_aov_test` and `cpu_volume_test` are the tests above on the CPU backend. They need the Embree that
+`cpu_aov_test`, `cpu_volume_test` and `cpu_medium_test` are the tests above on the CPU backend. They need the Embree that
 OpenUSD installs when it is built with it; without one the CPU backend shows domes only.
 
 ## Checking OptiX
