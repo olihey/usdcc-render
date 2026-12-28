@@ -1011,6 +1011,12 @@ What the scaler is given, each convention checked by error against converged ima
 - World-space signed normals. Encoding them to [0, 1] costs 5-10 dB.
 - Diffuse albedo, specular albedo (Karis' fit of the GGX albedo), roughness, the distance to what a
   glossy first bounce hit.
+- For a mirror (smooth, next to no diffuse colour, not glass) the albedos, normal and roughness of what is seen
+  in it, dimmed as the mirror does, and the motion of its image behind the mirror's plane
+  (`ucr_mirror_guides`). With its own the scaler takes what it shows for noise and mixes it over frames. On
+  `mirror_motion` that is 12 times the error while things move over the floor, and 5 times while the camera does.
+  Most of it is due to the albedos and the normal. The motion matters when the camera moves, and distrusting
+  earlier frames there (the reactive mask) does next to nothing.
 - A denoise mask for what has no noise: the dome as the camera sees it, surfaces that only glow.
   Without it a pattern in emission is smoothed away (5.7 times the error on `m2_patterns`).
 - A reactive mask after edits: 0.3 when prims moved, 0.9 when materials or lights changed. Without
@@ -1121,9 +1127,9 @@ image. `denoise_hard`'s first image, of one sample with noisy guides, is the wea
 
 ### 11.6 Known limits
 
-One sample per pixel leaves noise where normals turn within a pixel or two (the
-bevels of Kitchen Set), sharp reflections are blurred while moving (primary surface replacement
-for mirrors and glass is not in yet), and deforming meshes rebuild their acceleration structure
+One sample per pixel leaves noise where normals turn within a pixel or two (the bevels of Kitchen
+Set). What is seen through glass, or in a mirror by way of another, is blurred while moving: a mirror
+gives the upscaler only what it shows itself. Deforming meshes rebuild their acceleration structure
 rather than refit it.
 
 ---

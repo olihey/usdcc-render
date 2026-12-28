@@ -392,6 +392,13 @@ if(UCR_ENABLE_METAL)
     add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
     add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)
     ucr_test_env(viewport_denoise_test)
+    # What a mirror shows while things move in front of it, and while the camera does. An upscaler that knows of
+    # the mirror alone smears it: 0.0002 and 0.00005 where it should be 0.00002 and 0.00001.
+    add_test(NAME interactive_mirror_test COMMAND interactive_test "${_scenes}/mirror_motion.usda"
+             --play 0 --measure 24 --region 0,0,1,0.5 --at-most 0.00005)
+    add_test(NAME interactive_mirror_camera_test COMMAND interactive_test "${_scenes}/mirror_motion.usda"
+             --measure 24 --region 0,0,1,0.5 --at-most 0.00003)
+    ucr_test_env(interactive_mirror_test interactive_mirror_camera_test ENV UCR_VIEWPORT_DENOISE=0)
     # Frames while navigating for an application that asks for a light path and can wait for it.
     add_test(NAME interactive_light_paths_test COMMAND interactive_test "${_scenes}/m1_features.usda" --light-paths)
     ucr_test_env(interactive_light_paths_test ENV UCR_VIEWPORT_DENOISE=0)
