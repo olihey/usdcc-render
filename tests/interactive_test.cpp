@@ -117,6 +117,15 @@ public:
     }
     void camera(const GfMatrix4d& view, const GfMatrix4d& projection) { _engine.SetCameraState(view, projection); }
     void cameraPrim(const SdfPath& path) { _engine.SetCameraPath(path); }
+    // What else to render beside color, depth and the ids that a viewport has.
+    void alsoRender(const std::vector<std::string>& aovs)
+    {
+        TfTokenVector names{HdAovTokens->color, HdAovTokens->depth, HdAovTokens->primId, HdAovTokens->instanceId,
+                            HdAovTokens->elementId};
+        for (const std::string& aov : aovs)
+            names.emplace_back(aov);
+        _engine.SetRendererAovs(names);
+    }
     void frame()
     {
         UsdImagingGLRenderParams params;
@@ -147,6 +156,10 @@ public:
         const auto found = stats.find(name);
         return found != stats.end() && found->second.IsHolding<int>() ? found->second.UncheckedGet<int>() : -1;
     }
+    void setLightPathsCanWait()
+    {
+        _engine.SetRendererSetting(TfToken("ucr:interactiveLightPaths"), VtValue(true));
+    }
     void setInteractive(bool on) { _engine.SetRendererSetting(HdRenderSettingsTokens->enableInteractive, VtValue(on)); }
     bool converged() const { return _engine.IsConverged(); }
     void converge()
@@ -160,10 +173,10 @@ public:
         std::printf("FAIL does not converge\n");
         ++failures;
     }
-    Image image()
+    Image image(const TfToken& aov = HdAovTokens->color)
     {
         Image result;
-        HdRenderBuffer* buffer = _engine.GetAovRenderBuffer(HdAovTokens->color);
+        HdRenderBuffer* buffer = _engine.GetAovRenderBuffer(aov);
         if (!buffer)
             return result;
         buffer->Resolve();
@@ -188,7 +201,7 @@ int main(int argc, char** argv)
     std::string stagePath, camera = "/World/Camera", primPath, references;
     int measured = 0;
     double settled = 0.0;
-    bool denoised = false, noDenoiser = false, lens = false;
+    bool denoised = false, noDenoiser = false, lens = false, lightPaths = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -210,6 +223,8 @@ int main(int argc, char** argv)
             lens = true;
         else if (arg == "--time" && i + 1 < argc)
             timeCode = UsdTimeCode(std::atof(argv[++i]));
+        else if (arg == "--light-paths")
+            lightPaths = true;
         else if (arg == "--no-denoiser")
             noDenoiser = true;
         else if (arg == "--references" && i + 1 < argc)
@@ -230,7 +245,7 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "usage: interactive_test <stage> [--camera path] [--size WxH] [--prim path] [--dump prefix]\n"
                              "                        [--set name=number]... [--measure frames [--references prefix]]\n"
                              "                        [--settle seconds [--references prefix] [--lens] [--time code]]\n"
-                             "                        [--denoised | --no-denoiser]\n");
+                             "                        [--denoised | --no-denoiser | --light-paths]\n");
         return 2;
     }
     stage->SetEditTarget(stage->GetSessionLayer());
@@ -275,7 +290,7 @@ int main(int argc, char** argv)
         return (forth * GfMatrix4d().SetRotate(GfRotation(GfVec3d(0, 1, 0), 0.4 * t)) * back * toWorld).GetInverse();
     };
 
-    if (denoised || noDenoiser)
+    if ((denoised || noDenoiser) && !lightPaths)
     {
         const auto check = [](bool ok, const std::string& what) {
             std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
@@ -345,6 +360,79 @@ int main(int argc, char** argv)
         std::printf("     finished after the orbit: %.2e from the one without\n", late);
         check(late < 1e-7, "the finished image does not depend on what was shown before");
         std::printf("%s\n", failures ? "denoised viewport: FAILED" : "denoised viewport: all passed");
+        return failures ? 1 : 0;
+    }
+
+    if (lightPaths)
+    {
+        const auto check = [](bool ok, const std::string& what) {
+            std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+            failures += ok ? 0 : 1;
+        };
+        const std::string reflected = "lpe:C<R[SG]>.*[LO]";
+        const auto start = [&](Viewport& viewport, bool canWait, const std::vector<std::string>& aovs) {
+            viewport.set("viewportDenoise", denoised ? 1.0f : 0.0f);
+            if (canWait)
+                viewport.setLightPathsCanWait();
+            viewport.alsoRender(aovs);
+            viewport.camera(view, projection);
+            viewport.waitUntilReady();
+            viewport.converge();
+        };
+        const auto sum = [](const Image& image, size_t channel) {
+            double total = 0.0;
+            for (size_t i = channel; i < image.rgba.size(); i += 4)
+                total += double(std::abs(image.rgba[i]));
+            return total;
+        };
+        const auto move = [&](Viewport& viewport) {
+            for (int i = 1; i <= 6; ++i)
+            {
+                viewport.camera(orbit(i), projection);
+                viewport.frame();
+            }
+        };
+        constexpr int kFew = 32;
+        Viewport plain(stage, kFew, true), waits(stage, kFew, true), asks(stage, kFew, true), more(stage, kFew, true);
+        start(plain, false, {});
+        start(waits, true, {reflected});
+        start(asks, false, {reflected});
+        start(more, true, {reflected, "albedo"});
+        const TfToken aov(reflected);
+        check(sum(waits.image(aov), 0) > 0.0 && sum(waits.image(aov), 3) > 0.0, "a still image has the light path");
+        for (Viewport* viewport : {&plain, &waits, &asks, &more})
+            move(*viewport);
+        check(plain.stat("samples") == 0 && asks.stat("samples") > 0,
+              "with a light path every frame while moving is of the film");
+        check(more.stat("samples") > 0, "and with another AOV too");
+        check(waits.stat("samples") == 0, "but not if the application says that it can wait");
+        const double off = error(waits.image(), plain.image());
+        std::printf("     %.2e from the frame without a light path\n", off);
+        check(off < 1e-10, "the moving frame is the one there is without");
+        check(sum(waits.image(aov), 0) == 0.0 && sum(waits.image(aov), 3) == 0.0,
+              "the light path is empty then, its alpha too");
+        // On the way to the finished image the two belong together: a light path is there from the first image that
+        // is no moving frame any more.
+        bool found = false;
+        for (int i = 0; i < 100000 && !waits.converged(); ++i)
+        {
+            waits.frame();
+            const bool has = sum(waits.image(aov), 3) > 0.0;
+            check(!found || has, "it stays once it is there");
+            found = found || has;
+            if (failures)
+                break;
+        }
+        check(found, "it comes when nothing moves");
+        Viewport fresh(stage, kFew, false);
+        fresh.set("viewportDenoise", denoised ? 1.0f : 0.0f);
+        fresh.alsoRender({reflected});
+        fresh.camera(orbit(6), projection);
+        fresh.converge();
+        const double late = error(waits.image(aov), fresh.image(aov)), lateColor = error(waits.image(), fresh.image());
+        std::printf("     finished: %.2e and %.2e from a fresh render\n", late, lateColor);
+        check(late < 1e-7 && lateColor < 1e-7, "the finished images are those of a fresh render");
+        std::printf("%s\n", failures ? "light paths while moving: FAILED" : "light paths while moving: all passed");
         return failures ? 1 : 0;
     }
 
