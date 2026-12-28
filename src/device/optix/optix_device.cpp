@@ -96,11 +96,12 @@ bool closuresCalled(uint64_t kinds)
 constexpr uint32_t kMostSamples = 256;
 // And the most of them in one launch, which a thread each traces (UcrOptixLaunch::together). A launch ends
 // when its longest path does, with most of the GPU idle by then, so fewer of them take less time: a sample
-// takes a tenth to a fifth less, most of it with four. A loop over the samples in each thread is another
-// thing, and was slower (docs/PERFORMANCE_PLAN.md, phase 6). They are kept until they are added up, which
-// may take kTogetherBytes, and a launch is to last no longer than kLaunchSeconds: the desktop waits for it.
+// takes a tenth to a fifth less, most of it with four; with 32 less than 1% better than with 16. A loop over
+// the samples in each thread is another thing, and was slower (docs/PERFORMANCE_PLAN.md, phase 6). They are
+// kept until they are added up, which may take kTogetherBytes, and a launch is to last no longer than
+// kLaunchSeconds: the desktop waits for it.
 // UCR_OPTIX_LAUNCH_SAMPLES: this many wherever a launch can have several; 1 is one launch a sample.
-constexpr uint32_t kLaunchSamples = 8;
+constexpr uint32_t kLaunchSamples = 16;
 constexpr size_t kTogetherBytes = size_t(512) << 20;
 constexpr double kLaunchSeconds = 0.1;
 uint32_t forcedLaunchSamples()
