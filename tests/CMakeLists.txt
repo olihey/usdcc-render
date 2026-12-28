@@ -404,7 +404,8 @@ if(UCR_ENABLE_METAL)
         interactive_cache_test ENV UCR_VIEWPORT_DENOISE=0)
     add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
     add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)
-    ucr_test_env(viewport_denoise_test)
+    # These two hold one render to another, so both wait for the scene's own pipeline (as _auto_env).
+    ucr_test_env(viewport_denoise_test ENV UCR_BENCH_EXACT=1)
     # What a mirror shows while things move in front of it, and while the camera does. An upscaler that knows of
     # the mirror alone smears it: 0.0002 and 0.00005 where it should be 0.00002 and 0.00001.
     add_test(NAME interactive_mirror_test COMMAND interactive_test "${_scenes}/mirror_motion.usda"
@@ -420,7 +421,7 @@ if(UCR_ENABLE_METAL)
     ucr_test_env(viewport_denoise_light_paths_test)
     # A library that is there but is no denoiser.
     ucr_test_env(viewport_without_denoiser_test
-        ENV "UCR_OIDN_LIBRARY=${UCR_PXR_ROOT}/lib/libusd_tf.dylib")
+        ENV UCR_BENCH_EXACT=1 "UCR_OIDN_LIBRARY=${UCR_PXR_ROOT}/lib/libusd_tf.dylib")
     # It measures time: nothing may run beside it.
     set_tests_properties(latency_test PROPERTIES RUN_SERIAL TRUE)
 

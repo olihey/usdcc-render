@@ -1503,7 +1503,11 @@ ucr_device_fn UcrLightSample ucr_better_light(ucr_constant UcrFrameParams& param
     pickPdf = 0.0f;
     float sum = 0.0f, target = 0.0f;
     const bool few = ucr_few_emitters(picker);
+    // Set where they are not used either: a compiler keeps what is not from the bounce before, and a thread
+    // carries it across the ray.
     UcrLightPick first, second;
+    first.light = first.emitter = second.light = second.emitter = UCR_NO_EMITTER;
+    first.pdf = second.pdf = 0.0f;
     if (few)
         ucr_pick_two_of_few(picker, at.position, at.normal, uPick, first, second);
     // As a loop, Apple's compiler gets it wrong in the kernels of the deep bounces' pass (survivors.h):

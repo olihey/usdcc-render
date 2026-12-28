@@ -125,7 +125,7 @@ after each ray of a path by the material it hit: up to 1.7 times as fast on some
 others. It times both on the film's first samples, which are the same from either, and renders the
 rest with the faster (`UCR_VERBOSE=1` says which). `UCR_OPTIX_REORDER=0` leaves reordering and its
 kernels out, `=1` renders with them without timing (`docs/PERFORMANCE_PLAN.md`, phase 1).
-A launch traces up to eight samples of each pixel side by side, as many as take a tenth of a second and
+A launch traces up to 16 samples of each pixel side by side, as many as take a tenth of a second and
 512 MB; `UCR_OPTIX_LAUNCH_SAMPLES` sets how many, 1 for one after another (phase 6).
 `UCR_OPTIX_CLOSURES=called` or `=inlined` sets how those kernels hold the BSDFs of materials with a coat,
 fuzz or transmission; by default they are inlined up to six kinds of them, which compile longer and
