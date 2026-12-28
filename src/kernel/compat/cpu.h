@@ -11,6 +11,17 @@
 
 #define UCR_TARGET_CPU 1
 
+// Whether this file is compiled for AVX2 (UCR_CPU_AVX2), and has the parts of the kernels that are written
+// for it: kernel/scene/texture_sample_sse.h, kernel/light/light_tree_sse.h. They do what the code for every
+// target does, in the same order, so the numbers are the same to the bit; tests/cpu_simd_test.cpp compares
+// them. (F16C is older than AVX2, but gcc and clang ask for it by name, MSVC has no macro for it.)
+#if defined(__AVX2__) && (defined(__F16C__) || (defined(_MSC_VER) && !defined(__clang__)))
+#define UCR_CPU_SIMD 1
+#include <immintrin.h>
+#else
+#define UCR_CPU_SIMD 0
+#endif
+
 #define ucr_device_fn inline
 // Inline where a compiler would rather call: a step of a loop that was split from it.
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -25,6 +36,9 @@
 // Sine and cosine of an angle of any size, which a material's program may ask for (compat/cuda.h).
 #define ucr_wide_sin(x) sin(x)
 #define ucr_wide_cos(x) cos(x)
+// A struct a function only reads. The GPUs inline their functions, and get it by value as before; a CPU's
+// compiler calls most of them and would copy it, a few hundred bytes, for each call.
+#define ucr_in(T) const T&
 #define ucr_global
 #define ucr_constant const
 #define ucr_private
@@ -56,7 +70,7 @@ ucr_device_fn ucr_float4 ucr_load_float4(const float* at)
 }
 
 // A 16-bit float as it is in a buffer.
-ucr_device_fn float ucr_half(uint16_t h)
+ucr_device_fn float ucr_half_scalar(uint16_t h)
 {
     const uint32_t exponent = (h >> 10) & 0x1fu, mantissa = h & 0x3ffu;
     const float sign = (h & 0x8000u) != 0u ? -1.0f : 1.0f;
@@ -65,6 +79,15 @@ ucr_device_fn float ucr_half(uint16_t h)
     if (exponent == 31u)
         return mantissa != 0u ? NAN : sign * INFINITY;
     return sign * std::ldexp(float(mantissa + 1024u), int(exponent) - 25);
+}
+
+ucr_device_inline_fn float ucr_half(uint16_t h)
+{
+#if UCR_CPU_SIMD
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
+#else
+    return ucr_half_scalar(h);
+#endif
 }
 
 // Relaxed atomics on buffer memory.

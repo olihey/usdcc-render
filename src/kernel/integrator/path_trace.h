@@ -204,7 +204,7 @@ struct UcrSurface
     float u, v;
 };
 
-ucr_device_fn ucr_float3 ucr_instance_point(UcrInstanceGpu inst, ucr_float3 p)
+ucr_device_fn ucr_float3 ucr_instance_point(ucr_in(UcrInstanceGpu) inst, ucr_float3 p)
 {
     return ucr_make_float3(
         inst.objectToWorld[0] * p.x + inst.objectToWorld[1] * p.y + inst.objectToWorld[2] * p.z + inst.objectToWorld[3],
@@ -212,7 +212,7 @@ ucr_device_fn ucr_float3 ucr_instance_point(UcrInstanceGpu inst, ucr_float3 p)
         inst.objectToWorld[8] * p.x + inst.objectToWorld[9] * p.y + inst.objectToWorld[10] * p.z + inst.objectToWorld[11]);
 }
 
-ucr_device_fn ucr_float3 ucr_instance_vector(UcrInstanceGpu inst, ucr_float3 d)
+ucr_device_fn ucr_float3 ucr_instance_vector(ucr_in(UcrInstanceGpu) inst, ucr_float3 d)
 {
     return ucr_make_float3(
         inst.objectToWorld[0] * d.x + inst.objectToWorld[1] * d.y + inst.objectToWorld[2] * d.z,
@@ -220,7 +220,7 @@ ucr_device_fn ucr_float3 ucr_instance_vector(UcrInstanceGpu inst, ucr_float3 d)
         inst.objectToWorld[8] * d.x + inst.objectToWorld[9] * d.y + inst.objectToWorld[10] * d.z);
 }
 
-ucr_device_fn ucr_float3 ucr_instance_normal(UcrInstanceGpu inst, ucr_float3 n)
+ucr_device_fn ucr_float3 ucr_instance_normal(ucr_in(UcrInstanceGpu) inst, ucr_float3 n)
 {
     return normalize(ucr_make_float3(
         inst.normalToWorld[0] * n.x + inst.normalToWorld[1] * n.y + inst.normalToWorld[2] * n.z,
@@ -240,7 +240,7 @@ ucr_device_fn uint32_t ucr_motion_key(uint32_t keys, float time, ucr_private flo
 // Puts an instance where it is at the time of the path. Between keys its matrix is interpolated, as the
 // ray tracer does it. Only for those that move: a function that returned any instance would have the
 // compiler copy all of every one hit, 7% of the time of a scene that stands still.
-ucr_device_fn void ucr_move_instance(UcrSceneView scene, ucr_private UcrInstanceGpu& inst)
+ucr_device_fn void ucr_move_instance(ucr_in(UcrSceneView) scene, ucr_private UcrInstanceGpu& inst)
 {
     float f;
     const uint32_t k = ucr_motion_key(inst.motionKeys, scene.time, f);
@@ -264,8 +264,8 @@ ucr_device_fn void ucr_move_instance(UcrSceneView scene, ucr_private UcrInstance
 }
 
 // Positions or normals of a mesh, count of them a key, at the time of the path.
-ucr_device_fn ucr_float3 ucr_load_moving(UcrSceneView scene, UcrMeshGpu mesh, ucr_global const float* values,
-                                         uint32_t count, uint32_t index)
+ucr_device_fn ucr_float3 ucr_load_moving(ucr_in(UcrSceneView) scene, ucr_in(UcrMeshGpu) mesh,
+                                         ucr_global const float* values, uint32_t count, uint32_t index)
 {
     if (!ucr_feature_motion || mesh.keys < 2u)
         return ucr_load_float3(values, index);
@@ -275,7 +275,7 @@ ucr_device_fn ucr_float3 ucr_load_moving(UcrSceneView scene, UcrMeshGpu mesh, uc
 }
 
 // Reads one value of a primvar at a corner of a triangle.
-ucr_device_fn void ucr_primvar_corner(UcrPrimvarGpu pv, uint32_t primitive, uint32_t corner,
+ucr_device_fn void ucr_primvar_corner(ucr_in(UcrPrimvarGpu) pv, uint32_t primitive, uint32_t corner,
                                       uint32_t vertexIndex, ucr_private float* out)
 {
     uint32_t index = 0;
@@ -290,7 +290,7 @@ ucr_device_fn void ucr_primvar_corner(UcrPrimvarGpu pv, uint32_t primitive, uint
 }
 
 // Finds a primvar of the mesh by name id; -1 when the mesh has none of that name.
-ucr_device_fn int ucr_find_primvar(UcrMeshGpu mesh, uint32_t name)
+ucr_device_fn int ucr_find_primvar(ucr_in(UcrMeshGpu) mesh, uint32_t name)
 {
     for (uint32_t p = 0; p < mesh.primvarCount; ++p)
         if (mesh.primvars[p].name == name)
@@ -300,7 +300,7 @@ ucr_device_fn int ucr_find_primvar(UcrMeshGpu mesh, uint32_t name)
 
 // The primvar interpolated at the hit. Elements the primvar does not have stay as they are in
 // out (the fallback).
-ucr_device_fn bool ucr_primvar_at(UcrMeshGpu mesh, uint32_t name, uint32_t primitive,
+ucr_device_fn bool ucr_primvar_at(ucr_in(UcrMeshGpu) mesh, uint32_t name, uint32_t primitive,
                                   uint32_t i0, uint32_t i1, uint32_t i2, float u, float v,
                                   ucr_private float* out)
 {
@@ -322,7 +322,8 @@ ucr_device_fn bool ucr_primvar_at(UcrMeshGpu mesh, uint32_t name, uint32_t primi
 }
 
 // The surface of a round curve or a sphere where the ray hit it.
-ucr_device_fn UcrSurface ucr_curve_surface_at(UcrSceneView scene, UcrInstanceGpu inst, UcrMeshGpu mesh, UcrHit hit,
+ucr_device_fn UcrSurface ucr_curve_surface_at(ucr_in(UcrSceneView) scene, ucr_in(UcrInstanceGpu) inst,
+                                              ucr_in(UcrMeshGpu) mesh, UcrHit hit,
                                               ucr_float3 origin, ucr_float3 direction)
 {
     UcrSurface s;
@@ -417,7 +418,7 @@ ucr_device_fn UcrSurface ucr_curve_surface_at(UcrSceneView scene, UcrInstanceGpu
     return s;
 }
 
-ucr_device_fn UcrSurface ucr_surface_at(UcrSceneView scene, UcrHit hit, ucr_float3 origin, ucr_float3 direction)
+ucr_device_fn UcrSurface ucr_surface_at(ucr_in(UcrSceneView) scene, UcrHit hit, ucr_float3 origin, ucr_float3 direction)
 {
     UcrInstanceGpu inst = scene.instances[hit.instance];
     if (ucr_feature_motion && inst.motionKeys > 1u)
@@ -517,8 +518,8 @@ ucr_device_fn UcrSurface ucr_surface_at(UcrSceneView scene, UcrHit hit, ucr_floa
 
 // Projects primary ray differentials (Igehy 1999) or bounce ray cones onto the hit triangle's
 // "st" primvar to obtain screen-space UV footprints (dStDx, dStDy) for texture mipmapping.
-ucr_device_fn void ucr_surface_uv_diffs(UcrSceneView scene, UcrInstanceGpu inst, UcrMeshGpu mesh,
-                                        float hitT, ucr_float3 direction, UcrRayDiff rayDiff,
+ucr_device_fn void ucr_surface_uv_diffs(ucr_in(UcrSceneView) scene, ucr_in(UcrInstanceGpu) inst,
+                                        ucr_in(UcrMeshGpu) mesh, float hitT, ucr_float3 direction, UcrRayDiff rayDiff,
                                         float coneRadius, ucr_private UcrSurface& s)
 {
     if ((mesh.flags & UCR_MESH_CURVES) != 0u || (!rayDiff.valid && !(coneRadius > 0.0f)))
@@ -582,7 +583,7 @@ ucr_device_fn ucr_float3 ucr_offset_origin(ucr_float3 p, ucr_float3 n)
 
 // Exit origin for a Chiang hair fiber ray: steps cleanly across the cylinder chord on back-side
 // (TT/TRT) scattering so the ray does not self-intersect the back wall of the same hair strand.
-ucr_device_fn ucr_float3 ucr_hair_exit_origin(UcrSurface surface, ucr_float3 dir)
+ucr_device_fn ucr_float3 ucr_hair_exit_origin(ucr_in(UcrSurface) surface, ucr_float3 dir)
 {
     const float dn = dot(dir, surface.geometricNormal);
     if (dn >= 0.0f)
@@ -721,7 +722,7 @@ ucr_device_fn ucr_float3 ucr_slot_direction(ucr_private const float* s, int slot
     return l > 1e-12f ? d * (1.0f / sqrt(l)) : fallback;
 }
 
-ucr_device_fn UcrLightPicker ucr_light_picker(ucr_constant UcrFrameParams& params, UcrSceneView scene)
+ucr_device_fn UcrLightPicker ucr_light_picker(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene)
 {
     UcrLightPicker picker;
     picker.lights = scene.lights;
@@ -736,7 +737,7 @@ ucr_device_fn UcrLightPicker ucr_light_picker(ucr_constant UcrFrameParams& param
 }
 
 // The corners of a triangle in world space.
-ucr_device_fn void ucr_triangle_world(UcrSceneView scene, uint32_t instance, uint32_t primitive,
+ucr_device_fn void ucr_triangle_world(ucr_in(UcrSceneView) scene, uint32_t instance, uint32_t primitive,
                                       ucr_private ucr_float3& p0, ucr_private ucr_float3& p1,
                                       ucr_private ucr_float3& p2)
 {
@@ -754,8 +755,8 @@ ucr_device_fn void ucr_triangle_world(UcrSceneView scene, uint32_t instance, uin
 }
 
 // A point on an emissive triangle, uniform over its area, as a solid-angle sample from p.
-ucr_device_fn UcrLightSample ucr_triangle_sample(UcrSceneView scene, UcrEmitterGpu emitter, ucr_float3 p,
-                                                float u0, float u1)
+ucr_device_fn UcrLightSample ucr_triangle_sample(ucr_in(UcrSceneView) scene, ucr_in(UcrEmitterGpu) emitter,
+                                                 ucr_float3 p, float u0, float u1)
 {
     UcrLightSample ls;
     ls.pdf = 0.0f;
@@ -779,7 +780,7 @@ ucr_device_fn UcrLightSample ucr_triangle_sample(UcrSceneView scene, UcrEmitterG
 }
 
 // The solid-angle pdf of ucr_triangle_sample for a ray that hit the triangle at distance t.
-ucr_device_fn float ucr_triangle_pdf(UcrSceneView scene, uint32_t instance, uint32_t primitive,
+ucr_device_fn float ucr_triangle_pdf(ucr_in(UcrSceneView) scene, uint32_t instance, uint32_t primitive,
                                      ucr_float3 direction, float t)
 {
     ucr_float3 p0, p1, p2;
@@ -798,8 +799,8 @@ ucr_device_fn uint32_t ucr_light_candidates(ucr_constant UcrFrameParams& params,
 }
 
 // The probability next event estimation picks light l at a shading point.
-ucr_device_fn float ucr_light_pick_pdf(UcrLightPicker picker, uint32_t l, UcrLightGpu light, ucr_float3 p,
-                                       ucr_float3 n, bool twoSided)
+ucr_device_fn float ucr_light_pick_pdf(ucr_in(UcrLightPicker) picker, uint32_t l, ucr_in(UcrLightGpu) light,
+                                       ucr_float3 p, ucr_float3 n, bool twoSided)
 {
     if (l < picker.infiniteCount)
         return ucr_infinite_pick_pdf(picker, l, p, n, twoSided);
@@ -833,7 +834,7 @@ ucr_device_fn ucr_float3 ucr_clamp_indirect(ucr_float3 c, float limit)
 }
 
 // What a light is at the end of a light path (UCR_LPE_END_*).
-ucr_device_fn uint32_t ucr_light_end(UcrLightGpu light)
+ucr_device_fn uint32_t ucr_light_end(ucr_in(UcrLightGpu) light)
 {
     return ucr_light_is(light, UCR_LIGHT_DOME) ? UCR_LPE_END_DOME(light.group) : UCR_LPE_END_LIGHT(light.group);
 }
@@ -852,7 +853,7 @@ struct UcrLightResponse
 };
 
 // The multiplier of a light for one of the parts light path expressions tell apart (UCR_LPE_LOBES_*).
-ucr_device_fn ucr_float3 ucr_light_response(UcrLightResponse r, uint32_t lobes, float diffuse, float specular)
+ucr_device_fn ucr_float3 ucr_light_response(ucr_in(UcrLightResponse) r, uint32_t lobes, float diffuse, float specular)
 {
     const ucr_float3 one = ucr_make_float3(1.0f, 1.0f, 1.0f);
     if (!ucr_feature_light_response || r.kind == UCR_RESPONSE_VOLUME || (diffuse == 1.0f && specular == 1.0f))
@@ -865,7 +866,7 @@ ucr_device_fn ucr_float3 ucr_light_response(UcrLightResponse r, uint32_t lobes, 
 }
 
 // Whether a ray from p meets the bounds of a node of the light tree before tEnd: the sphere round them.
-ucr_device_fn bool ucr_ray_meets_node(UcrLightTreeNodeGpu node, ucr_float3 p, ucr_float3 direction, float tEnd)
+ucr_device_fn bool ucr_ray_meets_node(ucr_in(UcrLightTreeNodeGpu) node, ucr_float3 p, ucr_float3 direction, float tEnd)
 {
     const ucr_float3 c = ucr_make_float3(node.centre[0], node.centre[1], node.centre[2]);
     const ucr_float3 v = c - p;
@@ -958,10 +959,10 @@ ucr_device_fn void ucr_light_adds(ucr_constant UcrFrameParams& params, ucr_priva
 // scattered next: a light it passes gets the weight of a surface there.
 // lampsSampled: next event estimation has the light of all local lights (ucr_lamps_sampled_alone).
 template <typename Textures>
-ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& params, UcrSceneView scene,
+ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene,
                                              ucr_private Textures& textures, ucr_float3 p, ucr_float3 n,
                                              bool twoSided, ucr_float3 direction, float tStart, float tEnd,
-                                             float bsdfPdf, uint32_t receiverMask, UcrLightResponse response,
+                                             float bsdfPdf, uint32_t receiverMask, ucr_in(UcrLightResponse) response,
                                              ucr_float3 throughput,
                                              float clampAt, bool escaped, ucr_float3 far, ucr_float3 origin,
                                              ucr_private UcrVolumeRng& rng, ucr_private UcrAovPixel& aov,
@@ -1098,7 +1099,7 @@ ucr_device_fn ucr_float3 ucr_surface_guides(ucr_private const OpenPBR_ResolvedIn
 // A mirror's own guides are the same all over, so a denoiser takes the edges and patterns in it for noise,
 // and mixes them with what was there in the frames before. So it gets the guides of what is seen in the
 // mirror, dimmed as the mirror does. seen: the guides of surface, which the reflected ray hit.
-ucr_device_fn void ucr_mirror_guides(UcrPrimaryAovs seen, UcrSurface surface, ucr_private UcrPrimaryAovs& aovs)
+ucr_device_fn void ucr_mirror_guides(UcrPrimaryAovs seen, ucr_in(UcrSurface) surface, ucr_private UcrPrimaryAovs& aovs)
 {
     const ucr_float3 n = aovs.normal;
     aovs.mirror = false;
@@ -1139,7 +1140,7 @@ ucr_device_fn ucr_float3 ucr_hair_guides(ucr_private const UcrChiangHairPrepared
 // The first surface's AOVs (kernel/film/aov_types.h). albedo is the diffuse albedo and what the
 // surface glows with, as the denoisers want it. Of a matte surface they are told nothing, and
 // Cryptomatte leaves it out.
-ucr_device_fn void ucr_write_surface_aovs(UcrSceneView scene, UcrSurface surface, UcrPrimaryAovs aovs,
+ucr_device_fn void ucr_write_surface_aovs(ucr_in(UcrSceneView) scene, ucr_in(UcrSurface) surface, UcrPrimaryAovs aovs,
                                           ucr_float3 diffuseAlbedo, bool first, ucr_private UcrAovPixel& aov,
                                           bool matte = false)
 {
@@ -1246,7 +1247,7 @@ ucr_device_fn void ucr_write_dome_aovs(ucr_float3 c, ucr_private UcrAovPixel& ao
     Textures textures = ucr_called_textures();
 #else
 typedef UcrSceneView UcrSceneKey;
-ucr_device_fn UcrSceneKey ucr_scene_key(UcrSceneView scene)
+ucr_device_fn UcrSceneKey ucr_scene_key(ucr_in(UcrSceneView) scene)
 {
     return scene;
 }
@@ -1256,7 +1257,7 @@ ucr_device_fn UcrSceneView ucr_scene_of(UcrSceneKey key)
 }
 #define UCR_SURFACE_PARAMETER UcrSurface surface
 #define UCR_SURFACE_ARGUMENT(surface, hit, origin) surface
-#define UCR_CALLED_PARAMETERS ucr_constant UcrFrameParams& params, UcrSceneView scene, ucr_private Textures& textures
+#define UCR_CALLED_PARAMETERS ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene, ucr_private Textures& textures
 #define UCR_CALLED_ARGUMENTS(params, scene, textures) params, scene, textures
 #define UCR_CALLED_SCENE
 #endif
@@ -1276,8 +1277,8 @@ struct UcrInterpreted
 // Runs a material's program at a surface, into slots, which have its constants. With rayDiff, textures are
 // filtered over what the ray's differentials or its cone cover there.
 template <typename Programs, typename Textures>
-ucr_device_fn void ucr_run_material(UcrSceneView scene, ucr_private Textures& textures, float timeCode,
-                                    UcrSurface surface, float t, ucr_float3 direction,
+ucr_device_fn void ucr_run_material(ucr_in(UcrSceneView) scene, ucr_private Textures& textures, float timeCode,
+                                    ucr_in(UcrSurface) surface, float t, ucr_float3 direction,
                                     ucr_private const UcrRayDiff* rayDiff, float coneRadius, uint32_t flags,
                                     uint32_t codeOffset, uint32_t codeCount, uint32_t constOffset,
                                     ucr_private float* slots)
@@ -1317,8 +1318,8 @@ ucr_device_call_fn void ucr_call_material(UcrSceneKey sceneKey, ucr_private Text
 // Kernels compiled for a scene have functions made of its programs (UcrScenePrograms), which its header says
 // whether to call and whether some programs have none.
 template <typename Textures>
-ucr_device_fn void ucr_material_inputs(ucr_constant UcrFrameParams& params, UcrSceneView scene,
-                                       ucr_private Textures& textures, UcrSurface surface, UcrHit hit,
+ucr_device_fn void ucr_material_inputs(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene,
+                                       ucr_private Textures& textures, ucr_in(UcrSurface) surface, UcrHit hit,
                                        ucr_float3 origin, ucr_float3 direction, ucr_private const UcrRayDiff* rayDiff,
                                        float coneRadius, ucr_private const UcrMaterialGpu& material,
                                        ucr_private float* slots)
@@ -1371,7 +1372,7 @@ ucr_device_call_fn float ucr_opacity_at(UCR_CALLED_PARAMETERS, float hitT, float
 // The fraction of light a shadow ray carries over tMax: 0 behind an opaque surface, else the
 // product of the transparencies of the cut-outs it passes.
 template <typename Tracer, typename Textures>
-ucr_device_fn float ucr_shadow_transmittance(ucr_constant UcrFrameParams& params, UcrSceneView scene,
+ucr_device_fn float ucr_shadow_transmittance(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene,
                                             ucr_private Tracer& tracer, ucr_private Textures& textures,
                                             ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask)
 {
@@ -1416,7 +1417,7 @@ ucr_device_fn float ucr_shadow_transmittance(ucr_constant UcrFrameParams& params
 // pdf 0 when there is none. What shadows the light and what it is in a light path go to shadowMask
 // and lightEnd.
 template <typename Textures>
-ucr_device_fn UcrLightSample ucr_sample_light(UcrSceneView scene, ucr_private Textures& textures, uint32_t l,
+ucr_device_fn UcrLightSample ucr_sample_light(ucr_in(UcrSceneView) scene, ucr_private Textures& textures, uint32_t l,
                                               uint32_t emitter, ucr_float3 p, uint32_t receiverMask, float u0,
                                               float u1, ucr_private uint32_t& shadowMask,
                                               ucr_private uint32_t& lightEnd)
@@ -1452,9 +1453,9 @@ ucr_device_fn UcrLightSample ucr_sample_light(UcrSceneView scene, ucr_private Te
 // One light for next event estimation at p, and a point on it. The probability of the light goes to
 // pickPdf.
 template <typename Textures>
-ucr_device_fn UcrLightSample ucr_sample_a_light(ucr_constant UcrFrameParams& params, UcrSceneView scene,
-                                                ucr_private Textures& textures, UcrLightPicker picker, ucr_float3 p,
-                                                ucr_float3 n, bool twoSided, uint32_t receiverMask,
+ucr_device_fn UcrLightSample ucr_sample_a_light(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene,
+                                                ucr_private Textures& textures, ucr_in(UcrLightPicker) picker,
+                                                ucr_float3 p, ucr_float3 n, bool twoSided, uint32_t receiverMask,
                                                 ucr_private UcrRng& rng, ucr_private float& pickPdf,
                                                 ucr_private uint32_t& shadowMask, ucr_private uint32_t& lightEnd)
 {
@@ -1484,9 +1485,9 @@ ucr_device_fn UcrLightSample ucr_sample_a_light(ucr_constant UcrFrameParams& par
 // spread over all of them together: with numbers from others for the second and for which, scenes of a few
 // large lights had more noise than with one light. (Resampled importance sampling, Talbot et al. 2005.)
 template <typename Textures>
-ucr_device_fn UcrLightSample ucr_better_light(ucr_constant UcrFrameParams& params, UcrSceneView scene,
-                                              ucr_private Textures& textures, UcrLightPicker picker, UcrReusePoint at,
-                                              ucr_private UcrRng& rng, ucr_private float& pickPdf,
+ucr_device_fn UcrLightSample ucr_better_light(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene,
+                                              ucr_private Textures& textures, ucr_in(UcrLightPicker) picker,
+                                              UcrReusePoint at, ucr_private UcrRng& rng, ucr_private float& pickPdf,
                                               ucr_private float& reciprocal, ucr_private uint32_t& shadowMask,
                                               ucr_private uint32_t& lightEnd)
 {
@@ -1558,8 +1559,8 @@ ucr_device_fn UcrLightSample ucr_better_light(ucr_constant UcrFrameParams& param
 
 // A reservoir's sample at a point that need not be its own.
 template <typename Textures>
-ucr_device_fn UcrLightSample ucr_reused_light(UcrSceneView scene, ucr_private Textures& textures, uint32_t light,
-                                              float u0, float u1, ucr_float3 p, uint32_t receiverMask,
+ucr_device_fn UcrLightSample ucr_reused_light(ucr_in(UcrSceneView) scene, ucr_private Textures& textures,
+                                              uint32_t light, float u0, float u1, ucr_float3 p, uint32_t receiverMask,
                                               ucr_private uint32_t& shadowMask, ucr_private uint32_t& lightEnd)
 {
     const bool infinite = (light & UCR_REUSE_INFINITE) != 0u;
@@ -1568,7 +1569,7 @@ ucr_device_fn UcrLightSample ucr_reused_light(UcrSceneView scene, ucr_private Te
 }
 
 template <typename Textures>
-ucr_device_fn float ucr_reused_target(UcrSceneView scene, ucr_private Textures& textures, UcrReusePoint at,
+ucr_device_fn float ucr_reused_target(ucr_in(UcrSceneView) scene, ucr_private Textures& textures, UcrReusePoint at,
                                       uint32_t light, float u0, float u1)
 {
     uint32_t mask, end;
@@ -1578,8 +1579,9 @@ ucr_device_fn float ucr_reused_target(UcrSceneView scene, ucr_private Textures& 
 // The light sample a pixel takes, of new ones and those of the frame before (kernel/integrator/reuse.h),
 // kept for the next frame as well. objectPosition is the point in its instance, which may have moved.
 template <typename Textures>
-ucr_device_fn UcrReuseChoice ucr_choose_light(ucr_constant UcrFrameParams& params, UcrSceneView scene,
-                                              ucr_private Textures& textures, UcrLightPicker picker, UcrReusePoint at,
+ucr_device_fn UcrReuseChoice ucr_choose_light(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene,
+                                              ucr_private Textures& textures, ucr_in(UcrLightPicker) picker,
+                                              UcrReusePoint at,
                                               ucr_float3 objectPosition, uint32_t instance, ucr_private UcrRng& rng)
 {
     const UcrReuseView reuse = scene.reuse;
@@ -2569,7 +2571,8 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
 // (ucr:maxBounces). It has a loop of its own because nothing in it is shaded: rays go no further than
 // the next scattering, and threads that share a GPU's instructions stay in it together.
 template <typename Tracer, typename Textures>
-ucr_device_fn bool ucr_walk_medium(ucr_constant UcrFrameParams& params, UcrSceneView scene, ucr_private Tracer& tracer,
+ucr_device_fn bool ucr_walk_medium(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene,
+                                   ucr_private Tracer& tracer,
                                    ucr_private Textures& textures, uint32_t domain, float clampAt,
                                    ucr_private UcrVolumeRng& volumeRng, ucr_private UcrAovPixel& aov,
                                    ucr_private UcrPath& path, ucr_private UcrHit& hit)
@@ -2635,7 +2638,7 @@ ucr_device_fn bool ucr_walk_medium(ucr_constant UcrFrameParams& params, UcrScene
 
 template <typename Tracer, typename Textures>
 ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
-                                        UcrSceneView scene,
+                                        ucr_in(UcrSceneView) scene,
                                         ucr_private Tracer& tracer,
                                         ucr_private Textures& textures,
                                         ucr_float3 origin,

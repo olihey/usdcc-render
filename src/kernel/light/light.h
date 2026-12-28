@@ -83,7 +83,7 @@ struct UcrLightSample
 // UsdLux shaping (UsdLuxShapingAPI): the emission towards a direction leaving the light, by its
 // angle to the light's axis (its -Z). Focus is |cos|^focus blending focusTint towards white; the
 // cone cuts off past its angle, eased in by a smoothstep from coneSmoothStart.
-ucr_device_fn ucr_float3 ucr_light_shaping(UcrLightGpu light, ucr_global const float* data, ucr_float3 leaving)
+ucr_device_fn ucr_float3 ucr_light_shaping(ucr_in(UcrLightGpu) light, ucr_global const float* data, ucr_float3 leaving)
 {
     ucr_float3 scale = ucr_make_float3(1.0f, 1.0f, 1.0f);
     if (!ucr_feature_light_shaping || (light.flags & UCR_LIGHT_SHAPED) == 0u)
@@ -184,7 +184,7 @@ struct UcrSphericalRect
 // the angles that sampling it by solid angle takes.
 #define UCR_RECT_BY_AREA 1e-4f
 
-ucr_device_fn UcrSphericalRect ucr_spherical_rect(UcrLightGpu light, ucr_float3 p)
+ucr_device_fn UcrSphericalRect ucr_spherical_rect(ucr_in(UcrLightGpu) light, ucr_float3 p)
 {
     UcrSphericalRect r;
     const ucr_float3 ex = ucr_light_vec(light.axisU);
@@ -249,7 +249,7 @@ ucr_device_fn ucr_float3 ucr_spherical_rect_sample(UcrSphericalRect r, ucr_float
 }
 
 // Samples a direction towards the light from p. u0, u1 in [0, 1).
-ucr_device_fn UcrLightSample ucr_light_sample(UcrLightGpu light, ucr_global const float* data, ucr_float3 p,
+ucr_device_fn UcrLightSample ucr_light_sample(ucr_in(UcrLightGpu) light, ucr_global const float* data, ucr_float3 p,
                                               float u0, float u1)
 {
     UcrLightSample s;
@@ -391,8 +391,8 @@ ucr_device_fn UcrLightSample ucr_light_sample(UcrLightGpu light, ucr_global cons
 // Where a ray from p along d meets the light's emitting surface before tMax: the distance, the
 // radiance arriving and next event estimation's solid-angle pdf for that direction. False when
 // it misses. Distant lights are handled with the dome, by direction.
-ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data, ucr_float3 p, ucr_float3 d, float tMax,
-                                 ucr_private float& t, ucr_private ucr_float3& radiance,
+ucr_device_fn bool ucr_light_hit(ucr_in(UcrLightGpu) light, ucr_global const float* data, ucr_float3 p, ucr_float3 d,
+                                 float tMax, ucr_private float& t, ucr_private ucr_float3& radiance,
                                  ucr_private float& pdf)
 {
     if (!ucr_feature_local_lights)
@@ -476,7 +476,7 @@ ucr_device_fn bool ucr_light_hit(UcrLightGpu light, ucr_global const float* data
 }
 
 // A distant light seen along d: its radiance and pdf when d is inside its cone.
-ucr_device_fn bool ucr_distant_light_hit(UcrLightGpu light, ucr_float3 d, ucr_private ucr_float3& radiance,
+ucr_device_fn bool ucr_distant_light_hit(ucr_in(UcrLightGpu) light, ucr_float3 d, ucr_private ucr_float3& radiance,
                                          ucr_private float& pdf)
 {
     if (!ucr_light_is(light, UCR_LIGHT_DISTANT) || light.oneMinusCosHalfAngle <= 0.0f)

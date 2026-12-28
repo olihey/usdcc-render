@@ -12,7 +12,7 @@
 #include "kernel/util/math.h"
 
 // A world direction in the dome's own frame (axisU, axisV, normal are its X, Y, Z).
-ucr_device_fn ucr_float3 ucr_dome_local(UcrLightGpu dome, ucr_float3 d)
+ucr_device_fn ucr_float3 ucr_dome_local(ucr_in(UcrLightGpu) dome, ucr_float3 d)
 {
     return ucr_make_float3(dot(d, ucr_light_vec(dome.axisU)), dot(d, ucr_light_vec(dome.axisV)),
                            dot(d, ucr_light_vec(dome.normal)));
@@ -28,7 +28,7 @@ ucr_device_fn void ucr_dome_st(ucr_float3 l, ucr_private float& s, ucr_private f
     t = clamp(0.5f + lat * UCR_INV_PI, 0.0f, 1.0f);
 }
 
-ucr_device_fn ucr_float3 ucr_dome_direction(UcrLightGpu dome, float s, float t)
+ucr_device_fn ucr_float3 ucr_dome_direction(ucr_in(UcrLightGpu) dome, float s, float t)
 {
     const float lon = UCR_PI - 2.0f * UCR_PI * s;
     const float lat = (t - 0.5f) * UCR_PI;
@@ -38,7 +38,8 @@ ucr_device_fn ucr_float3 ucr_dome_direction(UcrLightGpu dome, float s, float t)
 }
 
 template <typename Textures>
-ucr_device_fn ucr_float3 ucr_dome_radiance_st(UcrLightGpu dome, ucr_private Textures& textures, float s, float t)
+ucr_device_fn ucr_float3 ucr_dome_radiance_st(ucr_in(UcrLightGpu) dome, ucr_private Textures& textures, float s,
+                                              float t)
 {
     const ucr_float3 tint = ucr_light_vec(dome.radiance);
     if (!ucr_feature_dome_texture || dome.texture == UCR_LIGHT_NO_TEXTURE)
@@ -50,7 +51,7 @@ ucr_device_fn ucr_float3 ucr_dome_radiance_st(UcrLightGpu dome, ucr_private Text
 }
 
 // The texel of the importance map at (s, t).
-ucr_device_fn uint32_t ucr_dome_texel(UcrLightGpu dome, float s, float t)
+ucr_device_fn uint32_t ucr_dome_texel(ucr_in(UcrLightGpu) dome, float s, float t)
 {
     const uint32_t x = min(uint32_t(s * float(dome.mapWidth)), dome.mapWidth - 1u);
     const uint32_t y = min(uint32_t(t * float(dome.mapHeight)), dome.mapHeight - 1u);
@@ -58,13 +59,14 @@ ucr_device_fn uint32_t ucr_dome_texel(UcrLightGpu dome, float s, float t)
 }
 
 // The solid-angle pdf in a texel of that probability; cosLat is the cosine of the latitude.
-ucr_device_fn float ucr_dome_texel_pdf(UcrLightGpu dome, float probability, float cosLat)
+ucr_device_fn float ucr_dome_texel_pdf(ucr_in(UcrLightGpu) dome, float probability, float cosLat)
 {
     return probability * float(dome.mapWidth * dome.mapHeight) / (2.0f * UCR_PI * UCR_PI * cosLat);
 }
 
 // The solid-angle pdf of the importance map at (s, t); cosLat is the cosine of the latitude.
-ucr_device_fn float ucr_dome_map_pdf(UcrLightGpu dome, ucr_global const float* data, float s, float t, float cosLat)
+ucr_device_fn float ucr_dome_map_pdf(ucr_in(UcrLightGpu) dome, ucr_global const float* data, float s, float t,
+                                     float cosLat)
 {
     if (!ucr_feature_dome_texture || dome.texture == UCR_LIGHT_NO_TEXTURE || dome.mapWidth == 0u)
         return 0.25f * UCR_INV_PI;
@@ -75,7 +77,7 @@ ucr_device_fn float ucr_dome_map_pdf(UcrLightGpu dome, ucr_global const float* d
 
 // The dome seen along a world direction: radiance, and next event estimation's pdf for it.
 template <typename Textures>
-ucr_device_fn ucr_float3 ucr_dome_eval(UcrLightGpu dome, ucr_global const float* data,
+ucr_device_fn ucr_float3 ucr_dome_eval(ucr_in(UcrLightGpu) dome, ucr_global const float* data,
                                       ucr_private Textures& textures, ucr_float3 d, ucr_private float& pdf)
 {
     const ucr_float3 l = ucr_dome_local(dome, d);
@@ -86,7 +88,7 @@ ucr_device_fn ucr_float3 ucr_dome_eval(UcrLightGpu dome, ucr_global const float*
 }
 
 template <typename Textures>
-ucr_device_fn UcrLightSample ucr_dome_sample(UcrLightGpu dome, ucr_global const float* data,
+ucr_device_fn UcrLightSample ucr_dome_sample(ucr_in(UcrLightGpu) dome, ucr_global const float* data,
                                             ucr_private Textures& textures, float u0, float u1)
 {
     UcrLightSample ls;

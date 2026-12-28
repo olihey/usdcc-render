@@ -194,6 +194,12 @@ add_test(NAME material_programs_test COMMAND material_programs_test)
 add_executable(light_sampling_test light_sampling_test.cpp "${PROJECT_SOURCE_DIR}/src/core/light_tree.cpp")
 target_link_libraries(light_sampling_test PRIVATE ucr_kernel)
 add_test(NAME light_sampling_test COMMAND light_sampling_test)
+# What the CPU backend has written for AVX2, against the code of every target; compiled as that backend is.
+add_executable(cpu_simd_test cpu_simd_test.cpp)
+target_link_libraries(cpu_simd_test PRIVATE ucr_kernel)
+target_compile_options(cpu_simd_test PRIVATE ${UCR_CPU_OPTIONS})
+add_test(NAME cpu_simd_test COMMAND cpu_simd_test)
+set_tests_properties(cpu_simd_test PROPERTIES SKIP_RETURN_CODE 77)
 # The table a dome's texture is sampled by, against a search of all of it.
 add_executable(dome_map_test dome_map_test.cpp "${PROJECT_SOURCE_DIR}/src/core/dome_map.cpp")
 target_link_libraries(dome_map_test PRIVATE ucr_kernel)

@@ -26,7 +26,7 @@ struct UcrInteractiveSample
 
 // Where a point of an instance was in the last frame: in the instance's place then, if the same prim is
 // still at that index, or else where it is now.
-ucr_device_fn ucr_float3 ucr_point_before(ucr_constant UcrFrameParams& params, UcrSceneView scene,
+ucr_device_fn ucr_float3 ucr_point_before(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene,
                                           ucr_global const UcrInstanceGpu* previousInstances, uint32_t instance,
                                           ucr_float3 objectPosition, ucr_float3 position)
 {
@@ -38,7 +38,8 @@ ucr_device_fn ucr_float3 ucr_point_before(ucr_constant UcrFrameParams& params, U
 }
 
 template <typename Tracer, typename Textures>
-ucr_device_fn UcrInteractiveSample ucr_interactive_pixel(ucr_constant UcrFrameParams& params, UcrSceneView scene,
+ucr_device_fn UcrInteractiveSample ucr_interactive_pixel(ucr_constant UcrFrameParams& params,
+                                                         ucr_in(UcrSceneView) scene,
                                                          ucr_private Tracer& tracer, ucr_private Textures& textures,
                                                          ucr_private UcrAovPixel& aov,
                                                          ucr_global const UcrInstanceGpu* previousInstances,

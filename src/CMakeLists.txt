@@ -47,21 +47,30 @@ if(NOT APPLE AND _target_cpu MATCHES "^(x64|AMD64|amd64|x86_64)$")
     set(_x64 ON)
 endif()
 option(UCR_CPU_AVX2 "Compile the CPU backend for AVX2: the plugin then needs a CPU that has it" ${_x64})
+if(UCR_CPU_AVX2 AND NOT _x64)
+    message(FATAL_ERROR "UCR_CPU_AVX2 is for Windows and Linux on x64 alone")
+endif()
 set(_cpu_options "")
-if(MSVC)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     list(APPEND _cpu_options $<$<NOT:$<CONFIG:Debug>>:/Ob3>)
 endif()
 if(UCR_CPU_AVX2)
-    if(NOT _x64)
-        message(FATAL_ERROR "UCR_CPU_AVX2 is for Windows and Linux on x64 alone")
-    endif()
-    if(MSVC)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
         list(APPEND _cpu_options /arch:AVX2)
     else()
-        list(APPEND _cpu_options -mavx2)
+        list(APPEND _cpu_options -mavx2 -mf16c)  # every CPU with the one has the other
     endif()
 endif()
+set(UCR_CPU_OPTIONS "${_cpu_options}" PARENT_SCOPE)  # for the tests of what only this file has
 set_source_files_properties(device/cpu/cpu_device.cpp PROPERTIES COMPILE_OPTIONS "${_cpu_options}")
+
+# clang makes 1.1 to 1.4 times as fast a CPU backend of that one file as MSVC does, with the same images to
+# the bit. So where there is a clang-cl beside MSVC, it compiles the file: the one Visual Studio installs
+# ("C++ Clang tools for Windows"), LLVM's own, or UCR_CLANG_CL. The rest is MSVC's as before.
+include("${PROJECT_SOURCE_DIR}/cmake/UcrClangCl.cmake")
+if(UCR_CPU_CLANG_CL)
+    ucr_compile_with_clang_cl(ucr_device device/cpu/cpu_device.cpp)
+endif()
 
 if(UCR_ENABLE_METAL)
     option(UCR_BUILD_PIPELINE_ARCHIVE

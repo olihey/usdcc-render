@@ -98,6 +98,8 @@ ucr_device_fn void ucr_texel_fetch(uint32_t format, ucr_global const uint8_t* by
 
 ucr_device_fn int ucr_wrap_texel(int64_t i, int size, uint32_t edges)
 {
+    if (i >= 0 && i < int64_t(size))
+        return int(i);  // as most are: a 64-bit remainder is slow
     if (edges == UCR_ADDRESS_PERIODIC)
         return int((i % size + size) % size);
     if (edges == UCR_ADDRESS_MIRROR)
@@ -130,6 +132,14 @@ ucr_device_fn void ucr_texture_bilinear(ucr_global const Image& image, ucr_globa
     for (int c = 0; c < 4; ++c)
         out[c] = sum[c];
 }
+
+// The one the CPU backend filters with: the same, but for speed.
+#if defined(UCR_TARGET_CPU) && UCR_CPU_SIMD
+#include "kernel/scene/texture_sample_sse.h"
+#define ucr_texture_filter ucr_texture_bilinear_sse
+#else
+#define ucr_texture_filter ucr_texture_bilinear
+#endif
 
 // Trilinear, the level from the footprint of the coordinate's derivatives; false where the
 // material's default value stands in.
@@ -166,12 +176,12 @@ ucr_device_fn bool ucr_texture_sample(ucr_global const Entry* table, uint32_t co
     const float f = lod - float(l0);
     if (l0 == l1 || f <= 1e-4f)
     {
-        ucr_texture_bilinear(image, srgb, l0, u, v, edges, out);
+        ucr_texture_filter(image, srgb, l0, u, v, edges, out);
         return true;
     }
     float c0[4], c1[4];
-    ucr_texture_bilinear(image, srgb, l0, u, v, edges, c0);
-    ucr_texture_bilinear(image, srgb, l1, u, v, edges, c1);
+    ucr_texture_filter(image, srgb, l0, u, v, edges, c0);
+    ucr_texture_filter(image, srgb, l1, u, v, edges, c1);
     for (int c = 0; c < 4; ++c)
         out[c] = c0[c] + (c1[c] - c0[c]) * f;
     return true;

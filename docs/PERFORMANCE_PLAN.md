@@ -1,6 +1,6 @@
 # Faster samples on OptiX and the CPU: measurements and plan
 
-State 2026-12-27: phase 0 (`tools/bench`) and phase 2 (kernels for a scene's features, 1.4 to 5.6 times)
+State 2026-12-28: phase 0 (`tools/bench`) and phase 2 (kernels for a scene's features, 1.4 to 5.6 times)
 are built; of phase 1 a thread of those kernels carries 256 to 512 bytes, all that a hit works out being
 in one function that is called where materials are dear (up to 1.48 times), and the device times a
 scene's kernels with and without reordering and keeps the faster (up to 1.76 times); of phase 3 a fast
@@ -19,7 +19,8 @@ times), and a scene's kernels keep nothing on a thread's stack and have denormal
 that they never ran (1.2 to 2.3 times together), and threads are ordered by material after each ray while a dome's
 texture is sampled through an index (up to 1.2 times), and a path carries less across its rays (1.1 to 1.5 times);
 scenes with large textures start 2.6 to 3.2 times as soon; the CPU's
-kernels are compiled for AVX2 with more inlining (1.03 to 1.07 times);
+kernels are compiled for AVX2 with more inlining (1.03 to 1.07 times), and by clang-cl where there is one, with
+texture filtering and light weights written for AVX2 (1.2 to 1.5 times together);
 the rest is a proposal. Numbers marked *measured* are from this renderer on an RTX 4090 (driver 621.47)
 and a Ryzen 9 9950X3D (16 cores, 32 threads); the others are the sources' own. Targets are goals, not
 predictions.
@@ -40,8 +41,8 @@ predictions.
    smaller costs every bounce pays: sampler dimensions, the analytic light loop, the light tree walk, the
    dome search.
 4. **Reordering and launch batching come last.** They only pay once a sample is cheap.
-5. **The CPU's compiler and Embree settings give little:** 1.03 to 1.07 times together. Its time is in the
-   kernels.
+5. **MSVC's options and Embree's settings give the CPU little:** 1.03 to 1.07 times together. Its time is in
+   the kernels, and clang makes faster code of those than MSVC does.
 6. **Not a wavefront rewrite.** Published measurements show megakernels 2-7.7 times faster than
    wavefront on RTX hardware (§3).
 
@@ -1282,7 +1283,7 @@ leaves its work to the CPU. *Measured* on OptiX with the kernels in the cache, s
 | `chess_textured` | 1.25 | 0.86 |
 | `chess_textured_sss` | 1.25 | 0.87 |
 
-### Alongside: the CPU (compiler and Embree settings measured)
+### Alongside: the CPU (compiler settings, clang-cl and code for AVX2 built)
 
 - **`cpu_device.cpp` is compiled with `/Ob3`** where the compiler is MSVC (gcc and clang inline as much in
   a release build by themselves).
@@ -1323,6 +1324,38 @@ the chess stages and 1.02 on `guiding_room`, but 0.97 to 1.00 on the other six. 
 build the tree over all such meshes again, and the hits, on corners transformed beforehand, would no
 longer be those the kernels compute. It would need a rule for when it pays, and a check of the offsets of
 secondary rays.
+
+**Texture filtering and light weights for AVX2, structs by reference, and clang-cl (built, 2026-12-28).** A profile
+of the threads had textures at about a quarter of `chess_textured`, and picking lights at 17% of `m1_features`.
+
+- **A texture's four texels are blended four channels at a time,** with the format looked at once a lookup
+  and not once a texel, 16-bit floats read by the CPU's own instruction, and no 64-bit remainder for a texel that is
+  inside the image (`kernel/scene/texture_sample_sse.h`).
+- **Light tree nodes are weighed four at a time** (`kernel/light/light_tree_sse.h`).
+- **Large structs are passed by reference** (`ucr_in` in `kernel/compat/cpu.h`): a scene's or a surface's few
+  hundred bytes were copied for each call.
+- **`cpu_device.cpp` is compiled by `clang-cl`** where CMake finds one that works with the Visual Studio of the build
+  (`UCR_CPU_CLANG=OFF` leaves it to MSVC, `UCR_CLANG_CL` names one).
+
+The images are the same to the bit on all eleven stages, with either compiler, and what the GPUs compile is
+unchanged: the same PTX, and the same tokens for Metal. *Measured* as above, ms per sample (clang-cl 19.1.0):
+
+| Stage | Before | MSVC | clang-cl | Faster with clang-cl |
+|---|---|---|---|---|
+| `m1_features` | 79.0 | 75.4 | 64.9 | 1.22 |
+| `m2_materials` | 71.7 | 67.3 | 55.5 | 1.29 |
+| `m2_patterns` | 19.8 | 18.4 | 13.1 | 1.50 |
+| `m3_lights` | 83.8 | 78.1 | 61.8 | 1.36 |
+| `guiding_room` | 130.2 | 128.4 | 101.1 | 1.29 |
+| `dispersion` | 135.2 | 130.1 | 104.3 | 1.30 |
+| `denoise_hard` | 51.0 | 47.8 | 39.1 | 1.30 |
+| `chess_plain` | 110.4 | 94.7 | 79.9 | 1.38 |
+| `chess_glass_metal` | 139.0 | 122.1 | 100.9 | 1.38 |
+| `chess_textured` | 152.2 | 128.7 | 104.0 | 1.46 |
+| `chess_textured_sss` | 163.6 | 138.2 | 113.9 | 1.44 |
+
+Tried and not kept: several samples of a pixel in one pass, kernels compiled for a scene's features (1.01
+times), and code for AVX-512 (0.94 times). Fused multiply-adds change the images and gave nothing clear.
 
 - Phase 3 is the largest CPU gain so far: 1.08 to 1.16 times for its first step and 1.25 to 1.60 more for
   a BSDF by kind of material.
