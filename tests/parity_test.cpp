@@ -1386,7 +1386,7 @@ void testInteractiveParity(const std::string& scenes)
             const std::string backend = i == 0 ? gOptions.test : gOptions.ref;
             view.set("ucr:backend", VtValue(backend));
             view.set("ucr:interactiveCapture", VtValue(true));
-            view.set("ucr:interactiveScale", VtValue(1.0f));
+            view.set("ucr:interactivePixelSize", VtValue(1));
             const auto start = std::chrono::steady_clock::now();
             view.at(0);
             frames[i][0] = capturedFrame(view, std::string("interactive_") + c.name + " on " + backend);

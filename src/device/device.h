@@ -92,8 +92,8 @@ struct FrameRequest
     uint32_t cryptoMask = 0;  // bit k: Cryptomatte layer k
 
     // A frame while something moves, instead of samples in the film: one sample a pixel at
-    // interactiveScale times the resolution, denoised and upscaled with what the frames before
-    // it showed. sampleIndex then counts interactive frames.
+    // interactiveScale times the resolution (one over ucr:interactivePixelSize), denoised and
+    // upscaled with what the frames before it showed. sampleIndex then counts interactive frames.
     bool interactive = false;
     float interactiveScale = 0.5f;
     // Whether they choose light samples from those of the frame before too (kernel/integrator/reuse.h).
