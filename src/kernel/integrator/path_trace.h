@@ -130,6 +130,11 @@ struct UcrPrimaryAovs
     float roughness;
     float specularHitDistance;  // how far what the first surface reflects is; 0 if it scatters
     float noiseFree;  // 1 where one sample shows all there is: the dome, surfaces that only glow
+    // What a mirror shows takes the place of its own guides, but for its glow (ucr_mirror_guides).
+    bool mirror;    // the first surface is one, and what it shows is not known yet
+    bool mirrored;  // it is known, and this is where:
+    uint32_t mirroredInstance;
+    ucr_float3 mirrorNormal, mirroredPosition, mirroredObjectPosition;
 };
 
 // Depth and ids of what the camera sees.
@@ -1068,7 +1073,33 @@ ucr_device_fn ucr_float3 ucr_surface_guides(ucr_private const OpenPBR_ResolvedIn
         aovs.noiseFree = reflected < 0.05f * brightest ? 1.0f : 0.0f;
         aovs.diffuseAlbedo += glow / (1.0f + brightest);
     }
+    // Not glass, where a path may as well go through, nor where the glow is all there is to see.
+    const float specular = ucr_luminance(aovs.specularAlbedo);
+    aovs.mirror = aovs.roughness <= 0.1f && specular > 0.0f && ucr_luminance(diffuseAlbedo) < 0.1f * specular &&
+                  (1.0f - inputs.base_metalness) * inputs.transmission_weight <= 0.0f && aovs.noiseFree == 0.0f;
     return diffuseAlbedo;
+}
+
+// A mirror's own guides are the same all over, so a denoiser takes the edges and patterns in it for noise,
+// and mixes them with what was there in the frames before. So it gets the guides of what is seen in the
+// mirror, dimmed as the mirror does. seen: the guides of surface, which the reflected ray hit.
+ucr_device_fn void ucr_mirror_guides(UcrPrimaryAovs seen, UcrSurface surface, ucr_private UcrPrimaryAovs& aovs)
+{
+    const ucr_float3 n = aovs.normal;
+    aovs.mirror = false;
+    if (dot(surface.position - aovs.position, n) <= 0.0f)
+        return;
+    aovs.mirrored = true;
+    aovs.mirroredInstance = surface.instance;
+    aovs.mirrorNormal = n;
+    aovs.mirroredPosition = surface.position;
+    aovs.mirroredObjectPosition = surface.objectPosition;
+    const ucr_float3 tint = min(aovs.specularAlbedo, ucr_make_float3(1.0f, 1.0f, 1.0f));
+    aovs.diffuseAlbedo += seen.diffuseAlbedo * tint;
+    aovs.specularAlbedo = seen.specularAlbedo * tint;
+    aovs.normal = seen.normal - n * (2.0f * dot(seen.normal, n));
+    aovs.roughness = seen.roughness;
+    aovs.noiseFree = seen.noiseFree;
 }
 
 ucr_device_fn ucr_float3 ucr_hair_guides(ucr_private const UcrChiangHairPrepared& hair, ucr_float3 n,
@@ -1919,6 +1950,12 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
                 ucr_follow_guides(seen.guides, aovs, true, aov);
             }
         }
+        else if (ucr_feature_interactive && aovs.mirror && path.bounce == 1u)
+        {
+            UcrPrimaryAovs mirrored = aovs;
+            ucr_hair_guides(hair, n, mirrored);
+            ucr_mirror_guides(mirrored, surface, aovs);
+        }
         else if (ucr_feature_aovs && seen.guides.on)
         {
             UcrPrimaryAovs mirrored = aovs;
@@ -2060,6 +2097,12 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
                 ucr_write_surface_aovs(scene, surface, aovs, diffuseAlbedo, writeAovs, aov);
                 ucr_follow_guides(seen.guides, aovs, true, aov);
             }
+        }
+        else if (ucr_feature_interactive && aovs.mirror && path.bounce == 1u)
+        {
+            UcrPrimaryAovs mirrored = aovs;
+            ucr_surface_guides(inputs, n, wo, mirrored);
+            ucr_mirror_guides(mirrored, surface, aovs);
         }
         else if (ucr_feature_aovs && seen.guides.on)
         {
