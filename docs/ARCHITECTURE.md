@@ -625,7 +625,10 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
 - Unidirectional path tracing, next event estimation (one shadow ray per vertex), MIS with the power
   heuristic. Where there is a choice of lights, or a dome with an image, the light is the better of two on
   surfaces that let nothing through (`ucr_better_light`): drawn from the light tree and taken in proportion to
-  what the surface would reflect of them without shadows. Volumetric surfaces (transmission or subsurface, not
+  what the surface would reflect of them without shadows. A rough opaque surface without a coat (roughness less
+  its anisotropy's part 0.5 or more, no path guiding) leaves the light of lamps to next event estimation alone, at
+  its full weight, and the ray it scatters does not look for those it passes (`ucr_lamps_sampled_alone`); emissive
+  triangles, domes and distant lights are weighed against BSDF rays as ever. Volumetric surfaces (transmission or subsurface, not
   thin-walled) run OpenPBR's homogeneous random walk inside, in a loop of its own (`ucr_walk_medium`): from the
   first scattering to the surface the light leaves through is one bounce, however often it is scattered.
   Lights inside the material are met by the walk, dimmed by the way there. Shadow rays take an any-hit
@@ -662,6 +665,8 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   median of the widest centroid axis. Nodes bound position, the emission cone (θo, θe) and
   power; importance is Estevez and Kulla's, with approximate square roots. Distant lights and textured domes compete with the
   tree's root by an importance of their own; the pick pdf is recomputed at BSDF hits for MIS.
+  Three to eight emitters are weighed one by one, by their leaves (`ucr_few_emitters`): an inner node is judged by a
+  sphere round all it holds, by which a long tube close to a surface is hardly ever picked.
   Scenes specialise the path tracer by function constants for the light kinds they have (local
   lights, dome texture, emissive triangles, cut-outs), so scenes without them pay nothing.
   BSDF rays find the local lights they pass through the same tree where a scene has more than

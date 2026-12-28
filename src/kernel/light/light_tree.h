@@ -74,6 +74,37 @@ ucr_device_fn float ucr_node_importance(UcrLightTreeNodeGpu node, ucr_float3 p, 
     return node.energy * cosIp * cosP * inv2;
 }
 
+// Whether so many emitters are weighed one by one.
+ucr_device_fn bool ucr_few_emitters(UcrLightPicker picker)
+{
+    return ucr_feature_few_emitters && picker.emitterCount >= UCR_LIGHTS_WEIGHED_FROM &&
+           picker.emitterCount <= UCR_LIGHTS_WEIGHED_IN_TURN;
+}
+
+// How much the emitters may light the point: the root, or for few of them each leaf by itself. of is one of
+// them, whose share goes to one.
+ucr_device_fn float ucr_emitters_importance(UcrLightPicker picker, ucr_float3 p, ucr_float3 n, bool twoSided,
+                                            uint32_t of, ucr_private float& one)
+{
+    one = 0.0f;
+    if (picker.emitterCount == 0u)
+        return 0.0f;
+    if (!ucr_few_emitters(picker))
+        return ucr_node_importance(picker.nodes[0], p, n, twoSided);
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < 2u * picker.emitterCount - 1u; ++i)
+    {
+        const uint32_t child = picker.nodes[i].child;
+        if ((child & UCR_TREE_LEAF) == 0u)
+            continue;
+        const float w = ucr_node_importance(picker.nodes[i], p, n, twoSided);
+        sum += w;
+        if (child == (UCR_TREE_LEAF | of))
+            one = w;
+    }
+    return sum;
+}
+
 // How much an infinite light (distant or textured dome) may light the point.
 ucr_device_fn float ucr_infinite_importance(UcrLightGpu light, ucr_float3 n, bool twoSided)
 {
@@ -104,7 +135,8 @@ ucr_device_fn UcrLightPick ucr_pick_light(UcrLightPicker picker, ucr_float3 p, u
     pick.light = UCR_NO_EMITTER;
     pick.emitter = UCR_NO_EMITTER;
     pick.pdf = 0.0f;
-    const float tree = picker.emitterCount > 0u ? ucr_node_importance(picker.nodes[0], p, n, twoSided) : 0.0f;
+    float one;
+    const float tree = ucr_emitters_importance(picker, p, n, twoSided, UCR_NO_EMITTER, one);
     float infinite = 0.0f;
     for (uint32_t i = 0; i < picker.infiniteCount; ++i)
         infinite += ucr_infinite_importance(picker.lights[i], n, twoSided);
@@ -125,6 +157,23 @@ ucr_device_fn UcrLightPick ucr_pick_light(UcrLightPicker picker, ucr_float3 p, u
                 pick.pdf = w / total;
                 return pick;
             }
+            x -= w;
+        }
+        return pick;
+    }
+    if (ucr_few_emitters(picker))
+    {
+        // By rounding x may be left over: the last one that lights the point has it then.
+        float x = u * total;
+        for (uint32_t i = 0; i < 2u * picker.emitterCount - 1u && x >= 0.0f; ++i)
+        {
+            const uint32_t child = picker.nodes[i].child;
+            const float w = (child & UCR_TREE_LEAF) != 0u ? ucr_node_importance(picker.nodes[i], p, n, twoSided) : 0.0f;
+            if (!(w > 0.0f))
+                continue;
+            pick.emitter = child & ~UCR_TREE_LEAF;
+            pick.light = picker.emitters[pick.emitter].light;
+            pick.pdf = w / total;
             x -= w;
         }
         return pick;
@@ -165,17 +214,61 @@ ucr_device_fn UcrLightPick ucr_pick_light(UcrLightPicker picker, ucr_float3 p, u
     return pick;
 }
 
+// Two picks in one pass where the emitters are few: those of ucr_pick_light for u / 2 and (1 + u) / 2.
+ucr_device_fn void ucr_pick_two_of_few(UcrLightPicker picker, ucr_float3 p, ucr_float3 n, float u,
+                                       ucr_private UcrLightPick& first, ucr_private UcrLightPick& second)
+{
+    first.light = first.emitter = second.light = second.emitter = UCR_NO_EMITTER;
+    first.pdf = second.pdf = 0.0f;
+    float one;
+    float total = ucr_emitters_importance(picker, p, n, false, UCR_NO_EMITTER, one);
+    for (uint32_t i = 0; i < picker.infiniteCount; ++i)
+        total += ucr_infinite_importance(picker.lights[i], n, false);
+    if (!(total > 0.0f))
+        return;
+    float x = min(0.5f * u, 0.99999994f) * total, y = min(0.5f + 0.5f * u, 0.99999994f) * total;
+    const uint32_t nodes = 2u * picker.emitterCount - 1u;
+    for (uint32_t i = 0; i < nodes + picker.infiniteCount && y >= 0.0f; ++i)
+    {
+        UcrLightPick pick;
+        pick.emitter = UCR_NO_EMITTER;
+        float w = 0.0f;
+        if (i < nodes)
+        {
+            const uint32_t child = picker.nodes[i].child;
+            if ((child & UCR_TREE_LEAF) == 0u)
+                continue;
+            w = ucr_node_importance(picker.nodes[i], p, n, false);
+            pick.emitter = child & ~UCR_TREE_LEAF;
+        }
+        else
+            w = ucr_infinite_importance(picker.lights[i - nodes], n, false);
+        if (!(w > 0.0f))
+            continue;
+        pick.light = i < nodes ? picker.emitters[pick.emitter].light : i - nodes;
+        pick.pdf = w / total;
+        if (x >= 0.0f)
+            first = pick;
+        second = pick;
+        x -= w;
+        y -= w;
+    }
+}
+
 // The probability ucr_pick_light picks emitter e (a local light or a triangle) at the point.
 ucr_device_fn float ucr_emitter_pick_pdf(UcrLightPicker picker, uint32_t e, ucr_float3 p, ucr_float3 n, bool twoSided)
 {
     if (e >= picker.emitterCount)
         return 0.0f;
-    const float tree = ucr_node_importance(picker.nodes[0], p, n, twoSided);
+    float one;
+    const float tree = ucr_emitters_importance(picker, p, n, twoSided, e, one);
     if (!(tree > 0.0f))
         return 0.0f;
     float infinite = 0.0f;
     for (uint32_t i = 0; i < picker.infiniteCount; ++i)
         infinite += ucr_infinite_importance(picker.lights[i], n, twoSided);
+    if (ucr_few_emitters(picker))
+        return one / (tree + infinite);
     float pdf = tree / (tree + infinite);
     const uint32_t trail = picker.emitters[e].trail;
     uint32_t child = picker.nodes[0].child;
@@ -200,7 +293,8 @@ ucr_device_fn float ucr_infinite_pick_pdf(UcrLightPicker picker, uint32_t i, ucr
 {
     if (i >= picker.infiniteCount)
         return 0.0f;
-    const float tree = picker.emitterCount > 0u ? ucr_node_importance(picker.nodes[0], p, n, twoSided) : 0.0f;
+    float one;
+    const float tree = ucr_emitters_importance(picker, p, n, twoSided, UCR_NO_EMITTER, one);
     float infinite = 0.0f;
     for (uint32_t k = 0; k < picker.infiniteCount; ++k)
         infinite += ucr_infinite_importance(picker.lights[k], n, twoSided);

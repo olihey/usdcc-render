@@ -30,6 +30,7 @@ int failures = 0;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kHeight = 2.0;  // of every light above the plane
 int gFocalLength = 2000;         // of the next render's camera, which sees a square of 0.2 with it
+bool gRough = false;             // the plane is rough enough to leave lamps to next event estimation alone
 bool gShutter = false;           // the next render's camera has its shutter open around frame 1
 
 // The scene: a white plane at y = 0 with a Lambertian OpenPBR surface, a camera far above
@@ -69,7 +70,7 @@ def Xform "World"
             uniform token info:id = "ND_open_pbr_surface_surfaceshader"
             color3f inputs:base_color = (1, 1, 1)
             float inputs:specular_weight = 0
-            token outputs:out
+)" + (gRough ? "            float inputs:specular_roughness = 0.8\n" : "") + R"(            token outputs:out
         }
     }
 )" + light + "\n}\n";
@@ -148,6 +149,15 @@ void expectGuided(const std::string& name, const std::string& light, double irra
     gGuiding = true;
     expect(name + ", guided", light, irradiance);
     gGuiding = false;
+}
+
+// And with the plane so rough that its rays do not look for the lamps they pass (ucr_lamps_sampled_alone): next
+// event estimation has all of their light then, but not that of meshes, domes and distant lights.
+void expectRough(const std::string& name, const std::string& light, double irradiance, double tolerance = 0.02)
+{
+    gRough = true;
+    expect(name + ", rough", light, irradiance, tolerance);
+    gRough = false;
 }
 
 // A light at (0, kHeight, 0) facing down (its -Z along -Y), with the given type and inputs.
@@ -313,6 +323,36 @@ int main(int argc, char** argv)
     expect("point (sphere r 0)", downLight("SphereLight", "        float inputs:radius = 0\n"), 1.0 / (H * H));
     expect("cylinder r 0.1 l 2", downLight("CylinderLight", "        float inputs:radius = 0.1\n        float inputs:length = 2\n"),
            cylinderIrradiance(1.0, 0.1, 2.0, H));
+    expectRough("sphere r 0.3", downLight("SphereLight", "        float inputs:radius = 0.3\n"),
+                kPi * (0.3 / H) * (0.3 / H));
+    expectRough("rect 1 x 1", downLight("RectLight", ""), rectIrradiance(1.0, 1.0, 1.0, H));
+    expectRough("disk r 0.5", downLight("DiskLight", "        float inputs:radius = 0.5\n"),
+                kPi * 0.25 / (0.25 + H * H));
+    expectRough("cylinder r 0.1 l 2",
+                downLight("CylinderLight", "        float inputs:radius = 0.1\n        float inputs:length = 2\n"),
+                cylinderIrradiance(1.0, 0.1, 2.0, H));
+    // A long tube close to the plane and two lamps far off: a sphere round the tube holds the point, which is
+    // what the light tree would judge it by.
+    {
+        std::string all = "    def CylinderLight \"Tube\"\n    {\n        float inputs:radius = 0.03\n"
+                          "        float inputs:length = 8\n        double3 xformOp:translate = (0, 0.3, 0)\n"
+                          "        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }";
+        double sum = cylinderIrradiance(1.0, 0.03, 8.0, 0.3);
+        for (const int side : {-1, 1})
+        {
+            all += "\n    def SphereLight \"Lamp" + std::string(side < 0 ? "A" : "B") +
+                   "\"\n    {\n        float inputs:radius = 0.2\n        float inputs:intensity = 20\n"
+                   "        double3 xformOp:translate = (" + std::to_string(3 * side) +
+                   ", 4, 0)\n        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }";
+            sum += kPi * 20.0 * 0.04 / 25.0 * 0.8;
+        }
+        // Its light falls off within the square the camera sees: a narrower one, of 0.001.
+        const int focalLength = gFocalLength;
+        gFocalLength = 400000;
+        expect("a tube close by, two lamps", all, sum, 0.01);
+        expectRough("a tube close by, two lamps", all, sum, 0.01);
+        gFocalLength = focalLength;
+    }
     // Several at once, large and small, near and far, one of them a mesh: next event estimation chooses among
     // them, and BSDF rays that meet one are weighed by how it does.
     {
@@ -339,6 +379,7 @@ int main(int argc, char** argv)
         }
         expect("a rect and four spheres", all, sum, 0.005);
         expectGuided("a rect and four spheres", all, sum);
+        expectRough("a rect and four spheres", all, sum, 0.005);
         // A square that glows, beside what the camera sees: one over a corner of which the point is, but for the
         // strips next to the point.
         all += R"(
@@ -368,6 +409,7 @@ int main(int argc, char** argv)
         // It hides none of the balls.
         const double square = cornerFormFactor(0.7, 0.7) - 2.0 * cornerFormFactor(0.1, 0.7) + cornerFormFactor(0.1, 0.1);
         expect("and a square that glows", all, sum + kPi * square, 0.005);
+        expectRough("and a square that glows", all, sum + kPi * square, 0.005);
     }
     // Lights of a few seconds of arc to a few minutes: their solid angle is a small difference, or the
     // sum of one. With normalize on what they cast does not go by their size.
@@ -409,6 +451,7 @@ int main(int argc, char** argv)
                          "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }\n";
         expect("16 rects as one 1 x 0.5", tiles, rectIrradiance(1.0, 1.0, 0.5, H));
         expectGuided("16 rects as one 1 x 0.5", tiles, rectIrradiance(1.0, 1.0, 0.5, H));
+        expectRough("16 rects as one 1 x 0.5", tiles, rectIrradiance(1.0, 1.0, 0.5, H));
     }
     // Distant lights: UsdLux's fallback intensity is 50000, so it is set.
     // A distant light 30 degrees off the normal, 5 degrees wide: irradiance cos(30) with

@@ -1177,6 +1177,36 @@ for it to cut. Metal has both changes, not built or measured there. Tried and no
 | Four lights | No better than two |
 | The coat in what a surface reflects | Nothing |
 
+**Lamps one by one, and not looked for from rough surfaces (built, 2026-12-28).** Two changes to how lamps are found:
+
+- *Three to eight emitters are weighed one by one* (`ucr_few_emitters`), both candidates in one pass. On the floor of a stage
+  with a long tube close to it, the light tree had 3.4 times the noise of this. OptiX compiles it for scenes with so
+  many alone (`UCR_FEATURE_FEW_EMITTERS`): the loop costs up to 6% of a sample.
+- *A rough opaque surface leaves lamps to next event estimation* (`ucr_lamps_sampled_alone`), with their full weight. The
+  search for lamps along its rays was 10% of a sample with 8 lamps and 36% with 64. Not for emissive triangles, which
+  the ray meets anyway, nor under a coat, with path guiding, or in hair, volumes and subsurface scattering.
+
+*Measured* on OptiX at 1280×720 with both changes:
+
+| Stage | Before, ms | After, ms | Variance | Time to equal noise |
+|---|---|---|---|---|
+| `m3_lights` | 0.86 | 0.78 | 0.85 | 0.77 |
+| `m3_lights`, evenly lit | 0.79 | 0.74 | 0.62 | 0.58 |
+| `dispersion` | 2.01 | 1.94 | 0.99 | 0.96 |
+| `denoise_hard` | 0.47 | 0.45 | 1.00 | 0.95 |
+| 2, 8 and 32 small lamps | 0.62, 0.72, 1.00 | 0.59, 0.75, 0.73 | 1.00, 0.97, 1.29 | 0.95, 1.01, 0.94 |
+| large lamps close over rough metal | 0.64 | 0.60 | 1.07 | 1.00 |
+| the other nine | | | 1.00 | 1.00 |
+
+A sample on the CPU takes 0.93 times as long on `m3_lights` and 0.98 on `dispersion`. With `ucr:clampIndirect` at 0
+the images are as bright as before to 0.01%; at its default `m3_lights` is 0.17% darker, as the rare bright samples of
+BSDF rays that are gone were cut differently. `light_sampling_test` holds each pick to its probability, and `light_test`
+rough surfaces, and a tube close to one, to exact values. Not built or measured on Metal.
+
+| Tried | Result |
+|---|---|
+| Rough from 0.3 on | 1.10 times the time to equal noise for large lamps over rough metal; `m3_lights`, evenly lit, and 64 lamps the same as from 0.5 on |
+
 What was tried and not kept of the rest:
 
 | Tried | Result |

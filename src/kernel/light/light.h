@@ -51,6 +51,9 @@ constant bool ucr_feature_light_walk =
 #endif
 #endif
 // What the kernels OptiX compiles for a scene leave out besides (UCR_FEATURE_LIGHT_*).
+#ifndef ucr_feature_few_emitters
+#define ucr_feature_few_emitters true
+#endif
 #ifndef ucr_feature_light_type
 #define ucr_feature_light_type(type) true
 #define ucr_feature_light_shaping true

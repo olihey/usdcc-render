@@ -43,6 +43,7 @@ static __forceinline__ __device__ unsigned long long ucr_optix_features();  // o
 #define ucr_feature_medium UCR_OPTIX_HAS(UCR_FEATURE_MEDIUM)
 #define ucr_feature_lens UCR_OPTIX_HAS(UCR_FEATURE_LENS)
 #define ucr_feature_light_choice UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_CHOICE)
+#define ucr_feature_few_emitters UCR_OPTIX_HAS(UCR_FEATURE_FEW_EMITTERS)
 #define ucr_feature_material_code UCR_OPTIX_HAS(UCR_FEATURE_MATERIAL_CODE)
 #define ucr_feature_light_walk UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_WALK)
 // A scene's own kernels are for frames with AOVs or for those without (OptixDevice::variant), and do
