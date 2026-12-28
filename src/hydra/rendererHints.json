@@ -1,0 +1,213 @@
+{
+  "renderer": "HdUcrRendererPlugin",
+  "source": "Written by hand for what HdUcrRenderDelegate::GetRenderSettingDescriptors() lists; tests/renderer_hints_test.cpp holds the two together",
+  "groups": [
+    {
+      "name": "Sampling",
+      "keys": [
+        "ucr:maxSamples",
+        "ucr:noiseThreshold",
+        "ucr:minSamples",
+        "ucr:seed"
+      ]
+    },
+    {
+      "name": "Light Paths",
+      "keys": [
+        "ucr:maxBounces",
+        "ucr:pathGuiding"
+      ]
+    },
+    {
+      "name": "Light Paths:Fireflies",
+      "keys": [
+        "ucr:clampIndirect",
+        "ucr:glossyFilter",
+        "ucr:fireflyReweight"
+      ]
+    },
+    {
+      "name": "Denoise",
+      "keys": [
+        "ucr:viewportDenoise",
+        "ucr:denoise"
+      ]
+    },
+    {
+      "name": "Camera",
+      "keys": [
+        "ucr:motionBlur",
+        "ucr:depthOfField"
+      ]
+    },
+    {
+      "name": "Scene",
+      "keys": [
+        "ucr:edgePixels",
+        "ucr:renderingColorSpace"
+      ]
+    },
+    {
+      "name": "Viewport",
+      "keys": [
+        "ucr:frameBudgetMs"
+      ]
+    },
+    {
+      "name": "Viewport:While Navigating",
+      "keys": [
+        "ucr:interactiveDenoise",
+        "ucr:interactiveScale",
+        "ucr:interactiveReuse",
+        "ucr:interactiveCache"
+      ]
+    },
+    {
+      "name": "System",
+      "keys": [
+        "ucr:backend"
+      ]
+    },
+    {
+      "name": "System:Advanced",
+      "keys": [
+        "ucr:bsdf",
+        "ucr:deepPass",
+        "ucr:debugView"
+      ],
+      "expanded": false
+    }
+  ],
+  "settings": {
+    "ucr:maxSamples": {
+      "label": "Samples",
+      "help": "The most samples a pixel takes. The image is finished after these.",
+      "min": 1
+    },
+    "ucr:noiseThreshold": {
+      "label": "Noise Threshold",
+      "help": "A pixel stops once its relative noise is below this. Lower is cleaner and slower; 0.01 is a level for final frames. 0: every pixel takes all samples.",
+      "min": 0
+    },
+    "ucr:minSamples": {
+      "label": "Min Samples",
+      "help": "The samples every pixel takes before the noise threshold may stop it.",
+      "min": 1
+    },
+    "ucr:seed": {
+      "label": "Seed",
+      "help": "Another seed gives other noise, for the frames of an animation for example.",
+      "min": 0
+    },
+    "ucr:maxBounces": {
+      "label": "Max Bounces",
+      "help": "The most bounces a path makes. All the scattering inside a material counts as one.",
+      "min": 0
+    },
+    "ucr:pathGuiding": {
+      "label": "Path Guiding",
+      "help": "Learns where indirect light comes from and sends more paths there. Pays in interiors and light through small openings, and costs time on objects under an open sky."
+    },
+    "ucr:clampIndirect": {
+      "label": "Clamp Indirect",
+      "help": "The most one sample may add by indirect light. Darkens bright indirect light a little; 30 or more keeps more of it. 0: off, unbiased.",
+      "min": 0
+    },
+    "ucr:glossyFilter": {
+      "label": "Glossy Filter",
+      "help": "Makes glossy surfaces after a bounce at least this share as rough as the bounces before, so that caustics converge. 0: off, unbiased.",
+      "min": 0,
+      "max": 1
+    },
+    "ucr:fireflyReweight": {
+      "label": "Re-weight Fireflies",
+      "help": "Weighs a bright sample by whether the pixels around it have such samples too. With Clamp Indirect at 0 it holds fireflies down without darkening the finished image, for 3 to 4% more time."
+    },
+    "ucr:viewportDenoise": {
+      "label": "Viewport",
+      "help": "Shows a still viewport denoised by Open Image Denoise while it converges, and at the end. Final renders are not touched."
+    },
+    "ucr:denoise": {
+      "label": "Finished Image",
+      "help": "Denoises the finished image with Open Image Denoise. color: the color alone. all: light path AOVs too. Alpha and data AOVs stay as they are.",
+      "choices": [
+        "off",
+        "color",
+        "all"
+      ]
+    },
+    "ucr:motionBlur": {
+      "label": "Motion Blur",
+      "help": "Blurs what moves while the camera's shutter is open (shutter:open, shutter:close)."
+    },
+    "ucr:depthOfField": {
+      "label": "Depth of Field",
+      "help": "Blurs what is out of focus, from the camera's fStop and focusDistance. None while either is 0, and none while navigating."
+    },
+    "ucr:edgePixels": {
+      "label": "Subdivision Edge Length (px)",
+      "help": "Cuts subdivision surfaces and displaced meshes into edges about this many pixels long. 1 or 2 is for displacement seen up close. 0: as the complexity says.",
+      "min": 0
+    },
+    "ucr:renderingColorSpace": {
+      "label": "Rendering Color Space",
+      "help": "The linear color space light is computed in: lin_rec709_scene or lin_ap1_scene for example. Empty: as the RenderSettings prim says."
+    },
+    "ucr:frameBudgetMs": {
+      "label": "Time per Frame (ms)",
+      "help": "The time spent adding samples before the viewport is drawn again. Lower responds sooner, higher converges faster.",
+      "min": 1
+    },
+    "ucr:interactiveDenoise": {
+      "label": "Denoised Frames",
+      "help": "Shows frames of one sample, denoised and upscaled, while the camera or the scene changes. Not on the CPU."
+    },
+    "ucr:interactiveScale": {
+      "label": "Resolution",
+      "help": "The resolution of those frames, as a share of the viewport's. 0.67 is sharper than 0.5 and takes about 45% more time per frame.",
+      "min": 0.5,
+      "max": 1
+    },
+    "ucr:interactiveReuse": {
+      "label": "Reuse Light Samples",
+      "help": "Those frames choose their light samples among the last frame's too (ReSTIR). Less noise, for about 1 ms."
+    },
+    "ucr:interactiveCache": {
+      "label": "Neural Radiance Cache (experiment)",
+      "help": "Those frames' paths end at a small neural network that learns the light as you move. Better in some scenes, worse in others."
+    },
+    "ucr:backend": {
+      "label": "Backend",
+      "help": "What renders. auto: the GPU (Metal or OptiX) where there is one, else the CPU. One that can't start leaves its work to the CPU.",
+      "choices": [
+        "auto",
+        "metal",
+        "optix",
+        "cpu"
+      ]
+    },
+    "ucr:bsdf": {
+      "label": "BSDF",
+      "help": "reference: Adobe's OpenPBR as it comes. fast: the same without the parts a material doesn't use, for the same image but for rounding, in less time.",
+      "choices": [
+        "fast",
+        "reference"
+      ]
+    },
+    "ucr:deepPass": {
+      "label": "Deep Bounces in Their Own Pass",
+      "help": "Finishes the paths that go deep in a pass of their own. The same image in less time. Metal only."
+    },
+    "ucr:debugView": {
+      "label": "Debug View",
+      "help": "Shows this in place of the image. sampleCount: the samples a pixel took, as a share of Samples.",
+      "choices": [
+        "none",
+        "shadingNormal",
+        "geometricNormal",
+        "baseColor",
+        "sampleCount"
+      ]
+    }
+  }
+}
