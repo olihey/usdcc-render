@@ -1035,10 +1035,10 @@ for most stages; runs differ by about 1%. The images and the samples taken are t
 left, both found by leaving something out of the kernels or the launch and timing the rest:
 
 - **A launch ends when its longest path does,** and most of the GPU is idle by then: at 720p a pixel cost up to
-  1.6 times what it did at 4K. A launch now has a thread for each of up to eight samples of each pixel. They
-  are kept, an image each, and added to the film in their order, so that the image is the same to the bit
+  1.6 times what it did at 4K. A launch now has a thread for each of up to 16 samples of each pixel (eight at
+  first, see below). They are kept, an image each, and added to the film in their order, so that the image is the same to the bit
   (`ucr_film_resolve`, `kernel/film/film.h`). It takes a tenth to a fifth off a sample at 720p, less at 4K,
-  and up to 512 MB of the GPU's memory (`kTogetherBytes`); where that is not enough for eight, fewer go together.
+  and up to 512 MB of the GPU's memory (`kTogetherBytes`); where that is not enough for all, fewer go together.
   A launch is kept under a tenth of a second (`kLaunchSeconds`), ends where the noise is looked at, and is one
   sample while the two kernels of a scene are timed, and with AOVs, path guiding and firefly re-weighting.
   `UCR_OPTIX_LAUNCH_SAMPLES` sets the number by hand.
@@ -1214,6 +1214,31 @@ rough surfaces, and a tube close to one, to exact values. Not built or measured 
 | Tried | Result |
 |---|---|
 | Rough from 0.3 on | 1.10 times the time to equal noise for large lamps over rough metal; `m3_lights`, evenly lit, and 64 lamps the same as from 0.5 on |
+
+**Sixteen samples in a launch, and lamp picks that are always set (built, 2026-12-28).** The images are the same to the
+bit.
+
+- *A launch has up to 16 samples of each pixel*, for eight: 1 to 3% off a sample, for 240 MB of the GPU's memory at
+  1280×720 and not 120. With 32 it is less than 1% more, for twice the memory again.
+- *`ucr_better_light` sets both picks where it does not use them*, which is where lamps are not weighed one by one. Unset,
+  the compiler kept them from the bounce before, 16 bytes that each thread carried across the ray.
+
+*Measured* on OptiX at 1280×720 with both changes, ms per sample, the best of several runs in turns:
+
+| Stage | Before | After | Ratio |
+|---|---|---|---|
+| `m3_lights` | 0.78 | 0.73 | 0.94 |
+| `vfx_studio` | 0.77 | 0.73 | 0.95 |
+| `dispersion` | 1.95 | 1.86 | 0.96 |
+| `m2_materials` | 1.05 | 1.02 | 0.98 |
+| the other seven | | | 0.98 to 0.99 |
+
+What gained nothing:
+
+| Tried | Result |
+|---|---|
+| The sky's image read for the light that is taken alone, its brightness in the choice from the importance map | 3 to 5% off a sample on the chess stages, and 4 to 8% more noise |
+| Threads not reordered after the camera's ray | 1.06 to 1.16 times the time of a sample on four stages |
 
 What was tried and not kept of the rest:
 
