@@ -56,6 +56,10 @@ struct SceneCounts
     bool cutouts = false;
     SolidExtent solids;
 };
+
+// Whether next event estimation has a choice between lights (UCR_FRAME_LIGHT_CHOICE).
+bool hasLightChoice(const SceneDesc& scene);
+
 UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, const SceneCounts& counts);
 
 // Interactive frames (kernel/integrator/interactive.h): the size a film's are traced at,

@@ -374,7 +374,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     std::vector<std::string> gathered = filmAovs;
     gathered.push_back("cryptomatte " + std::to_string(cryptoMask));
 
-    const std::shared_ptr<ucr::Device> device = _renderDelegate->AcquireDevice();
+    // The device starts while the scene is read: neither needs the other.
+    _renderDelegate->StartDevice();
     HdCamera const* camera = renderPassState->GetCamera();
     const HdUcrShutter shutter = _renderDelegate->GetShutter(camera);
     // The projection maps the data window to NDC [-1, 1], as Storm's viewport does.
@@ -395,6 +396,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const std::string workingColorSpace = _renderDelegate->GetRenderingColorSpace();
     std::shared_ptr<const ucr::SceneDesc> scene =
         _renderDelegate->GetScene(GetRenderIndex(), cryptoMask != 0u, shutter, _refinedView, workingColorSpace);
+    const std::shared_ptr<ucr::Device> device = _renderDelegate->AcquireDevice();
     device->setScene(scene);
     const auto deviceStart = std::chrono::steady_clock::now();
     device->prepareScene();

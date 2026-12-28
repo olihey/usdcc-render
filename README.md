@@ -258,7 +258,7 @@ goes (docs/BENCHMARKS.md).
 | `ucr:maxSamples` | 256 | Samples per pixel; the image is converged after these |
 | `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off), with 8×8 tile compaction on Metal and 16×16-tile denoiser-aware early stopping in denoised viewports. Lower is cleaner and slower; 0.01 is a final-frame level |
 | `ucr:minSamples` | 16 | Samples every pixel takes before adaptive sampling may stop it |
-| `ucr:maxBounces` | 8 | Path length |
+| `ucr:maxBounces` | 8 | Path length. All the scattering inside a material counts as one bounce |
 | `ucr:clampIndirect` | 10 | Largest channel one sample may add by indirect light, against fireflies (0 = off, unbiased). Darkens bright indirect light a little; 30 or more keeps more of it |
 | `ucr:fireflyReweight` | off | Asymptotically unbiased firefly re-weighting (Zirr et al. 2018): 5 logarithmic high-energy cascades corroborated over a 5×5 neighbourhood. Pair with `clampIndirect=0` to suppress fireflies without permanent clamp darkening (~3–4% cost) |
 | `ucr:glossyFilter` | 1 | Glossy surfaces after a bounce become at least this share of the earlier bounces' roughness, so caustics converge (0 = off, unbiased) |
@@ -433,14 +433,14 @@ back gives the cage to the bit.
 
 In `ctest`, each against shapes or values worked out by hand, or against what a fresh scene gives after
 an edit: `curves_test`, `displacement_test` (also `ucr:edgePixels`), `motion_test` (against the average
-of still frames), `dof_test` (against a thin lens) and `volume_test`, which writes the OpenVDB files it reads. What is supported
-and what is not is in the design doc, §4.4 to §4.8.
+of still frames), `dof_test` (against a thin lens), `volume_test`, which writes the OpenVDB files it reads,
+and `medium_test` (the inside of materials, against a walk in double precision). What is supported and what is not is in the design doc, §4.4 to §4.8.
 
 ## Checking M7
 
 In `ctest`: `metal_parity_test` renders the test scenes on the CPU and on Metal with the same random
 numbers and compares them pixel by pixel ([docs/PARITY.md](docs/PARITY.md)); `cpu_curves_test`, `cpu_motion_test`, `cpu_dof_test`, `cpu_light_test`,
-`cpu_aov_test` and `cpu_volume_test` are the tests above on the CPU backend. They need the Embree that
+`cpu_aov_test`, `cpu_volume_test` and `cpu_medium_test` are the tests above on the CPU backend. They need the Embree that
 OpenUSD installs when it is built with it; without one the CPU backend shows domes only.
 
 ## Checking OptiX

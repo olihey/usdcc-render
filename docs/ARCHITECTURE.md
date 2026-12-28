@@ -622,10 +622,14 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
 
 ### 7.2 Light transport
 
-- Unidirectional path tracing, next event estimation (one light per vertex), MIS with the power
-  heuristic. Volumetric surfaces (transmission or subsurface, not thin-walled) run OpenPBR's
-  homogeneous random walk inside. Shadow rays take an any-hit query first; in scenes with
-  cut-outs a blocked one is traced again through them, multiplying their transparencies.
+- Unidirectional path tracing, next event estimation (one shadow ray per vertex), MIS with the power
+  heuristic. Where there is a choice of lights, or a dome with an image, the light is the better of two on
+  surfaces that let nothing through (`ucr_better_light`): drawn from the light tree and taken in proportion to
+  what the surface would reflect of them without shadows. Volumetric surfaces (transmission or subsurface, not
+  thin-walled) run OpenPBR's homogeneous random walk inside, in a loop of its own (`ucr_walk_medium`): from the
+  first scattering to the surface the light leaves through is one bounce, however often it is scattered.
+  Lights inside the material are met by the walk, dimmed by the way there. Shadow rays take an any-hit
+  query first; in scenes with cut-outs a blocked one is traced again through them, multiplying their transparencies.
 - **Lights, as built in M3** (`kernel/light/`, `hydra/sceneObserver.cpp`). UsdLux rect, disk,
   sphere (radius 0: a point light), cylinder, distant and dome lights, and emissive triangles.
   Lights are not geometry: camera rays do not see them, other rays add their emission weighted

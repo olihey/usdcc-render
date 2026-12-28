@@ -4,6 +4,7 @@
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 
 #include <algorithm>
 #include <array>
@@ -139,6 +140,8 @@ void writeTexelLinear(TextureImage::Format fmt, uint8_t* bytes, size_t idx, cons
 
 std::vector<TextureImage::MipLevel> buildTextureMipChain(const TextureImage& image)
 {
+    if (const auto made = image.takeMipChain())
+        return std::move(*made);
     std::vector<TextureImage::MipLevel> mips;
     if (image.width <= 0 || image.height <= 0 || (image.width == 1 && image.height == 1))
         return mips;
@@ -198,6 +201,17 @@ std::vector<TextureImage::MipLevel> buildTextureMipChain(const TextureImage& ima
         aboveH = height;
     }
     return mips;
+}
+
+void TextureImage::prepareMipChain() const
+{
+    if (size_t(width) * size_t(height) > size_t(4096) * 4096)
+        return;
+    // By itself: a thread that waits for others' rows would begin with another image meanwhile, and another.
+    auto made = std::make_unique<std::vector<MipLevel>>();
+    tbb::this_task_arena::isolate([&] { *made = buildTextureMipChain(*this); });
+    std::lock_guard<std::mutex> lock(_mutex);
+    _mips = std::move(made);
 }
 
 }  // namespace ucr

@@ -406,6 +406,22 @@ ucr::Denoiser* HdUcrRenderDelegate::AcquireDenoiser()
     return _denoiser.get();
 }
 
+void HdUcrRenderDelegate::StartDevice()
+{
+    std::lock_guard<std::mutex> lock(_deviceMutex);
+    if (_device || _starting.valid())
+        return;
+    ucr::DeviceOptions options;
+    options.backend = ucr::parseBackend(GetRenderSetting<std::string>(HdUcrSettingsTokens->backend, "auto"));
+    options.kernelDirectory = KernelDirectory();
+    _startingBackend = options.backend;
+    _starting = std::async(std::launch::async, [options] {
+        _Started started;
+        started.device = ucr::createDevice(options, &started.log);
+        return started;
+    });
+}
+
 std::shared_ptr<ucr::Device> HdUcrRenderDelegate::AcquireDevice()
 {
     std::lock_guard<std::mutex> lock(_deviceMutex);
@@ -419,11 +435,20 @@ std::shared_ptr<ucr::Device> HdUcrRenderDelegate::AcquireDevice()
     if (_device && wanted == _deviceBackend)
         return _device;
 
-    std::string log;
-    ucr::DeviceOptions options;
-    options.backend = wanted;
-    options.kernelDirectory = KernelDirectory();
-    _device = ucr::createDevice(options, &log);
+    _Started started;
+    if (_starting.valid())
+        started = _starting.get();
+    // Another may have been asked for since that one was begun.
+    if (!started.device || _startingBackend != wanted)
+    {
+        ucr::DeviceOptions options;
+        options.backend = wanted;
+        options.kernelDirectory = KernelDirectory();
+        started = {};
+        started.device = ucr::createDevice(options, &started.log);
+    }
+    _device = std::move(started.device);
+    const std::string log = std::move(started.log);
     _deviceBackend = wanted;
     {
         std::lock_guard<std::mutex> progressLock(_progressMutex);

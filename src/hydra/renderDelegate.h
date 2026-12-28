@@ -12,6 +12,7 @@
 #include <pxr/imaging/hd/resourceRegistry.h>
 #include <pxr/imaging/hd/sceneIndex.h>
 
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -112,6 +113,8 @@ public:
     // the setting changes. Called from the render pass.
     // Shared with the render buffers that are to be written from its film once they are read.
     std::shared_ptr<ucr::Device> AcquireDevice();
+    // Has the first device made on a thread of its own, which AcquireDevice then waits for.
+    void StartDevice();
 
     // Applies the ucr: settings of the scene's active RenderSettings prim, read from the scene
     // index's globals. Called before each render, so the prim works however the application
@@ -175,6 +178,14 @@ private:
 
     std::mutex _deviceMutex;
     std::shared_ptr<ucr::Device> _device;
+    // One on its way, and what there is to say about it, which is said on the thread that takes it.
+    struct _Started
+    {
+        std::shared_ptr<ucr::Device> device;
+        std::string log;
+    };
+    std::future<_Started> _starting;
+    ucr::Backend _startingBackend = ucr::Backend::Auto;
     ucr::Backend _deviceBackend = ucr::Backend::Auto;
     unsigned int _deviceSettingsVersion = ~0u;
 
