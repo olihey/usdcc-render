@@ -232,13 +232,17 @@ struct TextureImage
     {
         std::lock_guard<std::mutex> lock(_mutex);
         _pixels = std::make_shared<const std::vector<uint8_t>>(std::move(pixels));
+        _mips.reset();
     }
     // Frees the texels if they can be read again.
     void releasePixels() const
     {
         std::lock_guard<std::mutex> lock(_mutex);
         if (reload)
+        {
             _pixels.reset();
+            _mips.reset();
+        }
     }
     std::function<std::vector<uint8_t>()> reload;
 
@@ -248,10 +252,20 @@ struct TextureImage
         int height = 0;
         std::vector<uint8_t> pixels;
     };
+    // Makes the smaller levels ahead, where images are loaded side by side: buildTextureMipChain then
+    // has them for whoever asks first, and makes them again for others. Not of an image larger than 4K,
+    // whose texels as floats would take much memory many times over; those wait for their turn.
+    void prepareMipChain() const;
+    std::unique_ptr<std::vector<MipLevel>> takeMipChain() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return std::move(_mips);
+    }
 
 private:
     mutable std::mutex _mutex;
     mutable std::shared_ptr<const std::vector<uint8_t>> _pixels;
+    mutable std::unique_ptr<std::vector<MipLevel>> _mips;  // made ahead and not taken yet
 };
 
 // Builds mip levels 1 .. N-1 for image via linear-space 2x2 box filtering (sRGB decoded before

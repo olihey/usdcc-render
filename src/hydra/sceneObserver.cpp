@@ -2434,6 +2434,8 @@ void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
             FileToLoad& file = files[toLoad[k]];
             file.image =
                 HdUcrLoadTexture(file.path, textures[file.texture].colorSpace, &file.error, _workingColorSpace);
+            if (file.image)
+                file.image->prepareMipChain();
         }
     });
     for (size_t k : toLoad)

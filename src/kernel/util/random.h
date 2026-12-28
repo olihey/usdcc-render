@@ -166,6 +166,17 @@ ucr_device_fn void ucr_rng_at3(ucr_private const UcrRng& rng, uint32_t domain, u
     c = v[2];
 }
 
+ucr_device_fn void ucr_rng_at4(ucr_private const UcrRng& rng, uint32_t domain, ucr_private float& a,
+                               ucr_private float& b, ucr_private float& c, ucr_private float& d)
+{
+    float v[4];
+    ucr_rng_draw<4>(rng, domain, v);
+    a = v[0];
+    b = v[1];
+    c = v[2];
+    d = v[3];
+}
+
 // A float in [0, 1).
 ucr_device_fn float ucr_rng_next(ucr_private UcrRng& rng)
 {

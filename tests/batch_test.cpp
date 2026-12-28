@@ -5,6 +5,7 @@
 // Usage: batch_test <tests/scenes>
 #include "viewport.h"
 
+#include <pxr/base/tf/getenv.h>
 #include <pxr/usd/sdf/layer.h>
 
 #include <cstring>
@@ -196,6 +197,8 @@ int main(int argc, char** argv)
         switched.set("ucr:backend", VtValue(std::string("cpu")));
         const Film cpu = switched.finish();
         check(cpu.samples == 20 && !cpu.images.at("color").empty(), "another backend takes over");
+        switched.set("ucr:backend", VtValue(TfGetenv("UCR_BACKEND", "auto")));
+        same(once, switched.finish(), "and the first one again");
     }
     std::printf("%s\n", failures ? "batches: FAILED" : "batches: all passed");
     return failures ? 1 : 0;

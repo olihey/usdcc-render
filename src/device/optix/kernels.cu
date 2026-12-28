@@ -42,6 +42,7 @@ static __forceinline__ __device__ unsigned long long ucr_optix_features();  // o
 #define ucr_feature_hair UCR_OPTIX_HAS(UCR_FEATURE_HAIR)
 #define ucr_feature_medium UCR_OPTIX_HAS(UCR_FEATURE_MEDIUM)
 #define ucr_feature_lens UCR_OPTIX_HAS(UCR_FEATURE_LENS)
+#define ucr_feature_light_choice UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_CHOICE)
 #define ucr_feature_material_code UCR_OPTIX_HAS(UCR_FEATURE_MATERIAL_CODE)
 #define ucr_feature_light_walk UCR_OPTIX_HAS(UCR_FEATURE_LIGHT_WALK)
 // A scene's own kernels are for frames with AOVs or for those without (OptixDevice::variant), and do
@@ -174,6 +175,40 @@ struct OptixTracer
     UcrHit intersect(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask = UCR_LINK_ALL)
     {
         traverse(scene, origin, direction, tMax, mask, 0u);
+        reorder();
+        return nearest(origin, direction, tMax, mask);
+    }
+
+    // For the steps of a walk inside a material, whose threads all do the same whatever they hit; those
+    // that are out of it are sorted then. Without that, what they shade next took three times as long.
+    UcrHit intersectUnsorted(ucr_float3 origin, ucr_float3 direction, float tMax)
+    {
+        traverse(scene, origin, direction, tMax, UCR_LINK_ALL, 0u);
+        return nearest(origin, direction, tMax, UCR_LINK_ALL);
+    }
+    void sort(ucr_private UcrHit& hit)
+    {
+        reorder();
+        // Read again rather than carried over; not where a second search may have found another.
+        if (!(ucr_feature_solids && solids))
+            hit = read();
+    }
+
+    bool occluded(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask)
+    {
+        traverse(scene, origin, direction, tMax, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
+        if (optixHitObjectIsHit())
+            return true;
+        const float far = ucr_feature_solids && solids ? searchFrom(origin, direction, tMax) : 0.0f;
+        if (!(far > 0.0f))
+            return false;
+        traverse(solids, origin + direction * far, -direction, far, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
+        return optixHitObjectIsHit();
+    }
+
+private:
+    static void reorder()
+    {
 #ifdef UCR_OPTIX_REORDER
         // Threads whose rays hit the same material, or one of eight that share its three bits, are
         // brought together, and so are those that are done: what they run next is mostly the
@@ -186,6 +221,11 @@ struct OptixTracer
                          : 0u,
                      4u);
 #endif
+    }
+
+    // The hit just traversed to, or the wall of a solid the ray starts in, if that is nearer.
+    UcrHit nearest(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask)
+    {
         UcrHit hit = read();
         // OptiX's points and curves report no hit to a ray that starts inside one, Embree's do: the
         // wall it leaves through, which a ray coming the other way enters (solids.h). The search
@@ -207,19 +247,6 @@ struct OptixTracer
         return hit;
     }
 
-    bool occluded(ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask)
-    {
-        traverse(scene, origin, direction, tMax, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
-        if (optixHitObjectIsHit())
-            return true;
-        const float far = ucr_feature_solids && solids ? searchFrom(origin, direction, tMax) : 0.0f;
-        if (!(far > 0.0f))
-            return false;
-        traverse(solids, origin + direction * far, -direction, far, mask, OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
-        return optixHitObjectIsHit();
-    }
-
-private:
     static float searchFrom(ucr_float3 origin, ucr_float3 direction, float end)
     {
         const UcrFrameParams& f = ucr_launch.frame;

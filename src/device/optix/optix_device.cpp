@@ -24,7 +24,6 @@
 #include <cstring>
 #include <fstream>
 #include <future>
-#include <iterator>
 #include <list>
 #include <map>
 #include <mutex>
@@ -664,6 +663,41 @@ bool OptixDevice::start(const DeviceOptions& options, std::string* why)
     };
     if (!loadCudaDriver(why))
         return false;
+    // The kernels and the compiler are read and looked for while CUDA and OptiX start. By a thread that
+    // touches nothing of the device, which may be given up meanwhile.
+    struct Files
+    {
+        std::vector<char> kernels, interactive, bound;
+        std::unique_ptr<KernelCompiler> compiler;
+        std::string missing = "UCR_OPTIX_COMPILER=0";
+    };
+    std::future<Files> reading;
+    if (!options.kernelDirectory.empty())
+        reading = std::async(std::launch::async, [folder = options.kernelDirectory] {
+            const auto read = [&](const char* name) {
+                std::ifstream file(folder + "/" + name, std::ios::binary | std::ios::ate);
+                std::vector<char> bytes(file ? size_t(file.tellg()) : 0);
+                file.seekg(0);
+                if (!file.read(bytes.data(), std::streamsize(bytes.size())))
+                    bytes.clear();
+                return bytes;
+            };
+            Files files;
+            files.kernels = read(kKernelFile);
+            files.interactive = read(kInteractiveFile);
+            if (specialise() == Specialise::Off)
+                return files;
+            // UCR_OPTIX_COMPILER=0: no kernels are compiled here, as on a machine without a compiler.
+            const char* compiler = std::getenv("UCR_OPTIX_COMPILER");
+            auto found = std::make_unique<KernelCompiler>();
+            if (!(compiler && std::strcmp(compiler, "0") == 0) && found->find(folder, &files.missing))
+                files.compiler = std::move(found);
+            // UCR_OPTIX_IR=0: the PTX kernels are the ones bound, as where the OptiX-IR ones are not there.
+            const char* ir = std::getenv("UCR_OPTIX_IR");
+            if (!(ir && std::strcmp(ir, "0") == 0))
+                files.bound = read(kBoundKernelFile);
+            return files;
+        });
     if (!cudaOk(cuInit(0), "cuInit", why))
         return false;
     int count = 0;
@@ -724,44 +758,28 @@ bool OptixDevice::start(const DeviceOptions& options, std::string* why)
         *why = "the kernels' folder is not known";
         return false;
     }
-    const std::string path = options.kernelDirectory + "/" + kKernelFile;
-    std::ifstream file(path, std::ios::binary);
-    _kernels.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    Files files = reading.get();
+    _kernels = std::move(files.kernels);
+    // Those of interactive frames are made when they are first wanted; without them there are none.
+    _interactiveKernels = std::move(files.interactive);
+    _boundKernels = std::move(files.bound);
+    _compiler = std::move(files.compiler);
     if (_kernels.empty())
     {
-        *why = "the kernels are not in " + path;
+        *why = "the kernels are not in " + options.kernelDirectory + "/" + kKernelFile;
         return false;
     }
     const auto begin = std::chrono::steady_clock::now();
     _still = std::make_unique<Pipeline>();
     if (!_still->create(_cuda.optix, _kernels, false, true, false, why, &kEveryFeature))
         return false;
-    // Those of interactive frames are made when they are first wanted; without them there are none.
-    std::ifstream interactive(options.kernelDirectory + "/" + kInteractiveFile, std::ios::binary);
-    _interactiveKernels.assign(std::istreambuf_iterator<char>(interactive), std::istreambuf_iterator<char>());
     if (verbose())
         std::fprintf(stderr, "usdcc-render: OptiX pipeline made in %.2f s; started in %.2f s, CUDA %.2f s of it\n",
                      since(begin), since(started), cudaSeconds);
-    if (specialise() != Specialise::Off)
-    {
-        // UCR_OPTIX_COMPILER=0: no kernels are compiled here, as on a machine without a compiler.
-        const char* compiler = std::getenv("UCR_OPTIX_COMPILER");
-        auto found = std::make_unique<KernelCompiler>();
-        std::string missing = "UCR_OPTIX_COMPILER=0";
-        if (!(compiler && std::strcmp(compiler, "0") == 0) && found->find(options.kernelDirectory, &missing))
-            _compiler = std::move(found);
-        // UCR_OPTIX_IR=0: the PTX kernels are the ones bound, as where the OptiX-IR ones are not there.
-        const char* ir = std::getenv("UCR_OPTIX_IR");
-        if (!(ir && std::strcmp(ir, "0") == 0))
-        {
-            std::ifstream bound(options.kernelDirectory + "/" + kBoundKernelFile, std::ios::binary);
-            _boundKernels.assign(std::istreambuf_iterator<char>(bound), std::istreambuf_iterator<char>());
-        }
-        if (verbose())
-            std::fprintf(stderr, "usdcc-render: OptiX kernels for a scene's features are %s%s\n",
-                         _compiler ? "compiled here" : ("bound, not compiled: " + missing).c_str(),
-                         _boundKernels.empty() ? "" : "; OptiX-IR is what they are bound in");
-    }
+    if (specialise() != Specialise::Off && verbose())
+        std::fprintf(stderr, "usdcc-render: OptiX kernels for a scene's features are %s%s\n",
+                     _compiler ? "compiled here" : ("bound, not compiled: " + files.missing).c_str(),
+                     _boundKernels.empty() ? "" : "; OptiX-IR is what they are bound in");
 
     if (!_blueNoise.upload(sobolBlueNoiseTable(), kSobolBlueNoiseWords * sizeof(uint32_t), why) ||
         !_counters.reserve(2 * sizeof(uint32_t), why) || !_launch.reserve(sizeof(UcrOptixLaunch), why))
@@ -887,6 +905,8 @@ bool OptixDevice::buildScene(std::string* why)
             _sceneFeatures |= UCR_FEATURE_EMITTERS;
             break;
         }
+    if (hasLightChoice(scene))
+        _sceneFeatures |= UCR_FEATURE_LIGHT_CHOICE;
     if (scene.sampledLightCount - scene.infiniteLightCount > UCR_LIGHTS_TESTED_IN_TURN)
         _sceneFeatures |= UCR_FEATURE_LIGHT_WALK;
     const auto isMatte = [](const auto& inst) { return inst.matte; };

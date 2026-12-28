@@ -1134,7 +1134,50 @@ long as before. The normal a path was last scattered at has to stay: a distant l
 samples by it. None of the stages has the two without a local light, so `light_test --domes` does
 (`optix_dome_light_test`). Metal has the same path tracer, not built or measured there.
 
-What was tried and not kept:
+**A loop of its own for the inside of materials (built, 2026-12-28).** Every scattering inside a material was a turn
+of the path's own loop and one of its bounces. With the default of 8 a path was cut off in there, and what is
+white and dense came out dark: a cube that scatters all light gave back 0.45 of it, the heads of two chess kings 0.92
+and 0.82 of what 256 bounces give. Now the way from the first scattering to the surface it leaves through is one
+bounce (`ucr_walk_medium`). Its rays go no further than the next scattering, nothing in it is shaded, and threads
+are reordered once, at its end; without that the stage took three times as long. Russian roulette
+goes by what is left of the light that came in, so that a sample is never more than that; 8192 steps are the end,
+as 1024 lost 2.6% of a light deep inside a white cube. A light inside a material was counted whole at every
+scattering before, 2.5 times too bright in the test's case; it is dimmed by the way to it now, but on the ray that
+enters the material, which is as before. `tests/medium_test.cpp` compares with a walk in double precision.
+`chess_textured_sss` takes 2.23 ms a sample for 2.81 by this alone, and its noise is the same.
+
+**The better of two lights (built, 2026-12-28).** Next event estimation draws two lights and points on them, and takes
+one in proportion to what the surface would reflect of it (`ucr_better_light`), for one shadow ray as before.
+All its numbers are four dimensions of one point of the sequence, the second point half a light from the first: with
+numbers of their own for the second and for which is taken, a stage of car paint under area lights needed 1.5 times
+the time for the same noise. Not where there is one light without an image, whose images are the same to the
+bit as before, nor on surfaces that let light through. *Measured* on OptiX at 1280×720 with both changes; time to equal
+noise is the time of a sample times its variance, against before:
+
+| Stage | Before, ms | After, ms | Variance | Time to equal noise |
+|---|---|---|---|---|
+| `m1_features` | 0.67 | 0.78 | 0.72 | 0.84 |
+| `m2_materials` | 0.98 | 1.04 | 0.81 | 0.86 |
+| `m3_lights`, evenly lit | 0.72 | 0.88 | 0.58 | 0.70 |
+| `dispersion`, evenly lit | 1.24 | 1.39 | 0.96 | 1.07 |
+| `guiding_room`, `denoise_hard` | 0.88, 0.47 | 0.88, 0.47 | 1.00 | 1.00 |
+| `chess_plain` | 0.62 | 0.71 | 0.76 | 0.86 |
+| `chess_glass_metal` | 1.19 | 1.34 | 0.95 | 1.07 |
+| `chess_textured` | 0.99 | 1.12 | 0.80 | 0.90 |
+| `chess_textured_sss` | 2.83 | 2.48 | 0.85 | 0.74 |
+| car paint under area lights | 0.67 | 0.77 | 0.94 | 1.08 |
+
+A sample on the CPU takes 1.10 to 1.20 times as long on the five stages tried. The images are as bright as before with
+`ucr:clampIndirect` at 0, to 0.05%. With the clamp at its default they are up to 0.3% brighter, as there is less
+for it to cut. Metal has both changes, not built or measured there. Tried and not kept:
+
+| Tried | Result |
+|---|---|
+| Two lights at the first surface, or the first two, and one after that | 1.0 to 1.3 times the time to equal noise of none: the code for both costs more than the second light |
+| Four lights | No better than two |
+| The coat in what a surface reflects | Nothing |
+
+What was tried and not kept of the rest:
 
 | Tried | Result |
 |---|---|
@@ -1161,6 +1204,20 @@ Stages with little or no texture take 0.4 to 0.6 s on OptiX as before. The level
 error that is gone: a 16-bit float whose mantissa rounded up to the next power of two lost the carry where the
 exponent was odd, and came out half as large (about one in 6,000 values of noise; `tests/mip_chain_test.cpp`).
 None of the benchmark's images change by it. Metal uses the same function, not measured there.
+
+**What does not need another's result runs beside it (built, 2026-12-28).** The device starts on a thread of its own
+while the render pass reads the scene (`HdUcrRenderDelegate::StartDevice`), and in it the kernels' files are read and the
+compiler looked for while CUDA and OptiX start. The levels of a texture of up to 4K are made where the image is
+loaded, side by side with others (`TextureImage::prepareMipChain`). A device that cannot start still
+leaves its work to the CPU. *Measured* on OptiX with the kernels in the cache, seconds to the first image of 64 samples:
+
+| Stage | Before | After |
+|---|---|---|
+| `m1_features` | 0.52 | 0.37 |
+| car paint under area lights | 0.50 | 0.37 |
+| `chess_plain` | 0.65 | 0.39 |
+| `chess_textured` | 1.25 | 0.86 |
+| `chess_textured_sss` | 1.25 | 0.87 |
 
 ### Alongside: the CPU (compiler and Embree settings measured)
 

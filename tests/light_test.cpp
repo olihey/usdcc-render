@@ -313,6 +313,62 @@ int main(int argc, char** argv)
     expect("point (sphere r 0)", downLight("SphereLight", "        float inputs:radius = 0\n"), 1.0 / (H * H));
     expect("cylinder r 0.1 l 2", downLight("CylinderLight", "        float inputs:radius = 0.1\n        float inputs:length = 2\n"),
            cylinderIrradiance(1.0, 0.1, 2.0, H));
+    // Several at once, large and small, near and far, one of them a mesh: next event estimation chooses among
+    // them, and BSDF rays that meet one are weighed by how it does.
+    {
+        struct Ball
+        {
+            double x, y, z, radius, radiance;
+        };
+        const Ball balls[] = {{1.5, 1.0, 0.0, 0.5, 1.0}, {-3.0, 4.0, 1.0, 1.0, 6.0}, {0.0, 0.8, -1.0, 0.1, 8.0},
+                              {-0.5, 9.0, 2.0, 0.2, 90.0}};
+        std::string all = downLight("RectLight", "        float inputs:width = 1\n        float inputs:height = 0.5\n");
+        double sum = rectIrradiance(1.0, 1.0, 0.5, H);
+        for (int i = 0; i < 4; ++i)
+        {
+            const Ball& b = balls[i];
+            char text[300];
+            std::snprintf(text, sizeof(text),
+                          "\n    def SphereLight \"Ball%d\"\n    {\n        float inputs:radius = %g\n"
+                          "        float inputs:intensity = %g\n        double3 xformOp:translate = (%g, %g, %g)\n"
+                          "        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }",
+                          i, b.radius, b.radiance, b.x, b.y, b.z);
+            all += text;
+            const double d2 = b.x * b.x + b.y * b.y + b.z * b.z;
+            sum += kPi * b.radiance * b.radius * b.radius / d2 * b.y / std::sqrt(d2);
+        }
+        expect("a rect and four spheres", all, sum, 0.005);
+        expectGuided("a rect and four spheres", all, sum);
+        // A square that glows, beside what the camera sees: one over a corner of which the point is, but for the
+        // strips next to the point.
+        all += R"(
+    def Mesh "Glow" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Glowing>
+        uniform bool doubleSided = 1
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(0.3, 3, 0.3), (2.1, 3, 0.3), (2.1, 3, 2.1), (0.3, 3, 2.1)]
+    }
+    def Material "Glowing"
+    {
+        token outputs:mtlx:surface.connect = </World/Glowing/Surface.outputs:out>
+        def Shader "Surface"
+        {
+            uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+            float inputs:base_weight = 0
+            float inputs:specular_weight = 0
+            float inputs:emission_luminance = 1
+            color3f inputs:emission_color = (1, 1, 1)
+            token outputs:out
+        }
+    })";
+        // It hides none of the balls.
+        const double square = cornerFormFactor(0.7, 0.7) - 2.0 * cornerFormFactor(0.1, 0.7) + cornerFormFactor(0.1, 0.1);
+        expect("and a square that glows", all, sum + kPi * square, 0.005);
+    }
     // Lights of a few seconds of arc to a few minutes: their solid angle is a small difference, or the
     // sum of one. With normalize on what they cast does not go by their size.
     const auto tiny = [](const char* format, double size) {

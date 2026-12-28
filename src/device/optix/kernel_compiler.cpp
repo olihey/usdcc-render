@@ -274,6 +274,27 @@ bool KernelCompiler::find(const std::string& kernelDirectory, std::string* why)
         return false;
     }
     _cache = cacheFolder();
+
+    // Everything the PTX depends on that can change: the sources and options, the compiler, and
+    // the OptiX the headers are of.
+    std::vector<std::string> files;
+    for (const fs::directory_entry& entry : fs::recursive_directory_iterator(sources, error))
+        if (entry.is_regular_file(error) && entry.path().filename() != kLocalFile)
+            files.push_back(fs::relative(entry.path(), sources, error).generic_string());
+    std::sort(files.begin(), files.end());
+    uint64_t h = 0xcbf29ce484222325ull;
+    std::vector<char> bytes;
+    for (const std::string& file : files)
+    {
+        readFile(sources / file, &bytes);
+        h = hash(hash(h, file), bytes.data(), bytes.size());
+    }
+    h = hash(h, fs::path(_library).filename().string());
+    h = hash(h, std::to_string(fs::file_size(_library, error)));
+    h = hash(h, std::to_string(OPTIX_VERSION));
+    char key[17];
+    std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(h));
+    _key = key;
     return true;
 }
 
@@ -282,29 +303,6 @@ bool KernelCompiler::compile(uint64_t features, uint64_t kinds, bool called, con
 {
     const fs::path sources(_sources);
     std::error_code error;
-    if (_key.empty())
-    {
-        // Everything the PTX depends on that can change: the sources and options, the compiler, and
-        // the OptiX the headers are of.
-        std::vector<std::string> files;
-        for (const fs::directory_entry& entry : fs::recursive_directory_iterator(sources, error))
-            if (entry.is_regular_file(error) && entry.path().filename() != kLocalFile)
-                files.push_back(fs::relative(entry.path(), sources, error).generic_string());
-        std::sort(files.begin(), files.end());
-        uint64_t h = 0xcbf29ce484222325ull;
-        std::vector<char> bytes;
-        for (const std::string& file : files)
-        {
-            readFile(sources / file, &bytes);
-            h = hash(hash(h, file), bytes.data(), bytes.size());
-        }
-        h = hash(h, fs::path(_library).filename().string());
-        h = hash(h, std::to_string(fs::file_size(_library, error)));
-        h = hash(h, std::to_string(OPTIX_VERSION));
-        char key[17];
-        std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(h));
-        _key = key;
-    }
     char name[96];
     char materials[24] = "";
     if (!programs.empty())

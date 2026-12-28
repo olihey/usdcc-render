@@ -98,6 +98,14 @@ struct UcrMetalTracer
         return hit;
     }
 
+    // For the steps of a walk inside a material: other backends sort threads by what they hit, here
+    // there is nothing to sort.
+    UcrHit intersectUnsorted(float3 origin, float3 direction, float tMax) thread
+    {
+        return intersect(origin, direction, tMax);
+    }
+    void sort(thread UcrHit&) thread {}
+
     bool occluded(float3 origin, float3 direction, float tMax, uint32_t mask) thread
     {
         UcrHit hit;
