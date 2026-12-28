@@ -171,6 +171,11 @@ struct UcrLightGpu
 // More local lights than this are found through the light tree's bounds by the rays that pass
 // them; up to it, testing each costs less than the walk.
 #define UCR_LIGHTS_TESTED_IN_TURN 8u
+// From UCR_LIGHTS_WEIGHED_FROM emitters up to this many, next event estimation weighs each by itself, not the nodes above
+// them (ucr_few_emitters): a node is judged by a sphere round all it holds, by which a large light close to
+// a surface is hardly ever picked.
+#define UCR_LIGHTS_WEIGHED_FROM 3u
+#define UCR_LIGHTS_WEIGHED_IN_TURN 8u
 
 struct UcrLightTreeNodeGpu
 {

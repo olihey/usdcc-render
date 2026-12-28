@@ -191,7 +191,7 @@ add_executable(material_programs_test material_programs_test.cpp
     "${PROJECT_SOURCE_DIR}/src/device/optix/material_programs.cpp")
 target_link_libraries(material_programs_test PRIVATE ucr_kernel)
 add_test(NAME material_programs_test COMMAND material_programs_test)
-add_executable(light_sampling_test light_sampling_test.cpp)
+add_executable(light_sampling_test light_sampling_test.cpp "${PROJECT_SOURCE_DIR}/src/core/light_tree.cpp")
 target_link_libraries(light_sampling_test PRIVATE ucr_kernel)
 add_test(NAME light_sampling_test COMMAND light_sampling_test)
 # The table a dome's texture is sampled by, against a search of all of it.

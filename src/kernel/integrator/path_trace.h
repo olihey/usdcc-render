@@ -806,6 +806,19 @@ ucr_device_fn float ucr_light_pick_pdf(UcrLightPicker picker, uint32_t l, UcrLig
     return light.emitter != UCR_NO_EMITTER ? ucr_emitter_pick_pdf(picker, light.emitter, p, n, twoSided) : 0.0f;
 }
 
+// Whether a surface leaves the light of lamps (local lights, which are not geometry) to next event estimation
+// alone, with its full weight, and the ray it scatters does not look for those it passes. Looking for them
+// takes a tenth of a sample with 8 lamps and a third with 64, and where a surface is rough, few of its
+// rays meet one: they add next to nothing that the light samples do not have. From a roughness of 0.5 on: from
+// 0.3 on, large lamps over metal took a tenth longer to the same noise.
+#define UCR_ROUGH_FOR_LAMPS 0.499f
+ucr_device_fn bool ucr_lamps_sampled_alone(ucr_private const OpenPBR_ResolvedInputs& inputs, bool transmissive,
+                                           bool subsurface, bool guided)
+{
+    return ucr_feature_local_lights && !transmissive && !subsurface && !guided && inputs.coat_weight <= 0.0f &&
+           inputs.specular_roughness * (1.0f - inputs.specular_roughness_anisotropy) >= UCR_ROUGH_FOR_LAMPS;
+}
+
 // Indirect light (what reaches the path after its first bounce) scaled down so that no channel
 // passes the limit: a firefly becomes a bright pixel that converges. 0 is off.
 ucr_device_fn float ucr_clamp_indirect_scale(ucr_float3 c, float limit)
@@ -943,6 +956,7 @@ ucr_device_fn void ucr_light_adds(ucr_constant UcrFrameParams& params, ucr_priva
 // their light that gets here is estimated by itself, with rng, from where this segment starts.
 // within: the ray is a step of a walk inside a material (ucr_walk_medium), which ends where the light is
 // scattered next: a light it passes gets the weight of a surface there.
+// lampsSampled: next event estimation has the light of all local lights (ucr_lamps_sampled_alone).
 template <typename Textures>
 ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& params, UcrSceneView scene,
                                              ucr_private Textures& textures, ucr_float3 p, ucr_float3 n,
@@ -951,7 +965,8 @@ ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& param
                                              ucr_float3 throughput,
                                              float clampAt, bool escaped, ucr_float3 far, ucr_float3 origin,
                                              ucr_private UcrVolumeRng& rng, ucr_private UcrAovPixel& aov,
-                                             bool within, ucr_private const OpenPBR_HomogeneousVolume& medium)
+                                             bool within, ucr_private const OpenPBR_HomogeneousVolume& medium,
+                                             bool lampsSampled)
 {
     const UcrLightPicker picker = ucr_light_picker(params, scene);
     ucr_float3 sum = ucr_make_float3(0.0f, 0.0f, 0.0f);
@@ -970,7 +985,7 @@ ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& param
                       params.sampledLightCount - params.infiniteLightCount > UCR_LIGHTS_TESTED_IN_TURN;
     for (uint32_t l = first; l < last; ++l)
     {
-        if (walk && l == params.infiniteLightCount)
+        if ((walk || lampsSampled) && l == params.infiniteLightCount)
         {
             l = params.sampledLightCount;
             if (l >= last)
@@ -991,7 +1006,7 @@ ucr_device_fn ucr_float3 ucr_lights_along_ray(ucr_constant UcrFrameParams& param
         ucr_light_adds(params, scene, picker, l, light, t, L, pdf, p, n, twoSided, direction, tStart, bsdfPdf,
                            response, far, origin, rng, aov, sum, parts);
     }
-    if (walk)
+    if (walk && !lampsSampled)
     {
         // Without a stack: a node missed, or done with, says where to go on. The tree holds
         // emissive triangles too, which are geometry; subtrees of nothing else are passed over.
@@ -1486,6 +1501,10 @@ ucr_device_fn UcrLightSample ucr_better_light(ucr_constant UcrFrameParams& param
     ls.diffuse = ls.specular = 1.0f;
     pickPdf = 0.0f;
     float sum = 0.0f, target = 0.0f;
+    const bool few = ucr_few_emitters(picker);
+    UcrLightPick first, second;
+    if (few)
+        ucr_pick_two_of_few(picker, at.position, at.normal, uPick, first, second);
     // As a loop, Apple's compiler gets it wrong in the kernels of the deep bounces' pass (survivors.h):
     // now and then groups of 32 pixels had other values, in another place every time (deep_pass_test).
 #if defined(UCR_TARGET_METAL)
@@ -1495,7 +1514,8 @@ ucr_device_fn UcrLightSample ucr_better_light(ucr_constant UcrFrameParams& param
     {
         UCR_STAT(ucr_stats_of(textures), lightSamples);
         const UcrLightPick pick =
-            ucr_pick_light(picker, at.position, at.normal, false, min(0.5f * (float(i) + uPick), 0.99999994f));
+            few ? (i == 0u ? first : second)
+                : ucr_pick_light(picker, at.position, at.normal, false, min(0.5f * (float(i) + uPick), 0.99999994f));
         if (pick.pdf > 0.0f)
         {
             // The second one's point is half a light away in both directions.
@@ -1721,6 +1741,9 @@ struct UcrPath
     // The medium the path is in: the interior of the last volumetric surface it entered.
     OpenPBR_HomogeneousVolume volume;
     bool inVolume, hasRgbWavelengths, scatterTwoSided;
+    // The lamps' light at the point the path was last scattered at was left to next event estimation
+    // (ucr_lamps_sampled_alone): its ray does not look for lamps it passes.
+    bool lampsSampled;
     bool primary;  // nothing scattered the path yet (cut-outs pass it on unchanged)
 };
 
@@ -1933,6 +1956,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
     OpenPBR_DiffuseSpecular scattered = openpbr_make_zero_diffuse_specular();
     bool volumetric = false;
     bool transmissive = isHair;
+    bool lampsSampled = false;
     // Light that gets out of the surface here was scattered inside it.
     const bool subsurface = path.inVolume && path.response.kind == UCR_RESPONSE_SUBSURFACE;
     bool enteredVolume = false;
@@ -2188,6 +2212,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
         ls.diffuse = ls.specular = 1.0f;
         if (!last && params.infiniteLightCount + params.emitterCount > 0u && !ucr_ablated(UCR_ABLATE_NO_NEE))
         {
+            lampsSampled = ucr_lamps_sampled_alone(inputs, transmissive, subsurface, guideProb > 0.0f);
             path.rng.dimension = bounceBase + 0u;
             if (ucr_feature_reuse && path.primary && !transmissive)
             {
@@ -2250,7 +2275,9 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
             {
                 // A shadow-linked light only comes through here (ucr_lights_along_ray).
                 query.wanted |= UCR_CLOSURE_LIGHT;
-                if (!ls.delta && shadowMask == UCR_LINK_ALL)
+                const bool lamp = ls.distance < UCR_LIGHT_INFINITE &&
+                                  !(ucr_feature_emitters && lightEnd == UCR_LPE_END_EMISSION);
+                if (!ls.delta && shadowMask == UCR_LINK_ALL && !(lampsSampled && lamp))
                     query.wanted |= UCR_CLOSURE_LIGHT_PDF;
                 query.toLight = toLight;
                 query.lightDiffuse = ls.diffuse;
@@ -2454,6 +2481,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
         path.throughput *= sampleWeight;
         // A delta lobe's direction cannot be sampled by next event estimation.
         path.scatterPdf = next.delta ? 0.0f : pdf;
+        path.lampsSampled = lampsSampled && !next.delta;
         if (params.glossyFilter > 0.0f)
             path.minRoughness = max(path.minRoughness, params.glossyFilter * bounceRoughness);
 
@@ -2563,7 +2591,7 @@ ucr_device_fn bool ucr_walk_medium(ucr_constant UcrFrameParams& params, UcrScene
             path.radiance += ucr_lights_along_ray(params, scene, textures, origin, none, true, direction, 0.0f,
                                                   hit.hit ? hit.t : tEvent, 0.0f, UCR_LINK_ALL, path.response,
                                                   throughput, clampAt, escaped, one, origin, volumeRng, aov, true,
-                                                  path.volume);
+                                                  path.volume, false);
         if (escaped)
         {
             UCR_STAT_END(ucr_stats_of(tracer), UCR_STAT_END_MISS, path.bounce);
@@ -2626,6 +2654,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     path.scatterNormal = ucr_make_float3(0.0f, 0.0f, 1.0f);
     path.scatterMask = UCR_LINK_ALL;
     path.segmentStart = path.scatterPdf = path.minRoughness = 0.0f;
+    path.lampsSampled = false;
     path.response.kind = UCR_RESPONSE_VOLUME;
     path.response.diffuse = ucr_make_float3(0.0f, 0.0f, 0.0f);
     path.bounce = path.passThrough = 0u;
@@ -2677,6 +2706,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         path.response.diffuse = UCR_SURVIVOR_GET(s.responseDiffuse);
         path.response.kind = (s.flags >> UCR_SURVIVOR_KIND_SHIFT) & 3u;
         path.scatterTwoSided = (s.flags & UCR_SURVIVOR_TWO_SIDED) != 0u;
+        path.lampsSampled = (s.flags & UCR_SURVIVOR_LAMPS_SAMPLED) != 0u;
         path.passThrough = s.flags >> UCR_SURVIVOR_PASS_SHIFT;
         path.scatterMask = s.scatterMask;
         path.scatterPdf = s.scatterPdf;
@@ -2703,6 +2733,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             s.pixel = scene.survivors.pixel;
             s.scatterMask = path.scatterMask;
             s.flags = (path.scatterTwoSided ? UCR_SURVIVOR_TWO_SIDED : 0u) |
+                      (path.lampsSampled ? UCR_SURVIVOR_LAMPS_SAMPLED : 0u) |
                       path.response.kind << UCR_SURVIVOR_KIND_SHIFT | path.passThrough << UCR_SURVIVOR_PASS_SHIFT;
             s.alpha = aovs.alpha;
             UCR_SURVIVOR_PUT(s.radiance, path.radiance);
@@ -2780,7 +2811,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 path.segmentStart, hit.hit ? path.segmentStart + hit.t : UCR_RAY_FAR, path.scatterPdf, path.scatterMask,
                 path.response, path.throughput, clampHere, !hit.hit,
                 event.scattered ? ucr_make_float3(0.0f, 0.0f, 0.0f) : event.weight, path.origin, volumeRng, aov, false,
-                path.volume);
+                path.volume, path.lampsSampled);
 
         if (volumes && !path.inVolume)
         {
@@ -2872,6 +2903,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             path.origin = path.scatterPoint = at;
             path.scatterNormal = none;
             path.scatterTwoSided = true;
+            path.lampsSampled = false;
             path.scatterMask = medium.linkMask;
             path.response.kind = UCR_RESPONSE_VOLUME;
             path.segmentStart = 0.0f;
@@ -2908,6 +2940,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 path.response.kind = UCR_RESPONSE_SUBSURFACE;
                 path.segmentStart = 0.0f;
                 path.scatterPdf = 0.0f;
+                path.lampsSampled = false;
                 path.minRoughness = max(path.minRoughness, params.glossyFilter);
                 path.coneWidth = path.coneWidth + path.coneSpread * tEvent;
                 path.coneSpread = min(path.coneSpread + 0.5f, 1.0f);

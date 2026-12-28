@@ -150,6 +150,8 @@
 #define UCR_FEATURE_LENS 0x200000000ull
 // And whether there is a choice between lights (UCR_FRAME_LIGHT_CHOICE).
 #define UCR_FEATURE_LIGHT_CHOICE 0x400000000ull
+// And whether its emitters are few enough to be weighed one by one (UCR_LIGHTS_WEIGHED_IN_TURN).
+#define UCR_FEATURE_FEW_EMITTERS 0x800000000ull
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 // From this bit on: which of the functions of kernels compiled for the scene is the material's program,
 // counted from 1 (device/optix/material_programs.h); 0 for none, and in every other kernel.
