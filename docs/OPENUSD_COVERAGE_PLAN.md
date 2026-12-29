@@ -106,7 +106,8 @@ motion blur with them. Three things are open:
   meshes that arrive without any, needs nobody's help but loses authored creases and smooths
   meshes that never had normals. Not built.
 - **Cost while playing.** A skinned mesh changes every frame, and a deforming mesh rebuilds its
-  acceleration structure (ARCHITECTURE.md §11.6). Refitting is the follow-up.
+  acceleration structure (ARCHITECTURE.md §11.6), but for those cut by size on Metal, which are
+  refitted (§4.4). The others are the follow-up.
 - **Deferred skinning** (26.03): `HD_ENABLE_DEFERRED_SKINNING=1` hands the skinning inputs over as
   primvars (`hd/skinningSettings.h`). That is the way to skinning on the GPU and to crowds that share
   a rest mesh. A project of its own.
@@ -345,7 +346,7 @@ the feature, and with the formulas of the UsdLux documentation where it has not.
 | Create args, prim ids, `dropCaches` | 9 | S |
 | Semantic labels as a Cryptomatte layer | 8 | M, if wanted |
 
-**Later, each a project of its own:** refitting deforming meshes; skinning on the GPU by deferred
+**Later, each a project of its own:** refitting the deforming meshes that are not cut by size; skinning on the GPU by deferred
 skinning; traced Gaussian splats; a material index per triangle and primvars on subsets; level of
 detail once Hydra has it. And what ARCHITECTURE.md §9 lists as not built: motion vectors as an AOV
 and deep output, which is why a `deepRaster` product is written flat.

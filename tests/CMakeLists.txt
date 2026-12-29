@@ -112,7 +112,7 @@ set_target_properties(subdivision_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/l
 
 # Displacement, and refinement by size on screen.
 add_executable(displacement_test displacement_test.cpp)
-target_link_libraries(displacement_test PRIVATE usdImagingGL usd usdGeom usdShade hio)
+target_link_libraries(displacement_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade hio)
 add_dependencies(displacement_test hdUcr)
 set_target_properties(displacement_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 

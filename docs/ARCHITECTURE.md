@@ -265,6 +265,27 @@ A mesh with the `catmullClark` or `loop` scheme is refined as often as its displ
   coordinates have a seam, one side decides, so the surface stays closed. The same goes for the border
   between faces of different materials (§4.2), each of which displaces its own. Without `ucr:edgePixels`,
   displaced meshes share 16 million triangles, each getting between 16 thousand and 1 million.
+- **Playing the timeline:** a mesh that is cut by size, which every displaced one is, and gets other
+  points alone keeps how it was cut and how far its displacement goes (`HdUcrDicer`,
+  `HdUcrDisplacer`). Only its points and normals are made anew, in a block of their own, and the rest
+  is a frame that all its shapes share (`MeshDesc::frame`). It is cut anew when an edge has got 1.5
+  times too long for its parts. Displacement that reads the shape (positions, normals, tangents) runs
+  every time, and so does one along tangents. This is for viewports, from the second change of a mesh
+  on: with `enableInteractive` off, as `ucr` sets it, every frame is made from the start, so that a
+  final frame does not depend on those before it. Meshes whose faces have several materials, and
+  polygons with authored normals, are always made from the start. The render stat `reshapedMeshes`
+  counts the meshes this was done for. The lengths edges had count for later cuts too, or a tyre that
+  rolls would be cut anew in every frame.
+- **Evaluating** the surface is most of what is left of a frame. A regular face is one bicubic patch, and
+  so is most of an irregular one, in a few squares. Their Bezier points come from the cage by weights
+  that only depend on how it is connected; a cut that is kept keeps those (`Dicer::_FindSquares`).
+  OpenSubdiv evaluates the rest, next to irregular vertices.
+- **The scene** stays as it was when meshes got other points or normals and nothing else: they are put in
+  the place of those before (`HdUcrSceneObserver::_PatchMeshes`), and no material, light or texture is
+  read again.
+- **Measured:** a stage with 53 displaced meshes of 9 million triangles together plays at 72 ms a frame on
+  an M5 Pro, where it took 355 ms (`latency_test --play`, 1280×720, in turn, with other programs taking much
+  of the processor; 49 ms when they took less). About 12 ms each of that are the refits and the image.
 - **Limits:** a mesh is refined to 16 million triangles at most, with a warning. Displacement is in
   the mesh's own space, as copies share it. Implicit spheres are refined from Hydra's coarse cage, as
   Storm's are, so they end a little smaller than the true sphere.
@@ -578,7 +599,10 @@ Known limits: the first start compiles for about 35 s.
   scene and per point instancer. Static content built with `PreferFastIntersection` and
   compacted; animated content built for fast refit. On M5, keep small dynamic objects as
   separate instances rather than merging them (Apple, 2025).
-- Deforming meshes refit every frame and are rebuilt when the oldest full build is stale
+- Deforming meshes whose cut is kept (§4.4) refit in place. After 48 refits a mesh is due to be built
+  again, the most refitted first, up to half a million triangles a frame, at least one mesh. That is
+  in the same submission as the refits, and the mesh is compacted with the next frame's. Other
+  meshes that deform, and those with several shapes while the shutter is open, are built every frame.
   Many builds batched in one encoder with rotating scratch buffers.
 - **Per-primitive data** in the acceleration structure (material id, index of the triangle's
   attributes): Apple measured 10-16% from removing those dependent loads.
@@ -1226,7 +1250,7 @@ image. `denoise_hard`'s first image, of one sample with noisy guides, is the wea
 One sample per pixel leaves noise where normals turn within a pixel or two (the bevels of Kitchen
 Set). What is seen through glass, or in a mirror by way of another, is blurred while moving: a mirror
 gives the upscaler only what it shows itself. Deforming meshes rebuild their acceleration structure
-rather than refit it.
+rather than refit it, but for those cut by size on Metal (§4.4, §6).
 
 ---
 
@@ -1363,7 +1387,7 @@ and `ucr:fireflyReweight` adds asymptotically unbiased 5-cascade Zirr et al. fir
 | | **State 2026-12-18:** material compiler to OpenPBR slots and bytecode with host folding through the kernel's own interpreter (§8.1); open_pbr, standard_surface (MaterialX translation graph) and UsdPreviewSurface; 668 of the 678 stdlib/pbrlib/cmlib nodedefs with value outputs compile (missing: bump, heighttonormal, hextiled image and normal map, flake2d/3d, hair helpers); MaterialX noise ported from its GLSL and matching Storm to 0.2 / 255; textures through Hio with sRGB/raw/auto and MaterialX address modes, bindless on Metal; all mesh primvars; Adobe's OpenPBR BSDF with function-constant specialisation, volumes, thin walls and stochastic cut-outs. `m1_features` 3.2-3.5 ms per sample (M1: 1.06), Kitchen Set 6.5 ms at 1280×934. Open: MSL generation per material, MaterialX example suite against MaterialXView, texture filtering by ray footprint, the wavefront driver for the BSDF's register pressure | |
 | M3 | All lights (rect, disk, sphere, cylinder, IES, emissive meshes), light tree, light linking, ordered environment sampling, OpenQMC | Equal-noise comparison with Cycles Metal on the benchmark scenes. **Done, §13.1** |
 | M4 | Interactive: MetalFX denoised upscaler, resolution scaling, background specialisation, binary archives, edit latency budgets | Budgets in §11 met and in tests |
-| | **State 2026-12-19:** done as §11.1 describes, numbers in §11.2, checked by `latency_test` and `interactive_test`. Open: primary surface replacement, refitting deforming meshes, GPU handoff of the colour buffer (it is still copied) | |
+| | **State 2026-12-19:** done as §11.1 describes, numbers in §11.2, checked by `latency_test` and `interactive_test`. Open: primary surface replacement, refitting deforming meshes that are not cut by size (§4.4) and on OptiX, GPU handoff of the colour buffer (it is still copied) | |
 | M5 | Final frame: adaptive sampling with a stopping rule that does not darken the image, OIDN, LPE AOVs, Cryptomatte, multi-part EXR, RenderSettings/products, `ucr` CLI | usdcc Final Render writes a full multi-part EXR |
 | | **State 2026-12-19:** done as §7.3 and §9 describe: light path expressions, light groups, Cryptomatte, OIDN, regions, the `ucr` command and multi-part EXR, checked by `lpe_test`, `aov_test` and `exr_test`. usdcc Final Render writes the same file through its own queue, whole or in tiles, with changes to usdcc that are not merged yet: its depth, normals and ids match `ucr`'s bit for bit. Open: compacting stopped pixels, denoising guides through mirrors, one denoise over a tiled image (each tile is denoised alone), a product's `dataWindowNDC` in usdcc | |
 | M6 | Curves, points, displacement (subdivision is in, §4.4) and adaptive refinement, motion blur, volumes | Feature parity with hdCycles for common production scenes |

@@ -138,6 +138,7 @@ public:
         int backgroundWork = 0;  // pipelines and upscalers still being made
         int64_t meshes = 0;      // distinct ones: prims with the same geometry share one
         int64_t geometryBytes = 0;
+        int reshaped = 0;  // meshes given another shape, cut and displaced as they were
         std::shared_ptr<const VtDictionary> aovMetadata;  // null without any
         double denoiseMs = 0.0;
         uint32_t denoisedSamples = 0;  // of the denoised image that is shown; 0 without one
@@ -154,7 +155,7 @@ public:
     // The scene as of now, rebuilt if the scene index changed.
     std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex, bool named = false,
                                                    HdUcrShutter const& shutter = {}, HdUcrView const& view = {},
-                                                   std::string const& workingColorSpace = {});
+                                                   std::string const& workingColorSpace = {}, bool live = false);
     // Current frame number (ucr:frame override if set, else scene globals currentFrame).
     float GetCurrentFrame();
     // Active scene-linear working color space (ucr:renderingColorSpace override, else active

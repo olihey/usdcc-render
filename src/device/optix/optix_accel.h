@@ -39,7 +39,8 @@ struct MeshGeometry
 {
     std::shared_ptr<const MeshDesc> desc;
     Buffer block;     // MeshDesc::block, copied whole: its arrays keep their places in it
-    Buffer primvars;  // the UcrPrimvarGpu of each, pointing into block
+    std::shared_ptr<Buffer> frame;  // and the block of MeshDesc::frame, which the shapes of a mesh share
+    Buffer primvars;  // the UcrPrimvarGpu of each, pointing into those
     Buffer vertices;  // what OptiX builds spheres and straight curves from
     Buffer gas;
     OptixTraversableHandle handle = 0;  // 0 when there is nothing to hit
@@ -49,11 +50,15 @@ struct MeshGeometry
     template <typename T>
     const T* device(const T* host) const
     {
-        const char* base = static_cast<const char*>(desc->block);
         const char* at = reinterpret_cast<const char*>(host);
-        if (!host || !base || at < base || at >= base + desc->blockSize)
-            return nullptr;
-        return devicePointer<const T>(block.ptr() + CUdeviceptr(at - base));
+        const auto in = [&](const MeshDesc& mesh, const Buffer& on) -> const T* {
+            const char* base = static_cast<const char*>(mesh.block);
+            if (!host || !base || at < base || at >= base + mesh.blockSize)
+                return nullptr;
+            return devicePointer<const T>(on.ptr() + CUdeviceptr(at - base));
+        };
+        const T* found = in(*desc, block);
+        return !found && frame ? in(*desc->frame, *frame) : found;
     }
     // meshRecord with the GPU's pointers.
     UcrMeshGpu record() const;

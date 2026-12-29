@@ -143,6 +143,7 @@ struct MeshEntry
 {
     std::shared_ptr<const MeshDesc> desc;
     id<MTLBuffer> data = nil;          // the mesh's block, in place
+    id<MTLBuffer> frame = nil;         // and its frame's, which the shapes of a mesh that deforms share
     id<MTLBuffer> primvarTable = nil;  // UcrPrimvarGpu per primvar, pointing into data
     // Of a mesh that changes shape, where each key's vertices or control points are, then its radii.
     id<MTLBuffer> keyTable = nil;
@@ -151,10 +152,18 @@ struct MeshEntry
     template <class T>
     uint64_t address(const ArrayView<T>& array) const
     {
-        return data.gpuAddress + uint64_t(reinterpret_cast<const char*>(array.data()) -
-                                          static_cast<const char*>(desc->block));
+        const char* const at = reinterpret_cast<const char*>(array.data());
+        const char* const own = static_cast<const char*>(desc->block);
+        if (desc->frame && (at < own || at >= own + desc->blockSize))
+            return frame.gpuAddress + uint64_t(at - static_cast<const char*>(desc->frame->block));
+        return data.gpuAddress + uint64_t(at - own);
     }
     id<MTLAccelerationStructure> blas = nil;
+    uint32_t refits = 0;     // of blas since it was built
+    uint64_t compacted = 0;  // the size blas could have; 0 once it has it, or when that is not known
+
+    // Whether blas can follow the mesh to another shape. Not one that changes shape within a frame.
+    bool refittable() const { return desc->frame && desc->keys == 1; }
 };
 
 API_AVAILABLE(macos(26.0))
@@ -264,10 +273,20 @@ struct API_AVAILABLE(macos(26.0)) MeshBuild
     MeshEntry entry;
     MTL4PrimitiveAccelerationStructureDescriptor* descriptor = nil;
     id<MTLBuffer> scratch = nil;
+    size_t scratchBytes = 0;
+    bool refit = false;                         // of what another shape had, rather than a build
+    id<MTLAccelerationStructure> loose = nil;  // that, when it is yet to be compacted into entry.blas
 };
 
 // Acceleration structures and scratch memory built at a time.
 constexpr size_t kMeshBatchBytes = size_t(256) << 20;
+
+// A structure that is refitted keeps its tree, which suits the mesh less the further that goes from the
+// shape it was built for. In every scene those refitted most are built again, once they have been this
+// often, up to so many triangles.
+constexpr uint32_t kMostRefits = 48;
+constexpr size_t kRebuiltTriangles = size_t(1) << 19;
+constexpr size_t kSmallMeshBytes = size_t(4) << 20;
 
 class API_AVAILABLE(macos(26.0)) MetalDevice final : public Device
 {
@@ -292,7 +311,7 @@ public:
     {
         size_t bytes = 0;
         for (const auto& entry : _meshes)
-            bytes += entry.second.data.length + entry.second.primvarTable.length + entry.second.blas.size;
+            bytes += entry.second.data.length + entry.second.frame.length + entry.second.primvarTable.length + entry.second.blas.size;
         return bytes;
     }
     bool prepareInteractive(int width, int height, float scale) override;
@@ -306,7 +325,10 @@ private:
                              size_t minLength = 16);
     bool buildScene();
     bool buildMeshes(const SceneDesc& scene);
-    bool prepareMesh(const std::shared_ptr<const MeshDesc>& mesh, MeshBuild* build);
+    // before is what there is of another shape of the mesh, null for none. Its structure is kept to be
+    // refitted, or not to be, as again says.
+    bool prepareMesh(const std::shared_ptr<const MeshDesc>& mesh, MeshEntry* before, bool again, MeshBuild* build);
+    bool buildDeformed(std::vector<MeshBuild>& builds);
     bool buildBatch(std::vector<MeshBuild>& batch);
     bool buildInstances(const SceneDesc& scene);
     bool buildTextures(const SceneDesc& scene);
@@ -823,23 +845,62 @@ bool MetalDevice::buildTextures(const SceneDesc& scene)
 
 bool MetalDevice::buildMeshes(const SceneDesc& scene)
 {
-    // Drop what the scene no longer has.
+    // Drop what the scene no longer has. Of meshes that deform, other shapes come in its place.
     std::unordered_set<const MeshDesc*> wanted;
     for (const auto& mesh : scene.meshes)
         wanted.insert(mesh.get());
+    std::unordered_map<const MeshDesc*, MeshEntry> shapes;  // by their frame
     for (auto it = _meshes.begin(); it != _meshes.end();)
-        it = wanted.count(it->first) ? std::next(it) : _meshes.erase(it);
+    {
+        if (wanted.count(it->first))
+        {
+            ++it;
+            continue;
+        }
+        if (it->second.desc->frame)
+            shapes.emplace(it->second.desc->frame.get(), std::move(it->second));
+        it = _meshes.erase(it);
+    }
+    std::vector<const MeshEntry*> worn;
+    for (const auto& [frame, entry] : shapes)
+        if (entry.refits >= kMostRefits)
+            worn.push_back(&entry);
+    std::sort(worn.begin(), worn.end(), [](const MeshEntry* x, const MeshEntry* y) { return x->refits > y->refits; });
+    std::unordered_set<const MeshDesc*> again;  // frames
+    size_t rebuilt = 0;
+    for (const MeshEntry* entry : worn)
+    {
+        // At least one, however large.
+        if (!again.empty() && rebuilt + entry->desc->triangleCount() > kRebuiltTriangles)
+            break;
+        rebuilt += entry->desc->triangleCount();
+        again.insert(entry->desc->frame.get());
+    }
 
     // Acceleration structures for the new ones, in batches: what a batch builds takes about twice
     // the memory that is left of it, and its scratch memory on top.
-    std::vector<MeshBuild> batch;
-    size_t batchBytes = 0;
+    std::vector<MeshBuild> batch, deformed;
+    size_t batchBytes = 0, besideBytes = 0;
     for (const auto& mesh : scene.meshes)
     {
         if (_meshes.count(mesh.get()))
             continue;
         MeshBuild build;
-        if (!prepareMesh(mesh, &build))
+        const auto before = shapes.find(mesh->frame.get());
+        if (!prepareMesh(mesh, before == shapes.end() ? nullptr : &before->second, again.count(mesh->frame.get()) > 0, &build))
+            return false;
+        // Those that deform are built beside the refits, unless there is much of them, as at first. And while
+        // some do, small ones, which are then not compacted.
+        const size_t bytes = build.entry.blas.size + build.scratchBytes;
+        const bool small = !shapes.empty() && mesh->keys == 1 && bytes < kSmallMeshBytes;
+        if (build.refit || ((build.entry.refittable() || small) && besideBytes + bytes < kMeshBatchBytes))
+        {
+            besideBytes += build.refit ? 0 : bytes;
+            deformed.push_back(std::move(build));
+            continue;
+        }
+        build.scratch = [_device newBufferWithLength:build.scratchBytes options:MTLResourceStorageModePrivate];
+        if (!build.scratch)
             return false;
         batchBytes += build.entry.blas.size + build.scratch.length;
         batch.push_back(std::move(build));
@@ -851,22 +912,27 @@ bool MetalDevice::buildMeshes(const SceneDesc& scene)
             batchBytes = 0;
         }
     }
-    return batch.empty() || buildBatch(batch);
+    return (batch.empty() || buildBatch(batch)) && (deformed.empty() || buildDeformed(deformed));
 }
 
-bool MetalDevice::prepareMesh(const std::shared_ptr<const MeshDesc>& mesh, MeshBuild* build)
+bool MetalDevice::prepareMesh(const std::shared_ptr<const MeshDesc>& mesh, MeshEntry* before, bool again, MeshBuild* build)
 {
     MeshEntry& entry = build->entry;
     entry.desc = mesh;
     // The buffer keeps the mesh alive: it is the mesh's memory.
-    std::shared_ptr<const MeshDesc> owner = mesh;
-    entry.data = [_device newBufferWithBytesNoCopy:mesh->block
-                                            length:mesh->blockSize
-                                           options:MTLResourceStorageModeShared
-                                       deallocator:^(void*, NSUInteger) { (void)owner; }];
-    if (!entry.data)
+    const auto inPlace = [this](std::shared_ptr<const MeshDesc> owner) {
+        id<MTLBuffer> buffer = [_device newBufferWithBytesNoCopy:owner->block
+                                                          length:owner->blockSize
+                                                         options:MTLResourceStorageModeShared
+                                                     deallocator:^(void*, NSUInteger) { (void)owner; }];
+        buffer.label = @"mesh";
+        return buffer;
+    };
+    entry.data = inPlace(mesh);
+    if (mesh->frame)
+        entry.frame = before ? before->frame : inPlace(mesh->frame);
+    if (!entry.data || (mesh->frame && !entry.frame))
         return false;
-    entry.data.label = @"mesh";
 
     std::vector<UcrPrimvarGpu> table;
     for (const MeshDesc::Primvar& pv : mesh->primvars)
@@ -884,6 +950,8 @@ bool MetalDevice::prepareMesh(const std::shared_ptr<const MeshDesc>& mesh, MeshB
         return false;
 
     build->descriptor = [MTL4PrimitiveAccelerationStructureDescriptor new];
+    if (entry.refittable())
+        build->descriptor.usage = MTLAccelerationStructureUsageRefit;
     if (mesh->keys > 1)
     {
         entry.keyTable = makeBuffer(nullptr, 2 * mesh->keys * sizeof(MTL4BufferRange), @"mesh keys");
@@ -898,10 +966,22 @@ bool MetalDevice::prepareMesh(const std::shared_ptr<const MeshDesc>& mesh, MeshB
             @[mesh->isCurves() ? curveGeometry(entry) : triangleGeometry(entry)];
     const MTLAccelerationStructureSizes sizes =
         [_device accelerationStructureSizesWithDescriptor:build->descriptor];
+    if (before && !again && entry.refittable())
+    {
+        entry.blas = before->blas;
+        entry.refits = before->refits + 1;
+        build->refit = true;
+        build->scratchBytes = std::max<NSUInteger>(sizes.refitScratchBufferSize, 16);
+        if (before->compacted > 0 && before->compacted < entry.blas.size)
+        {
+            build->loose = entry.blas;
+            entry.blas = [_device newAccelerationStructureWithSize:before->compacted];
+        }
+        return entry.blas != nil;
+    }
     entry.blas = [_device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
-    build->scratch = [_device newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 16)
-                                          options:MTLResourceStorageModePrivate];
-    return entry.blas && build->scratch;
+    build->scratchBytes = std::max<NSUInteger>(sizes.buildScratchBufferSize, 16);
+    return entry.blas != nil;
 }
 
 // Builds the structures of a batch, then copies them to ones of the size they need, about half.
@@ -917,6 +997,8 @@ bool MetalDevice::buildBatch(std::vector<MeshBuild>& batch)
         for (const MeshBuild& build : batch)
         {
             [_residency addAllocation:build.entry.data];
+            if (build.entry.frame)
+                [_residency addAllocation:build.entry.frame];
             if (build.entry.keyTable)
                 [_residency addAllocation:build.entry.keyTable];
             [_residency addAllocation:build.entry.blas];
@@ -981,6 +1063,91 @@ bool MetalDevice::buildBatch(std::vector<MeshBuild>& batch)
             return false;
         for (MeshBuild& build : batch)
             _meshes.emplace(build.entry.desc.get(), build.entry);
+        return true;
+    }
+}
+
+// Gives the structures of meshes that deform the shapes these have now, all in one submission. What is built
+// rather than refitted is compacted the next time, as its size is only known afterwards.
+bool MetalDevice::buildDeformed(std::vector<MeshBuild>& builds)
+{
+    @autoreleasepool
+    {
+        constexpr size_t kAlignment = 256;
+        const auto aligned = [](size_t bytes) { return (bytes + kAlignment - 1) / kAlignment * kAlignment; };
+        size_t bytes = 0;
+        for (const MeshBuild& build : builds)
+            bytes += aligned(build.scratchBytes);
+        id<MTLBuffer> scratch = [_device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> sizes = makeBuffer(nullptr, builds.size() * sizeof(uint64_t), @"compacted sizes");
+        if (!scratch || !sizes)
+            return false;
+        [_residency addAllocation:scratch];
+        [_residency addAllocation:sizes];
+        for (const MeshBuild& build : builds)
+        {
+            [_residency addAllocation:build.entry.data];
+            if (build.entry.frame)
+                [_residency addAllocation:build.entry.frame];
+            [_residency addAllocation:build.entry.blas];
+        }
+        [_residency commit];
+        const std::vector<MeshBuild>* all = &builds;
+        const bool ok = submit(^(id<MTL4ComputeCommandEncoder> encoder) {
+            // At the same time all but the refits of what is compacted first.
+            uint64_t at = scratch.gpuAddress;
+            std::vector<uint64_t> scratchOf;
+            for (const MeshBuild& build : *all)
+            {
+                scratchOf.push_back(at);
+                at += aligned(build.scratchBytes);
+            }
+            const auto refit = [&](size_t i) {
+                const MeshBuild& build = (*all)[i];
+                [encoder refitAccelerationStructure:build.entry.blas
+                                         descriptor:build.descriptor
+                                        destination:nil
+                                      scratchBuffer:MTL4BufferRangeMake(scratchOf[i], build.scratchBytes)];
+            };
+            bool again = false;
+            for (size_t i = 0; i < all->size(); ++i)
+            {
+                const MeshBuild& build = (*all)[i];
+                again = again || build.loose || !build.refit;
+                if (build.loose)
+                    [encoder copyAndCompactAccelerationStructure:build.loose toAccelerationStructure:build.entry.blas];
+                else if (build.refit)
+                    refit(i);
+                else
+                    [encoder buildAccelerationStructure:build.entry.blas
+                                             descriptor:build.descriptor
+                                          scratchBuffer:MTL4BufferRangeMake(scratchOf[i], build.scratchBytes)];
+            }
+            if (!again)
+                return;
+            [encoder barrierAfterEncoderStages:MTLStageAccelerationStructure
+                           beforeEncoderStages:MTLStageAccelerationStructure
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+            for (size_t i = 0; i < all->size(); ++i)
+                if ((*all)[i].loose)
+                    refit(i);
+                else if (!(*all)[i].refit)
+                    [encoder writeCompactedAccelerationStructureSize:(*all)[i].entry.blas
+                                                            toBuffer:MTL4BufferRangeMake(
+                                                                         sizes.gpuAddress + i * sizeof(uint64_t),
+                                                                         sizeof(uint64_t))];
+        });
+        [_residency removeAllocation:scratch];
+        [_residency removeAllocation:sizes];
+        [_residency commit];
+        if (!ok)
+            return false;
+        for (size_t i = 0; i < builds.size(); ++i)
+        {
+            if (!builds[i].refit)
+                builds[i].entry.compacted = static_cast<const uint64_t*>(sizes.contents)[i];
+            _meshes.emplace(builds[i].entry.desc.get(), builds[i].entry);
+        }
         return true;
     }
 }
@@ -1399,6 +1566,7 @@ void MetalDevice::updateResidency()
     for (const auto& entry : _meshes)
     {
         add(entry.second.data);
+        add(entry.second.frame);
         add(entry.second.primvarTable);
         add(entry.second.blas);
     }
