@@ -17,7 +17,7 @@ fixes made after that check.
 **The second check.** All probes were rendered again with a build of 95ea12a, which is main less its
 last commit (#39). That commit changes the CPU kernels and nothing in `src/hydra` or `src/core`, and
 its images are byte for byte the ones before it. The 24 commits since the first check closed two
-gaps and left the others as they were. The check found one more, and that and six others were
+gaps and left the others as they were. The check found one more, and that and seven others were
 closed right after it:
 
 | Was | Now | By |
@@ -31,6 +31,7 @@ closed right after it:
 | A mesh with `MeshLightAPI` neither glowed nor lit | It emits the light's radiance, by its `materialSyncMode` | `_LightMaterial`, `NetworkDesc::light`, `light_test` |
 | A camera's exposure was ignored | The image and its light path AOVs are scaled by it | `UcrFrameParams::exposure`, `ucr:exposureCompensation`, `exposure_test` |
 | A rect light's `texture:file` was ignored: a plain light | Its radiance is its colour times the texture, the way round RenderMan has it | `ucr_light_texture`, `UCR_LIGHT_TEXTURED`, `light_test` |
+| A light's colour, the colour of its temperature and its texture were taken as values of the rendering colour space | Converted from the colour space the attribute, its prim or a prim above says, and from linear Rec.709 where none does | `ReadLightColors`, `LightEmission`, `light_test` |
 
 What they left open is in §3.1, §3.2, §3.3 and §5. The probes are not in the repository yet. Phase 0 puts
 them there as a test.
@@ -43,7 +44,7 @@ Size: S is a day or less, M a few days, L a week or more.
 
 | # | Gap | What happens now | Evidence | Size |
 |---|---|---|---|---|
-| 1 | Colour spaces of light colours and colour primvars | Taken as working-space values | Read | M |
+| 1 | Colour spaces of colour primvars (`displayColor`) | Taken as working-space values | Read | S-M |
 | 2 | `ShadowAPI` (`shadow:enable`, `:color`, `:distance`, `:falloff`) | Ignored | Rendered (enable, color) | M |
 | 3 | Dome light: formats other than lat-long, `DomeLight_1` `poleAxis` | Other formats read as lat-long with a warning; pole axis not verified | Read | S-M |
 | 4 | `MotionAPI` `motion:blurScale`, `motion:nonlinearSampleCount` | Not read | Read | S-M |
@@ -69,6 +70,9 @@ So that nobody checks it again:
   corner and instance: rendered, and in `display_color_test`.
 - **Mesh lights** in the three `materialSyncMode`s, normalized, instanced and edited: rendered,
   and in `light_test`.
+- **The colour spaces of lights**: a colour's own, its prim's and that of a prim above, an encoded
+  colour, the colour of a temperature, and textures of rect lights and domes, with linear Rec.709
+  and with ACEScg as rendering colour space, also once said later: in `light_test`.
 - **A rect light's `texture:file`**, the way round RenderMan has it, with the light's colour,
   normalized, instanced and set later: rendered, and in `light_test`.
 - **A camera's exposure**, by `exposure` and by `exposure:iso`, `:time`, `:fStop` and
@@ -189,8 +193,6 @@ has the image mirrored in X: it is not the reference for this. Open:
   is noisy. The dome's importance map (`core/dome_map.h`) fits a rectangle as well.
 - **The finest level of the texture** is read wherever the light is: a fine pattern far away is
   noise that a coarser level would not have.
-- **Its colour space** is the file's own guess (8 bits as sRGB, floats as linear), as for domes:
-  gap 1.
 - **A UDIM set** is not read for a light: it keeps its colour.
 - **OptiX and Metal** have the change from the kernels they share with the CPU, and were not run
   with it.
@@ -253,23 +255,35 @@ split diopters. ARCHITECTURE.md §4.8 names the last three.
 
 ### 3.4 Colour
 
-**Light colours and colour primvars (1).** Material inputs and textures are converted to the working
-space (`ReadNetwork`, the texture loader). These are not:
+**Colour primvars (1).** Material inputs, textures and the colours of lights are converted to the
+rendering colour space. `displayColor` and other colour primvars are not: since 26.03
+`HdPrimvarSchema` carries a colour space and UsdImaging fills it from `UsdColorSpaceAPI`. With
+linear Rec.709 as rendering colour space and scenes authored in it, nothing is wrong. With ACEScg,
+which ARCHITECTURE.md §10 wants as the default, every unshaded prim is off.
 
-- A light's `color` (`LightEmission`).
-- The colour temperature: `UsdLuxBlackbodyTemperatureAsRgb` is taken as it comes.
-- `displayColor` and other colour primvars. Since 26.03 `HdPrimvarSchema` carries a colour space and
-  UsdImaging fills it from `UsdColorSpaceAPI`.
-
-With `lin_rec709_scene` as working space and scenes authored in it, nothing is wrong. With ACEScg,
-which ARCHITECTURE.md §10 wants as the default, every light and every unshaded prim is off.
-
-- **Use:** `GfColorSpace` as the texture loader does, at the three places above.
-- **Not verified:** whether a light's parameters arrive with a colour space as primvars do.
+- **Use:** `HdUcrConvertColor` where `_DisplayMaterial` reads the colours.
 - **Not covered:** `ColorSpaceDefinitionAPI`, a stage's own colour spaces. `HdUcrResolveColorSpace`
   knows `GfColorSpace`'s names only.
 
-hdPrman's rendering and display colour space scene index plugins (26.08) are the model to read.
+**Light colours: what is left.** A light's colour, the colour of its temperature and the textures of
+domes and rect lights are in the rendering colour space now (`ReadLightColors`, `LightEmission`,
+ARCHITECTURE.md §7.2). Hydra has a light's colour spaces on the parameters of the prim's network
+that ends in a light, not in its light data source. hdPrman's rendering colour space scene index
+plugin (26.08) was read for what a colour that says nothing is: linear Rec.709. Open:
+
+- **A material's colour that says nothing** is taken as one of the rendering colour space
+  (`ReadNetwork`), a light's as one of linear Rec.709. With another rendering colour space the two
+  disagree; hdPrman takes both as linear Rec.709.
+- **A temperature and a tinted colour of another colour space** are multiplied in the rendering
+  colour space, as UsdLux says. hdPrman multiplies them in the colour's own.
+- **Luminance** is by Rec.709's weights whatever the rendering colour space: it weighs a light
+  among others and judges noise, and is not in the image.
+- **A colour space said on a prim above** after the first image was not tried; one said on the
+  colour itself is followed.
+- **Not compared by image** with RenderMan: `usdrecord`'s images of the two differ in brightness
+  and clip. The cases of `light_test` are against the published matrices between Rec.709 and ACEScg.
+- **OptiX and Metal** have the change from the scene observer they share with the CPU, and were not
+  run with it.
 
 ### 3.5 Motion
 
@@ -335,11 +349,12 @@ as two more that pass.
 lights, tet meshes, NURBS and the normals of skinned meshes. Not measured: whether Kitchen Set is
 as fast as before.
 
-**Phase 2: UsdLux and the camera.** Done: the camera's exposure and textured rect lights.
+**Phase 2: UsdLux and the camera.** Done: the camera's exposure, textured rect lights and the colour
+spaces of lights.
 
 | Item | Gap | Size |
 |---|---|---|
-| Colour spaces of lights and primvars | 1 | M |
+| Colour spaces of colour primvars | 1 | S-M |
 | `shadow:enable`, `shadow:distance`, `shadow:color` | 2 | M |
 | Dome formats, `poleAxis`, `treatAsPoint`, `treatAsLine` | 3, 9 | S-M |
 | `motion:blurScale`, `motion:nonlinearSampleCount` | 4 | S-M |
@@ -399,7 +414,8 @@ and deep output, which is why a `deepRaster` product is written flat.
 ## 7. To verify before starting
 
 1. What a `DomeLight_1` with `poleAxis` looks like in its data source (§3.2).
-2. Whether light parameters carry a colour space (§3.4).
+2. Answered: a light's parameters carry a colour space in its network, not in its light data
+   source (§3.4).
 3. Our UsdPreviewSurface opacity against the specification as revised in 26.05 and 26.08 (`opacity`,
    `opacityMode`, "presence"). MaterialX 1.39.5 changed its own definition for the same reason.
 4. OpenPBR 1.1.1 in MaterialX 1.39.5 against the BSDF we ship: metal edge tint without
