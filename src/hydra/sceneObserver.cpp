@@ -47,6 +47,7 @@
 #include <pxr/imaging/hd/categoriesSchema.h>
 #include <pxr/imaging/hd/dataSourceMaterialNetworkInterface.h>
 #include <pxr/imaging/hd/geomSubsetSchema.h>
+#include <pxr/imaging/hd/instanceCategoriesSchema.h>
 #include <pxr/imaging/hd/instancedBySchema.h>
 #include <pxr/imaging/hd/legacyDisplayStyleSchema.h>
 #include <pxr/imaging/hd/light.h>
@@ -193,6 +194,12 @@ bool PrimRenderable(HdContainerDataSourceHandle const& prim)
     const TfToken purpose =
         TypedValue<TfToken>(HdPurposeSchema::GetFromParent(prim).GetPurpose(), TfToken());
     return purpose != _tokens->guide && purpose != _tokens->proxy;
+}
+
+// The categories of light linking: a collection each, of those of the scene's lights, that has the prim in it.
+VtArray<TfToken> CategoryNames(HdCategoriesSchema schema)
+{
+    return schema ? schema.GetIncludedCategoryNames() : VtArray<TfToken>();
 }
 
 VtValue PrimvarValue(HdContainerDataSourceHandle const& prim, TfToken const& name,
@@ -1964,6 +1971,11 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
             _faceParts.erase(entry.primPath.GetParentPath());
             _dirty = true;
         }
+        // Another collection of a light or its shadows. Of a native instance only the prim it was hears of it.
+        if (std::any_of(entry.dirtyLocators.begin(), entry.dirtyLocators.end(), [](HdDataSourceLocator const& locator) {
+                return locator.HasPrefix(HdCategoriesSchema::GetDefaultLocator());
+            }))
+            _dirty = true;
         if (_dirty)
             continue;
         if (_volumePrims.count(entry.primPath))
@@ -2930,9 +2942,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         if (renderIndex)
             if (HdRprim const* rprim = renderIndex->GetRprim(path))
                 primId = rprim->GetPrimId();
-        VtArray<TfToken> categories;
-        if (HdCategoriesSchema schema = HdCategoriesSchema::GetFromParent(prim.dataSource))
-            categories = schema.GetIncludedCategoryNames();
+        const VtArray<TfToken> categories = CategoryNames(HdCategoriesSchema::GetFromParent(prim.dataSource));
 
         meshPrim.firstInstance = uint32_t(_building->instances.size());
         meshPrim.instanceCount = uint32_t(placements.size());
@@ -3022,7 +3032,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                 _building->instances.push_back(inst);
                 cameraHidden.push_back(placement.cameraHidden);
                 _building->hidesFromCamera = _building->hidesFromCamera || placement.cameraHidden;
-                instanceCategories.push_back(categories);
+                instanceCategories.push_back(placement.second == -1 ? categories : placement.categories);
             }
             _SetMotion(path, first, meshPrim.instanceCount);
         }
@@ -3781,11 +3791,15 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth, float time)
                 const bool cameraHidden = flagged(instancer.cameraHidden), matte = flagged(instancer.matte);
                 const GfVec3f* color = InstanceValue(instancer.colors, index);
                 const float* opacity = InstanceValue(instancer.opacities, index);
+                const VtArray<TfToken>& categories = size_t(index) < instancer.instanceCategories.size()
+                                                         ? instancer.instanceCategories[size_t(index)]
+                                                         : instancer.categories;
                 for (const Placement& outer : instancer.placements)
                 {
                     Placement placement{local * outer.first, index, outer.origin, outer.asset,
                                         outer.cameraHidden || cameraHidden, outer.matte || matte};
                     placement.display = outer.display;
+                    placement.categories = outer.second == -1 ? categories : outer.categories;
                     if (color)
                     {
                         placement.display.color = *color;
@@ -3910,6 +3924,15 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
             // Read where instances get their materials, which is at the frame's own time.
             ReadInstanceDisplay(prim.dataSource, _workingColorSpace, &data.colors, &data.opacities);
             _instanceDisplays[path] = InstanceDisplayHash(data.colors, data.opacities);
+
+            // Light linking names instances as they are in the stage, not what is in them. An instancer in
+            // another has a path no collection means, but which one of everything has in it.
+            data.categories = CategoryNames(HdCategoriesSchema::GetFromParent(prim.dataSource));
+            if (HdVectorDataSourceHandle values =
+                    HdInstanceCategoriesSchema::GetFromParent(prim.dataSource).GetCategoriesValues())
+                for (size_t i = 0; i < values->GetNumElements(); ++i)
+                    data.instanceCategories.push_back(
+                        CategoryNames(HdCategoriesSchema(HdContainerDataSource::Cast(values->GetElement(i)))));
         }
 
         HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(prim.dataSource);

@@ -384,6 +384,13 @@ void testTextures()
               "tex mtlx raw got " + fmt3(centerPixel(imgRaw)) + " exp " + fmt3(expRaw));
         check(near3(centerPixel(imgSrgb), expSrgb, 0.01f),
               "tex mtlx srgb_texture got " + fmt3(centerPixel(imgSrgb)) + " exp " + fmt3(expSrgb));
+        // sRGB by its other names, the first of them OpenUSD's own.
+        for (const char* name : {"srgb_rec709_scene", "srgb_rec709", "srgb", "sRGB", "srgb_display"})
+        {
+            const GfVec3f got = centerPixel(evalAtUv("clamp", "clamp", solidPng, name));
+            check(near3(got, expSrgb, 0.01f),
+                  std::string("tex mtlx ") + name + " got " + fmt3(got) + " exp " + fmt3(expSrgb));
+        }
 
         // UsdUVTexture: sourceColorSpace raw vs sRGB, scale/bias, and UsdTransform2d rotation=90.
         auto evalUsdTex = [&](const std::string& srcCs, const GfVec4f& scale, const GfVec4f& bias) {
