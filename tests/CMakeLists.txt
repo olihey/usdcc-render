@@ -567,6 +567,7 @@ if(UCR_ENABLE_OPTIX)
     endif()
     add_test(NAME optix_render_pass_test COMMAND render_pass_test)
     add_test(NAME optix_curves_test COMMAND curves_test)
+    add_test(NAME optix_shapes_test COMMAND shapes_test)
     add_test(NAME optix_motion_test COMMAND motion_test)
     add_test(NAME optix_dof_test COMMAND dof_test)
     add_test(NAME optix_light_test COMMAND light_test)
@@ -580,7 +581,7 @@ if(UCR_ENABLE_OPTIX)
     add_test(NAME optix_subdivision_test COMMAND subdivision_test)
     add_test(NAME optix_displacement_test COMMAND displacement_test)
     add_test(NAME optix_face_groups_test COMMAND face_groups_test)
-    set(_optix_tests optix_render_pass_test optix_curves_test optix_motion_test optix_dof_test optix_light_test optix_aov_test
+    set(_optix_tests optix_render_pass_test optix_curves_test optix_shapes_test optix_motion_test optix_dof_test optix_light_test optix_aov_test
         optix_bsdf_test optix_shading_env_test optix_lookdev_test optix_medium_test optix_exr_test optix_mesh_sharing_test
         optix_subdivision_test optix_displacement_test optix_face_groups_test)
     if(TARGET volume_test)
