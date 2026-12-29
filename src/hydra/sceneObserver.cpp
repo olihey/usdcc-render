@@ -58,6 +58,7 @@
 #include <pxr/imaging/hd/materialBindingsSchema.h>
 #include <pxr/imaging/hd/materialNetworkSchema.h>
 #include <pxr/imaging/hd/materialSchema.h>
+#include <pxr/imaging/hd/retainedDataSource.h>
 #include <pxr/imaging/hd/meshSchema.h>
 #include <pxr/imaging/hd/meshTopology.h>
 #include <pxr/imaging/hd/meshUtil.h>
@@ -83,6 +84,7 @@
 #include <pxr/imaging/pxOsd/tokens.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <cmath>
@@ -98,6 +100,10 @@ namespace {
 TF_DEFINE_PRIVATE_TOKENS(_tokens,
                          (displayColor)
                          (displayOpacity)
+                         (isLight)
+                         (materialSyncMode)
+                         (independent)
+                         (noMaterialResponse)
                          (mtlx)
                          (guide)
                          (proxy)
@@ -707,6 +713,104 @@ ucr::NetworkInput NodeInput(const char* node)
     input.upstreamNode = node;
     input.upstreamOutput = "out";
     return input;
+}
+
+// A mesh that is a light as well (UsdLux's MeshLightAPI). Its radiance is the light's colour, intensity
+// and exposure, over the mesh's area in the scene where it is normalized.
+struct MeshLight
+{
+    HdUcrSurfaceLight light;
+    bool normalize = false;
+};
+
+MeshLight ReadMeshLight(SdfPath const& path, HdContainerDataSourceHandle const& prim)
+{
+    MeshLight result;
+    HdContainerDataSourceHandle light = HdContainerDataSource::Cast(prim->Get(HdLightSchemaTokens->light));
+    float isLight = 0.0f;
+    if (!light || !ToFloat(SampledValue(light->Get(_tokens->isLight)), &isLight) || isLight == 0.0f)
+        return result;
+    // Hydra has the inputs of such a light as a network of the prim's own that ends in a light, where
+    // a light prim has them in its light data source: here they are made that.
+    std::vector<TfToken> names;
+    std::vector<HdDataSourceBaseHandle> values;
+    if (HdContainerDataSourceHandle network = HdMaterialSchema::GetFromParent(prim).GetMaterialNetwork().GetContainer())
+    {
+        HdDataSourceMaterialNetworkInterface interface(path, network, prim);
+        const auto terminal = interface.GetTerminalConnection(HdMaterialTerminalTokens->light);
+        if (terminal.first)
+            for (const TfToken& name : interface.GetAuthoredNodeParameterNames(terminal.second.upstreamNodeName))
+            {
+                names.push_back(name);
+                values.push_back(HdRetainedSampledDataSource::New(
+                    interface.GetNodeParameterValue(terminal.second.upstreamNodeName, name)));
+            }
+    }
+    const HdContainerDataSourceHandle inputs =
+        HdRetainedContainerDataSource::New(names.size(), names.data(), values.data());
+    result.light.on = true;
+    result.light.radiance = LightEmission(inputs);
+    for (int c = 0; c < 3; ++c)
+        result.light.radiance[c] = std::max(result.light.radiance[c], 0.0f);
+    float normalize = 0.0f;
+    ToFloat(SampledValue(inputs->Get(HdLightTokens->normalize)), &normalize);
+    result.normalize = normalize != 0.0f;
+    const VtValue sync = SampledValue(light->Get(_tokens->materialSyncMode));
+    const TfToken mode = sync.IsHolding<TfToken>() ? sync.UncheckedGet<TfToken>() : TfToken();
+    result.light.sync = mode == _tokens->independent          ? HdUcrSurfaceLight::Sync::Add
+                        : mode == _tokens->noMaterialResponse ? HdUcrSurfaceLight::Sync::Alone
+                                                              : HdUcrSurfaceLight::Sync::Tint;
+    return result;
+}
+
+// The area of a mesh's triangles where xform places it; 0 for curves and points.
+double MeshArea(ucr::MeshDesc const& mesh, GfMatrix4d const& xform)
+{
+    if (mesh.isCurves())
+        return 0.0;
+    const size_t vertices = mesh.vertexCount();
+    const auto at = [&](uint32_t vertex) {
+        const float* p = mesh.positions.data() + size_t(vertex) * 3;
+        return xform.Transform(GfVec3d(p[0], p[1], p[2]));
+    };
+    double area = 0.0;
+    for (size_t t = 0; t < mesh.triangleCount(); ++t)
+    {
+        const uint32_t* v = mesh.triangles.data() + t * 3;
+        if (v[0] >= vertices || v[1] >= vertices || v[2] >= vertices)
+            continue;
+        const GfVec3d p0 = at(v[0]);
+        area += 0.5 * GfCross(at(v[1]) - p0, at(v[2]) - p0).GetLength();
+    }
+    return area;
+}
+
+// How a transform stretches what it places: the products of its axes, which say what it does to areas.
+std::array<double, 6> Stretch(GfMatrix4d const& m)
+{
+    const GfVec3d x(m[0][0], m[0][1], m[0][2]), y(m[1][0], m[1][1], m[1][2]), z(m[2][0], m[2][1], m[2][2]);
+    return {GfDot(x, x), GfDot(y, y), GfDot(z, z), GfDot(x, y), GfDot(y, z), GfDot(z, x)};
+}
+
+// A surface's light in a network of its material, and in the name the material is kept by.
+void SetLight(HdUcrSurfaceLight const& light, ucr::NetworkDesc* network)
+{
+    if (!light.on)
+        return;
+    network->light = light.sync == HdUcrSurfaceLight::Sync::Add ? ucr::NetworkDesc::Light::Add
+                                                                 : ucr::NetworkDesc::Light::Tint;
+    for (int c = 0; c < 3; ++c)
+        network->lightRadiance[c] = light.radiance[c];
+}
+
+std::string LightKey(HdUcrSurfaceLight const& light)
+{
+    if (!light.on)
+        return {};
+    char key[96];
+    std::snprintf(key, sizeof(key), " light %d %.9g %.9g %.9g", int(light.sync), light.radiance[0], light.radiance[1],
+                  light.radiance[2]);
+    return key;
 }
 
 // How often a mesh is to be refined: the display style's level (an application's complexity), for
@@ -1714,7 +1818,9 @@ void HdUcrSceneObserver::PrimsDirtied(const HdSceneIndexBase&, const DirtiedPrim
     // Everything else a mesh prim is read for, but its place.
     static const HdDataSourceLocatorSet otherMeshLocators = {
         HdMaterialBindingsSchema::GetDefaultLocator(), HdCategoriesSchema::GetDefaultLocator(),
-        HdInstancedBySchema::GetDefaultLocator(), HdDataSourceLocator(HdUcrRenderPassTokens->ucrRenderPass)};
+        HdInstancedBySchema::GetDefaultLocator(), HdDataSourceLocator(HdUcrRenderPassTokens->ucrRenderPass),
+        // A mesh that is a light: that it is one, and the light's inputs, which are a network of the prim's.
+        HdLightSchema::GetDefaultLocator(), HdMaterialSchema::GetDefaultLocator()};
     static const HdDataSourceLocatorSet instancerLocators = {
         HdInstancerTopologySchema::GetDefaultLocator(), HdVisibilitySchema::GetDefaultLocator(),
         HdInstancedBySchema::GetDefaultLocator(), HdDataSourceLocator(HdUcrRenderPassTokens->ucrRenderPass)};
@@ -1994,6 +2100,10 @@ bool HdUcrSceneObserver::_PatchMeshes(bool* emittersChanged)
 {
     std::vector<std::pair<SdfPath, HdSceneIndexPrim>> prims;
     std::vector<size_t> toHash;
+    // A normalized mesh light of another shape has another area, and so another radiance: read again.
+    if (std::any_of(_deformedMeshes.begin(), _deformedMeshes.end(),
+                    [&](SdfPath const& path) { return _normalizedLights.count(path) > 0; }))
+        return false;
     for (const SdfPath& path : _deformedMeshes)
     {
         if (!_meshPrims.at(path).shown)
@@ -2054,6 +2164,22 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
     bool emittersChanged = false;
 
     _ClearPlacements();
+    // A normalized mesh light that is another size where it is now has another radiance: read again.
+    for (const auto& [path, stretches] : _normalizedLights)
+    {
+        if (!_movedMeshes.count(path) && !_InstancerMoved(path, 0))
+            continue;
+        const std::vector<Placement>& placements = _Placements(path, 0);
+        if (placements.size() != stretches.size())
+            return false;
+        for (size_t i = 0; i < placements.size(); ++i)
+        {
+            const std::array<double, 6> now = Stretch(placements[i].first);
+            for (size_t k = 0; k < now.size(); ++k)
+                if (std::abs(now[k] - stretches[i][k]) > 1e-6 * std::max(1.0, std::abs(stretches[i][k])))
+                    return false;
+        }
+    }
     for (const SdfPath& path : _movedMeshes)
     {
         const MeshPrim& mesh = _meshPrims.at(path);
@@ -2121,8 +2247,9 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
         }
         const auto found = _materialIndices.find(path.GetString());
         UcrMaterialGpu material = ucr::defaultMaterial();
-        // One that had no network the compiler reads: its prims have materials of their own.
-        if (found == _materialIndices.end() || !_CompileMaterial(path, &material))
+        // One that had no network the compiler reads: its prims have materials of their own. So have
+        // mesh lights, of every material.
+        if (found == _materialIndices.end() || _lightMaterialPrims.count(path) || !_CompileMaterial(path, &material))
             return false;
         UcrMaterialGpu& old = _building->materials[found->second];
         emittersChanged = emittersChanged || emissive(old) || emissive(material);
@@ -2425,7 +2552,8 @@ void HdUcrSceneObserver::_FinishLights()
     }
     // Lights the render pass hides count as not there, as those it prunes do; hidden in the stage
     // they leave it dark.
-    const bool unlit = std::all_of(_lightPrims.begin(), _lightPrims.end(), [&](SdfPath const& path) {
+    // A mesh that is a light is one as well, whatever it gives.
+    const bool unlit = !_hasMeshLights && std::all_of(_lightPrims.begin(), _lightPrims.end(), [&](SdfPath const& path) {
         return PassFlag(_sceneIndex->GetPrim(path).dataSource, HdUcrRenderPassTokens->hidden);
     });
     if (unlit)
@@ -2537,6 +2665,9 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _instancerPrims.clear();
     _instancedBy.clear();
     _instanceDisplays.clear();
+    _lightMaterialPrims.clear();
+    _normalizedLights.clear();
+    _hasMeshLights = false;
     _materialPrims.clear();
     _volumePaths.clear();
     _volumePrims.clear();
@@ -2678,6 +2809,31 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         meshPrim.instanced = placements.size() != 1 || placements[0].second != -1;
         const std::string asset = _named ? _AssetName(path) : std::string();
         const std::vector<SdfPath> materials = _PartMaterials(path, prim);
+        // A mesh that is a light: what it emits is in its instances' materials. Normalized, its radiance is
+        // over the area of all its parts where the instance is, the same for instances of one size.
+        const MeshLight meshLight = ReadMeshLight(path, prim.dataSource);
+        _hasMeshLights = _hasMeshLights || meshLight.light.on;
+        std::vector<GfVec3f> radiances(meshLight.light.on ? placements.size() : 0, meshLight.light.radiance);
+        if (meshLight.light.on && meshLight.normalize)
+        {
+            std::map<std::array<double, 6>, double> areas;  // by how the instance stretches the mesh
+            std::vector<std::array<double, 6>>& stretches = _normalizedLights[path];
+            for (size_t i = 0; i < placements.size(); ++i)
+            {
+                const std::array<double, 6> stretch = Stretch(placements[i].first);
+                stretches.push_back(stretch);
+                auto known = areas.find(stretch);
+                if (known == areas.end())
+                {
+                    double area = 0.0;
+                    for (const auto& [part, mesh] : meshes)
+                        area += MeshArea(*mesh, placements[i].first);
+                    known = areas.emplace(stretch, area).first;
+                }
+                if (known->second > 0.0)
+                    radiances[i] /= float(known->second);
+            }
+        }
         for (const auto& [part, mesh] : meshes)
         {
             const auto [found, added] = _meshIndices.emplace(mesh.get(), uint32_t(_building->meshes.size()));
@@ -2685,10 +2841,12 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                 _building->meshes.push_back(mesh);
             const uint32_t meshIndex = found->second;
             const SdfPath& materialPath = materials[part];
-            bool displayed = false;
-            const uint32_t material = _Material(materialPath, prim.dataSource, &displayed);
+            // A light's material is made for each radiance below, from the prim's own or the display one.
+            bool displayed = meshLight.light.on;
+            const uint32_t material = meshLight.light.on ? 0u : _Material(materialPath, prim.dataSource, &displayed);
             // What the prim says of its colour and opacity goes before what is said for its instances.
             const HdUcrDisplayStyle own = displayed ? ReadDisplayStyle(prim.dataSource) : HdUcrDisplayStyle();
+            size_t placed = 0;
             // A material the compiler cannot read still names its prims.
             const uint32_t materialId =
                 _named && !materialPath.IsEmpty()
@@ -2710,15 +2868,20 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                 inst.material = material;
                 const bool color = placement.display.hasColor && !own.hasColor;
                 const bool opacity = placement.display.hasOpacity && !own.hasOpacity;
-                if (displayed && (color || opacity))
+                HdUcrDisplayStyle style = own;
+                if (color)
+                    style.color = placement.display.color;
+                if (opacity)
+                    style.opacity = placement.display.opacity;
+                if (meshLight.light.on)
                 {
-                    HdUcrDisplayStyle style = own;
-                    if (color)
-                        style.color = placement.display.color;
-                    if (opacity)
-                        style.opacity = placement.display.opacity;
-                    inst.material = _DisplayMaterial(style);
+                    HdUcrSurfaceLight light = meshLight.light;
+                    light.radiance = radiances[placed];
+                    inst.material = _LightMaterial(materialPath, style, light);
                 }
+                else if (displayed && (color || opacity))
+                    inst.material = _DisplayMaterial(style);
+                ++placed;
                 inst.primId = primId;
                 inst.instanceId = placement.second;
                 const double* m = placement.first.data();
@@ -3748,7 +3911,8 @@ const HdUcrSceneObserver::MeshParts& HdUcrSceneObserver::_Mesh(SdfPath const& pa
     return _meshCache[path] = std::move(meshes);
 }
 
-bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material)
+bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material,
+                                          HdUcrSurfaceLight const& light)
 {
     const HdSceneIndexPrim prim = _sceneIndex->GetPrim(materialPath);
     if (!prim.dataSource)
@@ -3762,7 +3926,8 @@ bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMateri
     HdDataSourceMaterialNetworkInterface interface(materialPath, container, prim.dataSource);
     if (!ReadNetwork(interface, HdMaterialTerminalTokens->surface, &desc, _workingColorSpace))
         return false;
-    return _CompileNetwork(desc, materialPath.GetString(), material);
+    SetLight(light, &desc);
+    return _CompileNetwork(desc, materialPath.GetString() + LightKey(light), material);
 }
 
 bool HdUcrSceneObserver::_CompileNetwork(ucr::NetworkDesc const& desc, std::string const& name,
@@ -3820,22 +3985,66 @@ uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath, HdContainerD
     return _DisplayMaterial(ReadDisplayStyle(prim));
 }
 
-uint32_t HdUcrSceneObserver::_DisplayMaterial(HdUcrDisplayStyle const& style)
+uint32_t HdUcrSceneObserver::_LightMaterial(SdfPath const& materialPath, HdUcrDisplayStyle const& style,
+                                            HdUcrSurfaceLight const& light)
 {
-    char key[192];
-    std::snprintf(key, sizeof(key), "displayColor %.9g %.9g %.9g%s displayOpacity %.9g%s", style.color[0],
+    const auto add = [this](std::string const& key, UcrMaterialGpu const& material) {
+        const uint32_t index = uint32_t(_building->materials.size());
+        _building->materials.push_back(material);
+        _materialIndices.emplace(key, index);
+        return index;
+    };
+    if (light.sync == HdUcrSurfaceLight::Sync::Alone)
+    {
+        // Nothing of a material: a surface that reflects nothing and glows.
+        const std::string key = "no material" + LightKey(light);
+        if (const auto found = _materialIndices.find(key); found != _materialIndices.end())
+            return found->second;
+        const float most = std::max({light.radiance[0], light.radiance[1], light.radiance[2]});
+        ucr::NetworkDesc network;
+        network.surfaceNode = "surface";
+        ucr::NetworkNode& surface = network.nodes["surface"];
+        surface.nodeDef = "ND_surface_unlit";
+        surface.inputs["emission"] = FloatsInput({most});
+        if (most > 0.0f)
+            surface.inputs["emission_color"] =
+                FloatsInput({light.radiance[0] / most, light.radiance[1] / most, light.radiance[2] / most});
+        UcrMaterialGpu material = ucr::defaultMaterial();
+        _CompileNetwork(network, key, &material);
+        return add(key, material);
+    }
+    if (!materialPath.IsEmpty())
+    {
+        const std::string key = materialPath.GetString() + LightKey(light);
+        if (const auto found = _materialIndices.find(key); found != _materialIndices.end())
+            return found->second;
+        _materialPrims.insert(materialPath);
+        _lightMaterialPrims.insert(materialPath);
+        UcrMaterialGpu material = ucr::defaultMaterial();
+        if (_CompileMaterial(materialPath, &material, light))
+            return add(key, material);
+    }
+    return _DisplayMaterial(style, light);
+}
+
+uint32_t HdUcrSceneObserver::_DisplayMaterial(HdUcrDisplayStyle const& style, HdUcrSurfaceLight const& light)
+{
+    char name[192];
+    std::snprintf(name, sizeof(name), "displayColor %.9g %.9g %.9g%s displayOpacity %.9g%s", style.color[0],
                   style.color[1], style.color[2], style.colorVaries ? " varying" : "", style.opacity,
                   style.opacityVaries ? " varying" : "");
+    const std::string key = name + LightKey(light);
     if (const auto found = _materialIndices.find(key); found != _materialIndices.end())
         return found->second;
 
     UcrMaterialGpu material = ucr::defaultMaterial();
     for (int c = 0; c < 3; ++c)
         material.slots[UCR_SLOT_BASE_COLOR + c] = style.color[c];
-    if (style.colorVaries || style.opacityVaries || style.opacity < 1.0f)
+    if (style.colorVaries || style.opacityVaries || style.opacity < 1.0f || light.on)
     {
         // The same surface as a network: what varies is read from the primvars, with the first value
-        // for geometry that has not kept them, and an opacity sets what the compiler knows of it.
+        // for geometry that has not kept them, and an opacity or a light sets what the compiler knows
+        // of it.
         const std::vector<float> color = {style.color[0], style.color[1], style.color[2]};
         ucr::NetworkDesc network;
         network.surfaceNode = "surface";
@@ -3858,6 +4067,7 @@ uint32_t HdUcrSceneObserver::_DisplayMaterial(HdUcrDisplayStyle const& style)
                                          {"default", FloatsInput({style.opacity})}}};
             surface.inputs["geometry_opacity"] = NodeInput("opacity");
         }
+        SetLight(light, &network);
         _CompileNetwork(network, key, &material);
     }
 

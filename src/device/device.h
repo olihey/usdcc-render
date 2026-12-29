@@ -47,6 +47,9 @@ struct FrameRequest
     // over to later glossy ones. 0 turns either off.
     float clampIndirect = 0.0f;
     float glossyFilter = 0.0f;
+    // The camera's exposure: the image and its light path AOVs are scaled by it. The clamp and the
+    // noise that stops a pixel are of the image as exposed.
+    float exposure = 1.0f;
     // Another seed gives noise independent of seed 0's (for references, or animation frames).
     uint32_t seed = 0;
     // Path guiding (kernel/integrator/guiding.h): learns where light comes from while it

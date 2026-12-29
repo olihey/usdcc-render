@@ -5,8 +5,8 @@ The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITE
 
 **Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes, also those skinned by UsdSkel,
 subdivision surfaces with displacement, curves, points, OpenVDB volumes,
-implicit surfaces, tet meshes and NURBS as OpenUSD approximates them, point instancers and native instances (of lights too), display colours and opacities by face, point and instance for prims without a material, motion blur, depth of field, all UsdLux lights (rect, disk,
-sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes, a light tree,
+implicit surfaces, tet meshes and NURBS as OpenUSD approximates them, point instancers and native instances (of lights too), display colours and opacities by face, point and instance for prims without a material, motion blur, depth of field, the camera's exposure, all UsdLux lights (rect, disk,
+sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes and mesh lights, a light tree,
 light and shadow linking, OpenQMC sampling, denoised frames while navigating, and for final
 frames AOVs with light path expressions, Cryptomatte, denoising by Open Image Denoise and
 multi-part OpenEXR files from the `ucr` command. Materials go through our own
@@ -272,6 +272,7 @@ goes (docs/BENCHMARKS.md).
 | `ucr:bsdf` | `fast` | `fast`: Adobe's OpenPBR lobes and formulas without the parts and lobes a material lacks, held to the reference's numbers by `bsdf_test`; the same image but for rounding, for less time. `reference`: Adobe's OpenPBR BSDF as it comes, which `fast` is checked against. On OptiX and Metal `fast` is in the kernels compiled for a scene; until they are there, and in interactive frames, a render has `reference`. `UCR_BSDF` sets the default (`docs/PERFORMANCE_PLAN.md`, phase 3) |
 | `ucr:motionBlur` | on | Motion blur while the camera's shutter is open (`shutter:open`, `shutter:close`) |
 | `ucr:depthOfField` | on | Depth of field from the camera's `fStop` and `focusDistance` (none while either is 0). Frames while navigating stay sharp. Applications that pass a view as matrices only give no lens |
+| `ucr:exposureCompensation` | on | The image and its light path AOVs as the camera exposes them: `exposure`, `exposure:iso`, `exposure:time`, `exposure:fStop` and `exposure:responsivity`. The clamp of indirect light and the noise threshold are of the exposed image. A view passed as matrices has no exposure |
 | `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |
 | `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call; OptiX takes as many at once as fit |
@@ -449,7 +450,7 @@ back gives the cage to the bit.
 In `ctest`, each against shapes or values worked out by hand, or against what a fresh scene gives after
 an edit: `curves_test`, `displacement_test` (also `ucr:edgePixels`), `motion_test` (against the average
 of still frames), `dof_test` (against a thin lens), `volume_test`, which writes the OpenVDB files it reads,
-and `medium_test` (the inside of materials, against a walk in double precision). What is supported and what is not is in the design doc, §4.4 to §4.8.
+and `medium_test` (the inside of materials, against a walk in double precision). `exposure_test` checks the camera's exposure: the image and its light path AOVs by the scale of each attribute, and the same image of lights four times as bright through a camera two stops down. What is supported and what is not is in the design doc, §4.4 to §4.9.
 
 ## Checking M7
 

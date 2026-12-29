@@ -67,7 +67,9 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
     if (ucr_feature_guiding && prevSamples >= 8u)
     {
         const ucr_float4 prev = film.accum[pixel];
-        pixelEstimate = ucr_luminance(ucr_make_float3(prev.x, prev.y, prev.z)) / float(prevSamples);
+        // The film is exposed, what a path carries is not.
+        pixelEstimate =
+            ucr_luminance(ucr_make_float3(prev.x, prev.y, prev.z)) / (float(prevSamples) * params.exposure);
     }
     if (film.cascades && params.sampleIndex == 0u)
         for (uint32_t k = 0; k < UCR_FIREFLY_CASCADES; ++k)
@@ -139,6 +141,9 @@ ucr_device_fn void ucr_film_pixel(ucr_constant UcrFrameParams& params, UcrSceneV
         // Left for the second dispatch, which writes the pixel when the path has ended.
         if (ucr_ablated(UCR_SURVIVORS_LIST) && aovs.gathered)
             return;
+        // The film has the image as the camera exposes it: the cascades below and the noise that
+        // stops a pixel are of what is seen.
+        l = l * params.exposure;
         // A sample that is not finite would ruin the pixel for good.
         if (!ucr_is_finite(l))
             l = ucr_make_float3(0.0f, 0.0f, 0.0f);

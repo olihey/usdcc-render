@@ -37,7 +37,8 @@
       "name": "Camera",
       "keys": [
         "ucr:motionBlur",
-        "ucr:depthOfField"
+        "ucr:depthOfField",
+        "ucr:exposureCompensation"
       ]
     },
     {
@@ -143,6 +144,10 @@
     "ucr:depthOfField": {
       "label": "Depth of Field",
       "help": "Blurs what is out of focus, from the camera's fStop and focusDistance. None while either is 0, and none while navigating."
+    },
+    "ucr:exposureCompensation": {
+      "label": "Exposure",
+      "help": "Brightens or darkens the image as the camera's exposure says: exposure, exposure:iso, exposure:time, exposure:fStop and exposure:responsivity. Off: the light of the scene as it is."
     },
     "ucr:edgePixels": {
       "label": "Subdivision Edge Length (px)",

@@ -26,6 +26,7 @@
 #include <pxr/imaging/hd/sceneIndexObserver.h>
 #include <pxr/usd/sdf/path.h>
 
+#include <array>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -42,6 +43,21 @@ struct NetworkDesc;
 PXR_NAMESPACE_OPEN_SCOPE
 
 class HdRenderIndex;
+
+// The light a surface gives as well, as radiance: a mesh light's (UsdLux's MeshLightAPI).
+struct HdUcrSurfaceLight
+{
+    // materialSyncMode: materialGlowTintsLight, independent, noMaterialResponse.
+    enum class Sync
+    {
+        Tint,
+        Add,
+        Alone,
+    };
+    bool on = false;
+    Sync sync = Sync::Tint;
+    GfVec3f radiance{0.0f};
+};
 
 // displayColor and displayOpacity: what a prim that has no material is shown with.
 struct HdUcrDisplayStyle
@@ -204,10 +220,12 @@ private:
     // displayed: whether it is the one of the prim's display colour and opacity.
     uint32_t _Material(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim,
                        bool* displayed = nullptr);
-    // The default surface in a display colour and opacity.
-    uint32_t _DisplayMaterial(HdUcrDisplayStyle const& style);
+    // The default surface in a display colour and opacity, with a light where it is one.
+    uint32_t _DisplayMaterial(HdUcrDisplayStyle const& style, HdUcrSurfaceLight const& light = {});
+    // The material of a prim that is a light: its own, or the display one, with the light.
+    uint32_t _LightMaterial(SdfPath const& materialPath, HdUcrDisplayStyle const& style, HdUcrSurfaceLight const& light);
     // Compiles a material prim's network, its program appended to _building's.
-    bool _CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material);
+    bool _CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material, HdUcrSurfaceLight const& light = {});
     bool _CompileNetwork(ucr::NetworkDesc const& network, std::string const& name, UcrMaterialGpu* material);
 
     std::mutex _mutex;
@@ -249,6 +267,12 @@ private:
     // What each instancer's instances are shown with, hashed: other values are other materials.
     std::unordered_map<SdfPath, std::pair<uint64_t, uint64_t>, SdfPath::Hash> _instanceDisplays;
     std::unordered_set<SdfPath, SdfPath::Hash> _materialPrims;
+    // Those some mesh light has a material of its own from, which an edit patches no program of.
+    std::unordered_set<SdfPath, SdfPath::Hash> _lightMaterialPrims;
+    bool _hasMeshLights = false;  // some mesh that is shown is a light
+    // How each instance of a normalized mesh light stretches it (the products of its axes): its radiance is
+    // over its area, so one that is moved to another size has another material.
+    std::unordered_map<SdfPath, std::vector<std::array<double, 6>>, SdfPath::Hash> _normalizedLights;
     std::vector<SdfPath> _lightPrims;  // in the order they were read
     std::vector<SdfPath> _volumePaths;  // in the order they were read
     // Volumes, their fields and materials: a change of any reads the volumes again.

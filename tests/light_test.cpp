@@ -800,6 +800,104 @@ int main(int argc, char** argv)
         gEdit = nullptr;
     }
 
+    {
+        // A mesh that is a light (UsdLux's MeshLightAPI): a quad at the lights' height that faces down, beside
+        // what the camera sees. It lights as a rect light of its size and radiance does.
+        const double H = kHeight, x0 = 0.25;
+        const auto quad = [&](const std::string& more, double w = 1.0, double h = 1.0,
+                              const char* schemas = "\"MeshLightAPI\"") {
+            char points[160];
+            std::snprintf(points, sizeof(points), "[(%g, 0, %g), (%g, 0, %g), (%g, 0, %g), (%g, 0, %g)]", x0, -0.5 * h,
+                          x0 + w, -0.5 * h, x0 + w, 0.5 * h, x0, 0.5 * h);
+            return std::string("    def Mesh \"Light\" (\n        prepend apiSchemas = [") + schemas +
+                   "]\n    )\n    {\n        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n"
+                   "        point3f[] points = " + points + "\n        uniform token subdivisionScheme = \"none\"\n" +
+                   more + "    }\n";
+        };
+        // The irradiance at the origin from a strip of radiance L at the height, from x = from to x = to and
+        // of depth h about the x axis.
+        const auto strip = [&](double L, double from, double to, double h = 1.0) {
+            return 2.0 * kPi * L * (cornerFormFactor(to / H, 0.5 * h / H) - cornerFormFactor(from / H, 0.5 * h / H));
+        };
+        const std::string up = "        double3 xformOp:translate = (0, " + std::to_string(H) +
+                               ", 0)\n        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n";
+        expect("mesh light", quad(up), strip(1.0, x0, x0 + 1.0));
+        expectRough("mesh light", quad(up), strip(1.0, x0, x0 + 1.0));
+        expect("mesh light, intensity and exposure",
+               quad(up + "        float inputs:intensity = 3\n        float inputs:exposure = 1\n"),
+               strip(6.0, x0, x0 + 1.0));
+        expect("mesh light, its colour", quad(up + "        color3f inputs:color = (0.25, 1, 1)\n"),
+               strip(0.25, x0, x0 + 1.0));
+        // Normalized, it gives the light of its intensity whatever its size, which is that in the scene.
+        expect("mesh light, normalized", quad(up + "        bool inputs:normalize = 1\n", 1.0, 0.5),
+               strip(2.0, x0, x0 + 1.0, 0.5));
+        expect("mesh light, normalized and scaled",
+               quad("        bool inputs:normalize = 1\n        double3 xformOp:translate = (0, " + std::to_string(H) +
+                    ", 0)\n        float3 xformOp:scale = (2, 1, 2)\n"
+                    "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:scale\"]\n"),
+               strip(0.25, 2.0 * x0, 2.0 * (x0 + 1.0), 2.0));
+
+        // With a material: what that glows of gives the light its colour, or is there beside it, or is not there.
+        const auto material = [](const char* name, const std::string& inputs, const std::string& shaders = "") {
+            return std::string("    def Material \"") + name + "\"\n    {\n        token outputs:mtlx:surface.connect = </World/" +
+                   name + "/Surface.outputs:out>\n        def Shader \"Surface\"\n        {\n"
+                   "            uniform token info:id = \"ND_open_pbr_surface_surfaceshader\"\n" + inputs +
+                   "            token outputs:out\n        }\n" + shaders + "    }\n";
+        };
+        const std::string glowing = material("Glowing", "            float inputs:emission_luminance = 4\n"
+                                                         "            color3f inputs:emission_color = (0.5, 1, 1)\n");
+        const std::string dull = material("Dull", "            color3f inputs:base_color = (0.5, 0.5, 0.5)\n");
+        const auto lit = [&](const char* to, const std::string& more) {
+            return quad(up + "        rel material:binding = </World/" + to + ">\n        float inputs:intensity = 2\n" + more,
+                        1.0, 1.0, "\"MeshLightAPI\", \"MaterialBindingAPI\"");
+        };
+        expect("mesh light, tinted by its glow", lit("Glowing", "") + glowing, strip(2.0 * 0.5, x0, x0 + 1.0));
+        expect("mesh light, nothing glows", lit("Dull", "") + dull, strip(2.0, x0, x0 + 1.0));
+        expect("mesh light, beside its glow",
+               lit("Glowing", "        uniform token light:materialSyncMode = \"independent\"\n") + glowing,
+               strip(2.0 + 4.0 * 0.5, x0, x0 + 1.0));
+        expect("mesh light, without its material",
+               lit("Glowing", "        uniform token light:materialSyncMode = \"noMaterialResponse\"\n") + glowing,
+               strip(2.0, x0, x0 + 1.0));
+
+        // A glow that is read where the surface is hit, here from a primvar: the same, by the rays that hit it.
+        const std::string read = material(
+            "Read", "            float inputs:emission_luminance = 4\n"
+                    "            color3f inputs:emission_color.connect = </World/Read/Glow.outputs:out>\n",
+            "        def Shader \"Glow\"\n        {\n            uniform token info:id = \"ND_geompropvalue_color3\"\n"
+            "            string inputs:geomprop = \"glow\"\n            color3f outputs:out\n        }\n");
+        const std::string glow = "        color3f primvars:glow = (0.5, 1, 1) (\n            interpolation = \"constant\"\n        )\n";
+        expect("mesh light, tinted by a glow read", lit("Read", glow) + read, strip(2.0 * 0.5, x0, x0 + 1.0));
+        expect("mesh light, beside a glow read",
+               lit("Read", glow + "        uniform token light:materialSyncMode = \"independent\"\n") + read,
+               strip(2.0 + 4.0 * 0.5, x0, x0 + 1.0));
+
+        // A quad of a point instancer, twice: each is a light.
+        const std::string instancer =
+            "    def PointInstancer \"Panels\"\n    {\n        rel prototypes = </World/Panels/Light>\n"
+            "        int[] protoIndices = [0, 0]\n        point3f[] positions = [(0.75, " + std::to_string(H) +
+            ", 0), (-2.5, " + std::to_string(H) + ", 0)]\n" + quad("") + "    }\n";
+        expect("mesh lights of a point instancer", instancer, strip(1.0, 1.0, 2.0) + strip(1.0, 1.25, 2.25));
+
+        // Another intensity shows.
+        gEdit = [](const UsdStageRefPtr& stage) {
+            stage->GetPrimAtPath(SdfPath("/World/Light"))
+                .CreateAttribute(TfToken("inputs:intensity"), SdfValueTypeNames->Float)
+                .Set(3.0f);
+        };
+        expect("mesh light, intensity edited", quad(up), strip(3.0, x0, x0 + 1.0));
+        // A normalized one made larger gives the light it gave, from more of a surface.
+        gEdit = [](const UsdStageRefPtr& stage) {
+            const UsdPrim light = stage->GetPrimAtPath(SdfPath("/World/Light"));
+            light.CreateAttribute(TfToken("xformOp:scale"), SdfValueTypeNames->Float3).Set(GfVec3f(2.0f, 1.0f, 2.0f));
+            light.GetAttribute(TfToken("xformOpOrder"))
+                .Set(VtTokenArray{TfToken("xformOp:translate"), TfToken("xformOp:scale")});
+        };
+        expect("mesh light, normalized, then scaled", quad(up + "        bool inputs:normalize = 1\n"),
+               strip(0.25, 2.0 * x0, 2.0 * (x0 + 1.0), 2.0));
+        gEdit = nullptr;
+    }
+
     domes();
 
     std::printf("%s\n", failures ? "lights: FAILED" : "lights: all passed");

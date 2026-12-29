@@ -197,7 +197,16 @@ without USD.
    its own colour and opacity, those of the same colour the same one. What the prim says itself goes
    before what its instancer says, and the innermost instancer before those around it. An instancer
    whose colours are edited has the scene read again. `display_color_test` checks it.
-8. **Render passes and settings.** `HdRenderSettings` and its products and vars drive final
+8. **Mesh lights.** A mesh with UsdLux's `MeshLightAPI` stays a mesh, and what it emits is in the
+   material of each of its instances (`_LightMaterial`): its radiance is the light's colour, intensity and
+   exposure, over the mesh's area in the scene where it is normalized. Hydra has the light's inputs as
+   a network of the mesh prim's own that ends in a light. The compiler folds the radiance into the
+   surface's emission (`NetworkDesc::light`), by `materialSyncMode`: in the colour of what the material
+   emits (`materialGlowTintsLight`; alone where it emits nothing), beside it (`independent`), or on a
+   surface that reflects nothing (`noMaterialResponse`). From there on it is an emissive mesh like
+   any other, in the light tree and seen by the camera as it lights. A scene whose only light is such a
+   mesh has no default dome. `light_test` checks it against rect lights' irradiance.
+9. **Render passes and settings.** `HdRenderSettings` and its products and vars drive final
    renders; usdcc's Final Render reads them. Interactive passes use `HdRenderPassAovBinding`s.
 
 When `HdRenderer` gains a real API, the observer and scene delta become the renderer and the
@@ -374,6 +383,33 @@ moving cameras, offset apertures and tiles need nothing of their own.
 
 `dof_test` compares how far a card out of focus spreads with what the lens gives: within 1% on both sides of
 the focus, on Metal and on the CPU.
+
+### 4.9 Exposure
+
+A `UsdGeomCamera` says how much of the light that reaches it becomes image: `exposure` in stops, and
+`exposure:time`, `exposure:iso`, `exposure:fStop` and `exposure:responsivity` as a camera has them.
+Hydra has the result, time · iso · 2^exposure · responsivity / (100 · fStop²), as
+`HdCamera::GetLinearExposureScale()`. The render pass gives it to the frame (`FrameRequest::exposure`,
+`UcrFrameParams::exposure`); `ucr:exposureCompensation` off, a debug view, or a view given as matrices
+make it 1.
+
+- **Where:** a path is traced in the light of the scene, and what it brings back is scaled as it goes
+  to the film (`ucr_film_pixel`, `ucr_interactive_pixel`). Light path expressions start with the scale
+  as their weight (`UcrAovPixel::beginPath`). Coverage, depth, ids and what a surface is are not light
+  and stay.
+- **What is judged is the image.** The film holds exposed values, so the noise that stops a pixel and
+  the firefly cascades are of what is seen. `ucr:clampIndirect` is a limit on the image too: the
+  kernels clamp what a path carries, so they are given the limit over the scale. Path guiding's
+  Russian roulette compares a path with the pixel so far, and has the pixel's value over the scale.
+- **Nothing else changes** with the scale: paths, their random numbers and their lengths are the
+  same. Lights four times as bright through a camera two stops down give the same image to the
+  value, and pixels stop after the same samples.
+- **Limits:** an application has to give Hydra the camera prim, as for the lens (§4.8). The f-stop
+  of the exposure is not the lens's `fStop`: USD keeps the two apart, and so one does not darken
+  the image as it blurs.
+
+`exposure_test` checks each attribute against its scale, the AOVs, an edit, and the same image at
+another exposure with the clamp, with adaptive sampling and with path guiding.
 
 ---
 

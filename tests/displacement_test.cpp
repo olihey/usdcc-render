@@ -13,6 +13,8 @@
 #include <pxr/usd/sdf/copyUtils.h>
 #include <pxr/usd/usdGeom/pointInstancer.h>
 #include <pxr/usd/usdGeom/subset.h>
+#include <pxr/usd/usdLux/lightAPI.h>
+#include <pxr/usd/usdLux/meshLightAPI.h>
 #include <pxr/imaging/hio/image.h>
 #include <pxr/usd/usdShade/material.h>
 #include <pxr/usd/usdShade/materialBindingAPI.h>
@@ -503,6 +505,15 @@ int main()
                     add(s, "/Other", GfVec3f(0, 0.8f, 0));
                     animate(s, "/Other", 4, wave);
                     glow(s, "/Other");
+                }},
+                {"one that is a light of a set power and grows", [&](const UsdStageRefPtr& s) {
+                    const UsdGeomMesh mesh = add(s, "/Other", GfVec3f(0, 0.8f, 0));
+                    animate(s, "/Other", 4, [](GfVec3f p, float t) {
+                        return GfVec3f(p[0] * (1.0f + 0.3f * t), p[1], p[2] * (1.0f + 0.3f * t));
+                    });
+                    UsdLuxLightAPI light(UsdLuxMeshLightAPI::Apply(mesh.GetPrim()).GetPrim());
+                    light.CreateIntensityAttr().Set(5.0f);
+                    light.CreateNormalizeAttr().Set(true);
                 }},
                 {"two that are the same", [&](const UsdStageRefPtr& s) {
                     for (const char* path : {"/Other", "/Another"})
