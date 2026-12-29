@@ -139,6 +139,8 @@ private:
         bool matte = false;
         // The colour and opacity of the instance, of the innermost instancer that has them.
         HdUcrDisplayStyle display;
+        // Of light linking: of the outermost instance or point instancer it is in. Read at the frame's time.
+        VtArray<TfToken> categories;
     };
 
     struct InstancerData
@@ -152,6 +154,8 @@ private:
         std::vector<bool> cameraHidden, matte;  // per instance; empty for none
         VtVec3fArray colors;                    // displayColor and displayOpacity per instance, or one for all
         std::vector<float> opacities;
+        VtArray<TfToken> categories;  // of light linking: of a point instancer, for all its instances
+        std::vector<VtArray<TfToken>> instanceCategories;  // and per instance, of native ones; empty for none
         bool visible = true;
     };
 

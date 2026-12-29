@@ -772,7 +772,9 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   Not yet: emissive triangles of textured emission, several emitters per leaf, automatic on/off.
 - **Light linking** through Hydra's `HdsiLightLinkingSceneIndex` (`hydra/lightLinkingSceneIndexPlugin.cpp`):
   each light or shadow link collection gets a bit (up to 31, on every backend); instances carry the
-  bits of their categories. A light reaches a surface when the masks share a bit, which the kernel
+  bits of their categories. A collection names instances as they are in the stage: a native instance has
+  the categories of its own prim (`HdInstanceCategoriesSchema`), those of a point instancer its, and what is
+  nested in them those of the outermost. A light reaches a surface when the masks share a bit, which the kernel
   compares; shadow rays of a shadow-linked light only see its collection, and such a light is left to
   next event estimation alone (BSDF rays would see other occluders). Emissive triangles are not linked.
   Metal's instance masks have 8 bits, one of them for everyone, and only shadow rays need the others. So

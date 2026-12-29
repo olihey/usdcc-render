@@ -118,7 +118,8 @@ std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& pat
                                                          const std::string& workingColorSpace)
 {
     HioImage::SourceColorSpace source = HioImage::Raw;
-    if (colorSpace == "srgb_texture" || colorSpace == "sRGB")
+    // By any of its names: the conversion below leaves the decoding of sRGB to what reads the pixels.
+    if (HdUcrResolveColorSpace(colorSpace) == GfColorSpaceNames->SRGBRec709)
         source = HioImage::SRGB;
     else if (colorSpace == "auto")
         source = HioImage::Auto;
