@@ -17,7 +17,7 @@ fixes made after that check.
 **The second check.** All probes were rendered again with a build of 95ea12a, which is main less its
 last commit (#39). That commit changes the CPU kernels and nothing in `src/hydra` or `src/core`, and
 its images are byte for byte the ones before it. The 24 commits since the first check closed two
-gaps and left the others as they were. The check found one more, and that and three others were
+gaps and left the others as they were. The check found one more, and that and five others were
 closed right after it:
 
 | Was | Now | By |
@@ -28,8 +28,10 @@ closed right after it:
 | A skinned polygon mesh lost its authored normals and shaded flat (found by the second check) | Its normals turn with its joints in `ucr` and `usdrecord`; an application has to ask for it (§5) | `ucr` and the plugin set OpenUSD's switch, `shapes_test` |
 | Lights under a point instancer or a native instance were one light at the prototype's place | A light for each instance, moved with it | `_ReadLight` through `_Placements`, `light_test` |
 | A prim without a material had its first `displayColor` all over, an instancer's colours were not found, and `displayOpacity` was not read | Colours and opacities by face, point, curve, corner and instance | `_DisplayMaterial`, `display_color_test` |
+| A mesh with `MeshLightAPI` neither glowed nor lit | It emits the light's radiance, by its `materialSyncMode` | `_LightMaterial`, `NetworkDesc::light`, `light_test` |
+| A camera's exposure was ignored | The image and its light path AOVs are scaled by it | `UcrFrameParams::exposure`, `ucr:exposureCompensation`, `exposure_test` |
 
-What they left open is in §3.1, §3.2 and §5. The probes are not in the repository yet. Phase 0 puts
+What they left open is in §3.1, §3.2, §3.3 and §5. The probes are not in the repository yet. Phase 0 puts
 them there as a test.
 
 ---
@@ -40,20 +42,18 @@ Size: S is a day or less, M a few days, L a week or more.
 
 | # | Gap | What happens now | Evidence | Size |
 |---|---|---|---|---|
-| 1 | `MeshLightAPI` | The mesh neither glows nor lights | Rendered | M |
-| 2 | Camera exposure (`exposure`, `exposure:iso`, `:time`, `:fStop`, `:responsivity`) | Ignored | Rendered | S |
-| 3 | `RectLight` `texture:file` | A plain white light | Rendered | M |
-| 4 | Colour spaces of light colours and colour primvars | Taken as working-space values | Read | M |
-| 5 | `ShadowAPI` (`shadow:enable`, `:color`, `:distance`, `:falloff`) | Ignored | Rendered (enable, color) | M |
-| 6 | Dome light: formats other than lat-long, `DomeLight_1` `poleAxis` | Other formats read as lat-long with a warning; pole axis not verified | Read | S-M |
-| 7 | `MotionAPI` `motion:blurScale`, `motion:nonlinearSampleCount` | Not read | Read | S-M |
-| 8 | Back plates (`BackPlateAPI`, new in 26.08) | Not there | Read | M |
-| 9 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
-| 10 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
-| 11 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
-| 12 | `sphereLight` `treatAsPoint`, `cylinderLight` `treatAsLine` | Not read | Read | S |
+| 1 | `RectLight` `texture:file` | A plain white light | Rendered | M |
+| 2 | Colour spaces of light colours and colour primvars | Taken as working-space values | Read | M |
+| 3 | `ShadowAPI` (`shadow:enable`, `:color`, `:distance`, `:falloff`) | Ignored | Rendered (enable, color) | M |
+| 4 | Dome light: formats other than lat-long, `DomeLight_1` `poleAxis` | Other formats read as lat-long with a warning; pole axis not verified | Read | S-M |
+| 5 | `MotionAPI` `motion:blurScale`, `motion:nonlinearSampleCount` | Not read | Read | S-M |
+| 6 | Back plates (`BackPlateAPI`, new in 26.08) | Not there | Read | M |
+| 7 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
+| 8 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
+| 9 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
+| 10 | `sphereLight` `treatAsPoint`, `cylinderLight` `treatAsLine` | Not read | Read | S |
 
-1 to 7 change the look. 8 to 10 are things OpenUSD gained in 26.x. 11 and 12 are housekeeping.
+1 to 5 change the look. 6 to 8 are things OpenUSD gained in 26.x. 9 and 10 are housekeeping.
 Nothing known is missing or misplaced any more.
 
 ## 2. What was checked and works
@@ -67,6 +67,11 @@ So that nobody checks it again:
   has moved: rendered, and in `light_test`.
 - **`displayColor` and `displayOpacity`** of prims without a material, by face, point, curve,
   corner and instance: rendered, and in `display_color_test`.
+- **Mesh lights** in the three `materialSyncMode`s, normalized, instanced and edited: rendered,
+  and in `light_test`.
+- **A camera's exposure**, by `exposure` and by `exposure:iso`, `:time`, `:fStop` and
+  `:responsivity`, in the image and its light path AOVs, also once it is edited: rendered, and in
+  `exposure_test`.
 - **`GeomSubset` material bindings**: rendered, and in `face_groups_test`.
 - **Collection-based material bindings**, by relationship and by `membershipExpression`: rendered.
 - **A `.mtlx` file referenced into the stage** (`open_pbr_carpaint.mtlx` through usdMtlx): rendered.
@@ -155,23 +160,30 @@ IES profile. Open:
 - **Lights do not blur.** A light under a moving instancer is where the frame has it, as any light
   is: no light is read at more than one time.
 
-**Mesh lights (1).** A mesh with `MeshLightAPI` stays a `mesh` in Hydra and gains a `light` data
-source with `isLight` and `materialSyncMode`. We already have glowing meshes in the light tree. So
-the work is on the host side of the renderer:
+**Mesh lights: what is left.** A mesh with `MeshLightAPI` emits the light's radiance from its
+material (`_LightMaterial`, ARCHITECTURE.md §4.2), and is an emissive mesh from there on. Open:
 
-- Emission of that instance: the light's colour, intensity and exposure, with `normalize` over the
-  mesh's area.
-- `materialSyncMode`: `materialGlowTintsLight` multiplies by the material's emission,
-  `independent` adds them, `noMaterialResponse` makes the surface black but for the light.
-- Light linking, shadow linking, light groups and the `diffuse` and `specular` multipliers apply as
-  for any light. Whether glowing meshes have any of them today is not verified (§7).
+- **What a light has and a glowing triangle has not.** Light linking, shadow linking, light groups,
+  the `diffuse` and `specular` multipliers, shaping and light filters do not apply: an emitter
+  that is a triangle has its radiance and nothing else (`UcrEmitterGpu`). Giving it the rest is a
+  kernel change on all three backends.
+- **The camera sees what lights.** RenderMan shows the material's own glow to the camera and gives
+  the light's to the scene. Here a surface emits one radiance, to both.
+- **`materialGlowTintsLight` takes the colour of the glow**, as UsdLux words it, not how bright it
+  is: `emission_luminance` is the light's then. A material that emits nothing leaves the light its
+  own colour, as hdPrman does.
+- **A glow from a texture** is tinted or added to, but a mesh whose emission varies is not in the
+  light tree, with or without the API: rays find it by hitting it.
+- **A material for each radiance.** Normalized lights of different sizes have a material each.
+- **A normalized light that changes size** has the scene read again; one that only moves is patched.
+- **`VolumeLightAPI`** is left out (§6).
 
-**Textured rect lights (3).** `texture:file` is read for domes only. A rect light's radiance becomes
+**Textured rect lights (1).** `texture:file` is read for domes only. A rect light's radiance becomes
 colour times texture. Sampling starts uniform; the dome's importance map (`core/dome_map.h`) fits a
 rectangle as well once it matters. hdEmbree has a readable reference since 25.11
 (`hdEmbree/light.h`): take the orientation of the texture from it.
 
-**Shadow controls (5).** `HdLightTokens` carries all five. They are not physical, and UsdLux has
+**Shadow controls (3).** `HdLightTokens` carries all five. They are not physical, and UsdLux has
 them. In a path tracer:
 
 - `shadow:enable` off: the light's shadow rays test nothing. Such a light is then sampled by next
@@ -181,7 +193,7 @@ them. In a path tracer:
 - `shadow:color`: where the ray is blocked, the light still gives that colour's share.
 - `shadow:falloff`, `shadow:falloffGamma`: a blend over the distance. Last, if at all.
 
-**Dome lights (6).**
+**Dome lights (4).**
 
 - **Formats:** `mirroredBall`, `angular` and `cubeMapVerticalCross` are resampled to lat-long once at
   load, so the kernel keeps one mapping.
@@ -191,22 +203,25 @@ them. In a path tracer:
 - **Portals** (`light:portals`): UsdLux calls them guides for sampling, so a converged image does not
   change. They belong with path guiding, not here.
 
-**Small ones (12).** `treatAsPoint` makes a sphere light a point whatever its radius, `treatAsLine` a
+**Small ones (10).** `treatAsPoint` makes a sphere light a point whatever its radius, `treatAsLine` a
 cylinder light a line.
 
 ### 3.3 Camera
 
-**Exposure (2).** Since 25.05 `UsdGeomCamera` has physical exposure controls beside `exposure`, and
-Hydra carries the result: `HdCamera::GetLinearExposureScale()`. Storm multiplies by it since 25.08,
-hdPrman since 26.11.
+**Exposure: what is left.** The image and its light path AOVs are scaled by Hydra's
+`HdCamera::GetLinearExposureScale()`, which has `exposure` and the physical controls of 25.05
+(ARCHITECTURE.md §4.9). `ucr:exposureCompensation` turns it off, as Storm's
+`enableExposureCompensation` does. The clamp of indirect light and the noise that stops a pixel are
+of the exposed image. Open:
 
-- **Use:** scale what the camera ray carries by it, so `color` and the light path AOVs come out
-  exposed and adaptive sampling judges what is seen. Data AOVs are untouched.
-- **Setting:** `ucr:exposureCompensation`, on by default, as Storm's `enableExposureCompensation`.
-- An application has to give Hydra the camera prim. usdcc's free camera has no exposure, so its
-  viewport does not change.
+- **The camera prim.** An application has to give it to Hydra. usdcc's free camera has no exposure,
+  so its viewport does not change (§5).
+- **Frames while navigating** are scaled as each is traced. Not run: this machine's build has no
+  such frames, so what the first frames after an edit of the exposure look like is not known either.
+- **OptiX and Metal** have the change from the kernels they share with the CPU, and were not run
+  with it.
 
-**Back plates (8).** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11 renamed its
+**Back plates (6).** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11 renamed its
 grade to `luma:slope`, `luma:offset`, `luma:power`). Hydra has `HdCameraSchema::GetBackPlate()` and
 `HdsiBackPlateSceneIndex`, which turns a plate into a mesh and a material. Only Storm registers it.
 
@@ -219,14 +234,14 @@ Two ways for a path tracer:
   nothing. More to get wrong, and the plate's depth image is still unused.
 
 **In the film.** Off for `ucr` (compositing owns plates), on in viewports. It needs the camera prim,
-as exposure does.
+as exposure does. A plate is an image already exposed: the camera's exposure is not for it.
 
 Not planned: `clippingPlanes`, lens distortion (`HdLensDistortionSchema`), `dofAspect`, `focusOn` and
 split diopters. ARCHITECTURE.md §4.8 names the last three.
 
 ### 3.4 Colour
 
-**Light colours and colour primvars (4).** Material inputs and textures are converted to the working
+**Light colours and colour primvars (2).** Material inputs and textures are converted to the working
 space (`ReadNetwork`, the texture loader). These are not:
 
 - A light's `color` (`LightEmission`).
@@ -246,7 +261,7 @@ hdPrman's rendering and display colour space scene index plugins (26.08) are the
 
 ### 3.5 Motion
 
-**`MotionAPI` (7).** Since 26.08 it applies to any prim and reaches Hydra.
+**`MotionAPI` (5).** Since 26.08 it applies to any prim and reaches Hydra.
 
 - `motion:blurScale` scales the shutter interval for that prim. It belongs where a prim's sample
   times are made (`AddSampleTimes`, `ShapeKeys`).
@@ -255,7 +270,7 @@ hdPrman's rendering and display colour space scene index plugins (26.08) are the
 
 ### 3.6 New in 26.x
 
-**Particle fields (9).** `UsdVolParticleField` and `ParticleField3DGaussianSplat` (26.03), the
+**Particle fields (7).** `UsdVolParticleField` and `ParticleField3DGaussianSplat` (26.03), the
 Hydra prim type `particleField` with `HdParticleFieldSchema` (26.11), and the `usdSpz` file format
 for `.spz` files.
 
@@ -266,7 +281,7 @@ for `.spz` files.
   schema's `sortingModeHint` has `rayHitDistance` for ray tracers. A project of its own; decide after
   the first step whether anybody wants it.
 
-**Semantic labels (10).** `SemanticsLabelsAPI` puts labels of a taxonomy on prims, inherited down the
+**Semantic labels (8).** `SemanticsLabelsAPI` puts labels of a taxonomy on prims, inherited down the
 hierarchy. They would make a Cryptomatte layer by label, beside object, material and asset.
 
 UsdImaging has no adapter for it, and a render delegate cannot see the stage. The way in is an
@@ -277,7 +292,7 @@ Worth it only if usdcc wants mattes by label.
 implemented in the renderer. Hydra support is under development", and 26.11 has no adapter. Wait for
 Hydra to carry it.
 
-### 3.7 Hydra 2 housekeeping (11)
+### 3.7 Hydra 2 housekeeping (9)
 
 ARCHITECTURE.md §4.3 planned these; none is in the code:
 
@@ -308,17 +323,15 @@ as two more that pass.
 lights, tet meshes, NURBS and the normals of skinned meshes. Not measured: whether Kitchen Set is
 as fast as before.
 
-**Phase 2: UsdLux and the camera.**
+**Phase 2: UsdLux and the camera.** Done: the camera's exposure.
 
 | Item | Gap | Size |
 |---|---|---|
-| Camera exposure, `ucr:exposureCompensation` | 2 | S |
-| Mesh lights with `materialSyncMode` | 1 | M |
-| Textured rect lights | 3 | M |
-| Colour spaces of lights and primvars | 4 | M |
-| `shadow:enable`, `shadow:distance`, `shadow:color` | 5 | M |
-| Dome formats, `poleAxis`, `treatAsPoint`, `treatAsLine` | 6, 12 | S-M |
-| `motion:blurScale`, `motion:nonlinearSampleCount` | 7 | S-M |
+| Textured rect lights | 1 | M |
+| Colour spaces of lights and primvars | 2 | M |
+| `shadow:enable`, `shadow:distance`, `shadow:color` | 3 | M |
+| Dome formats, `poleAxis`, `treatAsPoint`, `treatAsLine` | 4, 10 | S-M |
+| `motion:blurScale`, `motion:nonlinearSampleCount` | 5 | S-M |
 
 *Done when* the light probes agree with hdEmbree's UsdLux reference (`enableLighting`) where it has
 the feature, and with the formulas of the UsdLux documentation where it has not.
@@ -327,10 +340,10 @@ the feature, and with the formulas of the UsdLux documentation where it has not.
 
 | Item | Gap | Size |
 |---|---|---|
-| Particle fields as points | 9 | S |
-| Back plates in the film | 8 | M |
-| Create args, prim ids, `dropCaches` | 11 | S |
-| Semantic labels as a Cryptomatte layer | 10 | M, if wanted |
+| Particle fields as points | 7 | S |
+| Back plates in the film | 6 | M |
+| Create args, prim ids, `dropCaches` | 9 | S |
+| Semantic labels as a Cryptomatte layer | 8 | M, if wanted |
 
 **Later, each a project of its own:** refitting deforming meshes; skinning on the GPU by deferred
 skinning; traced Gaussian splats; a material index per triangle and primvars on subsets; level of
@@ -348,7 +361,8 @@ and deep output, which is why a `deepRaster` product is written flat.
 - **The camera prim.** Exposure and back plates need Hydra to have the camera prim, not matrices
   alone. Final Render gives it. The viewport does so with the `viewport-lens` branch, which
   ARCHITECTURE.md §4.8 names as not merged.
-- **Settings.** `ucr:exposureCompensation` and a switch for back plates in the viewport.
+- **Settings.** `ucr:exposureCompensation` is there, and in the settings' groups under Camera. A switch for
+  back plates in the viewport is not.
 - **Generative procedurals.** Since 25.11 the application has to resolve them
   (`HDGP_INCLUDE_DEFAULT_RESOLVER=1` gives OpenUSD's own resolver). Not verified whether usdcc does.
 - **OpenExec** is off in UsdImaging since 26.11 unless
@@ -374,12 +388,11 @@ and deep output, which is why a `deepRaster` product is written flat.
 
 1. What a `DomeLight_1` with `poleAxis` looks like in its data source (§3.2).
 2. Whether light parameters carry a colour space (§3.4).
-3. What glowing meshes in the light tree know of linking, groups and multipliers (§3.2, mesh lights).
-4. Our UsdPreviewSurface opacity against the specification as revised in 26.05 and 26.08 (`opacity`,
+3. Our UsdPreviewSurface opacity against the specification as revised in 26.05 and 26.08 (`opacity`,
    `opacityMode`, "presence"). MaterialX 1.39.5 changed its own definition for the same reason.
-5. OpenPBR 1.1.1 in MaterialX 1.39.5 against the BSDF we ship: metal edge tint without
+4. OpenPBR 1.1.1 in MaterialX 1.39.5 against the BSDF we ship: metal edge tint without
    `specular_weight`, and `geometry_thin_walled`.
-6. Our scene index plugins against the rule of 26.05 that data sources hold scene indices by weak
+5. Our scene index plugins against the rule of 26.05 that data sources hold scene indices by weak
    pointer only.
 
 ---

@@ -2651,7 +2651,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                                         UcrRayDiff rayDiff = ucr_make_empty_ray_diff())
 {
     if (ucr_feature_aovs)
-        aov.beginPath();
+        aov.beginPath(params.exposure);
     UCR_STAT(ucr_stats_of(tracer), paths);
     UcrPath path;
     path.origin = path.scatterPoint = origin;

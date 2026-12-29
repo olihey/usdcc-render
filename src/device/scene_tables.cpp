@@ -477,7 +477,9 @@ UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, 
     params.sampleIndex = request.sampleIndex;
     params.samplesPerPixel = std::max<uint32_t>(request.samplesPerPixel, 1);
     params.maxBounces = request.maxBounces;
-    params.clampIndirect = request.clampIndirect;
+    // The clamp is of the image, a path's light is the scene's: what the exposure makes of it later.
+    params.exposure = request.exposure > 0.0f && std::isfinite(request.exposure) ? request.exposure : 1.0f;
+    params.clampIndirect = request.clampIndirect / params.exposure;
     params.glossyFilter = request.glossyFilter;
     params.seed = request.seed;
     params.instanceCount = counts.instances;

@@ -58,6 +58,17 @@ struct NetworkDesc
     std::string surfaceNode;  // the node connected to the surface terminal
     std::string displacementNode;  // and to the displacement one; empty without
     std::string volumeNode;        // and to the volume one
+
+    // A light the surface is as well (UsdLux's MeshLightAPI), as the radiance it emits: in the colour of
+    // what the surface emits itself, where it does (Tint), or beside that (Add).
+    enum class Light
+    {
+        None,
+        Tint,
+        Add,
+    };
+    Light light = Light::None;
+    float lightRadiance[3] = {0.0f, 0.0f, 0.0f};
 };
 
 // What a compiled material needs from the scene: ids for textures and primvars, shared by all

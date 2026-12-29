@@ -78,6 +78,7 @@ ucr_device_fn UcrInteractiveSample ucr_interactive_pixel(ucr_constant UcrFramePa
     aovs.noiseFree = 1.0f;
     aovs.mirror = aovs.mirrored = false;
     ucr_float3 l = ucr_path_trace(params, scene, tracer, textures, origin, direction, rng, true, aovs, aov, 0.0f, rayDiff);
+    l = l * params.exposure;
     if (!ucr_is_finite(l))
         l = ucr_make_float3(0.0f, 0.0f, 0.0f);
 
