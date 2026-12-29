@@ -18,6 +18,8 @@
 #include <pxr/imaging/hd/renderThread.h>
 #include <pxr/imaging/hd/tokens.h>
 
+#include <cmath>
+
 PXR_NAMESPACE_OPEN_SCOPE
 
 TF_DEFINE_PUBLIC_TOKENS(HdUcrSettingsTokens, HDUCR_SETTINGS_TOKENS);
@@ -119,6 +121,8 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Deep bounces in a pass of their own (faster, same image)", HdUcrSettingsTokens->deepPass, VtValue(true)},
         {"Motion blur (as the camera's shutter)", HdUcrSettingsTokens->motionBlur, VtValue(true)},
         {"Depth of field (as the camera's f-stop and focus distance)", HdUcrSettingsTokens->depthOfField, VtValue(true)},
+        {"Exposure (as the camera's exposure, ISO, time, f-stop and responsivity)",
+         HdUcrSettingsTokens->exposureCompensation, VtValue(true)},
         {"Edge length of refined surfaces in pixels (0 = as the complexity)", HdUcrSettingsTokens->edgePixels,
          VtValue(0.0f)},
         {"Sampling seed", HdUcrSettingsTokens->seed, VtValue(0)},
@@ -370,6 +374,16 @@ float HdUcrRenderDelegate::GetLensRadius(HdCamera const* camera)
     const bool opens = camera->GetProjection() == HdCamera::Perspective && camera->GetFStop() > 0.0f &&
                        camera->GetFocusDistance() > 0.0f && camera->GetFocalLength() > 0.0f;
     return opens ? camera->GetFocalLength() / (2.0f * camera->GetFStop()) : 0.0f;
+}
+
+float HdUcrRenderDelegate::GetExposure(HdCamera const* camera)
+{
+    if (!camera || !GetRenderSetting<bool>(HdUcrSettingsTokens->exposureCompensation, true))
+        return 1.0f;
+    // UsdGeomCamera::ComputeLinearExposureScale, of exposure and exposure:iso, :time, :fStop and
+    // :responsivity. A view given as matrices has none of them, and 1.
+    const float scale = camera->GetLinearExposureScale();
+    return std::isfinite(scale) && scale > 0.0f ? scale : 1.0f;
 }
 
 std::vector<GfMatrix4d> HdUcrRenderDelegate::GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter)

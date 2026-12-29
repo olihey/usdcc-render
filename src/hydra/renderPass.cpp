@@ -441,6 +441,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         }
     }
 
+    // A debug view shows values, not light.
+    const float exposure = debugView == "none" ? _renderDelegate->GetExposure(camera) : 1.0f;
+
     if (!_lpes || _filmAovs != gathered || _lightGroups != scene->lightGroups)
     {
         std::vector<std::string> errors;
@@ -473,7 +476,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const bool restart = device.get() != _device || scene->version != _sceneVersion ||
                          settingsVersion != _settingsVersion || worldToClip != _worldToClip ||
                          shutter != _shutter || frame != _frame || cameraMotion != _cameraMotion ||
-                         !std::equal(lens, lens + 4, _lens) ||
+                         !std::equal(lens, lens + 4, _lens) || exposure != _exposure ||
                          region != _region || _filmAovs != gathered ||
                          !std::equal(ndc, ndc + 4, _ndc);
     // What changed is the view or the scene of an image already on screen: someone is working
@@ -490,6 +493,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _frame = frame;
         _cameraMotion = cameraMotion;
         std::copy(lens, lens + 4, _lens);
+        _exposure = exposure;
         std::copy(ndc, ndc + 4, _ndc);
         _region = region;
         _filmAovs = gathered;
@@ -541,6 +545,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.pixelOffset[0] = uint32_t(region.GetMinX());
     request.pixelOffset[1] = uint32_t(region.GetMinY());
     request.maxBounces = maxBounces;
+    request.exposure = exposure;
     request.clampIndirect = std::max(
         0.0f, _renderDelegate->GetRenderSetting<float>(HdUcrSettingsTokens->clampIndirect, 10.0f));
     request.fireflyReweight =
