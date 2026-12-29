@@ -202,8 +202,9 @@ without USD.
    and in linear Rec.709 where none does (`PrimvarColorSpace`). Display colours are converted to the
    rendering colour space where they are read, for a prim, an instancer's instances and a volume
    without a material. Every other primvar of colours is converted in the geometry once it is made
-   (`BuildGeometry`), so a material that reads one has it as the display material does; what the
-   rendering colour space cannot hold is cut at 0. A geometry's key has the colour spaces of its
+   and before it is displaced (`PrimvarsToWorking`), also in what a viewport keeps of a mesh that
+   deforms (`MakeDeformer`), so a surface or a displacement that reads one has it as the display
+   material does; what the rendering colour space cannot hold is cut at 0. A geometry's key has the colour spaces of its
    primvars and the rendering colour space, and a change of the latter makes all geometry again.
 8. **Mesh lights.** A mesh with UsdLux's `MeshLightAPI` stays a mesh, and what it emits is in the
    material of each of its instances (`_LightMaterial`): its radiance is the light's colour, intensity and

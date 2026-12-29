@@ -73,7 +73,8 @@ So that nobody checks it again:
 - **The colour spaces of display colours and of a material's primvar of colours**: the primvar's
   own, its prim's and that of a prim above, an encoded colour, for a prim, each face, vertex, point
   and instance, with linear Rec.709 and with ACEScg as rendering colour space, also once either is
-  said later: in `display_color_test`.
+  said later: in `display_color_test`. Of a mesh that is displaced by its colours, also while it
+  deforms: in `displacement_test`.
 - **The colour spaces of lights**: a colour's own, its prim's and that of a prim above, an encoded
   colour, the colour of a temperature, and textures of rect lights and domes, with linear Rec.709
   and with ACEScg as rendering colour space, also once said later: in `light_test`.
@@ -199,8 +200,7 @@ has the image mirrored in X: it is not the reference for this. Open:
 - **The finest level of the texture** is read wherever the light is: a fine pattern far away is
   noise that a coarser level would not have.
 - **A UDIM set** is not read for a light: it keeps its colour.
-- **OptiX and Metal** have the change from the kernels they share with the CPU, and were not run
-  with it.
+- **OptiX** has the change from the kernels it shares with the CPU and Metal, and was not run with it.
 
 **Shadow controls (1).** `HdLightTokens` carries all five. They are not physical, and UsdLux has
 them. In a path tracer:
@@ -237,8 +237,7 @@ of the exposed image. Open:
   so its viewport does not change (§5).
 - **Frames while navigating** are scaled as each is traced. Not run: this machine's build has no
   such frames, so what the first frames after an edit of the exposure look like is not known either.
-- **OptiX and Metal** have the change from the kernels they share with the CPU, and were not run
-  with it.
+- **OptiX** has the change from the kernels it shares with the CPU and Metal, and was not run with it.
 
 **Back plates (4).** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11 renamed its
 grade to `luma:slope`, `luma:offset`, `luma:power`). Hydra has `HdCameraSchema::GetBackPlate()` and
@@ -274,8 +273,8 @@ and UsdImaging fills it from `UsdColorSpaceAPI`; one that says nothing is of lin
 - **Curves** go the way points do, which a test renders; no test of this renders curves.
 - **`ColorSpaceDefinitionAPI`**, a stage's own colour spaces, is not covered. `HdUcrResolveColorSpace`
   knows `GfColorSpace`'s names only.
-- **OptiX and Metal** have the change from the scene observer they share with the CPU, and were not
-  run with it.
+- **OptiX** has the change from the scene observer it shares with the CPU and Metal, and was not run
+  with it.
 
 **Light colours: what is left.** A light's colour, the colour of its temperature and the textures of
 domes and rect lights are in the rendering colour space now (`ReadLightColors`, `LightEmission`,
@@ -294,8 +293,8 @@ plugin (26.08) was read for what a colour that says nothing is: linear Rec.709. 
   colour itself is followed.
 - **Not compared by image** with RenderMan: `usdrecord`'s images of the two differ in brightness
   and clip. The cases of `light_test` are against the published matrices between Rec.709 and ACEScg.
-- **OptiX and Metal** have the change from the scene observer they share with the CPU, and were not
-  run with it.
+- **OptiX** has the change from the scene observer it shares with the CPU and Metal, and was not run
+  with it.
 
 ### 3.5 Motion
 

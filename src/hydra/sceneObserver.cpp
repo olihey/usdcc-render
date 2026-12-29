@@ -231,6 +231,24 @@ void DisplayColorsToWorking(HdContainerDataSourceHandle const& prim, std::string
         HdUcrConvertColors(colors->data(), count, 3, space, working);
 }
 
+// A geometry's primvars of colours, in the rendering colour space. Done to what the geometry was made with:
+// where a mesh was refined, the colours between its points are of values not converted yet, which is the
+// same for a linear colour space and close for an encoded one.
+void PrimvarsToWorking(HdContainerDataSourceHandle const& prim, std::string const& working, ucr::MeshArrays* mesh)
+{
+    for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim).GetPrimvarNames())
+    {
+        std::string space;
+        if (!PrimvarColorSpace(prim, name, &space))
+            continue;
+        const uint32_t id = ucr::primvarNameId(name.GetString());
+        for (ucr::MeshArrays::Primvar& primvar : mesh->primvars)
+            if (primvar.name == id && primvar.width >= 3)
+                HdUcrConvertColors(primvar.data.data(), primvar.data.size() / primvar.width, primvar.width, space,
+                                   working);
+    }
+}
+
 // The primvars that give geometry its shape, which moves with the shutter open. The others are
 // those of the frame.
 const TfTokenVector& ShapePrimvars()
@@ -1400,6 +1418,8 @@ bool BuildRefined(SdfPath const& path, HdContainerDataSourceHandle const& prim, 
             }
         mesh->primvars.push_back(std::move(pv));
     }
+    // Before the mesh is displaced, which a primvar of colours may do.
+    PrimvarsToWorking(prim, recipe.workingColorSpace, mesh);
     return true;
 }
 
@@ -1595,6 +1615,7 @@ bool BuildMesh(SdfPath const& path, HdContainerDataSourceHandle const& prim, flo
         mesh->primvars.push_back(std::move(pv));
     }
 
+    PrimvarsToWorking(prim, recipe.workingColorSpace, mesh);
     return true;
 }
 
@@ -1609,7 +1630,7 @@ HdUcrCurvePrimvar CurvePrimvar(HdContainerDataSourceHandle const& prim, TfToken 
 
 // The same for curves and points.
 bool BuildCurvesOrPoints(TfToken const& type, HdContainerDataSourceHandle const& prim, float time,
-                         ucr::MeshArrays* mesh)
+                         std::string const& working, ucr::MeshArrays* mesh)
 {
     const VtVec3fArray points = ToVec3fArray(PrimvarValue(prim, HdTokens->points, nullptr, time));
     HdUcrCurvePrimvar widths = CurvePrimvar(prim, HdTokens->widths, time);
@@ -1624,10 +1645,13 @@ bool BuildCurvesOrPoints(TfToken const& type, HdContainerDataSourceHandle const&
         if (name != HdTokens->points && name != HdTokens->normals && name != HdTokens->widths)
             primvars.push_back(CurvePrimvar(prim, name));
 
-    return type == HdPrimTypeTokens->points
-               ? HdUcrBuildPoints(points, widths, primvars, mesh)
-               : HdUcrBuildCurves(CurveTopology(prim), points, widths, CurvePrimvar(prim, HdTokens->normals, time),
-                                  primvars, mesh);
+    const bool built = type == HdPrimTypeTokens->points
+                           ? HdUcrBuildPoints(points, widths, primvars, mesh)
+                           : HdUcrBuildCurves(CurveTopology(prim), points, widths,
+                                              CurvePrimvar(prim, HdTokens->normals, time), primvars, mesh);
+    if (built)
+        PrimvarsToWorking(prim, working, mesh);
+    return built;
 }
 
 // What a prim is traced as, a mesh for each of its parts, null for those without a triangle. It reads
@@ -1637,7 +1661,8 @@ std::vector<std::shared_ptr<const ucr::MeshDesc>> BuildGeometry(SdfPath const& p
 {
     const auto build = [&](float time, ucr::MeshArrays* arrays) {
         return prim.primType == HdPrimTypeTokens->mesh ? BuildMesh(path, prim.dataSource, time, recipe, arrays)
-                                                       : BuildCurvesOrPoints(prim.primType, prim.dataSource, time, arrays);
+                                                       : BuildCurvesOrPoints(prim.primType, prim.dataSource, time,
+                                                                             recipe.workingColorSpace, arrays);
     };
     ucr::MeshArrays arrays;
     if (const int keys = ShapeKeys(prim.dataSource, shutter); keys > 1)
@@ -1663,20 +1688,6 @@ std::vector<std::shared_ptr<const ucr::MeshDesc>> BuildGeometry(SdfPath const& p
     }
     if (arrays.keys < 2 && !build(0.0f, &arrays))
         return {};
-    // Primvars of colours, in the rendering colour space. Done to what the geometry was made with:
-    // where a mesh was refined, the colours between its points are of values not converted yet, which
-    // is the same for a linear colour space and close for an encoded one.
-    for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim.dataSource).GetPrimvarNames())
-    {
-        std::string space;
-        if (!PrimvarColorSpace(prim.dataSource, name, &space))
-            continue;
-        const uint32_t id = ucr::primvarNameId(name.GetString());
-        for (ucr::MeshArrays::Primvar& primvar : arrays.primvars)
-            if (primvar.name == id && primvar.width >= 3)
-                HdUcrConvertColors(primvar.data.data(), primvar.data.size() / primvar.width, primvar.width, space,
-                                   recipe.workingColorSpace);
-    }
     std::vector<ucr::MeshArrays> parts;
     if (recipe.parts)
         parts = HdUcrSplitMesh(arrays, *recipe.parts);
