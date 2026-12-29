@@ -197,7 +197,16 @@ without USD.
    its own colour and opacity, those of the same colour the same one. What the prim says itself goes
    before what its instancer says, and the innermost instancer before those around it. An instancer
    whose colours are edited has the scene read again. `display_color_test` checks it.
-8. **Render passes and settings.** `HdRenderSettings` and its products and vars drive final
+8. **Mesh lights.** A mesh with UsdLux's `MeshLightAPI` stays a mesh, and what it emits is in the
+   material of each of its instances (`_LightMaterial`): its radiance is the light's colour, intensity and
+   exposure, over the mesh's area in the scene where it is normalized. Hydra has the light's inputs as
+   a network of the mesh prim's own that ends in a light. The compiler folds the radiance into the
+   surface's emission (`NetworkDesc::light`), by `materialSyncMode`: in the colour of what the material
+   emits (`materialGlowTintsLight`; alone where it emits nothing), beside it (`independent`), or on a
+   surface that reflects nothing (`noMaterialResponse`). From there on it is an emissive mesh like
+   any other, in the light tree and seen by the camera as it lights. A scene whose only light is such a
+   mesh has no default dome. `light_test` checks it against rect lights' irradiance.
+9. **Render passes and settings.** `HdRenderSettings` and its products and vars drive final
    renders; usdcc's Final Render reads them. Interactive passes use `HdRenderPassAovBinding`s.
 
 When `HdRenderer` gains a real API, the observer and scene delta become the renderer and the

@@ -6,7 +6,7 @@ The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITE
 **Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes, also those skinned by UsdSkel,
 subdivision surfaces with displacement, curves, points, OpenVDB volumes,
 implicit surfaces, tet meshes and NURBS as OpenUSD approximates them, point instancers and native instances (of lights too), display colours and opacities by face, point and instance for prims without a material, motion blur, depth of field, all UsdLux lights (rect, disk,
-sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes, a light tree,
+sphere, cylinder, distant, dome) with shaping and IES profiles, emissive meshes and mesh lights, a light tree,
 light and shadow linking, OpenQMC sampling, denoised frames while navigating, and for final
 frames AOVs with light path expressions, Cryptomatte, denoising by Open Image Denoise and
 multi-part OpenEXR files from the `ucr` command. Materials go through our own
