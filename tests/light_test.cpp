@@ -12,6 +12,7 @@
 #include <pxr/base/vt/array.h>
 #include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/tokens.h>
+#include <pxr/usd/sdf/assetPath.h>
 #include <pxr/usd/sdf/layer.h>
 #include <pxr/usd/sdf/types.h>
 #include <pxr/usd/usd/attribute.h>
@@ -236,6 +237,30 @@ void writeEnvironment(const std::string& path)
             double v = row < kEnvHeight / 2 ? kSky : 0.0;
             if (row >= kSunRow0 && row < kSunRow1 && col >= kSunCol0 && col < kSunCol1)
                 v = kSun;
+            unsigned char rgbe[4] = {0, 0, 0, 0};
+            if (v > 1e-32)
+            {
+                int e;
+                const double m = std::frexp(v, &e) * 256.0 / v;
+                rgbe[0] = rgbe[1] = rgbe[2] = (unsigned char)(v * m);
+                rgbe[3] = (unsigned char)(e + 128);
+            }
+            out.write(reinterpret_cast<const char*>(rgbe), 4);
+        }
+}
+
+// A texture for a rect light, as a Radiance .hdr of 256 x 256 texels: value(left, top) says what the
+// texels of each quarter are, by whether they are in the image's left half and in its top half.
+template <typename Value>
+void writeQuarters(const std::string& path, Value&& value)
+{
+    const int size = 256;
+    std::ofstream out(path, std::ios::binary);
+    out << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " << size << " +X " << size << "\n";
+    for (int row = 0; row < size; ++row)
+        for (int col = 0; col < size; ++col)
+        {
+            const double v = value(col < size / 2, row < size / 2);
             unsigned char rgbe[4] = {0, 0, 0, 0};
             if (v > 1e-32)
             {
@@ -895,6 +920,67 @@ int main(int argc, char** argv)
         };
         expect("mesh light, normalized, then scaled", quad(up + "        bool inputs:normalize = 1\n"),
                strip(0.25, 2.0 * x0, 2.0 * (x0 + 1.0), 2.0));
+        gEdit = nullptr;
+    }
+
+    // A rect light with a texture gives its colour times the texture's, at each point of it. UsdLux has
+    // the image's first texel, its top left one, at the light's (+X, +Y) and its last at (-X, -Y), so
+    // that it reads from where the light shines to; RenderMan renders it so. Under the light as it
+    // faces down here, its +X is the scene's and its +Y the scene's -Z.
+    {
+        const std::string even = "light_test_even.hdr", left = "light_test_left.hdr", top = "light_test_top.hdr";
+        writeQuarters(even, [](bool, bool) { return 0.25; });
+        writeQuarters(left, [](bool isLeft, bool) { return isLeft ? 1.0 : 0.0; });
+        writeQuarters(top, [](bool, bool isTop) { return isTop ? 1.0 : 0.0; });
+        // A 2 x 2 light at the height whose centre is at (x, z).
+        const auto light = [&](const std::string& texture, double x, double z, const std::string& more = "") {
+            return "    def RectLight \"Light\"\n    {\n        float inputs:width = 2\n        float inputs:height = 2\n" +
+                   (texture.empty() ? std::string() : "        asset inputs:texture:file = @" + texture + "@\n") + more +
+                   "        double3 xformOp:translate = (" + std::to_string(x) + ", " + std::to_string(H) + ", " +
+                   std::to_string(z) + ")\n        float xformOp:rotateX = -90\n"
+                   "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }";
+        };
+        // The irradiance at the origin from a strip of radiance L at the height, from `from` to `to`
+        // along one axis and 2 deep about the other.
+        const auto strip = [&](double L, double from, double to) {
+            return 2.0 * kPi * L * (cornerFormFactor(to / H, 1.0 / H) - cornerFormFactor(from / H, 1.0 / H));
+        };
+        expect("rect, even texture", light(even, 0.0, 0.0), rectIrradiance(0.25, 2.0, 2.0, H));
+        expectRough("rect, even texture", light(even, 0.0, 0.0), rectIrradiance(0.25, 2.0, 2.0, H));
+        expectGuided("rect, even texture", light(even, 0.0, 0.0), rectIrradiance(0.25, 2.0, 2.0, H));
+        expect("rect, texture, colour and intensity",
+               light(even, 0.0, 0.0, "        float inputs:intensity = 8\n        color3f inputs:color = (0.5, 1, 1)\n"),
+               rectIrradiance(8.0 * 0.5 * 0.25, 2.0, 2.0, H));
+        // By its area, not by what its texture leaves of it.
+        expect("rect, texture, normalized", light(even, 0.0, 0.0, "        bool inputs:normalize = 1\n"),
+               rectIrradiance(0.25 / 4.0, 2.0, 2.0, H));
+        // The image's left half is the light's +X half: with the light from x = 0 to 2, the far one.
+        expect("rect, left half of its texture", light(left, 1.0, 0.0), strip(1.0, 1.0, 2.0));
+        expectRough("rect, left half of its texture", light(left, 1.0, 0.0), strip(1.0, 1.0, 2.0));
+        // And from x = -2 to 0, the near one.
+        expect("rect, left half, from the other side", light(left, -1.0, 0.0), strip(1.0, 0.0, 1.0));
+        // The image's top half is the light's +Y half, the scene's -Z: with the light from z = 0 to 2,
+        // the near one.
+        expect("rect, top half of its texture", light(top, 0.0, 1.0), strip(1.0, 0.0, 1.0));
+        expectRough("rect, top half of its texture", light(top, 0.0, 1.0), strip(1.0, 0.0, 1.0));
+        expect("rect, top half, from the other side", light(top, 0.0, -1.0), strip(1.0, 1.0, 2.0));
+        // A texture that is not there leaves the light its colour.
+        expect("rect, texture not found", light("light_test_none.hdr", 0.0, 0.0), rectIrradiance(1.0, 2.0, 2.0, H));
+        // Two of them by a point instancer, the second turned half round about the scene's Y: its
+        // +X is the scene's -X then, and its bright half the far one again.
+        expect("rect, textured, of a point instancer",
+               "    def PointInstancer \"Lights\"\n    {\n        int[] protoIndices = [0, 0]\n"
+               "        point3f[] positions = [(1, 0, 0), (-1, 0, 0)]\n"
+               "        quath[] orientations = [(1, 0, 0, 0), (0, 0, 1, 0)]\n"
+               "        rel prototypes = </World/Lights/Light>\n" + light(left, 0.0, 0.0) + "\n    }",
+               2.0 * strip(1.0, 1.0, 2.0));
+        // Its texture set once it has an image: the scene is read again.
+        gEdit = [&](const UsdStageRefPtr& stage) {
+            stage->GetPrimAtPath(SdfPath("/World/Light"))
+                .CreateAttribute(TfToken("inputs:texture:file"), SdfValueTypeNames->Asset)
+                .Set(SdfAssetPath(left));
+        };
+        expect("rect, texture set later", light("", 1.0, 0.0), strip(1.0, 1.0, 2.0));
         gEdit = nullptr;
     }
 

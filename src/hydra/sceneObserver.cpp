@@ -335,6 +335,16 @@ GfVec3f TexelRgb(ucr::TextureImage const& image, const uint8_t* pixels, size_t i
     return GfVec3f(texel[0], texel[1], texel[2]);
 }
 
+// The file of a light's texture (texture:file); empty for none.
+std::string LightTexturePath(HdContainerDataSourceHandle const& light)
+{
+    const VtValue file = SampledValue(light->Get(HdLightTokens->textureFile));
+    if (!file.IsHolding<SdfAssetPath>())
+        return std::string();
+    const SdfAssetPath& asset = file.UncheckedGet<SdfAssetPath>();
+    return asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
+}
+
 // A light's IES profile as the kernel reads it (core/ies.h): where its candela are in the lights'
 // data, and their mean. Read once for a light prim, whose instances share it.
 struct IesShape
@@ -2241,13 +2251,7 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
         gpu.coneAngle = gpu.coneSmoothStart = float(M_PI);
         SetLightMultipliers(light, &gpu);
         gpu.power = Luminance(emission) * 4.0f * float(M_PI);
-        const VtValue file = SampledValue(light->Get(HdLightTokens->textureFile));
-        std::string path;
-        if (file.IsHolding<SdfAssetPath>())
-        {
-            const SdfAssetPath& asset = file.UncheckedGet<SdfAssetPath>();
-            path = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
-        }
+        const std::string path = LightTexturePath(light);
         if (!path.empty())
         {
             TfToken format;
@@ -2301,6 +2305,10 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
         if (placements.empty())
             return true;
         const IesShape ies = ReadIes(light, &_building->lightData);
+        // A rect light's texture: its image is read with the scene's others, and _FinishLights has
+        // what it comes to.
+        const std::string texture =
+            prim.primType == HdPrimTypeTokens->rectLight ? LightTexturePath(light) : std::string();
         // Of the first that gives light: one that gives none takes no link bit and names no group.
         uint32_t lightLinkMask = 0, shadowLinkMask = 0, group = 0;
         bool any = false;
@@ -2319,6 +2327,11 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
             gpu.lightLinkMask = lightLinkMask;
             gpu.shadowLinkMask = shadowLinkMask;
             gpu.group = group;
+            if (!texture.empty())
+            {
+                gpu.texture = SceneResources(&_building->textures).textureId(texture, "auto");
+                gpu.flags |= UCR_LIGHT_TEXTURED;
+            }
             _building->lights.push_back(gpu);
         }
         return true;
@@ -2331,6 +2344,17 @@ void HdUcrSceneObserver::_FinishLights()
     // Importance maps of the domes' textures; a dome whose texture cannot be read is its colour.
     for (UcrLightGpu& light : _building->lights)
     {
+        // A rect light's texture: one that cannot be read leaves the light its colour. Among other
+        // lights it counts by what the texture leaves of it.
+        if ((light.flags & UCR_LIGHT_TEXTURED) != 0u)
+        {
+            const ucr::TextureDesc& texture = _building->textures[light.texture];
+            if (texture.image)
+                light.power *= std::max(_TextureMean(texture.colorSpace + "|" + texture.path, texture.image), 1e-6f);
+            else
+                light.flags &= ~UCR_LIGHT_TEXTURED;
+            continue;
+        }
         if (light.type != UCR_LIGHT_DOME || light.texture == UCR_LIGHT_NO_TEXTURE)
             continue;
         const ucr::TextureDesc& texture = _building->textures[light.texture];
@@ -3285,6 +3309,30 @@ const HdUcrSceneObserver::DomeMap& HdUcrSceneObserver::_DomeMap(
         rowWeights += std::cos(((double(y) + 0.5) / h - 0.5) * M_PI) * w;
     map.meanLuminance = float(total / rowWeights);
     return map;
+}
+
+float HdUcrSceneObserver::_TextureMean(std::string const& key, std::shared_ptr<const ucr::TextureImage> const& image)
+{
+    TextureMean& mean = _textureMeans[key];
+    if (mean.image == image)
+        return mean.luminance;
+    mean.image = image;
+    mean.luminance = 1.0f;
+    const auto pixels = image->pixels();
+    if (!pixels || image->width <= 0 || image->height <= 0)
+        return mean.luminance;
+    // Of at most 512 x 512 texels, evenly spread: it is a weight among lights, no more.
+    const int W = image->width, H = image->height;
+    const int w = std::min(W, 512), h = std::min(H, 512);
+    double sum = 0.0;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+        {
+            const size_t texel = size_t((2 * y + 1) * H / (2 * h)) * W + size_t((2 * x + 1) * W / (2 * w));
+            sum += std::max(0.0f, Luminance(TexelRgb(*image, pixels->data(), texel)));
+        }
+    mean.luminance = float(sum / (double(w) * h));
+    return mean.luminance;
 }
 
 const std::vector<HdUcrSceneObserver::Placement>&
