@@ -38,9 +38,11 @@ public:
 
     // Writes a region's pixels of components floats each, converted to the buffer's format.
     // Missing channels become 0, or 1 for alpha. The region (rows as the buffer's, from the
-    // bottom) must lie inside the buffer; the pixels around it stay.
-    void WriteFloats(const float* source, GfRect2i const& region, int components);
-    void WriteInts(const int32_t* source, GfRect2i const& region);
+    // bottom) must lie inside the buffer; the pixels around it stay. With a block above 1 the
+    // source is an image of the region's size over block, rounded up, and each of its pixels fills
+    // a block of that many pixels across and high.
+    void WriteFloats(const float* source, GfRect2i const& region, int components, int block = 1);
+    void WriteInts(const int32_t* source, GfRect2i const& region, int block = 1);
     // Fills every pixel with a Hydra clear value (float, int, GfVec3f or GfVec4f).
     void Fill(VtValue const& value);
 

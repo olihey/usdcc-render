@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
-#include <iterator>
 #include <map>
 #include <string>
 #include <utility>
@@ -74,7 +73,8 @@ File read(const std::string& path)
     return result;
 }
 
-// Runs ucr on the scene and gives back what it says, with its result.
+// Runs ucr on the scene and gives back what it says, with its result. Which backend rendered, or why one could
+// not, is printed here too, where CTest looks for it (ucr_test_env).
 std::pair<bool, std::string> run(const std::string& ucr, const std::string& arguments, const std::string& stage)
 {
     std::string command = "\"" + ucr + "\" " + arguments + " \"" + stage + "\" > ucr.log 2>&1";
@@ -82,8 +82,12 @@ std::pair<bool, std::string> run(const std::string& ucr, const std::string& argu
     command = "\"" + command + "\"";
 #endif
     const bool ok = std::system(command.c_str()) == 0;
-    std::ifstream log("ucr.log");
-    return {ok, std::string(std::istreambuf_iterator<char>(log), {})};
+    std::ifstream file("ucr.log");
+    std::string said;
+    for (std::string line; std::getline(file, line); said += line + "\n")
+        if (line.find("usdcc Render: ") != std::string::npos)
+            std::printf("%s\n", line.c_str());
+    return {ok, said};
 }
 
 bool exists(const std::string& path) { return std::ifstream(path).good(); }

@@ -37,10 +37,10 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 
 | ctest | what | label |
 |---|---|---|
-| `metal_parity_test` | Metal against the CPU (Metal builds) | |
+| `metal_parity_test` | Metal against the CPU (Metal builds) | `metal` |
 | `optix_parity_test` | OptiX against the CPU | `gpu` |
 | `golden_test` | the CPU against `tests/golden` (every build with Embree) | |
-| `metal_converged_test`, `optix_converged_test` | converged images, below | `gpu` for OptiX |
+| `metal_converged_test`, `optix_converged_test` | converged images, below | `metal`, `gpu` |
 | `optix_curves_test` … `optix_volume_test` | the feature tests on OptiX, beside the `cpu_*` ones | `gpu` |
 | `cuda_parity_test` | the kernels' functions on CUDA and the CPU from the same inputs, with exact division and square roots | `gpu` |
 | `cuda_parity_approximate_test` | the same with the approximate ones OptiX renders with (Floating point, below) | `gpu` |
@@ -50,10 +50,27 @@ parity_test [--test metal|optix|golden] [--ref cpu] [--goldens DIR] [--converged
 
 `ctest -LE gpu` leaves out what needs an NVIDIA GPU: that is what `release.yml`'s Windows and
 `linux-x64` rows run on GitHub's runners, which build the OptiX kernels but cannot run them, and all
-there is on `linux-arm64`. The `gpu` tests, and the Metal ones, run on a developer's machine before a change merges. Every test that asks for a backend
-by name checks that this backend rendered (the render stats' `backend`, or for the `optix_*` tests the
-plugin's warning): one that cannot start falls back, and the test fails rather than compare the CPU
-with itself.
+there is on `linux-arm64`. The `gpu` tests, and the `metal` ones, run on a developer's machine before a
+change merges.
+
+A backend that cannot start falls back to the CPU, where most tests pass as well. So `ucr_test_env`
+(`tests/CMakeLists.txt`), which every test that renders goes through, has CTest look for the warning the
+plugin then gives:
+
+- An `optix_*` test fails.
+- In a Metal build the tests that run on Metal have the label `metal`. They fail when Metal should have
+  started, as when its kernels do not compile, and are skipped on a Mac that has no Metal 4 or no ray
+  tracing, as the virtual machines of CI. A skipped test has shown nothing about Metal.
+
+On a Mac with Metal 4, with no other work on the GPU:
+
+```bash
+python3 tools/check_metal.py
+```
+
+It builds, runs the `metal` tests on Metal alone and fails if one fails, is skipped, or does not say that
+Metal 4 rendered. Then it runs `metal_parity_test` again in a second build (`build-source`) whose kernels are
+compiled at start-up (`UCR_METAL_KERNELS=SOURCE`), as in the packages.
 
 OptiX on Linux passes the same `gpu` tests as on Windows. They ran on an RTX 4090 in WSL2 with OptiX's
 libraries of NVIDIA's Linux driver 620.85.02 on `LD_LIBRARY_PATH`, which NVIDIA does not support; no
