@@ -12,6 +12,7 @@
 #include <pxr/usd/sdf/path.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -41,7 +42,7 @@ struct HdUcrCagePrimvar
 bool HdUcrSubdivide(SdfPath const& path, PxOsdMeshTopology const& topology, int level,
                     std::vector<HdUcrCagePrimvar>* primvars, ucr::MeshArrays* mesh);
 
-// How finely HdUcrDice cuts a mesh.
+// How finely HdUcrDicer cuts a mesh.
 struct HdUcrRefinement
 {
     int level = 0;            // each edge into at least 2^level parts
@@ -57,8 +58,29 @@ struct HdUcrRefinement
 // Cuts every face into as many triangles as its edges are long: the same for both faces of an
 // edge, so there are no cracks. Polygons that are no subdivision surface stay the shape they are.
 // The lengths are those of measured, the cage's points, so that a mesh which moves is cut the same
-// way at every time. Otherwise as HdUcrSubdivide.
-bool HdUcrDice(SdfPath const& path, PxOsdMeshTopology const& topology, HdUcrRefinement const& refinement,
-               VtVec3fArray const& measured, std::vector<HdUcrCagePrimvar>* primvars, ucr::MeshArrays* mesh);
+// way at every time. The cut is made once, and then holds for any places of the cage's points.
+class HdUcrDicer
+{
+public:
+    // Fills mesh's triangles, faceIds and normalsPerCorner, and refines primvars. Null when the cage
+    // cannot be refined; nothing is changed then. One that is kept remembers the surface of each face,
+    // which makes Evaluate faster. before: one of the same cage that no longer fits; the new one is to
+    // fit the places that was for too, as good as it goes.
+    static std::shared_ptr<const HdUcrDicer> Make(SdfPath const& path, PxOsdMeshTopology const& topology,
+                                                  HdUcrRefinement const& refinement, VtVec3fArray const& measured,
+                                                  bool keep, std::vector<HdUcrCagePrimvar>* primvars,
+                                                  ucr::MeshArrays* mesh, HdUcrDicer const* before = nullptr);
+    virtual ~HdUcrDicer() = default;
+
+    // How many points and normals the refined mesh has, and the cage points.
+    virtual size_t PointCount() const = 0;
+    virtual size_t NormalCount() const = 0;
+    virtual size_t CagePointCount() const = 0;
+    // The refined mesh's points and normals, three floats each, for the cage's points where they are now.
+    virtual void Evaluate(const float* cage, float* positions, float* normals) const = 0;
+    // Whether the cut still does for the cage's points where they are now: no edge has parts much longer
+    // than they were to be.
+    virtual bool Fits(VtVec3fArray const& cage) const = 0;
+};
 
 PXR_NAMESPACE_CLOSE_SCOPE

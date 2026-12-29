@@ -223,6 +223,18 @@ bool Geometry::buildMeshes(OptixDeviceContext context, const SceneDesc& scene, s
         const MeshDesc& desc = *mesh->desc;
         if (!mesh->block.upload(desc.block, desc.blockSize, why))
             return false;
+        if (desc.frame)
+        {
+            for (const auto& other : _meshes)
+                if (other->desc->frame == desc.frame)
+                    mesh->frame = other->frame;
+            if (!mesh->frame)
+            {
+                mesh->frame = std::make_shared<Buffer>();
+                if (!mesh->frame->upload(desc.frame->block, desc.frame->blockSize, why))
+                    return false;
+            }
+        }
         std::vector<UcrPrimvarGpu> primvars;
         for (const MeshDesc::Primvar& from : desc.primvars)
         {
@@ -439,7 +451,7 @@ size_t Geometry::bytes() const
 {
     size_t bytes = _instances.bytes() + _transforms.bytes() + _ias.bytes() + _solidInstances.bytes() + _solidIas.bytes();
     for (const auto& mesh : _meshes)
-        bytes += mesh->block.bytes() + mesh->primvars.bytes() + mesh->vertices.bytes() + mesh->gas.bytes();
+        bytes += mesh->block.bytes() + (mesh->frame ? mesh->frame->bytes() : 0) + mesh->primvars.bytes() + mesh->vertices.bytes() + mesh->gas.bytes();
     return bytes;
 }
 

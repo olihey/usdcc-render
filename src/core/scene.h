@@ -101,6 +101,16 @@ struct MeshDesc
     };
     std::vector<Primvar> primvars;
 
+    // Of a mesh that deforms: what stays the same as it does, a mesh without positions and normals that
+    // all its shapes share. Its own block has those two alone then; the other arrays are the frame's. What
+    // a device built for one shape can be refitted to another of the same frame.
+    std::shared_ptr<const MeshDesc> frame;
+    // Of a frame: the memory of a shape that is gone, for the next one. New memory costs time, as the
+    // system clears it page by page.
+    mutable std::mutex spareMutex;
+    mutable void* spare = nullptr;
+    mutable size_t spareSize = 0;
+
     size_t vertexCount() const { return positions.size() / 3 / keys; }
     size_t triangleCount() const { return triangles.size() / 3; }  // or segments
     bool isCurves() const { return !segments.empty(); }
@@ -108,6 +118,11 @@ struct MeshDesc
 
 // Null when there is no memory for it.
 std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays);
+
+// A shape of frame, with room for so many floats of positions and normals (of all its keys), which fill
+// writes, every one of them. Null when there is no memory for it.
+std::shared_ptr<const MeshDesc> makeShape(std::shared_ptr<const MeshDesc> frame, size_t positions, size_t normals,
+                                          const std::function<void(float* positions, float* normals)>& fill);
 
 struct InstanceDesc
 {

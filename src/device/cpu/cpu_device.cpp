@@ -82,7 +82,7 @@ public:
     {
         size_t bytes = _rays.bytes();
         for (const auto& mesh : _scene->meshes)
-            bytes += mesh->blockSize;
+            bytes += mesh->blockSize + (mesh->frame ? mesh->frame->blockSize : 0);
         return bytes;
     }
     const FrameTiming* timing() const override { return _timed ? &_timing : nullptr; }

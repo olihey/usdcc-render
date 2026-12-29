@@ -172,6 +172,7 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     stats["backgroundWork"] = VtValue(progress.backgroundWork);
     stats["meshes"] = VtValue(progress.meshes);
     stats["geometryBytes"] = VtValue(progress.geometryBytes);
+    stats["reshapedMeshes"] = VtValue(progress.reshaped);
     stats["denoiseMs"] = VtValue(progress.denoiseMs);
     stats["denoisedSamples"] = VtValue(int(progress.denoisedSamples));
     if (progress.aovMetadata)
@@ -313,9 +314,9 @@ void HdUcrRenderDelegate::ApplySceneRenderSettings()
 
 std::shared_ptr<const ucr::SceneDesc> HdUcrRenderDelegate::GetScene(HdRenderIndex* renderIndex, bool named,
                                                                    HdUcrShutter const& shutter, HdUcrView const& view,
-                                                                   std::string const& workingColorSpace)
+                                                                   std::string const& workingColorSpace, bool live)
 {
-    return _sceneObserver.GetScene(renderIndex, named, shutter, view, workingColorSpace);
+    return _sceneObserver.GetScene(renderIndex, named, shutter, view, workingColorSpace, live);
 }
 
 float HdUcrRenderDelegate::GetCurrentFrame()

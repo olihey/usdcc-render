@@ -405,7 +405,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const auto sceneStart = std::chrono::steady_clock::now();
     const std::string workingColorSpace = _renderDelegate->GetRenderingColorSpace();
     std::shared_ptr<const ucr::SceneDesc> scene =
-        _renderDelegate->GetScene(GetRenderIndex(), cryptoMask != 0u, shutter, _refinedView, workingColorSpace);
+        _renderDelegate->GetScene(GetRenderIndex(), cryptoMask != 0u, shutter, _refinedView, workingColorSpace,
+                                  _renderDelegate->GetRenderSetting<bool>(HdRenderSettingsTokens->enableInteractive, true));
     const std::shared_ptr<ucr::Device> device = _renderDelegate->AcquireDevice();
     device->setScene(scene);
     const auto deviceStart = std::chrono::steady_clock::now();
@@ -784,6 +785,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         progress.backgroundWork = device->backgroundWork();
         progress.meshes = scene ? int64_t(scene->meshes.size()) : 0;
         progress.geometryBytes = int64_t(device->geometryBytes());
+        progress.reshaped = scene ? int(std::count_if(scene->meshes.begin(), scene->meshes.end(),
+                                                      [](auto const& mesh) { return mesh->frame != nullptr; }))
+                                  : 0;
         progress.aovMetadata = _aovMetadata;
         progress.denoiseMs = _viewport && _denoiseMs == 0.0 ? _viewportDenoiser->milliseconds() : _denoiseMs;
         progress.denoisedSamples = !_denoised.empty() ? _samples : _viewport ? _viewportSamples : 0u;

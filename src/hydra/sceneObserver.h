@@ -26,6 +26,7 @@
 #include <pxr/imaging/hd/sceneIndexObserver.h>
 #include <pxr/usd/sdf/path.h>
 
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -79,9 +80,11 @@ public:
     // supplies primId values, so the primId AOV matches Hydra's picking.
     // named asks for Cryptomatte's ids and names too.
     // Things that move while the shutter is open have their places and shapes over that time.
+    // live: for a viewport. Meshes that deform keep how they were cut then, so that the next shape takes
+    // less time.
     std::shared_ptr<const ucr::SceneDesc> GetScene(HdRenderIndex* renderIndex, bool named = false,
                                                    HdUcrShutter const& shutter = {}, HdUcrView const& view = {},
-                                                   std::string const& workingColorSpace = {});
+                                                   std::string const& workingColorSpace = {}, bool live = false);
 
     // Where a camera prim goes while the shutter is open, as what takes its place at the frame to
     // the one at even times, at most UCR_MAX_CAMERA_KEYS. Empty when it stands still.
@@ -141,6 +144,13 @@ private:
     // Applies the pending edits to a copy of the scene, without reading the rest of it. False
     // when they need more than that (a texture to load, say); nothing is changed then.
     bool _Patch(HdRenderIndex* renderIndex);
+    // The part of it for the meshes that deform. False when a mesh cannot take the place of the one before.
+    bool _PatchMeshes(bool* emittersChanged);
+    // Builds the meshes of prims, by toHash those that are not in _meshCache, in parallel; _Mesh() finds them.
+    // Their recipes are in _recipes.
+    void _BuildMeshes(std::vector<std::pair<SdfPath, HdSceneIndexPrim>> const& prims, std::vector<size_t> const& toHash);
+    // Of the shared meshes, those nobody has any more.
+    void _ForgetMeshes();
     void _ClearPending();
     // Adds a light prim to _building; false when the prim is not a light.
     bool _ReadLight(SdfPath const& path, HdSceneIndexPrim const& prim);
@@ -175,6 +185,9 @@ private:
     void _ReadVolume(HdRenderIndex* renderIndex, SdfPath const& path, HdSceneIndexPrim const& prim);
     // Reads the files of textures, new ones in parallel.
     void _LoadTextures(std::vector<ucr::TextureDesc>* textures);
+    // The tiles there are of a UDIM set, from 0, udim being where <UDIM> is in its path.
+    std::vector<int> _UdimTiles(std::string const& path, size_t udim);
+    std::unordered_map<std::string, std::pair<std::filesystem::file_time_type, std::vector<int>>> _udimTiles;
     // What a prim is traced as: a mesh for each of its parts that has any triangles.
     struct MeshPart
     {
@@ -209,6 +222,7 @@ private:
 
     // Edits since the last scene that _Patch can apply.
     std::unordered_set<SdfPath, SdfPath::Hash> _movedMeshes;
+    std::unordered_set<SdfPath, SdfPath::Hash> _deformedMeshes;  // given other points or normals, nothing else
     std::unordered_set<SdfPath, SdfPath::Hash> _movedInstancers;
     std::unordered_set<SdfPath, SdfPath::Hash> _editedMaterials;
     bool _lightsEdited = false;
@@ -268,6 +282,17 @@ private:
     // Those of a key; empty when one is gone, or there are none.
     MeshParts _Shared(GeometryKey const& key) const;
     void _Share(GeometryKey const& key, MeshParts const& meshes);
+
+    // Meshes cut by size that were built in a viewport: what they were made from but for their points,
+    // and once those have changed what the next shape is made with.
+    struct Deformer;
+    struct Deforming
+    {
+        GeometryKey frame;
+        std::shared_ptr<Deformer> deformer;
+    };
+    std::unordered_map<SdfPath, Deforming, SdfPath::Hash> _deforming;
+    bool _live = false;
 
     // Kept across rebuilds until the prim's geometry changes.
     std::unordered_map<SdfPath, MeshParts, SdfPath::Hash> _meshCache;

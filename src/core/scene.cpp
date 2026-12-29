@@ -5,6 +5,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 #ifdef _WIN32
 #include <malloc.h>
@@ -59,7 +60,14 @@ UcrMaterialGpu defaultMaterial()
 
 MeshDesc::~MeshDesc()
 {
+    if (frame && block)
+    {
+        std::lock_guard<std::mutex> lock(frame->spareMutex);
+        std::swap(frame->spare, block);
+        std::swap(frame->spareSize, blockSize);
+    }
     freePages(block);
+    freePages(spare);
 }
 
 std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays)
@@ -111,6 +119,43 @@ std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays)
     if (!mesh->block)
         return nullptr;
     placeAll();
+    return mesh;
+}
+
+std::shared_ptr<const MeshDesc> makeShape(std::shared_ptr<const MeshDesc> frame, size_t positions, size_t normals,
+                                          const std::function<void(float* positions, float* normals)>& fill)
+{
+    auto mesh = std::make_shared<MeshDesc>();
+    const size_t normalsAt = (positions * sizeof(float) + 15) / 16 * 16;
+    mesh->blockSize = normalsAt + normals * sizeof(float) + 16;
+    {
+        std::lock_guard<std::mutex> lock(frame->spareMutex);
+        if (frame->spare && frame->spareSize >= mesh->blockSize)
+        {
+            mesh->blockSize = std::exchange(frame->spareSize, 0);
+            mesh->block = std::exchange(frame->spare, nullptr);
+        }
+    }
+    if (!mesh->block)
+        mesh->block = allocatePages(&mesh->blockSize);
+    if (!mesh->block)
+        return nullptr;
+    float* const toPositions = static_cast<float*>(mesh->block);
+    float* const toNormals = reinterpret_cast<float*>(static_cast<char*>(mesh->block) + normalsAt);
+    fill(toPositions, toNormals);
+    mesh->positions = {toPositions, positions};
+    mesh->normals = {toNormals, normals};
+    mesh->keys = frame->keys;
+    mesh->normalsPerCorner = frame->normalsPerCorner;
+    mesh->doubleSided = frame->doubleSided;
+    mesh->triangles = frame->triangles;
+    mesh->faceIds = frame->faceIds;
+    mesh->controls = frame->controls;
+    mesh->segments = frame->segments;
+    mesh->segmentControls = frame->segmentControls;
+    mesh->spheres = frame->spheres;
+    mesh->primvars = frame->primvars;
+    mesh->frame = std::move(frame);
     return mesh;
 }
 
