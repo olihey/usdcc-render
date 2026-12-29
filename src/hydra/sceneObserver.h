@@ -337,6 +337,14 @@ private:
         float meanLuminance = 0.0f;  // over the sphere
     };
     std::unordered_map<std::string, DomeMap> _domeMaps;
+    // The mean luminance of the textures of rect lights, by the image it is of.
+    struct TextureMean
+    {
+        std::shared_ptr<const ucr::TextureImage> image;
+        float luminance = 1.0f;
+    };
+    std::unordered_map<std::string, TextureMean> _textureMeans;
+    float _TextureMean(std::string const& key, std::shared_ptr<const ucr::TextureImage> const& image);
     const DomeMap& _DomeMap(std::string const& key, std::shared_ptr<const ucr::TextureImage> const& image);
     static void _BuildLightTree(ucr::SceneDesc* scene);
 };

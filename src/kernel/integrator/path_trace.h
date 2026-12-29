@@ -911,7 +911,10 @@ ucr_device_fn bool ucr_light_on_ray(ucr_private const UcrSceneView& scene, ucr_p
             L = ucr_dome_eval(light, scene.lightData, textures, direction, pdf);
         return escaped;
     }
-    return ucr_light_hit(light, scene.lightData, p, direction, tEnd, t, L, pdf) && t >= tStart;
+    const bool passed = ucr_light_hit(light, scene.lightData, p, direction, tEnd, t, L, pdf) && t >= tStart;
+    if (passed && ucr_light_textured(light))
+        L = L * ucr_light_texture(light, textures, p + direction * t);
+    return passed;
 }
 
 // Adds what that light, light l, gives the ray to sum; with AOVs, to parts as well.
@@ -1442,7 +1445,11 @@ ucr_device_fn UcrLightSample ucr_sample_light(ucr_in(UcrSceneView) scene, ucr_pr
     else if (ucr_light_is(light, UCR_LIGHT_DOME))
         ls = ucr_dome_sample(light, scene.lightData, textures, u0, u1);
     else
+    {
         ls = ucr_light_sample(light, scene.lightData, p, u0, u1);
+        if (ls.pdf > 0.0f && ucr_light_textured(light))
+            ls.radiance = ls.radiance * ucr_light_texture(light, textures, p + ls.direction * ls.distance);
+    }
     ls.diffuse = ucr_feature_light_response ? light.diffuse : 1.0f;
     ls.specular = ucr_feature_light_response ? light.specular : 1.0f;
     shadowMask = ucr_feature_light_links ? light.shadowLinkMask : UCR_LINK_ALL;

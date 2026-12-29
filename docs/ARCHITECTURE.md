@@ -719,6 +719,16 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   `inputs:specular` scale a light's part in the diffuse lobes and in the others, alike where the
   light is sampled and where a BSDF ray reaches it (`UcrLightResponse` keeps the split of the last
   scattering); subsurface scattering counts as diffuse, hair as specular, and volumes ignore both.
+- **A rect light's texture** (`texture:file`) scales its radiance at each point of it
+  (`ucr_light_texture`), where the light is sampled and where a ray passes it. The image's first
+  texel, its top left one, is at the light's (+X, +Y) and its last at (−X, −Y), as UsdLux says of a
+  texture file's min and max coordinates: it reads from where the light shines to, with the
+  light's +Y up. RenderMan 28 renders it so; hdEmbree 26.11 has it mirrored in X. The texture is
+  one of the scene's, read at its finest level; a light flagged `UCR_LIGHT_TEXTURED` counts with
+  shaping among a scene's features, so scenes without either have no code for it. The light is
+  sampled as one without a texture is, and weighed among lights by the texture's mean. `normalize`
+  divides by the light's area, not by what the texture leaves of it. Camera rays do not see it, as
+  they see no light.
 - **Dome**: a lat-long texture (OpenEXR convention, +Y up; `poleAxis` is not read), importance
   sampled through a map of at most 1024×512 texels of luminance × cos(latitude) laid out along
   a generalised Hilbert curve, so one random number walks it in order and the next jitters in
