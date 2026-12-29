@@ -227,6 +227,8 @@ private:
     Val resize(const Val& v, int width, bool alphaOne = false);
     Val constant(int width, std::initializer_list<float> values);
     void store(int slot, const Val& v, int width);
+    void storeSlot(int slot, const Val& v, int width);
+    void lightEmission();
     void allocateRegisters();
 
     // Graph walking
@@ -289,6 +291,8 @@ private:
     };
     std::vector<VInstr> _code;
     int _nextVreg = 0;
+    // What the surface emits, kept back while the network has a light to add to it (lightEmission).
+    Val _emissionLuminance, _emissionColor;
     std::map<std::string, Val> _networkMemo;
     std::map<std::string, Val> _graphMemo;
     // Common subexpressions: the register that already holds an instruction's result.
@@ -571,6 +575,48 @@ void Compilation::store(int slot, const Val& value, int width)
 {
     if (!value.valid || value.isString)
         return;
+    if (_network.light != NetworkDesc::Light::None &&
+        (slot == UCR_SLOT_EMISSION_LUMINANCE || slot == UCR_SLOT_EMISSION_COLOR))
+    {
+        (slot == UCR_SLOT_EMISSION_LUMINANCE ? _emissionLuminance : _emissionColor) =
+            value.width == 1 && width > 1 ? broadcast(value, width) : resize(value, width);
+        return;
+    }
+    storeSlot(slot, value, width);
+}
+
+// The emission of a surface that is a light as well: the light's radiance in the colour the surface
+// emits, which is what UsdLux's materialGlowTintsLight asks for, or beside what it emits. A surface
+// that emits nothing has the light's alone.
+void Compilation::lightEmission()
+{
+    if (_network.light == NetworkDesc::Light::None)
+        return;
+    const float* slots = _result->slots;
+    const Val luminance =
+        _emissionLuminance.valid ? _emissionLuminance : Val::scalar(slots[UCR_SLOT_EMISSION_LUMINANCE]);
+    const Val color = _emissionColor.valid ? _emissionColor : Val::constant(3, slots + UCR_SLOT_EMISSION_COLOR);
+    const float* radiance = _network.lightRadiance;
+    const float most = std::max({radiance[0], radiance[1], radiance[2], 0.0f});
+    const bool glows = !allEqual(luminance, 1, 0.0f) && !allEqual(color, 3, 0.0f);
+    Val outLuminance = Val::scalar(most), outColor = color;
+    if (glows && _network.light == NetworkDesc::Light::Add)
+    {
+        outColor = emit(UCR_OP_ADD, 3, {emit(UCR_OP_MUL, 3, {color, broadcast(luminance, 3)}),
+                                        constant(3, {radiance[0], radiance[1], radiance[2]})});
+        outLuminance = Val::scalar(1.0f);
+    }
+    else if (most > 0.0f)
+    {
+        const Val hue = constant(3, {radiance[0] / most, radiance[1] / most, radiance[2] / most});
+        outColor = glows ? emit(UCR_OP_MUL, 3, {color, hue}) : hue;
+    }
+    storeSlot(UCR_SLOT_EMISSION_LUMINANCE, outLuminance, 1);
+    storeSlot(UCR_SLOT_EMISSION_COLOR, outColor, 3);
+}
+
+void Compilation::storeSlot(int slot, const Val& value, int width)
+{
     Val v = value.width == 1 && width > 1 ? broadcast(value, width) : resize(value, width);
     if (v.isConst)
     {
@@ -3101,6 +3147,7 @@ bool Compilation::run()
         known = false;
     }
 
+    lightEmission();
     allocateRegisters();
     const float opacity = _result->slots[UCR_SLOT_GEOMETRY_OPACITY];
     bool varyingOpacity = false;
