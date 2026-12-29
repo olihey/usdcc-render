@@ -140,6 +140,13 @@ target_link_libraries(display_color_test PRIVATE usdImagingGL usd usdGeom)
 add_dependencies(display_color_test hdUcr)
 set_target_properties(display_color_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# The exposure of a camera: the image and its light path AOVs by its scale, and the same image of
+# brighter lights through a camera as many stops down.
+add_executable(exposure_test exposure_test.cpp)
+target_link_libraries(exposure_test PRIVATE usdImagingGL usd)
+add_dependencies(exposure_test hdUcr)
+set_target_properties(exposure_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 add_executable(curves_test curves_test.cpp)
 target_link_libraries(curves_test PRIVATE usdImagingGL usd usdGeom)
 add_dependencies(curves_test hdUcr)
@@ -370,6 +377,7 @@ add_test(NAME render_pass_test COMMAND render_pass_test)
 add_test(NAME curves_test COMMAND curves_test)
 add_test(NAME shapes_test COMMAND shapes_test)
 add_test(NAME display_color_test COMMAND display_color_test)
+add_test(NAME exposure_test COMMAND exposure_test)
 add_test(NAME motion_test COMMAND motion_test)
 add_test(NAME dof_test COMMAND dof_test)
 add_test(NAME bsdf_test COMMAND bsdf_test)
@@ -377,7 +385,7 @@ add_test(NAME shading_env_test COMMAND shading_env_test)
 add_test(NAME lookdev_test COMMAND lookdev_test)
 add_test(NAME medium_test COMMAND medium_test)
 set(_auto_tests render_pass_test exr_test aov_test mesh_sharing_test subdivision_test displacement_test face_groups_test curves_test
-    shapes_test display_color_test motion_test dof_test bsdf_test shading_env_test lookdev_test medium_test)
+    shapes_test display_color_test exposure_test motion_test dof_test bsdf_test shading_env_test lookdev_test medium_test)
 if(TARGET volume_test)
     add_test(NAME volume_test COMMAND volume_test)
     list(APPEND _auto_tests volume_test)
@@ -430,6 +438,7 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
     add_test(NAME cpu_curves_test COMMAND curves_test)
     add_test(NAME cpu_shapes_test COMMAND shapes_test)
     add_test(NAME cpu_display_color_test COMMAND display_color_test)
+    add_test(NAME cpu_exposure_test COMMAND exposure_test)
     add_test(NAME cpu_face_groups_test COMMAND face_groups_test)
     add_test(NAME cpu_motion_test COMMAND motion_test)
     add_test(NAME cpu_dof_test COMMAND dof_test)
@@ -443,7 +452,7 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
     # A change shown in blocks of pixels, at a size that is no whole number of them.
     add_test(NAME cpu_interactive_blocks_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --blocks --size 322x182)
-    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_shapes_test cpu_display_color_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test cpu_interactive_blocks_test)
+    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_shapes_test cpu_display_color_test cpu_exposure_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test cpu_interactive_blocks_test)
     if(TARGET volume_test)
         add_test(NAME cpu_volume_test COMMAND volume_test)
         list(APPEND _cpu_tests cpu_volume_test)

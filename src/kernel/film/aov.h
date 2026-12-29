@@ -105,7 +105,8 @@ struct UcrAovPixel
         }
     }
 
-    void beginPath() ucr_method
+    // Every expression's light is exposed as the image is: its weight starts as the camera's exposure.
+    void beginPath(float exposure) ucr_method
     {
         for (uint32_t i = 0; i < frame->lpeCount; ++i)
         {
@@ -113,7 +114,7 @@ struct UcrAovPixel
             lpe.state[i * 2u + 1u] = 0u;
             lpe.lobes[i * 2u] = lpe.lobes[i * 2u + 1u] = UCR_LPE_LOBES_ALL;
             for (uint32_t k = 0; k < 3u; ++k)
-                lpe.weight[i * 2u][k] = 1.0f;
+                lpe.weight[i * 2u][k] = exposure;
         }
     }
 

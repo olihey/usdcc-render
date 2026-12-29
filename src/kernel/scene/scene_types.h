@@ -355,4 +355,8 @@ struct UcrFrameParams
     // them; solidReach 0 when there are none (kernel/integrator/solids.h).
     float solidBounds[4];
     float solidReach;
+
+    // The camera's exposure: what a path brings to the image is scaled by it, and so are its light
+    // path AOVs. clampIndirect is of what a path carries, before that.
+    float exposure;
 };
