@@ -38,6 +38,7 @@ class HdCamera;
     ((seed, "ucr:seed"))                  \
     ((motionBlur, "ucr:motionBlur"))      \
     ((depthOfField, "ucr:depthOfField"))  \
+    ((exposureCompensation, "ucr:exposureCompensation")) \
     ((edgePixels, "ucr:edgePixels"))      \
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
     ((interactiveDenoise, "ucr:interactiveDenoise")) \
@@ -164,6 +165,8 @@ public:
     std::vector<GfMatrix4d> GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter);
     // The radius of the camera's lens in world units; 0 for a pinhole, or where depth of field is off.
     float GetLensRadius(HdCamera const* camera);
+    // What the camera's exposure makes of the light that reaches it: 1 with ucr:exposureCompensation off.
+    float GetExposure(HdCamera const* camera);
 
     // The final frames' denoiser, made when first asked for; null when there is none, said once.
     ucr::Denoiser* AcquireDenoiser();
