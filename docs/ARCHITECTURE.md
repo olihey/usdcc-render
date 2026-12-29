@@ -197,6 +197,14 @@ without USD.
    its own colour and opacity, those of the same colour the same one. What the prim says itself goes
    before what its instancer says, and the innermost instancer before those around it. An instancer
    whose colours are edited has the scene read again. `display_color_test` checks it.
+   **Colour spaces.** A primvar whose role is colour is in the colour space it says, or its prim, or
+   the nearest prim above that says one (`UsdColorSpaceAPI`; `HdPrimvarSchema` has it since 26.03),
+   and in linear Rec.709 where none does (`PrimvarColorSpace`). Display colours are converted to the
+   rendering colour space where they are read, for a prim, an instancer's instances and a volume
+   without a material. Every other primvar of colours is converted in the geometry once it is made
+   (`BuildGeometry`), so a material that reads one has it as the display material does; what the
+   rendering colour space cannot hold is cut at 0. A geometry's key has the colour spaces of its
+   primvars and the rendering colour space, and a change of the latter makes all geometry again.
 8. **Mesh lights.** A mesh with UsdLux's `MeshLightAPI` stays a mesh, and what it emits is in the
    material of each of its instances (`_LightMaterial`): its radiance is the light's colour, intensity and
    exposure, over the mesh's area in the scene where it is normalized. Hydra has the light's inputs as
@@ -1060,7 +1068,7 @@ Not built: motion vectors as an AOV, deep output, and Cryptomatte's manifest as 
   wants. usdcc currently assumes lin_rec709 (usdcc `COLOR_MANAGEMENT.md`), so we agree on it with
   usdcc before changing the default.
 - **Inputs**: colour spaces come through `UsdColorSpaceAPI` (resolved per attribute, prim,
-  ancestors) and reach Hydra as `colorSpace` on material parameters and primvars; a light's are
+  ancestors) and reach Hydra as `colorSpace` on material parameters and primvars (§4.2); a light's are
   on the parameters of its network (§7.2). Textures are
   converted once into the working space at load (OIIO/OCIO), cached per (file, colour space);
   constants with `GfColorSpace`.

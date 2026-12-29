@@ -206,6 +206,29 @@ VtValue PrimvarValue(HdContainerDataSourceHandle const& prim, TfToken const& nam
     return VtValue();
 }
 
+// Whether a primvar is one of colours, and the colour space they are in: the primvar's own, its
+// prim's or that of the nearest prim above that says one (UsdColorSpaceAPI), and linear Rec.709
+// where none does.
+bool PrimvarColorSpace(HdContainerDataSourceHandle const& prim, TfToken const& name, std::string* space)
+{
+    HdPrimvarSchema primvar = HdPrimvarsSchema::GetFromParent(prim).GetPrimvar(name);
+    if (!primvar || TypedValue<TfToken>(primvar.GetRole(), TfToken()) != HdPrimvarRoleTokens->color)
+        return false;
+    *space = TypedValue<TfToken>(primvar.GetColorSpace(), TfToken()).GetString();
+    if (space->empty())
+        *space = "lin_rec709_scene";
+    return true;
+}
+
+// A prim's display colours in the rendering colour space.
+void DisplayColorsToWorking(HdContainerDataSourceHandle const& prim, std::string const& working, GfVec3f* colors,
+                            size_t count)
+{
+    std::string space;
+    if (count > 0 && PrimvarColorSpace(prim, _tokens->displayColor, &space))
+        HdUcrConvertColors(colors->data(), count, 3, space, working);
+}
+
 // The primvars that give geometry its shape, which moves with the shutter open. The others are
 // those of the frame.
 const TfTokenVector& ShapePrimvars()
@@ -699,13 +722,14 @@ struct DataHash
 
 // What a prim says of its own display colour and opacity. Where there is one for each face, point or
 // corner they are read from its primvars where it is hit, and the first stands in where it has none.
-HdUcrDisplayStyle ReadDisplayStyle(HdContainerDataSourceHandle const& prim)
+HdUcrDisplayStyle ReadDisplayStyle(HdContainerDataSourceHandle const& prim, std::string const& working)
 {
     HdUcrDisplayStyle style;
     TfToken interpolation;
     VtValue value = PrimvarValue(prim, _tokens->displayColor, &interpolation);
     if (ToColor(value, &style.color))
     {
+        DisplayColorsToWorking(prim, working, &style.color, 1);
         style.hasColor = true;
         style.colorVaries = interpolation != HdPrimvarSchemaTokens->constant && value.GetArraySize() > 1;
     }
@@ -722,9 +746,12 @@ HdUcrDisplayStyle ReadDisplayStyle(HdContainerDataSourceHandle const& prim)
 }
 
 // The same of an instancer: one for each of its instances, or one for all.
-void ReadInstanceDisplay(HdContainerDataSourceHandle const& prim, VtVec3fArray* colors, std::vector<float>* opacities)
+void ReadInstanceDisplay(HdContainerDataSourceHandle const& prim, std::string const& working, VtVec3fArray* colors,
+                         std::vector<float>* opacities)
 {
     *colors = ToVec3fArray(PrimvarValue(prim, _tokens->displayColor));
+    if (!colors->empty())
+        DisplayColorsToWorking(prim, working, colors->data(), colors->size());
     uint32_t width = 0;
     if (!ToFloats(PrimvarValue(prim, _tokens->displayOpacity), &width, opacities) || width != 1)
         opacities->clear();
@@ -976,6 +1003,7 @@ struct MeshRecipe
     std::shared_ptr<const HdUcrFaceParts> parts;  // null when it is all one
     std::vector<std::shared_ptr<const HdUcrDisplacement>> displacements;  // of each part; empty without any
     DataHash displacementHash;
+    std::string workingColorSpace;  // that the primvars of colours are converted to
 
     bool Displaces() const { return !displacements.empty(); }
     // Cut by size rather than by level (HdUcrDice).
@@ -984,6 +1012,7 @@ struct MeshRecipe
     DataHash Hash() const
     {
         DataHash hash;
+        hash.Add(TfToken(workingColorSpace));
         // Not the parts' materials: copies with others share a mesh.
         if (parts)
             hash.Add(parts->ofFace.data(), parts->ofFace.size() * sizeof(int32_t));
@@ -1048,6 +1077,8 @@ DataHash HashGeometry(TfToken const& type, HdContainerDataSourceHandle const& pr
             continue;
         hash.Add(name);
         hash.Add(interpolation);
+        if (std::string space; PrimvarColorSpace(prim, name, &space))
+            hash.Add(TfToken(space));
         if (recipe.Refines())
             hash.Add(PrimvarIndices(prim, name));
     }
@@ -1586,6 +1617,20 @@ std::vector<std::shared_ptr<const ucr::MeshDesc>> BuildGeometry(SdfPath const& p
     }
     if (arrays.keys < 2 && !build(0.0f, &arrays))
         return {};
+    // Primvars of colours, in the rendering colour space. Done to what the geometry was made with:
+    // where a mesh was refined, the colours between its points are of values not converted yet, which
+    // is the same for a linear colour space and close for an encoded one.
+    for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim.dataSource).GetPrimvarNames())
+    {
+        std::string space;
+        if (!PrimvarColorSpace(prim.dataSource, name, &space))
+            continue;
+        const uint32_t id = ucr::primvarNameId(name.GetString());
+        for (ucr::MeshArrays::Primvar& primvar : arrays.primvars)
+            if (primvar.name == id && primvar.width >= 3)
+                HdUcrConvertColors(primvar.data.data(), primvar.data.size() / primvar.width, primvar.width, space,
+                                   recipe.workingColorSpace);
+    }
     std::vector<ucr::MeshArrays> parts;
     if (recipe.parts)
         parts = HdUcrSplitMesh(arrays, *recipe.parts);
@@ -1963,6 +2008,8 @@ std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex
     {
         _workingColorSpace = targetCs;
         _dirty = true;
+        // Geometry holds its primvars of colours in the rendering colour space.
+        _meshCache.clear();
     }
     if (TfTokenVector purposes = _ReadMaterialPurposes(); purposes != _materialPurposes)
     {
@@ -2063,7 +2110,7 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
         {
             VtVec3fArray colors;
             std::vector<float> opacities;
-            ReadInstanceDisplay(_sceneIndex->GetPrim(path).dataSource, &colors, &opacities);
+            ReadInstanceDisplay(_sceneIndex->GetPrim(path).dataSource, _workingColorSpace, &colors, &opacities);
             const auto known = _instanceDisplays.find(path);
             if (known == _instanceDisplays.end() || known->second != InstanceDisplayHash(colors, opacities))
                 return false;
@@ -2572,7 +2619,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _viewChanged = false;
     const auto recipeOf = [&](SdfPath const& path) {
         const auto found = _recipes.find(path);
-        return found == _recipes.end() ? Recipe() : found->second;
+        return found == _recipes.end() ? _PlainRecipe() : found->second;
     };
     std::vector<GeometryKey> keys(toHash.size());
     WorkParallelForN(toHash.size(), [&](size_t begin, size_t end) {
@@ -2683,7 +2730,8 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
             bool displayed = meshLight.light.on;
             const uint32_t material = meshLight.light.on ? 0u : _Material(materialPath, prim.dataSource, &displayed);
             // What the prim says of its colour and opacity goes before what is said for its instances.
-            const HdUcrDisplayStyle own = displayed ? ReadDisplayStyle(prim.dataSource) : HdUcrDisplayStyle();
+            const HdUcrDisplayStyle own =
+                displayed ? ReadDisplayStyle(prim.dataSource, _workingColorSpace) : HdUcrDisplayStyle();
             size_t placed = 0;
             // A material the compiler cannot read still names its prims.
             const uint32_t materialId =
@@ -2961,7 +3009,8 @@ void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& 
     if (!compiled)
     {
         GfVec3f color(0.8f);
-        ToColor(PrimvarValue(prim.dataSource, _tokens->displayColor), &color);
+        if (ToColor(PrimvarValue(prim.dataSource, _tokens->displayColor), &color))
+            DisplayColorsToWorking(prim.dataSource, _workingColorSpace, &color, 1);
         ucr::NetworkDesc desc;
         desc.volumeNode = "volume";
         const auto floats = [](std::vector<float> values) {
@@ -3051,9 +3100,16 @@ void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& 
     }
 }
 
-HdUcrSceneObserver::Recipe HdUcrSceneObserver::_Recipe(SdfPath const& path, HdSceneIndexPrim const& prim)
+HdUcrSceneObserver::Recipe HdUcrSceneObserver::_PlainRecipe() const
 {
     Recipe recipe;
+    recipe.workingColorSpace = _workingColorSpace;
+    return recipe;
+}
+
+HdUcrSceneObserver::Recipe HdUcrSceneObserver::_Recipe(SdfPath const& path, HdSceneIndexPrim const& prim)
+{
+    Recipe recipe = _PlainRecipe();
     if (prim.primType != HdPrimTypeTokens->mesh)
         return recipe;
     if (const auto found = _faceParts.find(path); found != _faceParts.end())
@@ -3575,7 +3631,7 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
         if (time == 0.0f)
         {
             // Read where instances get their materials, which is at the frame's own time.
-            ReadInstanceDisplay(prim.dataSource, &data.colors, &data.opacities);
+            ReadInstanceDisplay(prim.dataSource, _workingColorSpace, &data.colors, &data.opacities);
             _instanceDisplays[path] = InstanceDisplayHash(data.colors, data.opacities);
         }
 
@@ -3715,7 +3771,7 @@ const HdUcrSceneObserver::MeshParts& HdUcrSceneObserver::_Mesh(SdfPath const& pa
         return cached->second;
 
     const auto refined = _recipes.find(path);
-    const Recipe recipe = refined == _recipes.end() ? Recipe() : refined->second;
+    const Recipe recipe = refined == _recipes.end() ? _PlainRecipe() : refined->second;
     GeometryKey key;
     if (const auto found = _geometryKeys.find(path); found != _geometryKeys.end())
         key = found->second;
@@ -3807,7 +3863,7 @@ uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath, HdContainerD
     // No material the compiler can read: the prim's display colour and opacity on the default surface.
     if (displayed)
         *displayed = true;
-    return _DisplayMaterial(ReadDisplayStyle(prim));
+    return _DisplayMaterial(ReadDisplayStyle(prim, _workingColorSpace));
 }
 
 uint32_t HdUcrSceneObserver::_LightMaterial(SdfPath const& materialPath, HdUcrDisplayStyle const& style,
