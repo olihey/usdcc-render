@@ -259,7 +259,7 @@ goes (docs/BENCHMARKS.md).
 
 | Key | Default | |
 |---|---|---|
-| `ucr:backend` | `auto` | `auto` (Metal, else OptiX, where available), `metal`, `optix` or `cpu` (Embree). The CPU renders final quality only, no frames while navigating |
+| `ucr:backend` | `auto` | `auto` (Metal, else OptiX, where available), `metal`, `optix` or `cpu` (Embree). The CPU has no denoised frames while navigating: it shows changes in blocks of pixels (`ucr:interactivePixelSize`) |
 | `ucr:maxSamples` | 256 | Samples per pixel; the image is converged after these |
 | `ucr:noiseThreshold` | 0.01 | Adaptive sampling: a pixel stops once its relative noise is below this (0 = off), with 8×8 tile compaction on Metal and 16×16-tile denoiser-aware early stopping in denoised viewports. Lower is cleaner and slower; 0.01 is a final-frame level |
 | `ucr:minSamples` | 16 | Samples every pixel takes before adaptive sampling may stop it |
@@ -275,14 +275,19 @@ goes (docs/BENCHMARKS.md).
 | `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |
 | `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call; OptiX takes as many at once as fit |
-| `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX (Metal) or OptiX's temporal denoiser (OptiX); the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Not on the CPU |
-| `ucr:interactiveScale` | 0.5 | Resolution of those frames, 0.5 to 1. 0.67 is sharper and costs about 45% more per frame |
+| `ucr:interactiveDenoise` | on | While the camera or the scene changes, show one-sample frames denoised and upscaled by MetalFX (Metal) or OptiX's temporal denoiser (OptiX); the film takes over once nothing moves (off also with Hydra's `enableInteractive` at false). Not on the CPU. Without them a change is shown by the film in blocks of pixels |
+| `ucr:interactivePixelSize` | 2 | 1, 2, 4, 8 or 16: the side of the block of pixels that one traced pixel stands for while the camera or the scene changes. Denoised frames are traced at one pixel a block and upscaled (MetalFX as far as it can). Without them the film is shown in such blocks, which halve for as long as `ucr:frameBudgetMs` has room and from frame to frame once nothing moves, then the film takes its samples. 1 is the film as it is |
 | `ucr:interactiveReuse` | on | Those frames choose their light samples among the last frame's too (ReSTIR): 26-67% less error where lights are sampled, for about 1 ms |
 | `ucr:interactiveCache` | off | Experiment: those frames' paths end at a small neural network that learns the light as you move. Better in some scenes, worse in others (design doc, §11.4) |
 | `ucr:interactiveLightPaths` | off | For applications, and in no list of settings: those frames also where light path AOVs are asked for. They have none, so until the film takes over these AOVs are black with an alpha of 0. Otherwise an AOV beside the colour, the depth and the ids leaves such frames out, and all are the film's |
 | `ucr:viewportDenoise` | on | A still viewport shows the image denoised by Open Image Denoise while it converges, and at the end. Final renders are not touched: those of applications that give no graphics device or set Hydra's `enableInteractive` to false. Only colour changes. `UCR_VIEWPORT_DENOISE=0` in the environment makes off the default (usdcc remembers the defaults a plugin had, so switch it off in its render settings) |
 | `ucr:denoise` | `off` | Denoise the finished image with Open Image Denoise: `color`, or `all` for light path AOVs too. Alpha and data AOVs stay as they are |
 | `ucr:debugView` | `none` | `shadingNormal`, `geometricNormal`, `baseColor`, or `sampleCount` (samples taken as a fraction of `ucr:maxSamples`) in place of the image |
+
+`src/hydra/rendererHints.json` lays these out for usdcc, which has the format (its `docs/done/RENDERER_HINTS.md`):
+groups, labels, descriptions, ranges and choices. It is installed beside `plugInfo.json`, where usdcc's pack
+of this plugin finds it; other applications list the settings as the delegate gives them. A new setting goes
+in there too: `renderer_hints_test` fails for one that is in no group.
 
 Progress is in the render stats (`HdRenderDelegate::GetRenderStats`, `UsdImagingGLEngine::GetRenderStats`):
 `progressText` ("95/256": samples taken of `maxSamples`, for an application to show as it is),
@@ -452,6 +457,9 @@ In `ctest`: `metal_parity_test` renders the test scenes on the CPU and on Metal 
 numbers and compares them pixel by pixel ([docs/PARITY.md](docs/PARITY.md)); `cpu_curves_test`, `cpu_motion_test`, `cpu_dof_test`, `cpu_light_test`,
 `cpu_aov_test`, `cpu_volume_test` and `cpu_medium_test` are the tests above on the CPU backend. They need the Embree that
 OpenUSD installs when it is built with it; without one the CPU backend shows domes only.
+
+Before a change that can touch Metal merges, `python3 tools/check_metal.py` on a Mac with Metal 4 builds,
+runs every Metal test and fails unless Metal rendered them; CI has no such Mac.
 
 ## Checking OptiX
 

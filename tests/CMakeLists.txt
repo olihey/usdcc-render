@@ -1,5 +1,13 @@
 # What a test needs to find OpenUSD's libraries and the plugin that was just built.
 #   ucr_test_env(<test>... [ENV <name=value>...] [NO_PLUGIN])
+# And that a test of a GPU is not one of the CPU. A backend that cannot start says so and falls back to the
+# CPU, where most tests pass as well, so what it says decides:
+#   optix_*                         fails without OptiX
+#   ENV UCR_BACKEND=cpu, *golden_*  is a test of the CPU
+#   any other                       runs on what "auto" gives. In a build with Metal that is Metal: the test has
+#                                   the label metal, is skipped on a Mac without Metal 4 or ray tracing (the
+#                                   virtual machines of CI), and fails where Metal should have started. Where
+#                                   the environment of ctest has UCR_BACKEND=cpu it is one of the CPU.
 function(ucr_test_env)
     cmake_parse_arguments(_a "NO_PLUGIN" "" "ENV" ${ARGN})
     set(_env ${_a_ENV})
@@ -16,6 +24,21 @@ function(ucr_test_env)
     if(_env)
         set_tests_properties(${_a_UNPARSED_ARGUMENTS} PROPERTIES ENVIRONMENT "${_env}")
     endif()
+    if(_a_NO_PLUGIN)
+        return()
+    endif()
+    # The reasons of MetalDevice for a machine that cannot; CTest skips a test that matches both.
+    set(_metal "Metal backend unavailable, using the CPU: ")
+    foreach(_test IN LISTS _a_UNPARSED_ARGUMENTS)
+        if(_test MATCHES "^optix_")
+            set_tests_properties(${_test} PROPERTIES FAIL_REGULAR_EXPRESSION "OptiX backend unavailable")
+        elseif(UCR_ENABLE_METAL AND NOT "UCR_BACKEND=cpu" IN_LIST _env AND NOT _test MATCHES "golden_")
+            set_tests_properties(${_test} PROPERTIES LABELS metal
+                FAIL_REGULAR_EXPRESSION "Metal backend unavailable"
+                SKIP_REGULAR_EXPRESSION
+                "${_metal}(no Metal device|Metal 4 requires macOS|[^\n]* does not support (Metal 4|ray tracing))")
+        endif()
+    endforeach()
 endfunction()
 if(WIN32)
     set(_vdb_defines UCR_HAS_OPENVDB=1 OPENVDB_DLL)
@@ -40,6 +63,14 @@ add_test(NAME render_stats_test
          COMMAND render_stats_test "${CMAKE_CURRENT_SOURCE_DIR}/scenes/m2_patterns.usda")
 ucr_test_env(render_stats_test ENV UCR_VIEWPORT_DENOISE=0)
 set_target_properties(render_stats_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# The settings as usdcc lays them out (src/hydra/rendererHints.json) against those the delegate lists.
+add_executable(renderer_hints_test renderer_hints_test.cpp)
+target_link_libraries(renderer_hints_test PRIVATE hd js plug)
+add_dependencies(renderer_hints_test hdUcr)
+add_test(NAME renderer_hints_test COMMAND renderer_hints_test)
+ucr_test_env(renderer_hints_test ENV UCR_BACKEND=cpu)
+set_target_properties(renderer_hints_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # UsdLux lights against irradiance computed by hand, direct lighting only.
 add_executable(light_test light_test.cpp)
@@ -239,6 +270,7 @@ if(UCR_ENABLE_METAL)
     add_dependencies(embedded_kernels_test ucr_metal_kernel_source)
     add_test(NAME embedded_kernels_test COMMAND embedded_kernels_test)
     ucr_test_env(embedded_kernels_test NO_PLUGIN)
+    set_tests_properties(embedded_kernels_test PROPERTIES LABELS metal)
 
     if(UCR_METAL_KERNELS STREQUAL "OFFLINE")
         # Direct CPU vs Metal texture-sampler parity across all 9 formats, 4x4 address modes, and UDIMs.
@@ -273,6 +305,7 @@ if(UCR_ENABLE_METAL)
         target_link_libraries(texture_parity_test PRIVATE ucr_kernel TBB::tbb "-framework Metal" "-framework Foundation")
         add_dependencies(texture_parity_test texture_parity_kernel_metallib)
         add_test(NAME texture_parity_test COMMAND texture_parity_test "${_tex_parity_lib}")
+        set_tests_properties(texture_parity_test PROPERTIES LABELS metal)
     endif()
     if(UCR_METAL_KERNELS STREQUAL "OFFLINE" AND TARGET MaterialXGenMsl AND TARGET MaterialXRenderMsl)
         set(_mat_eval_air "${CMAKE_CURRENT_BINARY_DIR}/material_eval_kernel.air")
@@ -307,6 +340,7 @@ if(UCR_ENABLE_METAL)
         add_test(NAME material_oracle_test
                  COMMAND material_oracle_test "${UCR_PXR_ROOT}/libraries" "${_mat_eval_lib}")
         ucr_test_env(material_oracle_test NO_PLUGIN)
+        set_tests_properties(material_oracle_test PROPERTIES LABELS metal)
 
         if(EXISTS "${UCR_PXR_ROOT}/resources/Materials/TestSuite")
             add_executable(material_testsuite_test material_testsuite_test.mm)
@@ -318,6 +352,7 @@ if(UCR_ENABLE_METAL)
             add_test(NAME material_testsuite_test
                      COMMAND material_testsuite_test "${UCR_PXR_ROOT}/libraries" "${UCR_PXR_ROOT}/resources" "${_mat_eval_lib}")
             ucr_test_env(material_testsuite_test NO_PLUGIN)
+            set_tests_properties(material_testsuite_test PROPERTIES LABELS metal)
         endif()
     endif()
 
@@ -405,7 +440,10 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
     add_test(NAME cpu_shading_env_test COMMAND shading_env_test)
     add_test(NAME cpu_lookdev_test COMMAND lookdev_test)
     add_test(NAME cpu_medium_test COMMAND medium_test)
-    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_shapes_test cpu_display_color_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test)
+    # A change shown in blocks of pixels, at a size that is no whole number of them.
+    add_test(NAME cpu_interactive_blocks_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --blocks --size 322x182)
+    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_shapes_test cpu_display_color_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test cpu_interactive_blocks_test)
     if(TARGET volume_test)
         add_test(NAME cpu_volume_test COMMAND volume_test)
         list(APPEND _cpu_tests cpu_volume_test)
@@ -426,8 +464,11 @@ if(UCR_ENABLE_METAL)
              --prim /World/RedPlastic --set interactiveCache=1)
     add_test(NAME interactive_instancer_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --prim /World/Pebbles)
+    # Without the denoised frames: the film in blocks of pixels.
+    add_test(NAME interactive_blocks_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --blocks --size 322x182)
     ucr_test_env(latency_test interactive_test interactive_lights_test interactive_instancer_test
-        interactive_cache_test ENV UCR_VIEWPORT_DENOISE=0)
+        interactive_cache_test interactive_blocks_test ENV UCR_VIEWPORT_DENOISE=0)
     add_test(NAME viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
     add_test(NAME viewport_without_denoiser_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --no-denoiser)
     # These two hold one render to another, so both wait for the scene's own pipeline (as _auto_env).
@@ -581,8 +622,7 @@ if(UCR_ENABLE_OPTIX)
     add_test(NAME optix_launch_samples_test COMMAND batch_test "${_scenes}")
     ucr_test_env(optix_launch_samples_test ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix UCR_OPTIX_SPECIALISE=wait
                  UCR_OPTIX_REORDER=1 UCR_OPTIX_LAUNCH_SAMPLES=5)
-    set_tests_properties(optix_batch_test optix_launch_samples_test PROPERTIES LABELS gpu
-                         FAIL_REGULAR_EXPRESSION "OptiX backend unavailable")
+    set_tests_properties(optix_batch_test optix_launch_samples_test PROPERTIES LABELS gpu)
 
     # Frames while navigating, with OptiX's temporal denoiser in MetalFX's place, under the same
     # budgets as on Metal but the first image's: CUDA and OptiX take 0.2-0.3 s to start, and that
@@ -600,9 +640,12 @@ if(UCR_ENABLE_OPTIX)
              COMMAND interactive_test "${_scenes}/m3_lights.usda" --size 600x360)
     add_test(NAME optix_interactive_light_paths_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --light-paths)
+    # Without the denoised frames: the film in blocks of pixels.
+    add_test(NAME optix_interactive_blocks_test
+             COMMAND interactive_test "${_scenes}/m1_features.usda" --blocks --size 322x182)
     set(_optix_interactive optix_latency_test optix_interactive_test optix_interactive_lights_test
         optix_interactive_cache_test optix_interactive_instancer_test optix_interactive_odd_size_test
-        optix_interactive_light_paths_test)
+        optix_interactive_light_paths_test optix_interactive_blocks_test)
     ucr_test_env(${_optix_interactive} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
     # OIDN on its default device, which is its CUDA one beside an NVIDIA GPU.
     if(_oidn)
@@ -613,7 +656,4 @@ if(UCR_ENABLE_OPTIX)
     set_tests_properties(${_optix_interactive} PROPERTIES LABELS gpu)
     # It measures time: nothing may run beside it.
     set_tests_properties(optix_latency_test PROPERTIES RUN_SERIAL TRUE)
-    # Without OptiX the plugin renders on the CPU, where most of these pass too: that is a failure.
-    set_tests_properties(${_optix_tests} ${_optix_interactive} PROPERTIES
-                         FAIL_REGULAR_EXPRESSION "OptiX backend unavailable")
 endif()

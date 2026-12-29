@@ -124,7 +124,7 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Sampling seed", HdUcrSettingsTokens->seed, VtValue(0)},
         {"Time per frame (ms)", HdUcrSettingsTokens->frameBudgetMs, VtValue(33)},
         {"Denoise while navigating", HdUcrSettingsTokens->interactiveDenoise, VtValue(true)},
-        {"Resolution while navigating (0.5-1)", HdUcrSettingsTokens->interactiveScale, VtValue(0.5f)},
+        {"Pixel size while navigating (1, 2, 4, 8, 16)", HdUcrSettingsTokens->interactivePixelSize, VtValue(2)},
         {"Reuse light samples while navigating (ReSTIR)", HdUcrSettingsTokens->interactiveReuse, VtValue(true)},
         {"Neural radiance cache while navigating (experiment)", HdUcrSettingsTokens->interactiveCache, VtValue(false)},
         {"Denoise the viewport while it converges", HdUcrSettingsTokens->viewportDenoise,

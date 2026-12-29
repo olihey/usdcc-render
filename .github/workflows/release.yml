@@ -420,14 +420,22 @@ jobs:
           UCR_VIEWPORT_DENOISE: '0'
         run: ctest --test-dir build --output-on-failure --timeout 600 -LE gpu
 
+      # On macOS the tests of Metal carry no label, so the same tests are named here: those that need
+      # no device, those of the CPU backend, and those without a CPU twin, which UCR_BACKEND sends
+      # there. A new CPU test goes in this list too.
       - name: Run CPU tests (macOS)
         if: runner.os == 'macOS'
         env:
           UCR_BACKEND: cpu
           UCR_VIEWPORT_DENOISE: '0'
         run: |
-          ctest --test-dir build --output-on-failure --timeout 600 \
-            -R '^(embedded_kernels_test|material_tests|lpe_test|render_stats_test|golden_test|exr_test|mesh_sharing_test|subdivision_test|displacement_test|cpu_(curves|motion|dof|light|aov|bsdf|shading_env|lookdev|volume)_test)$'
+          tests='embedded_kernels_test|material_tests|renderer_hints_test|lpe_test|random_test|bsdf_kinds_test'
+          tests+='|material_programs_test|light_sampling_test|cpu_simd_test|dome_map_test|mip_chain_test'
+          tests+='|render_stats_test|golden_test|reference_bsdf_golden_test|exr_test|mesh_sharing_test'
+          tests+='|subdivision_test|displacement_test'
+          tests+='|cpu_(render_pass|curves|shapes|face_groups|motion|dof|light|aov|batch|bsdf|shading_env)_test'
+          tests+='|cpu_(lookdev|medium|volume|interactive_blocks)_test'
+          ctest --test-dir build --output-on-failure --timeout 600 -R "^($tests)\$"
 
       # How far this platform's CPU is from the Windows goldens, image by image: what docs/PARITY.md
       # records.
@@ -445,7 +453,7 @@ jobs:
           UCR_VIEWPORT_DENOISE: '0'
         run: |
           $plugin = "$env:RUNNER_TEMP\install\plugin\usd"
-          foreach ($file in 'hdUcr.dll', 'hdUcr\resources\plugInfo.json', 'hdUcr\resources\ucr_kernels.ptx', 'hdUcr\resources\ucr_interactive.ptx') {
+          foreach ($file in 'hdUcr.dll', 'hdUcr\resources\plugInfo.json', 'hdUcr\resources\rendererHints.json', 'hdUcr\resources\ucr_kernels.ptx', 'hdUcr\resources\ucr_interactive.ptx') {
             if (-not (Test-Path "$plugin\$file")) { throw "The install has no $file" }
           }
           # The same on x64 and on Arm.
@@ -470,6 +478,7 @@ jobs:
           fi
           test -f "$RUNNER_TEMP/install/plugin/usd/$library"
           test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/plugInfo.json"
+          test -f "$RUNNER_TEMP/install/plugin/usd/hdUcr/resources/rendererHints.json"
           cp -R "$RUNNER_TEMP/install/plugin/usd/." "$USD_INSTALL/plugin/usd/"
           pxr_python=""
           for candidate in "$USD_INSTALL"/lib/site-packages "$USD_INSTALL"/lib/python "$USD_INSTALL"/lib/python*/site-packages; do

@@ -41,7 +41,7 @@ class HdCamera;
     ((edgePixels, "ucr:edgePixels"))      \
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
     ((interactiveDenoise, "ucr:interactiveDenoise")) \
-    ((interactiveScale, "ucr:interactiveScale")) \
+    ((interactivePixelSize, "ucr:interactivePixelSize")) \
     ((interactiveReuse, "ucr:interactiveReuse")) \
     ((interactiveCache, "ucr:interactiveCache")) \
     ((interactiveLightPaths, "ucr:interactiveLightPaths")) \

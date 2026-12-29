@@ -72,6 +72,9 @@ private:
     uint32_t _interactiveFrames = 0;  // so far, for their samples and jitter
     bool _fadeFromInteractive = false;
     bool _fades = false;  // the film does, over it
+    // Without them a change is shown in blocks of pixels, which halve until the film starts: the side
+    // of the next, 1 once the film is what there is to render.
+    int _block = 1;
     // The AOVs the film gathers besides colour, depth and ids, by name.
     std::vector<std::string> _filmAovs;
     std::vector<std::string> _lightGroups;  // the expressions were compiled for these

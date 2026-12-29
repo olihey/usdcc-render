@@ -7,7 +7,7 @@
 //   interactive_test <stage> [--camera path] [--size WxH] [--prim path] [--dump prefix]
 //                    [--set name=number]... [--measure frames [--references prefix]]
 //                    [--settle seconds [--references prefix] [--lens] [--time code]]
-//                    [--denoised | --no-denoiser]
+//                    [--denoised | --no-denoiser | --light-paths | --blocks]
 //
 // --set is a render setting of the moving viewport (ucr:<name>). --measure checks nothing: it prints
 // how far the last of that many frames of an orbit are from converged images, and their time. The
@@ -15,7 +15,8 @@
 // either: it prints how far the image is from the converged one, over the time since an orbit stopped.
 // With --lens the camera prim itself moves, as only that has a lens and a shutter.
 // --denoised checks the viewport that is denoised while it converges, --no-denoiser that it is the plain one
-// where there is nothing to denoise with.
+// where there is nothing to denoise with. --blocks checks the frames of a change that has no interactive
+// frame: the film in blocks of pixels (ucr:interactivePixelSize), which halve until the film itself is shown.
 #include "engine.h"
 
 #include <pxr/base/gf/half.h>
@@ -193,6 +194,25 @@ public:
         buffer->Unmap();
         return result;
     }
+    // The first component of an AOV's pixels, whatever its format.
+    std::vector<float> plane(const TfToken& aov)
+    {
+        std::vector<float> result;
+        HdRenderBuffer* buffer = _engine.GetAovRenderBuffer(aov);
+        if (!buffer)
+            return result;
+        buffer->Resolve();
+        const void* data = buffer->Map();
+        const size_t components = HdGetComponentCount(buffer->GetFormat());
+        const HdFormat type = HdGetComponentFormat(buffer->GetFormat());
+        result.resize(size_t(buffer->GetWidth()) * buffer->GetHeight());
+        for (size_t p = 0; p < result.size(); ++p)
+            result[p] = type == HdFormatFloat16 ? float(static_cast<const GfHalf*>(data)[p * components])
+                        : type == HdFormatInt32 ? float(static_cast<const int32_t*>(data)[p * components])
+                                                : static_cast<const float*>(data)[p * components];
+        buffer->Unmap();
+        return result;
+    }
 
 private:
     UsdStageRefPtr _stage;
@@ -207,7 +227,7 @@ int main(int argc, char** argv)
     int measured = 0;
     double playFrom = std::nan(""), atMost = 0.0;
     double settled = 0.0;
-    bool denoised = false, noDenoiser = false, lens = false, lightPaths = false;
+    bool denoised = false, noDenoiser = false, lens = false, lightPaths = false, blocks = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -239,6 +259,8 @@ int main(int argc, char** argv)
             lightPaths = true;
         else if (arg == "--no-denoiser")
             noDenoiser = true;
+        else if (arg == "--blocks")
+            blocks = true;
         else if (arg == "--references" && i + 1 < argc)
             references = argv[++i];
         else if (arg == "--set" && i + 1 < argc)
@@ -258,7 +280,7 @@ int main(int argc, char** argv)
                              "                        [--set name=number]... [--measure frames [--references prefix]\n"
                              "                            [--play from] [--at-most error]] [--region x0,y0,x1,y1]\n"
                              "                        [--settle seconds [--references prefix] [--lens] [--time code]]\n"
-                             "                        [--denoised | --no-denoiser | --light-paths]\n");
+                             "                        [--denoised | --no-denoiser | --light-paths | --blocks]\n");
         return 2;
     }
     stage->SetEditTarget(stage->GetSessionLayer());
@@ -415,9 +437,10 @@ int main(int argc, char** argv)
         check(sum(waits.image(aov), 0) > 0.0 && sum(waits.image(aov), 3) > 0.0, "a still image has the light path");
         for (Viewport* viewport : {&plain, &waits, &asks, &more})
             move(*viewport);
-        check(plain.stat("samples") == 0 && asks.stat("samples") > 0,
+        // Of the film in blocks of pixels, that is, which is no sample of the image yet.
+        check(plain.stat("samples") == 0 && sum(asks.image(aov), 3) > 0.0,
               "with a light path every frame while moving is of the film");
-        check(more.stat("samples") > 0, "and with another AOV too");
+        check(sum(more.image(aov), 3) > 0.0, "and with another AOV too");
         check(waits.stat("samples") == 0, "but not if the application says that it can wait");
         const double off = error(waits.image(), plain.image());
         std::printf("     %.2e from the frame without a light path\n", off);
@@ -446,6 +469,100 @@ int main(int argc, char** argv)
         std::printf("     finished: %.2e and %.2e from a fresh render\n", late, lateColor);
         check(late < 1e-7 && lateColor < 1e-7, "the finished images are those of a fresh render");
         std::printf("%s\n", failures ? "light paths while moving: FAILED" : "light paths while moving: all passed");
+        return failures ? 1 : 0;
+    }
+
+    if (blocks)
+    {
+        const auto check = [](bool ok, const std::string& what) {
+            std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+            failures += ok ? 0 : 1;
+        };
+        // Whether every pixel is as the first of the block of so many pixels that it is in.
+        const auto inBlocks = [](const std::vector<float>& values, size_t components, int block) {
+            if (values.size() != size_t(width) * size_t(height) * components)
+                return false;
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x)
+                    for (size_t c = 0; c < components; ++c)
+                        if (values[(size_t(y) * width + x) * components + c] !=
+                            values[(size_t(y / block * block) * width + x / block * block) * components + c])
+                            return false;
+            return true;
+        };
+        constexpr int kSize = 8, kFew = 8;
+        const GfMatrix4d there = orbit(3);
+        Viewport fresh(stage, kFew, false);
+        fresh.alsoRender({});
+        fresh.camera(there, projection);
+        fresh.frame();
+        check(fresh.stat("samples") == 1, "the first image of all is the film's");
+        fresh.converge();
+        const Image expected = fresh.image();
+        const std::vector<float> ids = fresh.plane(HdAovTokens->primId);
+
+        Viewport live(stage, kFew, false);
+        live.set("interactivePixelSize", float(kSize));
+        live.alsoRender({});
+        live.camera(view, projection);
+        live.converge();
+        live.camera(there, projection);
+        for (int size = kSize; size > 1; size /= 2)
+        {
+            live.frame();
+            const std::string name = std::to_string(size) + "x" + std::to_string(size);
+            const Image shown = live.image();
+            write(shown, "blocks" + std::to_string(size));
+            check(live.stat("samples") == 0 && !live.converged(), "a frame in blocks is no sample of the image");
+            check(inBlocks(shown.rgba, 4, size) && !inBlocks(shown.rgba, 4, size * 2),
+                  "its colour is in blocks of " + name);
+            const std::vector<float> shownIds = live.plane(HdAovTokens->primId);
+            check(inBlocks(live.plane(HdAovTokens->depth), 1, size) && inBlocks(shownIds, 1, size),
+                  "and so are its depth and ids");
+            // A block shows a place inside it: its prim is one the image has there.
+            size_t all = 0, found = 0;
+            for (int y = 0; y < height && shownIds.size() == ids.size(); y += size)
+                for (int x = 0; x < width; x += size, ++all)
+                {
+                    bool inside = false;
+                    for (int v = y; v < std::min(y + size, height) && !inside; ++v)
+                        for (int u = x; u < std::min(x + size, width) && !inside; ++u)
+                            inside = ids[size_t(v) * width + u] == shownIds[size_t(y) * width + x];
+                    found += inside ? 1 : 0;
+                }
+            std::printf("     %zu of %zu blocks show a prim that is in them\n", found, all);
+            check(all > 0 && double(found) > 0.97 * double(all), "the blocks of " + name + " are where the image is");
+        }
+        live.frame();
+        check(live.stat("samples") == 1 && !inBlocks(live.image().rgba, 4, 2), "after the last comes the film");
+        live.converge();
+        const double late = error(live.image(), expected);
+        std::printf("     finished: %.2e from a fresh render\n", late);
+        check(late < 1e-7, "the finished image is that of a fresh render");
+
+        // With time to spare the blocks are over within the frame.
+        live.set("frameBudgetMs", 60000.0f);
+        live.converge();
+        live.camera(view, projection);
+        live.frame();
+        check(live.stat("samples") > 0, "a frame that has the time is the film's already");
+
+        Viewport fine(stage, kFew, false);
+        fine.set("interactivePixelSize", 1.0f);
+        fine.camera(view, projection);
+        fine.converge();
+        fine.camera(there, projection);
+        fine.frame();
+        check(fine.stat("samples") == 1, "at a pixel size of 1 there are no blocks");
+        Viewport last(stage, kFew, false);
+        last.set("interactivePixelSize", float(kSize));
+        last.setInteractive(false);
+        last.camera(view, projection);
+        last.converge();
+        last.camera(there, projection);
+        last.frame();
+        check(last.stat("samples") == 1, "nor in a final render");
+        std::printf("%s\n", failures ? "blocks of pixels: FAILED" : "blocks of pixels: all passed");
         return failures ? 1 : 0;
     }
 

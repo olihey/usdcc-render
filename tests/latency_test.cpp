@@ -79,7 +79,7 @@ int main(int argc, char** argv)
     int width = 1280, height = 720, frames = 20;
     bool check = false;
     double playFirst = 0.0, playLast = -1.0;
-    double scale = 0.0;  // ucr:interactiveScale, 0 its default
+    int pixelSize = 0;  // ucr:interactivePixelSize, 0 its default
     double firstBudget = 500.0;  // ms for the first image
     for (int i = 1; i < argc; ++i)
     {
@@ -94,8 +94,8 @@ int main(int argc, char** argv)
             primPath = argv[++i];
         else if (arg == "--play" && i + 1 < argc)
             std::sscanf(argv[++i], "%lf:%lf", &playFirst, &playLast);
-        else if (arg == "--scale" && i + 1 < argc)
-            scale = std::atof(argv[++i]);
+        else if (arg == "--pixel-size" && i + 1 < argc)
+            pixelSize = std::atoi(argv[++i]);
         else if (arg == "--first-image" && i + 1 < argc)
             firstBudget = std::atof(argv[++i]);
         else if (arg == "--check")
@@ -106,7 +106,7 @@ int main(int argc, char** argv)
     UsdStageRefPtr stage = stagePath.empty() ? nullptr : UsdStage::Open(stagePath);
     if (!stage)
     {
-        std::fprintf(stderr, "usage: latency_test <stage> [--camera path] [--prim path] [--size WxH] [--scale s] [--frames n] [--play first:last] [--first-image ms] [--check]\n");
+        std::fprintf(stderr, "usage: latency_test <stage> [--camera path] [--prim path] [--size WxH] [--pixel-size n] [--frames n] [--play first:last] [--first-image ms] [--check]\n");
         return 2;
     }
     // Edits go to the session layer; nothing is saved.
@@ -148,8 +148,8 @@ int main(int argc, char** argv)
         return 1;
     }
     engine.SetEnablePresentation(false);
-    if (scale > 0.0)
-        engine.SetRendererSetting(TfToken("ucr:interactiveScale"), VtValue(float(scale)));
+    if (pixelSize > 0)
+        engine.SetRendererSetting(TfToken("ucr:interactivePixelSize"), VtValue(pixelSize));
     engine.SetRenderViewport(GfVec4d(0, 0, width, height));
     GfMatrix4d view(1.0), projection(1.0);
     GfFrustum frustum;
