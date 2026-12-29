@@ -1411,6 +1411,10 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
             r.hasUvScale = true;
             r.uvScale[0] = r.uvScale[1] = 1.0f;
         }
+        // Two floats are texture coordinates, whatever their name: they move with heighttonormal's steps,
+        // as those of a texcoord node do.
+        if (_hasUvShift && cat == "geompropvalue" && w == 2)
+            r = emit(UCR_OP_ADD, 2, {r, constant(2, {_uvShift[0], _uvShift[1]})});
         return out(r);
     }
     if (cat == "image")
@@ -2370,6 +2374,16 @@ bool Compilation::surfaceClosure(const NetworkNode& surface, const InputFn& in)
         Val hairAbsorption = Val::constant(3, {0.0f, 0.0f, 0.0f});
     };
 
+    // Two lobes of a kind as one that reflects what both do: weight * colour is the sum of theirs. A weight
+    // ends at 1, and the colour has the rest.
+    auto addLobes = [&](const Val& weightA, const Val& colorA, const Val& weightB, const Val& colorB,
+                        Val* weight, Val* color) {
+        const Val sum = emit(UCR_OP_ADD, 3, {emit(UCR_OP_MUL, 3, {colorA, broadcast(weightA, 3)}),
+                                             emit(UCR_OP_MUL, 3, {colorB, broadcast(weightB, 3)})});
+        *weight = emit(UCR_OP_MIN, 1, {emit(UCR_OP_ADD, 1, {weightA, weightB}), Val::scalar(1.0f)});
+        *color = emit(UCR_OP_DIV, 3, {sum, broadcast(emit(UCR_OP_MAX, 1, {*weight, Val::scalar(1e-6f)}), 3)});
+    };
+
     auto unpackRoughness = [&](const Val& roughVec, Val* outR, Val* outAniso) {
         Val rx = roughVec.width >= 2 ? emit(UCR_OP_EXTRACT, 1, {roughVec}, 0) : roughVec;
         Val ry = roughVec.width >= 2 ? emit(UCR_OP_EXTRACT, 1, {roughVec}, 1) : roughVec;
@@ -2779,15 +2793,21 @@ bool Compilation::surfaceClosure(const NetworkNode& surface, const InputFn& in)
                 *out = a;
                 if (b.hasBase)
                 {
-                    out->baseWeight = a.hasBase ? emit(UCR_OP_ADD, 1, {a.baseWeight, b.baseWeight}) : b.baseWeight;
-                    out->baseColor = a.hasBase ? emit(UCR_OP_ADD, 3, {a.baseColor, b.baseColor}) : b.baseColor;
+                    out->baseWeight = b.baseWeight;
+                    out->baseColor = b.baseColor;
+                    if (a.hasBase)
+                        addLobes(a.baseWeight, a.baseColor, b.baseWeight, b.baseColor, &out->baseWeight,
+                                 &out->baseColor);
                     out->hasBase = true;
                 }
                 if (b.hasSpec)
                 {
-                    out->specWeight = a.hasSpec ? emit(UCR_OP_ADD, 1, {a.specWeight, b.specWeight}) : b.specWeight;
-                    out->specColor = a.hasSpec ? emit(UCR_OP_ADD, 3, {a.specColor, b.specColor}) : b.specColor;
-                    if (!a.hasSpec)
+                    out->specWeight = b.specWeight;
+                    out->specColor = b.specColor;
+                    if (a.hasSpec)
+                        addLobes(a.specWeight, a.specColor, b.specWeight, b.specColor, &out->specWeight,
+                                 &out->specColor);
+                    else
                     {
                         out->specRoughness = b.specRoughness;
                         out->specAnisotropy = b.specAnisotropy;

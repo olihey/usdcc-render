@@ -16,6 +16,7 @@
 #include <pxr/usd/sdf/types.h>
 #include <pxr/usd/usd/attribute.h>
 #include <pxr/usd/usd/prim.h>
+#include <pxr/usd/usd/relationship.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usdImaging/usdImagingGL/engine.h>
 
@@ -748,6 +749,75 @@ int main(int argc, char** argv)
         expect("shadow linking, 31, moving", linked(31, false) + moved(blocker), 11 * one);
         expect("shadow linking, 31, moving curve", linked(31, false) + moved(curve), 11 * one);
         gShutter = false;
+    }
+
+    // Light and shadow linking of instances, which a collection names as the prims they are in the stage. What the
+    // camera sees is a white quad half way up to the light, and another instance of it is out of its view.
+    {
+        const auto light = [](const std::string& name, double intensity, const std::string& without) {
+            return "    def RectLight \"" + name + "\"\n    {\n        float inputs:intensity = " +
+                   std::to_string(intensity) + "\n        rel collection:lightLink:excludes = </World/" + without +
+                   ">\n        double3 xformOp:translate = (0, 2, 0)\n        float xformOp:rotateX = -90\n"
+                   "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n    }\n";
+        };
+        const std::string quad =
+            "        def Mesh \"Quad\" (\n            prepend apiSchemas = [\"MaterialBindingAPI\"]\n        )\n        {\n"
+            "            rel material:binding = </World/White>\n"
+            "            int[] faceVertexCounts = [4]\n            int[] faceVertexIndices = [0, 1, 2, 3]\n"
+            "            point3f[] points = [(-0.5, 1, -0.5), (-0.5, 1, 0.5), (0.5, 1, 0.5), (0.5, 1, -0.5)]\n        }\n";
+        const auto instance = [](const char* name, double x, const char* of) {
+            return std::string("    def Xform \"") + name + "\" (\n        inherits = </World/" + of + ">\n"
+                   "        instanceable = true\n    )\n    {\n        double3 xformOp:translate = (" +
+                   std::to_string(x) + ", 0, 0)\n        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }\n";
+        };
+        const std::string natives =
+            "    class Xform \"_Quad\"\n    {\n" + quad + "    }\n" + instance("A", 0.0, "_Quad") + instance("B", 5.0, "_Quad");
+        const auto instancer = [&](const char* name) {
+            return std::string("    def PointInstancer \"") + name + "\"\n    {\n        rel prototypes = <Quad>\n"
+                   "        int[] protoIndices = [0, 0]\n        point3f[] positions = [(0, 0, 0), (5, 0, 0)]\n" + quad + "    }\n";
+        };
+        const double lit = rectIrradiance(1.0, 1.0, 1.0, 1.0);
+        expect("light linking, native instance", natives + light("Light", 1.0, "B"), lit);
+        expect("light linking, native, excluded", natives + light("Light", 1.0, "A"), 0.0);
+        expect("light linking, point instancer", instancer("Quads") + light("Light", 1.0, "Plane"), lit);
+        expect("light linking, points, excluded", instancer("Quads") + light("Light", 1.0, "Quads"), 0.0);
+        // A point instancer in native instances: the collection names what is outermost.
+        const std::string nested = "    class Xform \"_Set\"\n    {\n" + instancer("Quads") + "    }\n" +
+                                   instance("A", 0.0, "_Set") + instance("B", 20.0, "_Set");
+        expect("light linking, nested", nested + light("Light", 1.0, "B"), lit);
+        expect("light linking, nested, excluded", nested + light("Light", 1.0, "A"), 0.0);
+
+        // Links that are edited reach the instances, also where there are as many collections as before.
+        const auto exclude = [](const UsdStageRefPtr& stage, const char* light, const char* prim) {
+            stage->GetPrimAtPath(SdfPath("/World").AppendChild(TfToken(light)))
+                .GetRelationship(TfToken("collection:lightLink:excludes"))
+                .SetTargets({SdfPath("/World").AppendChild(TfToken(prim))});
+        };
+        gEdit = [&](const UsdStageRefPtr& stage) { exclude(stage, "Light", "B"); };
+        expect("light linking, native, edited", natives + light("Light", 1.0, "A"), lit);
+        gEdit = [&](const UsdStageRefPtr& stage) { exclude(stage, "Light", "Plane"); };
+        expect("light linking, points, edited", instancer("Quads") + light("Light", 1.0, "Quads"), lit);
+        gEdit = [&](const UsdStageRefPtr& stage) {
+            exclude(stage, "One", "B");
+            exclude(stage, "Three", "A");
+        };
+        expect("light linking, native, swapped", natives + light("One", 1.0, "A") + light("Three", 3.0, "B"), lit);
+        gEdit = nullptr;
+
+        // The blocker of the shadow linking above as a native instance.
+        const auto point = [](const std::string& without) {
+            return "    def SphereLight \"Light\"\n    {\n        float inputs:radius = 0\n"
+                   "        rel collection:shadowLink:excludes = </World/" + without + ">\n"
+                   "        double3 xformOp:translate = (-2, 2, 0)\n"
+                   "        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }\n";
+        };
+        const std::string blockers =
+            "    class Xform \"_Blocker\"\n    {\n        def Mesh \"Quad\"\n        {\n"
+            "            int[] faceVertexCounts = [4]\n            int[] faceVertexIndices = [0, 1, 2, 3]\n"
+            "            point3f[] points = [(-1.2, 1, -0.2), (-0.8, 1, -0.2), (-0.8, 1, 0.2), (-1.2, 1, 0.2)]\n"
+            "        }\n    }\n" + instance("A", 0.0, "_Blocker") + instance("B", 5.0, "_Blocker");
+        expect("shadow linking, native instance", blockers + point("B"), 0.0);
+        expect("shadow linking, native, excluded", blockers + point("A"), kHeight / std::pow(8.0, 1.5));
     }
 
     // Lights that are instanced: one for each instance, where the instance puts it and of its size.

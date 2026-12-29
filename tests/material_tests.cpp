@@ -11,9 +11,11 @@
 #include <MaterialXCore/Document.h>
 #include <MaterialXFormat/Util.h>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <string>
@@ -570,6 +572,53 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         checkNear("bsdf_opacity", mat.slots[UCR_SLOT_GEOMETRY_OPACITY], 0.75f);
     }
 
+    // 6b. ND_add_bsdf reflects what both of its lobes do: weight * colour is the sum of theirs.
+    {
+        struct Lobe
+        {
+            float weight, color;
+        };
+        const auto sum = [&](const char* name, const char* nodeDef, const char* color, int weightSlot, int colorSlot,
+                             Lobe a, Lobe b, float weight) {
+            ucr::NetworkDesc net;
+            net.surfaceNode = "surf";
+            const auto lobe = [&](const char* node, Lobe l) {
+                auto& n = net.nodes[node];
+                n.nodeDef = nodeDef;
+                n.inputs["weight"].value = floats({l.weight});
+                n.inputs[color].value = floats({l.color, 0.5f * l.color, 0.0f});
+            };
+            lobe("a", a);
+            lobe("b", b);
+            auto& add = net.nodes["add"];
+            add.nodeDef = "ND_add_bsdf";
+            add.inputs["in1"].upstreamNode = "a";
+            add.inputs["in2"].upstreamNode = "b";
+            auto& surf = net.nodes["surf"];
+            surf.nodeDef = "ND_surface";
+            surf.inputs["bsdf"].upstreamNode = "add";
+            Resources res;
+            ucr::CompiledMaterial mat;
+            checkBool((std::string(name) + "_ok").c_str(), c.compile(net, res, &mat) && mat.warnings.empty());
+            const float expected = a.weight * a.color + b.weight * b.color;
+            checkNear((std::string(name) + "_w").c_str(), mat.slots[weightSlot], weight);
+            checkNear((std::string(name) + "_r").c_str(), mat.slots[weightSlot] * mat.slots[colorSlot], expected);
+            checkNear((std::string(name) + "_g").c_str(), mat.slots[weightSlot] * mat.slots[colorSlot + 1],
+                      0.5f * expected);
+        };
+        const auto diffuse = [&](const char* name, Lobe a, Lobe b, float weight) {
+            sum(name, "ND_oren_nayar_diffuse_bsdf", "color", UCR_SLOT_BASE_WEIGHT, UCR_SLOT_BASE_COLOR, a, b, weight);
+        };
+        const auto specular = [&](const char* name, Lobe a, Lobe b, float weight) {
+            sum(name, "ND_dielectric_bsdf", "tint", UCR_SLOT_SPECULAR_WEIGHT, UCR_SLOT_SPECULAR_COLOR, a, b, weight);
+        };
+        diffuse("add_halves", {0.5f, 0.4f}, {0.5f, 0.4f}, 1.0f);
+        diffuse("add_two_colors", {0.5f, 0.6f}, {0.25f, 0.2f}, 0.75f);
+        diffuse("add_whole", {1.0f, 0.4f}, {1.0f, 0.3f}, 1.0f);  // the weights pass 1, the light does not
+        diffuse("add_nothing", {0.0f, 0.4f}, {0.0f, 0.4f}, 0.0f);
+        specular("add_specular", {0.5f, 0.8f}, {0.25f, 0.4f}, 0.75f);
+    }
+
     // 7. UsdPreviewSurface explicit opacityMode="transparent" vs default stochastic cut-out.
     {
         auto compileUsdOpacity = [&](bool authorMode, const std::string& modeStr) {
@@ -675,6 +724,47 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         checkNear("h2n_nx", slots[UCR_SLOT_BASE_COLOR + 0], -invSqrt2 * 0.5f + 0.5f);
         checkNear("h2n_ny", slots[UCR_SLOT_BASE_COLOR + 1], 0.5f);
         checkNear("h2n_nz", slots[UCR_SLOT_BASE_COLOR + 2], invSqrt2 * 0.5f + 0.5f);
+    }
+
+    // 10b. The same ramp over coordinates read as a primvar: by name, by UsdPrimvarReader, and not called st.
+    for (const auto& [nodeDef, input, primvar] : std::initializer_list<std::array<const char*, 3>>{
+             {"ND_geompropvalue_vector2", "geomprop", "st"},
+             {"ND_UsdPrimvarReader_vector2", "varname", "st"},
+             {"ND_UsdPrimvarReader_vector2", "varname", "map1"}})
+    {
+        ucr::NetworkDesc net;
+        net.surfaceNode = "s";
+        auto& uv = net.nodes["uv"];
+        uv.nodeDef = nodeDef;
+        uv.inputs[input].value.kind = ucr::ParamValue::Kind::String;
+        uv.inputs[input].value.string = primvar;
+        auto& ramp = net.nodes["ramp"];
+        ramp.nodeDef = "ND_ramplr_float";
+        ramp.inputs["valuel"].value = floats({0.0f});
+        ramp.inputs["valuer"].value = floats({16.0f});
+        ramp.inputs["texcoord"].upstreamNode = "uv";
+        auto& h2n = net.nodes["h2n"];
+        h2n.nodeDef = "ND_heighttonormal_vector3";
+        h2n.inputs["in"].upstreamNode = "ramp";
+        auto& s = net.nodes["s"];
+        s.nodeDef = "ND_open_pbr_surface_surfaceshader";
+        s.inputs["base_color"].upstreamNode = "h2n";
+        Resources res;
+        ucr::CompiledMaterial mat;
+        const std::string name = std::string("h2n_") + nodeDef + "_" + primvar;
+        checkBool((name + "_ok").c_str(), c.compile(net, res, &mat) && mat.warnings.empty());
+        float slots[UCR_SLOT_STORAGE];
+        std::copy(mat.slots, mat.slots + UCR_SLOT_STORAGE, slots);
+        EvalEnv env;
+        env.stId = res.ids.count(primvar) ? res.ids[primvar] : ~0u;
+        env.st[0] = 0.5f;
+        env.st[1] = 0.5f;
+        if (!mat.code.empty())
+            ucr_material_run(mat.code.data(), uint32_t(mat.code.size()), mat.constants.data(), slots, env);
+        const float invSqrt2 = 0.70710678f;
+        checkNear((name + "_nx").c_str(), slots[UCR_SLOT_BASE_COLOR + 0], -invSqrt2 * 0.5f + 0.5f);
+        checkNear((name + "_ny").c_str(), slots[UCR_SLOT_BASE_COLOR + 1], 0.5f);
+        checkNear((name + "_nz").c_str(), slots[UCR_SLOT_BASE_COLOR + 2], invSqrt2 * 0.5f + 0.5f);
     }
 
     // 11. Analytic numerical checks for the 3 MaterialX hair helper nodedefs.
