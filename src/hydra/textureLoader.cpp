@@ -112,6 +112,28 @@ GfVec3f HdUcrConvertColor(GfVec3f rgb, const std::string& srcColorSpace, const s
     return GfVec3f(v[0], v[1], v[2]);
 }
 
+bool HdUcrConvertColors(float* values, size_t count, uint32_t width, const std::string& srcColorSpace,
+                        const std::string& dstColorSpace)
+{
+    const TfToken srcTok = HdUcrResolveColorSpace(srcColorSpace);
+    if (srcTok.IsEmpty() || count == 0 || (width != 3 && width != 4))
+        return false;
+    TfToken dstTok = HdUcrResolveColorSpace(dstColorSpace);
+    if (dstTok.IsEmpty())
+        dstTok = GfColorSpaceNames->LinearRec709;
+    if (srcTok == dstTok)
+        return false;
+    const GfColorSpace src(srcTok), dst(dstTok);
+    if (width == 3)
+        src.ConvertRGBSpan(dst, TfSpan<float>(values, count * 3));
+    else
+        src.ConvertRGBASpan(dst, TfSpan<float>(values, count * 4));
+    for (size_t i = 0; i < count; ++i)
+        for (uint32_t c = 0; c < 3; ++c)
+            values[i * width + c] = std::max(values[i * width + c], 0.0f);
+    return true;
+}
+
 std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& path,
                                                          const std::string& colorSpace,
                                                          std::string* error,
