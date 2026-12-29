@@ -180,6 +180,8 @@ private:
     void _SetMotion(SdfPath const& path, uint32_t first, uint32_t count);
     // What is done to a mesh besides reading it.
     struct Recipe;
+    // Of a prim that is neither refined nor in parts: what its colours are converted to.
+    Recipe _PlainRecipe() const;
     Recipe _Recipe(SdfPath const& path, HdSceneIndexPrim const& prim);
     // Whether another view or places want any mesh refined otherwise than it is.
     bool _RefinesOtherwise();
