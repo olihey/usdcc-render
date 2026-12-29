@@ -1,5 +1,5 @@
 // Prims without a material: their displayColor and displayOpacity, also where they are not one value
-// but one for each face, point, curve or instance.
+// but one for each face, point, curve or instance, and the colour spaces they are in.
 #include "viewport.h"
 
 #include <pxr/usd/usd/inherits.h>
@@ -13,11 +13,14 @@ namespace {
 using Build = std::function<void(const UsdStageRefPtr&)>;
 const GfVec3f kRed(0.8f, 0.1f, 0.1f), kGreen(0.1f, 0.7f, 0.1f), kBlue(0.1f, 0.2f, 0.9f);
 
-std::map<std::string, Image> render(const Build& build, int samples = 16)
+// space: the rendering colour space; empty for linear Rec.709.
+std::map<std::string, Image> render(const Build& build, int samples = 16, const std::string& space = {})
 {
     UsdStageRefPtr stage = UsdStage::CreateInMemory();
     build(stage);
     Viewport viewport(stage, GfVec3d(0.0, 0.0, 8.0), samples, {});
+    if (!space.empty())
+        viewport.set("ucr:renderingColorSpace", VtValue(space));
     return viewport.at(0);
 }
 
@@ -41,12 +44,22 @@ double mean(const Image& image, int channel, double x0, double y0, double x1, do
 }
 
 // Two scenes that are to look the same, the second without what the first is a test of.
-void same(const std::string& what, const Build& scene, const Build& as)
+void same(const std::string& what, const Build& scene, const Build& as, const std::string& space = {})
 {
-    const Image a = render(scene).at("color"), b = render(as).at("color");
+    const Image a = render(scene, 16, space).at("color"), b = render(as, 16, space).at("color");
     char text[96];
     std::snprintf(text, sizeof(text), ": off by %.5f, brightness %.3f", difference(a, b), mean(a, 0, 0, 0, 1, 1));
     check(difference(a, b) < 0.002 && mean(b, 3, 0, 0, 1, 1) > 0.01, what + text);
+}
+
+// A scene whose colours say no colour space: rendered in ACEScg its image is another, as its colours
+// are of linear Rec.709.
+void converted(const std::string& what, const Build& scene)
+{
+    const Image a = render(scene).at("color"), b = render(scene, 16, "lin_ap1_scene").at("color");
+    char text[64];
+    std::snprintf(text, sizeof(text), ": off by %.5f", difference(a, b));
+    check(difference(a, b) > 0.005, what + ": converted where it is rendered in ACEScg" + text);
 }
 
 // A quad of two faces side by side, across x from -width to width.
@@ -77,6 +90,54 @@ void colors(const UsdGeomGprim& prim, const VtVec3fArray& values, const TfToken&
 {
     UsdGeomPrimvar primvar = prim.CreateDisplayColorPrimvar(interpolation);
     primvar.Set(values);
+}
+
+// A colour of linear Rec.709 as one of ACEScg (AP1), by the published matrix, with the white of each kept.
+GfVec3f inAp1(const GfVec3f& c)
+{
+    return GfVec3f(0.6130974f * c[0] + 0.3395231f * c[1] + 0.0473795f * c[2],
+                   0.0701937f * c[0] + 0.9163539f * c[1] + 0.0134524f * c[2],
+                   0.0206156f * c[0] + 0.1095698f * c[1] + 0.8698147f * c[2]);
+}
+
+const char* const kAp1 = "lin_ap1_scene";
+
+// The colour space a prim says its colours and those of the prims below it are in.
+void colorSpace(const UsdPrim& prim, const char* name)
+{
+    prim.AddAppliedSchema(TfToken("ColorSpaceAPI"));
+    prim.CreateAttribute(TfToken("colorSpace:name"), SdfValueTypeNames->Token, false, SdfVariabilityUniform)
+        .Set(TfToken(name));
+}
+
+// A quad whose material has the primvar `tint` as its colour.
+void tinted(const UsdStageRefPtr& stage, const VtVec3fArray& values, const char* space)
+{
+    UsdGeomMesh mesh = strip(stage, "/Quad");
+    UsdAttribute tint = UsdGeomPrimvarsAPI(mesh.GetPrim())
+                            .CreatePrimvar(TfToken("tint"), SdfValueTypeNames->Color3fArray, UsdGeomTokens->uniform)
+                            .GetAttr();
+    tint.Set(values);
+    if (space)
+        tint.SetColorSpace(TfToken(space));
+    stage->DefinePrim(SdfPath("/Look"), TfToken("Material"));
+    UsdPrim surface = stage->DefinePrim(SdfPath("/Look/Surface"), TfToken("Shader"));
+    surface.CreateAttribute(TfToken("info:id"), SdfValueTypeNames->Token, false, SdfVariabilityUniform)
+        .Set(TfToken("UsdPreviewSurface"));
+    surface.CreateAttribute(TfToken("inputs:roughness"), SdfValueTypeNames->Float).Set(1.0f);
+    surface.CreateAttribute(TfToken("inputs:diffuseColor"), SdfValueTypeNames->Color3f)
+        .AddConnection(SdfPath("/Look/Reader.outputs:result"));
+    surface.CreateAttribute(TfToken("outputs:surface"), SdfValueTypeNames->Token);
+    UsdPrim reader = stage->DefinePrim(SdfPath("/Look/Reader"), TfToken("Shader"));
+    reader.CreateAttribute(TfToken("info:id"), SdfValueTypeNames->Token, false, SdfVariabilityUniform)
+        .Set(TfToken("UsdPrimvarReader_float3"));
+    reader.CreateAttribute(TfToken("inputs:varname"), SdfValueTypeNames->String).Set(std::string("tint"));
+    reader.CreateAttribute(TfToken("outputs:result"), SdfValueTypeNames->Float3);
+    stage->GetPrimAtPath(SdfPath("/Look"))
+        .CreateAttribute(TfToken("outputs:surface"), SdfValueTypeNames->Token)
+        .AddConnection(SdfPath("/Look/Surface.outputs:surface"));
+    mesh.GetPrim().AddAppliedSchema(TfToken("MaterialBindingAPI"));
+    mesh.GetPrim().CreateRelationship(TfToken("material:binding")).AddTarget(SdfPath("/Look"));
 }
 
 void opacities(const UsdGeomGprim& prim, const VtFloatArray& values, const TfToken& interpolation)
@@ -279,6 +340,151 @@ int main()
         std::snprintf(text, sizeof(text), ": off by %.5f, %.5f before", difference(edited, fresh), difference(before, fresh));
         check(difference(edited, fresh) < 0.002 && difference(before, fresh) > 0.01,
               std::string("an instance's colour, edited") + text);
+    }
+
+    // Colour spaces. A colour is in the colour space its primvar says, or its prim, or the nearest prim
+    // above that says one (UsdColorSpaceAPI), and in linear Rec.709 where none does; the image is in
+    // the rendering colour space. So a colour of ACEScg looks as the same colour of linear Rec.709.
+    const Build plainQuad = [](const UsdStageRefPtr& stage) { colors(strip(stage, "/Quad"), {kRed}, UsdGeomTokens->constant); };
+    same(
+        "a colour of ACEScg",
+        [](const UsdStageRefPtr& stage) {
+            UsdGeomMesh mesh = strip(stage, "/Quad");
+            colors(mesh, {inAp1(kRed)}, UsdGeomTokens->constant);
+            mesh.GetDisplayColorAttr().SetColorSpace(TfToken(kAp1));
+        },
+        plainQuad);
+    same(
+        "a colour in its prim's colour space",
+        [](const UsdStageRefPtr& stage) {
+            UsdGeomMesh mesh = strip(stage, "/Quad");
+            colors(mesh, {inAp1(kRed)}, UsdGeomTokens->constant);
+            colorSpace(mesh.GetPrim(), kAp1);
+        },
+        plainQuad);
+    same(
+        "a colour in the colour space of a prim above",
+        [](const UsdStageRefPtr& stage) {
+            colors(strip(stage, "/Group/Quad"), {inAp1(kRed)}, UsdGeomTokens->constant);
+            colorSpace(UsdGeomXform::Define(stage, SdfPath("/Group")).GetPrim(), kAp1);
+        },
+        [](const UsdStageRefPtr& stage) { colors(strip(stage, "/Group/Quad"), {kRed}, UsdGeomTokens->constant); });
+    same(
+        "an sRGB colour",
+        [](const UsdStageRefPtr& stage) {
+            UsdGeomMesh mesh = strip(stage, "/Quad");
+            colors(mesh, {GfVec3f(0.5f)}, UsdGeomTokens->constant);
+            mesh.GetDisplayColorAttr().SetColorSpace(TfToken("srgb_rec709_scene"));
+        },
+        [](const UsdStageRefPtr& stage) {
+            colors(strip(stage, "/Quad"), {GfVec3f(std::pow((0.5f + 0.055f) / 1.055f, 2.4f))}, UsdGeomTokens->constant);
+        });
+    same(
+        "colours of ACEScg for each face",
+        [](const UsdStageRefPtr& stage) {
+            UsdGeomMesh mesh = strip(stage, "/Quad");
+            colors(mesh, {inAp1(kRed), inAp1(kGreen)}, UsdGeomTokens->uniform);
+            mesh.GetDisplayColorAttr().SetColorSpace(TfToken(kAp1));
+        },
+        [](const UsdStageRefPtr& stage) { colors(strip(stage, "/Quad"), {kRed, kGreen}, UsdGeomTokens->uniform); });
+    same(
+        "colours of ACEScg by vertex",
+        [](const UsdStageRefPtr& stage) {
+            UsdGeomMesh mesh = strip(stage, "/Quad", -1.0f, 1.0f, 1);
+            colors(mesh, {inAp1(kRed), inAp1(kRed), inAp1(kBlue), inAp1(kBlue)}, UsdGeomTokens->vertex);
+            mesh.GetDisplayColorAttr().SetColorSpace(TfToken(kAp1));
+        },
+        [](const UsdStageRefPtr& stage) {
+            colors(strip(stage, "/Quad", -1.0f, 1.0f, 1), {kRed, kRed, kBlue, kBlue}, UsdGeomTokens->vertex);
+        });
+    {
+        const auto points = [](const UsdStageRefPtr& stage, bool ap1) {
+            UsdGeomPoints prim = UsdGeomPoints::Define(stage, SdfPath("/Points"));
+            prim.CreatePointsAttr(VtValue(VtVec3fArray{{-0.8f, 0, 0}, {0.8f, 0, 0}}));
+            prim.CreateWidthsAttr(VtValue(VtFloatArray{1.0f, 1.0f}));
+            colors(prim, ap1 ? VtVec3fArray{inAp1(kRed), inAp1(kGreen)} : VtVec3fArray{kRed, kGreen}, UsdGeomTokens->vertex);
+            if (ap1)
+                prim.GetDisplayColorAttr().SetColorSpace(TfToken(kAp1));
+        };
+        same(
+            "colours of ACEScg for each point", [&](const UsdStageRefPtr& stage) { points(stage, true); },
+            [&](const UsdStageRefPtr& stage) { points(stage, false); });
+        same(
+            "colours of linear Rec.709 for each point, rendered in ACEScg",
+            [&](const UsdStageRefPtr& stage) { points(stage, false); },
+            [&](const UsdStageRefPtr& stage) { points(stage, true); }, kAp1);
+        converted("colours for each point", [&](const UsdStageRefPtr& stage) { points(stage, false); });
+    }
+    same(
+        "colours of ACEScg for each instance",
+        [](const UsdStageRefPtr& stage) {
+            UsdGeomPointInstancer instances = instancer(stage);
+            instanceColors(instances, {inAp1(kRed), inAp1(kGreen), inAp1(kBlue)});
+            instances.GetPrim().GetAttribute(TfToken("primvars:displayColor")).SetColorSpace(TfToken(kAp1));
+        },
+        [](const UsdStageRefPtr& stage) { instanceColors(instancer(stage), {kRed, kGreen, kBlue}); });
+    // A primvar of colours that a material reads.
+    same(
+        "a material's primvar of ACEScg colours",
+        [](const UsdStageRefPtr& stage) { tinted(stage, {inAp1(kRed), inAp1(kGreen)}, kAp1); },
+        [](const UsdStageRefPtr& stage) { tinted(stage, {kRed, kGreen}, nullptr); });
+    // Rendered in ACEScg, a colour that says nothing is one of linear Rec.709 still.
+    same(
+        "a colour of linear Rec.709, rendered in ACEScg", plainQuad,
+        [](const UsdStageRefPtr& stage) {
+            UsdGeomMesh mesh = strip(stage, "/Quad");
+            colors(mesh, {inAp1(kRed)}, UsdGeomTokens->constant);
+            mesh.GetDisplayColorAttr().SetColorSpace(TfToken(kAp1));
+        },
+        kAp1);
+    same(
+        "colours of linear Rec.709 for each face, rendered in ACEScg",
+        [](const UsdStageRefPtr& stage) { colors(strip(stage, "/Quad"), {kRed, kGreen}, UsdGeomTokens->uniform); },
+        [](const UsdStageRefPtr& stage) {
+            UsdGeomMesh mesh = strip(stage, "/Quad");
+            colors(mesh, {inAp1(kRed), inAp1(kGreen)}, UsdGeomTokens->uniform);
+            mesh.GetDisplayColorAttr().SetColorSpace(TfToken(kAp1));
+        },
+        kAp1);
+    converted("a colour", plainQuad);
+    converted("colours for each face",
+              [](const UsdStageRefPtr& stage) { colors(strip(stage, "/Quad"), {kRed, kGreen}, UsdGeomTokens->uniform); });
+    converted("colours for each instance",
+              [](const UsdStageRefPtr& stage) { instanceColors(instancer(stage), {kRed, kGreen, kBlue}); });
+    converted("a material's primvar of colours", [](const UsdStageRefPtr& stage) { tinted(stage, {kRed, kGreen}, nullptr); });
+    {
+        // A colour space said once there is an image shows, as in a scene that had it from the start.
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+        UsdGeomMesh mesh = strip(stage, "/Quad");
+        colors(mesh, {inAp1(kRed), inAp1(kGreen)}, UsdGeomTokens->uniform);
+        Viewport viewport(stage, GfVec3d(0.0, 0.0, 8.0), 16, {});
+        const Image before = viewport.at(0).at("color");
+        mesh.GetDisplayColorAttr().SetColorSpace(TfToken(kAp1));
+        const Image edited = viewport.at(0).at("color");
+        const Image fresh = render([](const UsdStageRefPtr& other) {
+                                colors(strip(other, "/Quad"), {kRed, kGreen}, UsdGeomTokens->uniform);
+                            }).at("color");
+        char text[64];
+        std::snprintf(text, sizeof(text), ": off by %.5f, %.5f before", difference(edited, fresh), difference(before, fresh));
+        check(difference(edited, fresh) < 0.002 && difference(before, fresh) > 0.01,
+              std::string("a colour space said later") + text);
+    }
+    {
+        // Another rendering colour space once there is an image: the colours of each face are made again.
+        const Build faces = [](const UsdStageRefPtr& stage) {
+            colors(strip(stage, "/Quad"), {kRed, kGreen}, UsdGeomTokens->uniform);
+        };
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+        faces(stage);
+        Viewport viewport(stage, GfVec3d(0.0, 0.0, 8.0), 16, {});
+        const Image before = viewport.at(0).at("color");
+        viewport.set("ucr:renderingColorSpace", VtValue(std::string(kAp1)));
+        const Image edited = viewport.at(0).at("color");
+        const Image fresh = render(faces, 16, kAp1).at("color");
+        char text[64];
+        std::snprintf(text, sizeof(text), ": off by %.5f, %.5f before", difference(edited, fresh), difference(before, fresh));
+        check(difference(edited, fresh) < 0.002 && difference(before, fresh) > 0.01,
+              std::string("the rendering colour space, changed later") + text);
     }
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);
     return failures ? 1 : 0;

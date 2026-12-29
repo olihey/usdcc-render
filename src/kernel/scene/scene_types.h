@@ -117,6 +117,7 @@ struct UcrInstanceGpu
 #define UCR_LIGHT_SHAPED 0x1u  // focus, cone or IES shaping applies
 #define UCR_LIGHT_IES 0x2u     // an IES profile in the light data (core/ies.h)
 #define UCR_LIGHT_CAMERA_HIDDEN 0x4u  // a dome camera rays do not see
+#define UCR_LIGHT_TEXTURED 0x8u       // a rect light whose texture scales its radiance at each point
 
 struct UcrLightGpu
 {
@@ -147,7 +148,8 @@ struct UcrLightGpu
     //     step whose interval of the CDF holds where it starts (mapParts + 1, as exact floats).
     // IES lights: the profile at dataOffset, mapHeight rows of theta over [0, pi] inclusive by
     // mapWidth columns of phi over [0, 2 pi).
-    uint32_t texture;  // UCR_LIGHT_NO_TEXTURE: a constant colour
+    // Rect lights with UCR_LIGHT_TEXTURED: the texture alone, sampled as the light is.
+    uint32_t texture;  // domes: UCR_LIGHT_NO_TEXTURE is a constant colour
     uint32_t dataOffset;
     uint32_t mapWidth;
     uint32_t mapHeight;

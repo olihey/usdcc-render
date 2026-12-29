@@ -22,6 +22,12 @@ TfToken HdUcrResolveColorSpace(const std::string& name);
 // Returns rgb unchanged when either space is raw/unknown or they match.
 GfVec3f HdUcrConvertColor(GfVec3f rgb, const std::string& srcColorSpace, const std::string& dstColorSpace);
 
+// The same for `count` colours of `width` floats each (3 or 4, the fourth left as it is), in place.
+// What dstColorSpace cannot hold is cut at 0. False, and nothing changed, where there is nothing to
+// convert.
+bool HdUcrConvertColors(float* values, size_t count, uint32_t width, const std::string& srcColorSpace,
+                        const std::string& dstColorSpace);
+
 // colorSpace: "auto" (by the file: 8-bit colour is sRGB), "srgb_texture", "raw" or a linear
 // space such as "lin_rec709" / "acescg"; empty is raw. workingColorSpace is the renderer's
 // scene-linear working space (empty defaults to lin_rec709_scene). Null when the file cannot
