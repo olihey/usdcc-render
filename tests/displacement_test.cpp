@@ -467,8 +467,8 @@ int main()
                 const float* e = &frame.at("Peye")[p * 4];
                 return std::sqrt(double(e[0]) * e[0] + double(e[1]) * e[1] + double(e[2]) * e[2]);
             };
-            const double near = height(converted.at(0)), far = height(asAuthored.at(0));
-            check(far - near > 0.02, "in linear Rec.709 the red raises it further: " + std::to_string(far - near));
+            const double raised = height(converted.at(0)), less = height(asAuthored.at(0));
+            check(less - raised > 0.02, "in linear Rec.709 the red raises it further: " + std::to_string(less - raised));
         }
         {
             // One half gets four times as long: with the cut of the first frame its waves would be too
