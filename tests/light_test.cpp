@@ -20,6 +20,7 @@
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usdImaging/usdImagingGL/engine.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -39,6 +40,8 @@ constexpr double kHeight = 2.0;  // of every light above the plane
 int gFocalLength = 2000;         // of the next render's camera, which sees a square of 0.2 with it
 bool gRough = false;             // the plane is rough enough to leave lamps to next event estimation alone
 bool gShutter = false;           // the next render's camera has its shutter open around frame 1
+std::string gColorSpace;         // ucr:renderingColorSpace for the next render; empty: linear Rec.709
+int gChannel = 0;                // of the image, that the next render gives the mean of
 
 // The scene: a white plane at y = 0 with a Lambertian OpenPBR surface, a camera far above
 // looking down at the origin through a narrow field of view, and the light under test.
@@ -83,7 +86,7 @@ def Xform "World"
 )" + light + "\n}\n";
 }
 
-// The mean red value of the colour AOV once converged.
+// The mean value of the colour AOV's red, or of gChannel, once converged.
 bool gGuiding = false;  // ucr:pathGuiding for the next render
 // Done to the next render's stage once it has an image: the value is that of the image after it.
 std::function<void(const UsdStageRefPtr&)> gEdit;
@@ -109,6 +112,8 @@ double render(const std::string& light, const std::string& name)
     engine.SetRendererSetting(TfToken("ucr:noiseThreshold"), VtValue(0.0f));
     engine.SetRendererSetting(TfToken("ucr:maxBounces"), VtValue(1));
     engine.SetRendererSetting(TfToken("ucr:pathGuiding"), VtValue(gGuiding));
+    if (!gColorSpace.empty())
+        engine.SetRendererSetting(TfToken("ucr:renderingColorSpace"), VtValue(gColorSpace));
     engine.SetCameraPath(SdfPath("/World/Camera"));
     engine.SetRenderViewport(GfVec4d(0, 0, 32, 32));
     UsdImagingGLRenderParams params;
@@ -136,9 +141,9 @@ double render(const std::string& light, const std::string& name)
     for (size_t i = 0; i < count; ++i)
     {
         if (buffer->GetFormat() == HdFormatFloat16Vec4)
-            sum += double(static_cast<const GfHalf*>(data)[i * 4]);
+            sum += double(static_cast<const GfHalf*>(data)[i * 4 + gChannel]);
         else if (buffer->GetFormat() == HdFormatFloat32Vec4)
-            sum += double(static_cast<const float*>(data)[i * 4]);
+            sum += double(static_cast<const float*>(data)[i * 4 + gChannel]);
     }
     buffer->Unmap();
     return count ? sum / double(count) : -1.0;
@@ -154,6 +159,32 @@ void expect(const std::string& name, const std::string& light, double irradiance
                 expected, got, expected > 1e-6 ? 100.0 * (got - expected) / expected : 0.0);
     if (!ok)
         ++failures;
+}
+
+// A colour, and what a matrix makes of it.
+struct Rgb
+{
+    double v[3];
+};
+Rgb times(const double m[3][3], const Rgb& c)
+{
+    Rgb out;
+    for (int row = 0; row < 3; ++row)
+        out.v[row] = m[row][0] * c.v[0] + m[row][1] * c.v[1] + m[row][2] * c.v[2];
+    return out;
+}
+
+// Each channel of the image against the irradiance of a light of radiance 1 times a colour, in the
+// rendering colour space given.
+void expectColor(const std::string& name, const std::string& space, const std::string& light, double irradiance,
+                 const Rgb& color)
+{
+    gColorSpace = space;
+    for (gChannel = 0; gChannel < 3; ++gChannel)
+        expect(name + (gChannel == 0 ? ", red" : gChannel == 1 ? ", green" : ", blue"), light,
+               irradiance * color.v[gChannel]);
+    gChannel = 0;
+    gColorSpace.clear();
 }
 
 // The same with path guiding, whose directions BSDF rays then take part of the time: the
@@ -271,6 +302,22 @@ void writeQuarters(const std::string& path, Value&& value)
             }
             out.write(reinterpret_cast<const char*>(rgbe), 4);
         }
+}
+
+// A texture of one colour, as a Radiance .hdr of 64 x 32 texels. The colour's parts are eighths of
+// its largest or so, which the format has exactly.
+void writeColor(const std::string& path, const Rgb& color)
+{
+    const int width = 64, height = 32;
+    int e;
+    const double largest = std::max(color.v[0], std::max(color.v[1], color.v[2]));
+    const double scale = std::frexp(largest, &e) * 256.0 / largest;
+    const unsigned char rgbe[4] = {(unsigned char)(color.v[0] * scale), (unsigned char)(color.v[1] * scale),
+                                   (unsigned char)(color.v[2] * scale), (unsigned char)(e + 128)};
+    std::ofstream out(path, std::ios::binary);
+    out << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " << height << " +X " << width << "\n";
+    for (int i = 0; i < width * height; ++i)
+        out.write(reinterpret_cast<const char*>(rgbe), 4);
 }
 
 // Irradiance of a surface facing +Y from radiance L over latitudes [lat0, lat1] and a span of
@@ -981,6 +1028,108 @@ int main(int argc, char** argv)
                 .Set(SdfAssetPath(left));
         };
         expect("rect, texture set later", light("", 1.0, 0.0), strip(1.0, 1.0, 2.0));
+        gEdit = nullptr;
+    }
+
+    // Colour spaces. A light's colour is in the colour space of its attribute, of its prim or of
+    // the nearest prim above that says one (UsdColorSpaceAPI), and in linear Rec.709 where none does;
+    // the image is in the rendering colour space. So are the textures of lights. The colour of a
+    // temperature is one of linear Rec.709 always. The matrices are the published ones between
+    // Rec.709 and ACEScg (AP1), with the white of each kept.
+    {
+        const double toAp1[3][3] = {{0.6130974, 0.3395231, 0.0473795},
+                                    {0.0701937, 0.9163539, 0.0134524},
+                                    {0.0206156, 0.1095698, 0.8698147}};
+        const double fromAp1[3][3] = {{1.7050510, -0.6217921, -0.0832590},
+                                      {-0.1302564, 1.1408047, -0.0105483},
+                                      {-0.0240034, -0.1289690, 1.1529724}};
+        const Rgb c = {{1.0, 0.2, 0.1}};
+        const std::string color = "        color3f inputs:color = (1, 0.2, 0.1)";
+        const std::string inAp1 = " (\n            colorSpace = \"lin_ap1_scene\"\n        )\n";
+        const double E = rectIrradiance(1.0, 1.0, 1.0, H);
+        expectColor("rect, colour as it is", "", downLight("RectLight", color + "\n"), E, c);
+        expectColor("rect, Rec.709 colour in ACEScg", "lin_ap1_scene", downLight("RectLight", color + "\n"), E,
+                    times(toAp1, c));
+        expectColor("rect, ACEScg colour in ACEScg", "lin_ap1_scene", downLight("RectLight", color + inAp1), E, c);
+        expectColor("rect, ACEScg colour in Rec.709", "", downLight("RectLight", color + inAp1), E, times(fromAp1, c));
+        expectColor("rect, ACEScg colour, by another name", "",
+                    downLight("RectLight", color + " (\n            colorSpace = \"acescg\"\n        )\n"), E,
+                    times(fromAp1, c));
+        // An encoded colour: sRGB's half is 0.214 of linear light.
+        const double half = std::pow((0.5 + 0.055) / 1.055, 2.4);
+        expectColor("rect, sRGB colour", "",
+                    downLight("RectLight", "        color3f inputs:color = (0.5, 0.5, 0.5) (\n"
+                                           "            colorSpace = \"srgb_rec709_scene\"\n        )\n"),
+                    E, {{half, half, half}});
+        // The colour space of the prim, and of a prim above it.
+        const std::string placed = "        double3 xformOp:translate = (0, " + std::to_string(H) +
+                                   ", 0)\n        float xformOp:rotateX = -90\n"
+                                   "        uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateX\"]\n";
+        const std::string api = " (\n        prepend apiSchemas = [\"ColorSpaceAPI\"]\n    )\n    {\n"
+                                "        uniform token colorSpace:name = \"lin_ap1_scene\"\n";
+        expectColor("rect, its prim's colour space", "",
+                    "    def RectLight \"Light\"" + api + color + "\n" + placed + "    }", E, times(fromAp1, c));
+        expectColor("rect, the colour space of a prim above", "",
+                    "    def Scope \"Group\"" + api + "        def RectLight \"Light\"\n        {\n" + color + "\n" +
+                        placed + "        }\n    }",
+                    E, times(fromAp1, c));
+        // The attribute's own before the prim's.
+        expectColor("rect, its colour's before its prim's", "",
+                    "    def RectLight \"Light\"" + api + color +
+                        " (\n            colorSpace = \"lin_rec709_scene\"\n        )\n" + placed + "    }",
+                    E, c);
+        // UsdLuxBlackbodyTemperatureAsRgb(3000): a colour of linear Rec.709, whatever the light's is in.
+        const Rgb warm = {{1.7710284, 0.84429353, 0.27203175}};
+        const std::string temperature =
+            "        bool inputs:enableColorTemperature = 1\n        float inputs:colorTemperature = 3000\n";
+        expectColor("rect, 3000 K", "", downLight("RectLight", temperature), E, warm);
+        expectColor("rect, 3000 K in ACEScg", "lin_ap1_scene", downLight("RectLight", temperature), E,
+                    times(toAp1, warm));
+        {
+            const Rgb a = times(toAp1, warm);
+            expectColor("rect, 3000 K and an ACEScg colour in ACEScg", "lin_ap1_scene",
+                        downLight("RectLight", color + inAp1 + temperature), E,
+                        {{c.v[0] * a.v[0], c.v[1] * a.v[1], c.v[2] * a.v[2]}});
+        }
+        // Other lights: a dome of one colour, which gives irradiance pi of its radiance, a sphere, and a
+        // mesh light beside the point, where the camera does not see it.
+        expectColor("dome, ACEScg colour in Rec.709", "",
+                    "    def DomeLight \"Light\"\n    {\n" + color + inAp1 + "    }", kPi, times(fromAp1, c));
+        expectColor("sphere, Rec.709 colour in ACEScg", "lin_ap1_scene",
+                    downLight("SphereLight", color + "\n        float inputs:radius = 0.1\n"),
+                    kPi * 0.01 / (H * H), times(toAp1, c));
+        expectColor("mesh light, ACEScg colour in Rec.709", "",
+                    "    def Mesh \"Light\" (\n        prepend apiSchemas = [\"MeshLightAPI\"]\n    )\n    {\n"
+                    "        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n"
+                    "        point3f[] points = [(0.25, 0, -0.5), (1.25, 0, -0.5), (1.25, 0, 0.5), (0.25, 0, 0.5)]\n"
+                    "        uniform token subdivisionScheme = \"none\"\n" + color + inAp1 +
+                        "        double3 xformOp:translate = (0, " + std::to_string(H) +
+                        ", 0)\n        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }",
+                    2.0 * kPi * (cornerFormFactor(1.25 / H, 0.5 / H) - cornerFormFactor(0.25 / H, 0.5 / H)),
+                    times(fromAp1, c));
+        // Textures of one colour, on a rect light and on a dome. A float image that says nothing is
+        // linear Rec.709.
+        const Rgb tint = {{0.5, 0.125, 0.0625}};
+        const std::string image = "light_test_tint.hdr";
+        writeColor(image, tint);
+        const std::string file = "        asset inputs:texture:file = @" + image + "@";
+        expectColor("rect, texture as it is", "", downLight("RectLight", file + "\n"), E, tint);
+        expectColor("rect, Rec.709 texture in ACEScg", "lin_ap1_scene", downLight("RectLight", file + "\n"), E,
+                    times(toAp1, tint));
+        expectColor("rect, ACEScg texture in ACEScg", "lin_ap1_scene", downLight("RectLight", file + inAp1), E, tint);
+        expectColor("rect, ACEScg texture in Rec.709", "", downLight("RectLight", file + inAp1), E,
+                    times(fromAp1, tint));
+        expectColor("dome, ACEScg texture in Rec.709", "",
+                    "    def DomeLight \"Light\"\n    {\n" + file + inAp1 + "    }", kPi, times(fromAp1, tint));
+        expectColor("dome, ACEScg texture in ACEScg", "lin_ap1_scene",
+                    "    def DomeLight \"Light\"\n    {\n" + file + inAp1 + "    }", kPi, tint);
+        // The colour space of a colour said once there is an image.
+        gEdit = [](const UsdStageRefPtr& stage) {
+            stage->GetPrimAtPath(SdfPath("/World/Light"))
+                .GetAttribute(TfToken("inputs:color"))
+                .SetColorSpace(TfToken("lin_ap1_scene"));
+        };
+        expectColor("rect, colour space said later", "", downLight("RectLight", color + "\n"), E, times(fromAp1, c));
         gEdit = nullptr;
     }
 

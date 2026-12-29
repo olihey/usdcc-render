@@ -719,6 +719,17 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   `inputs:specular` scale a light's part in the diffuse lobes and in the others, alike where the
   light is sampled and where a BSDF ray reaches it (`UcrLightResponse` keeps the split of the last
   scattering); subsurface scattering counts as diffuse, hair as specular, and volumes ignore both.
+- **Colour spaces of lights.** A light's colour is in the colour space its attribute says, or its
+  prim, or the nearest prim above that says one (`UsdColorSpaceAPI`), and in linear Rec.709 where
+  none does. Hydra has no colour space in a light's data source; it has one for each parameter of
+  the prim's network that ends in a light, which is where `ReadLightColors` takes it from, for light
+  prims and mesh lights alike. `LightEmission` converts the colour to the rendering colour space
+  and cuts at 0 what that cannot hold. The colour of a temperature is one of linear Rec.709
+  whatever the light's colour is in, converted as well, and the two are multiplied in the rendering
+  colour space, as UsdLux says. The textures of domes and rect lights are read in the colour space
+  of `texture:file`, and by the file's own guess (8 bits as sRGB, floats as linear Rec.709) where
+  it says none. With linear Rec.709 as rendering colour space a light that says nothing is as it
+  was.
 - **A rect light's texture** (`texture:file`) scales its radiance at each point of it
   (`ucr_light_texture`), where the light is sampled and where a ray passes it. The image's first
   texel, its top left one, is at the light's (+X, +Y) and its last at (−X, −Y), as UsdLux says of a
@@ -1049,7 +1060,8 @@ Not built: motion vectors as an AOV, deep output, and Cryptomatte's manifest as 
   wants. usdcc currently assumes lin_rec709 (usdcc `COLOR_MANAGEMENT.md`), so we agree on it with
   usdcc before changing the default.
 - **Inputs**: colour spaces come through `UsdColorSpaceAPI` (resolved per attribute, prim,
-  ancestors) and reach Hydra as `colorSpace` on material parameters and primvars. Textures are
+  ancestors) and reach Hydra as `colorSpace` on material parameters and primvars; a light's are
+  on the parameters of its network (§7.2). Textures are
   converted once into the working space at load (OIIO/OCIO), cached per (file, colour space);
   constants with `GfColorSpace`.
 - **Outputs**: AOVs stay scene-linear. The host applies display and view (`HdxColorCorrectionTask`
