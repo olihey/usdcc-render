@@ -189,7 +189,15 @@ without USD.
    Prim and face ids are those of the whole mesh. Faces in no subset keep the mesh's material, the first
    subset that names a face has it, and faces of an invisible subset are left out. Copies share their
    parts when their subsets have the same faces, whatever they are bound to. `face_groups_test` checks it.
-7. **Render passes and settings.** `HdRenderSettings` and its products and vars drive final
+7. **Prims without a material** are the default surface in their `displayColor` and `displayOpacity`
+   (`_DisplayMaterial`). One colour, all there: a material of nothing but values. One for each face,
+   point, curve or corner: a network made here, `geompropvalue` into `base_color` and
+   `geometry_opacity`, which reads them from the mesh's primvars as an authored material would. One
+   for each instance, of a point instancer or of native instances: each instance has the material of
+   its own colour and opacity, those of the same colour the same one. What the prim says itself goes
+   before what its instancer says, and the innermost instancer before those around it. An instancer
+   whose colours are edited has the scene read again. `display_color_test` checks it.
+8. **Render passes and settings.** `HdRenderSettings` and its products and vars drive final
    renders; usdcc's Final Render reads them. Interactive passes use `HdRenderPassAovBinding`s.
 
 When `HdRenderer` gains a real API, the observer and scene delta become the renderer and the

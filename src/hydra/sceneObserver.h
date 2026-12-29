@@ -19,6 +19,8 @@
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/range3f.h>
 #include <pxr/base/gf/vec2f.h>
+#include <pxr/base/gf/vec3f.h>
+#include <pxr/base/vt/array.h>
 #include <pxr/base/vt/dictionary.h>
 #include <pxr/imaging/hd/sceneIndex.h>
 #include <pxr/imaging/hd/sceneIndexObserver.h>
@@ -32,9 +34,22 @@
 #include <utility>
 #include <vector>
 
+namespace ucr {
+struct NetworkDesc;
+}
+
 PXR_NAMESPACE_OPEN_SCOPE
 
 class HdRenderIndex;
+
+// displayColor and displayOpacity: what a prim that has no material is shown with.
+struct HdUcrDisplayStyle
+{
+    GfVec3f color{0.18f};
+    float opacity = 1.0f;
+    bool hasColor = false, hasOpacity = false;        // it is said, by the prim or for an instance of it
+    bool colorVaries = false, opacityVaries = false;  // over the prim: read from its primvars where it is hit
+};
 
 // The view surfaces are refined for (docs/ARCHITECTURE.md §4.4).
 struct HdUcrView
@@ -103,6 +118,8 @@ private:
         // By the render pass (hydra/renderPassSceneIndexPlugin.h), of the prim or of any instance it is in.
         bool cameraHidden = false;
         bool matte = false;
+        // The colour and opacity of the instance, of the innermost instancer that has them.
+        HdUcrDisplayStyle display;
     };
 
     struct InstancerData
@@ -114,6 +131,8 @@ private:
         std::vector<bool> mask;                         // per instance; empty shows all
         std::vector<SdfPath> locations;  // the scene index prims native instances were
         std::vector<bool> cameraHidden, matte;  // per instance; empty for none
+        VtVec3fArray colors;                    // displayColor and displayOpacity per instance, or one for all
+        std::vector<float> opacities;
         bool visible = true;
     };
 
@@ -169,9 +188,14 @@ private:
                                                          std::vector<HdSceneIndexPrim> const& subsets) const;
     // The material of each part of a prim.
     std::vector<SdfPath> _PartMaterials(SdfPath const& path, HdSceneIndexPrim const& prim) const;
-    uint32_t _Material(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim);
+    // displayed: whether it is the one of the prim's display colour and opacity.
+    uint32_t _Material(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim,
+                       bool* displayed = nullptr);
+    // The default surface in a display colour and opacity.
+    uint32_t _DisplayMaterial(HdUcrDisplayStyle const& style);
     // Compiles a material prim's network, its program appended to _building's.
     bool _CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material);
+    bool _CompileNetwork(ucr::NetworkDesc const& network, std::string const& name, UcrMaterialGpu* material);
 
     std::mutex _mutex;
     HdSceneIndexBaseRefPtr _sceneIndex;
@@ -208,6 +232,8 @@ private:
     // The instancers a mesh or an instancer is instanced by.
     std::unordered_map<SdfPath, std::vector<SdfPath>, SdfPath::Hash> _instancedBy;
     bool _InstancerMoved(SdfPath const& path, int depth) const;
+    // What each instancer's instances are shown with, hashed: other values are other materials.
+    std::unordered_map<SdfPath, std::pair<uint64_t, uint64_t>, SdfPath::Hash> _instanceDisplays;
     std::unordered_set<SdfPath, SdfPath::Hash> _materialPrims;
     std::vector<SdfPath> _lightPrims;  // in the order they were read
     std::vector<SdfPath> _volumePaths;  // in the order they were read

@@ -95,6 +95,7 @@ namespace {
 
 TF_DEFINE_PRIVATE_TOKENS(_tokens,
                          (displayColor)
+                         (displayOpacity)
                          (mtlx)
                          (guide)
                          (proxy)
@@ -632,6 +633,79 @@ struct DataHash
                       GfVec3h, GfVec3i, GfVec4f, GfVec4d, GfVec4h, GfVec4i>(value);
     }
 };
+
+// What a prim says of its own display colour and opacity. Where there is one for each face, point or
+// corner they are read from its primvars where it is hit, and the first stands in where it has none.
+HdUcrDisplayStyle ReadDisplayStyle(HdContainerDataSourceHandle const& prim)
+{
+    HdUcrDisplayStyle style;
+    TfToken interpolation;
+    VtValue value = PrimvarValue(prim, _tokens->displayColor, &interpolation);
+    if (ToColor(value, &style.color))
+    {
+        style.hasColor = true;
+        style.colorVaries = interpolation != HdPrimvarSchemaTokens->constant && value.GetArraySize() > 1;
+    }
+    value = PrimvarValue(prim, _tokens->displayOpacity, &interpolation);
+    uint32_t width = 0;
+    std::vector<float> opacities;
+    if (ToFloats(value, &width, &opacities) && width == 1 && !opacities.empty())
+    {
+        style.opacity = std::clamp(opacities[0], 0.0f, 1.0f);
+        style.hasOpacity = true;
+        style.opacityVaries = interpolation != HdPrimvarSchemaTokens->constant && opacities.size() > 1;
+    }
+    return style;
+}
+
+// The same of an instancer: one for each of its instances, or one for all.
+void ReadInstanceDisplay(HdContainerDataSourceHandle const& prim, VtVec3fArray* colors, std::vector<float>* opacities)
+{
+    *colors = ToVec3fArray(PrimvarValue(prim, _tokens->displayColor));
+    uint32_t width = 0;
+    if (!ToFloats(PrimvarValue(prim, _tokens->displayOpacity), &width, opacities) || width != 1)
+        opacities->clear();
+}
+
+std::pair<uint64_t, uint64_t> InstanceDisplayHash(VtVec3fArray const& colors, std::vector<float> const& opacities)
+{
+    DataHash hash;
+    hash.Add(colors.cdata(), colors.size() * sizeof(GfVec3f));
+    hash.Add(opacities.data(), opacities.size() * sizeof(float));
+    return {hash.a, hash.b};
+}
+
+// An instance's value, of values that are one for each instance or one for all; null without.
+template <class Array>
+auto InstanceValue(Array const& values, int index) -> decltype(&values[0])
+{
+    return size_t(index) < values.size() ? &values[size_t(index)] : values.size() == 1 ? &values[0] : nullptr;
+}
+
+// Inputs of a network made here.
+ucr::NetworkInput FloatsInput(std::vector<float> values)
+{
+    ucr::NetworkInput input;
+    input.value.kind = ucr::ParamValue::Kind::Floats;
+    input.value.floats = std::move(values);
+    return input;
+}
+
+ucr::NetworkInput StringInput(std::string value)
+{
+    ucr::NetworkInput input;
+    input.value.kind = ucr::ParamValue::Kind::String;
+    input.value.string = std::move(value);
+    return input;
+}
+
+ucr::NetworkInput NodeInput(const char* node)
+{
+    ucr::NetworkInput input;
+    input.upstreamNode = node;
+    input.upstreamOutput = "out";
+    return input;
+}
 
 // How often a mesh is to be refined: the display style's level (an application's complexity), for
 // the schemes that round it. Bilinear refinement changes nothing a render shows.
@@ -1805,6 +1879,16 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
 
     if (!_movedInstancers.empty())
     {
+        // The colours and opacities of instances are materials, which are read with the scene.
+        for (const SdfPath& path : _movedInstancers)
+        {
+            VtVec3fArray colors;
+            std::vector<float> opacities;
+            ReadInstanceDisplay(_sceneIndex->GetPrim(path).dataSource, &colors, &opacities);
+            const auto known = _instanceDisplays.find(path);
+            if (known == _instanceDisplays.end() || known->second != InstanceDisplayHash(colors, opacities))
+                return false;
+        }
         _ClearPlacements();
         for (const auto& [path, mesh] : _meshPrims)
         {
@@ -2184,6 +2268,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _meshPrims.clear();
     _instancerPrims.clear();
     _instancedBy.clear();
+    _instanceDisplays.clear();
     _materialPrims.clear();
     _volumePaths.clear();
     _volumePrims.clear();
@@ -2369,7 +2454,10 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                 _building->meshes.push_back(mesh);
             const uint32_t meshIndex = found->second;
             const SdfPath& materialPath = materials[part];
-            const uint32_t material = _Material(materialPath, prim.dataSource);
+            bool displayed = false;
+            const uint32_t material = _Material(materialPath, prim.dataSource, &displayed);
+            // What the prim says of its colour and opacity goes before what is said for its instances.
+            const HdUcrDisplayStyle own = displayed ? ReadDisplayStyle(prim.dataSource) : HdUcrDisplayStyle();
             // A material the compiler cannot read still names its prims.
             const uint32_t materialId =
                 _named && !materialPath.IsEmpty()
@@ -2389,6 +2477,17 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                 }
                 inst.mesh = meshIndex;
                 inst.material = material;
+                const bool color = placement.display.hasColor && !own.hasColor;
+                const bool opacity = placement.display.hasOpacity && !own.hasOpacity;
+                if (displayed && (color || opacity))
+                {
+                    HdUcrDisplayStyle style = own;
+                    if (color)
+                        style.color = placement.display.color;
+                    if (opacity)
+                        style.opacity = placement.display.opacity;
+                    inst.material = _DisplayMaterial(style);
+                }
                 inst.primId = primId;
                 inst.instanceId = placement.second;
                 const double* m = placement.first.data();
@@ -3091,10 +3190,23 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth, float time)
                     return size_t(index) < flags.size() && flags[size_t(index)];
                 };
                 const bool cameraHidden = flagged(instancer.cameraHidden), matte = flagged(instancer.matte);
+                const GfVec3f* color = InstanceValue(instancer.colors, index);
+                const float* opacity = InstanceValue(instancer.opacities, index);
                 for (const Placement& outer : instancer.placements)
                 {
                     Placement placement{local * outer.first, index, outer.origin, outer.asset,
                                         outer.cameraHidden || cameraHidden, outer.matte || matte};
+                    placement.display = outer.display;
+                    if (color)
+                    {
+                        placement.display.color = *color;
+                        placement.display.hasColor = true;
+                    }
+                    if (opacity)
+                    {
+                        placement.display.opacity = std::clamp(*opacity, 0.0f, 1.0f);
+                        placement.display.hasOpacity = true;
+                    }
                     if (instance)
                     {
                         placement.origin = _OriginPath(location, instance, outer.origin);
@@ -3204,6 +3316,12 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
     {
         data.visible = PrimVisible(prim.dataSource);
         data.placements = _Placements(path, depth, time);
+        if (time == 0.0f)
+        {
+            // Read where instances get their materials, which is at the frame's own time.
+            ReadInstanceDisplay(prim.dataSource, &data.colors, &data.opacities);
+            _instanceDisplays[path] = InstanceDisplayHash(data.colors, data.opacities);
+        }
 
         HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(prim.dataSource);
         const VtArray<SdfPath> prototypes =
@@ -3364,7 +3482,6 @@ const HdUcrSceneObserver::MeshParts& HdUcrSceneObserver::_Mesh(SdfPath const& pa
 
 bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material)
 {
-    static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
     const HdSceneIndexPrim prim = _sceneIndex->GetPrim(materialPath);
     if (!prim.dataSource)
         return false;
@@ -3377,12 +3494,18 @@ bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMateri
     HdDataSourceMaterialNetworkInterface interface(materialPath, container, prim.dataSource);
     if (!ReadNetwork(interface, HdMaterialTerminalTokens->surface, &desc, _workingColorSpace))
         return false;
+    return _CompileNetwork(desc, materialPath.GetString(), material);
+}
 
+bool HdUcrSceneObserver::_CompileNetwork(ucr::NetworkDesc const& desc, std::string const& name,
+                                         UcrMaterialGpu* material)
+{
+    static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
     SceneResources resources(&_building->textures);
     ucr::CompiledMaterial compiled;
     const bool ok = Compiler().compile(desc, resources, &compiled);
     for (const std::string& warning : compiled.warnings)
-        TF_WARN("usdcc Render: %s: %s", materialPath.GetText(), warning.c_str());
+        TF_WARN("usdcc Render: %s: %s", name.c_str(), warning.c_str());
     if (!ok)
         return false;
     std::copy(compiled.slots, compiled.slots + UCR_SLOT_STORAGE, material->slots);
@@ -3394,47 +3517,80 @@ bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMateri
     _building->materialConstants.insert(_building->materialConstants.end(), compiled.constants.begin(),
                                         compiled.constants.end());
     if (verbose)
-        TF_STATUS("usdcc Render: material %s: %zu instructions, %zu constants", materialPath.GetText(),
-                  compiled.code.size(), compiled.constants.size());
+        TF_STATUS("usdcc Render: material %s: %zu instructions, %zu constants", name.c_str(), compiled.code.size(),
+                  compiled.constants.size());
     static const bool dump = TfGetenvBool("UCR_DUMP_MATERIALS", false);
     if (dump)
-        std::printf("%s:\n%s", materialPath.GetText(), ucr::disassemble(compiled).c_str());
+        std::printf("%s:\n%s", name.c_str(), ucr::disassemble(compiled).c_str());
     return true;
 }
 
-uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath,
-                                       HdContainerDataSourceHandle const& prim)
+uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim,
+                                       bool* displayed)
 {
-    UcrMaterialGpu material = ucr::defaultMaterial();
-    std::string key;
-
-    bool fromNetwork = false;
+    if (displayed)
+        *displayed = false;
     if (!materialPath.IsEmpty())
     {
-        key = materialPath.GetString();
+        const std::string key = materialPath.GetString();
         auto found = _materialIndices.find(key);
         if (found != _materialIndices.end())
             return found->second;
         _materialPrims.insert(materialPath);
-        fromNetwork = _CompileMaterial(materialPath, &material);
-        if (!fromNetwork)
-            key.clear();
+        UcrMaterialGpu material = ucr::defaultMaterial();
+        if (_CompileMaterial(materialPath, &material))
+        {
+            const uint32_t index = uint32_t(_building->materials.size());
+            _building->materials.push_back(material);
+            _materialIndices.emplace(key, index);
+            return index;
+        }
     }
+    // No material the compiler can read: the prim's display colour and opacity on the default surface.
+    if (displayed)
+        *displayed = true;
+    return _DisplayMaterial(ReadDisplayStyle(prim));
+}
 
-    if (!fromNetwork)
+uint32_t HdUcrSceneObserver::_DisplayMaterial(HdUcrDisplayStyle const& style)
+{
+    char key[192];
+    std::snprintf(key, sizeof(key), "displayColor %.9g %.9g %.9g%s displayOpacity %.9g%s", style.color[0],
+                  style.color[1], style.color[2], style.colorVaries ? " varying" : "", style.opacity,
+                  style.opacityVaries ? " varying" : "");
+    if (const auto found = _materialIndices.find(key); found != _materialIndices.end())
+        return found->second;
+
+    UcrMaterialGpu material = ucr::defaultMaterial();
+    for (int c = 0; c < 3; ++c)
+        material.slots[UCR_SLOT_BASE_COLOR + c] = style.color[c];
+    if (style.colorVaries || style.opacityVaries || style.opacity < 1.0f)
     {
-        // No material the compiler can read: the prim's display colour on the default surface.
-        GfVec3f color(0.18f);
-        ToColor(PrimvarValue(prim, _tokens->displayColor), &color);
-        for (int c = 0; c < 3; ++c)
-            material.slots[UCR_SLOT_BASE_COLOR + c] = color[c];
-        char buffer[96];
-        std::snprintf(buffer, sizeof(buffer), "displayColor %.9g %.9g %.9g", color[0], color[1],
-                      color[2]);
-        key = buffer;
-        auto found = _materialIndices.find(key);
-        if (found != _materialIndices.end())
-            return found->second;
+        // The same surface as a network: what varies is read from the primvars, with the first value
+        // for geometry that has not kept them, and an opacity sets what the compiler knows of it.
+        const std::vector<float> color = {style.color[0], style.color[1], style.color[2]};
+        ucr::NetworkDesc network;
+        network.surfaceNode = "surface";
+        ucr::NetworkNode& surface = network.nodes["surface"];
+        surface.nodeDef = "ND_open_pbr_surface_surfaceshader";
+        surface.inputs["specular_roughness"] = FloatsInput({material.slots[UCR_SLOT_SPECULAR_ROUGHNESS]});
+        surface.inputs["base_color"] = FloatsInput(color);
+        surface.inputs["geometry_opacity"] = FloatsInput({style.opacity});
+        if (style.colorVaries)
+        {
+            network.nodes["color"] = {"ND_geompropvalue_color3",
+                                      {{"geomprop", StringInput(_tokens->displayColor.GetString())},
+                                       {"default", FloatsInput(color)}}};
+            surface.inputs["base_color"] = NodeInput("color");
+        }
+        if (style.opacityVaries)
+        {
+            network.nodes["opacity"] = {"ND_geompropvalue_float",
+                                        {{"geomprop", StringInput(_tokens->displayOpacity.GetString())},
+                                         {"default", FloatsInput({style.opacity})}}};
+            surface.inputs["geometry_opacity"] = NodeInput("opacity");
+        }
+        _CompileNetwork(network, key, &material);
     }
 
     const uint32_t index = uint32_t(_building->materials.size());
