@@ -17,7 +17,7 @@ fixes made after that check.
 **The second check.** All probes were rendered again with a build of 95ea12a, which is main less its
 last commit (#39). That commit changes the CPU kernels and nothing in `src/hydra` or `src/core`, and
 its images are byte for byte the ones before it. The 24 commits since the first check closed two
-gaps and left the others as they were. The check found one more, and that and five others were
+gaps and left the others as they were. The check found one more, and that and eight others were
 closed right after it:
 
 | Was | Now | By |
@@ -30,6 +30,9 @@ closed right after it:
 | A prim without a material had its first `displayColor` all over, an instancer's colours were not found, and `displayOpacity` was not read | Colours and opacities by face, point, curve, corner and instance | `_DisplayMaterial`, `display_color_test` |
 | A mesh with `MeshLightAPI` neither glowed nor lit | It emits the light's radiance, by its `materialSyncMode` | `_LightMaterial`, `NetworkDesc::light`, `light_test` |
 | A camera's exposure was ignored | The image and its light path AOVs are scaled by it | `UcrFrameParams::exposure`, `ucr:exposureCompensation`, `exposure_test` |
+| A rect light's `texture:file` was ignored: a plain light | Its radiance is its colour times the texture, the way round RenderMan has it | `ucr_light_texture`, `UCR_LIGHT_TEXTURED`, `light_test` |
+| A light's colour, the colour of its temperature and its texture were taken as values of the rendering colour space | Converted from the colour space the attribute, its prim or a prim above says, and from linear Rec.709 where none does | `ReadLightColors`, `LightEmission`, `light_test` |
+| `displayColor` and other primvars of colours were taken as values of the rendering colour space | Converted from the colour space the primvar, its prim or a prim above says, and from linear Rec.709 where none does | `PrimvarColorSpace`, `HdUcrConvertColors`, `display_color_test` |
 
 What they left open is in §3.1, §3.2, §3.3 and §5. The probes are not in the repository yet. Phase 0 puts
 them there as a test.
@@ -42,18 +45,16 @@ Size: S is a day or less, M a few days, L a week or more.
 
 | # | Gap | What happens now | Evidence | Size |
 |---|---|---|---|---|
-| 1 | `RectLight` `texture:file` | A plain white light | Rendered | M |
-| 2 | Colour spaces of light colours and colour primvars | Taken as working-space values | Read | M |
-| 3 | `ShadowAPI` (`shadow:enable`, `:color`, `:distance`, `:falloff`) | Ignored | Rendered (enable, color) | M |
-| 4 | Dome light: formats other than lat-long, `DomeLight_1` `poleAxis` | Other formats read as lat-long with a warning; pole axis not verified | Read | S-M |
-| 5 | `MotionAPI` `motion:blurScale`, `motion:nonlinearSampleCount` | Not read | Read | S-M |
-| 6 | Back plates (`BackPlateAPI`, new in 26.08) | Not there | Read | M |
-| 7 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
-| 8 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
-| 9 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
-| 10 | `sphereLight` `treatAsPoint`, `cylinderLight` `treatAsLine` | Not read | Read | S |
+| 1 | `ShadowAPI` (`shadow:enable`, `:color`, `:distance`, `:falloff`) | Ignored | Rendered (enable, color) | M |
+| 2 | Dome light: formats other than lat-long, `DomeLight_1` `poleAxis` | Other formats read as lat-long with a warning; pole axis not verified | Read | S-M |
+| 3 | `MotionAPI` `motion:blurScale`, `motion:nonlinearSampleCount` | Not read | Read | S-M |
+| 4 | Back plates (`BackPlateAPI`, new in 26.08) | Not there | Read | M |
+| 5 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
+| 6 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
+| 7 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
+| 8 | `sphereLight` `treatAsPoint`, `cylinderLight` `treatAsLine` | Not read | Read | S |
 
-1 to 5 change the look. 6 to 8 are things OpenUSD gained in 26.x. 9 and 10 are housekeeping.
+1 to 3 change the look. 4 to 6 are things OpenUSD gained in 26.x. 7 and 8 are housekeeping.
 Nothing known is missing or misplaced any more.
 
 ## 2. What was checked and works
@@ -69,6 +70,15 @@ So that nobody checks it again:
   corner and instance: rendered, and in `display_color_test`.
 - **Mesh lights** in the three `materialSyncMode`s, normalized, instanced and edited: rendered,
   and in `light_test`.
+- **The colour spaces of display colours and of a material's primvar of colours**: the primvar's
+  own, its prim's and that of a prim above, an encoded colour, for a prim, each face, vertex, point
+  and instance, with linear Rec.709 and with ACEScg as rendering colour space, also once either is
+  said later: in `display_color_test`.
+- **The colour spaces of lights**: a colour's own, its prim's and that of a prim above, an encoded
+  colour, the colour of a temperature, and textures of rect lights and domes, with linear Rec.709
+  and with ACEScg as rendering colour space, also once said later: in `light_test`.
+- **A rect light's `texture:file`**, the way round RenderMan has it, with the light's colour,
+  normalized, instanced and set later: rendered, and in `light_test`.
 - **A camera's exposure**, by `exposure` and by `exposure:iso`, `:time`, `:fStop` and
   `:responsivity`, in the image and its light path AOVs, also once it is edited: rendered, and in
   `exposure_test`.
@@ -179,12 +189,20 @@ material (`_LightMaterial`, ARCHITECTURE.md §4.2), and is an emissive mesh from
 - **A normalized light that changes size** has the scene read again; one that only moves is patched.
 - **`VolumeLightAPI`** is left out (§6).
 
-**Textured rect lights (1).** `texture:file` is read for domes only. A rect light's radiance becomes
-colour times texture. Sampling starts uniform; the dome's importance map (`core/dome_map.h`) fits a
-rectangle as well once it matters. hdEmbree has a readable reference since 25.11
-(`hdEmbree/light.h`): take the orientation of the texture from it.
+**Textured rect lights: what is left.** A rect light's radiance is its colour times its
+`texture:file` at each point of it (`ucr_light_texture`, ARCHITECTURE.md §7.2). The image's top
+left texel is at the light's (+X, +Y), as UsdLux says and RenderMan 28 renders it. hdEmbree 26.11
+has the image mirrored in X: it is not the reference for this. Open:
 
-**Shadow controls (3).** `HdLightTokens` carries all five. They are not physical, and UsdLux has
+- **Sampling is that of a plain rect light.** A texture that is dark but for a small bright part
+  is noisy. The dome's importance map (`core/dome_map.h`) fits a rectangle as well.
+- **The finest level of the texture** is read wherever the light is: a fine pattern far away is
+  noise that a coarser level would not have.
+- **A UDIM set** is not read for a light: it keeps its colour.
+- **OptiX and Metal** have the change from the kernels they share with the CPU, and were not run
+  with it.
+
+**Shadow controls (1).** `HdLightTokens` carries all five. They are not physical, and UsdLux has
 them. In a path tracer:
 
 - `shadow:enable` off: the light's shadow rays test nothing. Such a light is then sampled by next
@@ -194,7 +212,7 @@ them. In a path tracer:
 - `shadow:color`: where the ray is blocked, the light still gives that colour's share.
 - `shadow:falloff`, `shadow:falloffGamma`: a blend over the distance. Last, if at all.
 
-**Dome lights (4).**
+**Dome lights (2).**
 
 - **Formats:** `mirroredBall`, `angular` and `cubeMapVerticalCross` are resampled to lat-long once at
   load, so the kernel keeps one mapping.
@@ -204,7 +222,7 @@ them. In a path tracer:
 - **Portals** (`light:portals`): UsdLux calls them guides for sampling, so a converged image does not
   change. They belong with path guiding, not here.
 
-**Small ones (10).** `treatAsPoint` makes a sphere light a point whatever its radius, `treatAsLine` a
+**Small ones (8).** `treatAsPoint` makes a sphere light a point whatever its radius, `treatAsLine` a
 cylinder light a line.
 
 ### 3.3 Camera
@@ -222,7 +240,7 @@ of the exposed image. Open:
 - **OptiX and Metal** have the change from the kernels they share with the CPU, and were not run
   with it.
 
-**Back plates (6).** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11 renamed its
+**Back plates (4).** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11 renamed its
 grade to `luma:slope`, `luma:offset`, `luma:power`). Hydra has `HdCameraSchema::GetBackPlate()` and
 `HdsiBackPlateSceneIndex`, which turns a plate into a mesh and a material. Only Storm registers it.
 
@@ -242,27 +260,46 @@ split diopters. ARCHITECTURE.md §4.8 names the last three.
 
 ### 3.4 Colour
 
-**Light colours and colour primvars (2).** Material inputs and textures are converted to the working
-space (`ReadNetwork`, the texture loader). These are not:
+**Colour primvars: what is left.** `displayColor` and every other primvar whose role is colour are
+in the rendering colour space now, as material inputs, textures and the colours of lights are
+(`PrimvarColorSpace`, ARCHITECTURE.md §4.2). Since 26.03 `HdPrimvarSchema` carries the colour space
+and UsdImaging fills it from `UsdColorSpaceAPI`; one that says nothing is of linear Rec.709. Open:
 
-- A light's `color` (`LightEmission`).
-- The colour temperature: `UsdLuxBlackbodyTemperatureAsRgb` is taken as it comes.
-- `displayColor` and other colour primvars. Since 26.03 `HdPrimvarSchema` carries a colour space and
-  UsdImaging fills it from `UsdColorSpaceAPI`.
-
-With `lin_rec709_scene` as working space and scenes authored in it, nothing is wrong. With ACEScg,
-which ARCHITECTURE.md §10 wants as the default, every light and every unshaded prim is off.
-
-- **Use:** `GfColorSpace` as the texture loader does, at the three places above.
-- **Not verified:** whether a light's parameters arrive with a colour space as primvars do.
-- **Not covered:** `ColorSpaceDefinitionAPI`, a stage's own colour spaces. `HdUcrResolveColorSpace`
+- **A refined mesh** has its colours converted once it is made: between its points they are of
+  values not converted yet. For a linear colour space that is the same; for an encoded one, such as
+  sRGB, it is close and not the same.
+- **A primvar of three floats that is not of role colour** is left as it is, whatever a material
+  takes it for.
+- **A volume without a material** has its display colour converted; no test renders one.
+- **Curves** go the way points do, which a test renders; no test of this renders curves.
+- **`ColorSpaceDefinitionAPI`**, a stage's own colour spaces, is not covered. `HdUcrResolveColorSpace`
   knows `GfColorSpace`'s names only.
+- **OptiX and Metal** have the change from the scene observer they share with the CPU, and were not
+  run with it.
 
-hdPrman's rendering and display colour space scene index plugins (26.08) are the model to read.
+**Light colours: what is left.** A light's colour, the colour of its temperature and the textures of
+domes and rect lights are in the rendering colour space now (`ReadLightColors`, `LightEmission`,
+ARCHITECTURE.md §7.2). Hydra has a light's colour spaces on the parameters of the prim's network
+that ends in a light, not in its light data source. hdPrman's rendering colour space scene index
+plugin (26.08) was read for what a colour that says nothing is: linear Rec.709. Open:
+
+- **A material's colour that says nothing** is taken as one of the rendering colour space
+  (`ReadNetwork`), a light's as one of linear Rec.709. With another rendering colour space the two
+  disagree; hdPrman takes both as linear Rec.709.
+- **A temperature and a tinted colour of another colour space** are multiplied in the rendering
+  colour space, as UsdLux says. hdPrman multiplies them in the colour's own.
+- **Luminance** is by Rec.709's weights whatever the rendering colour space: it weighs a light
+  among others and judges noise, and is not in the image.
+- **A colour space said on a prim above** after the first image was not tried; one said on the
+  colour itself is followed.
+- **Not compared by image** with RenderMan: `usdrecord`'s images of the two differ in brightness
+  and clip. The cases of `light_test` are against the published matrices between Rec.709 and ACEScg.
+- **OptiX and Metal** have the change from the scene observer they share with the CPU, and were not
+  run with it.
 
 ### 3.5 Motion
 
-**`MotionAPI` (5).** Since 26.08 it applies to any prim and reaches Hydra.
+**`MotionAPI` (3).** Since 26.08 it applies to any prim and reaches Hydra.
 
 - `motion:blurScale` scales the shutter interval for that prim. It belongs where a prim's sample
   times are made (`AddSampleTimes`, `ShapeKeys`).
@@ -271,7 +308,7 @@ hdPrman's rendering and display colour space scene index plugins (26.08) are the
 
 ### 3.6 New in 26.x
 
-**Particle fields (7).** `UsdVolParticleField` and `ParticleField3DGaussianSplat` (26.03), the
+**Particle fields (5).** `UsdVolParticleField` and `ParticleField3DGaussianSplat` (26.03), the
 Hydra prim type `particleField` with `HdParticleFieldSchema` (26.11), and the `usdSpz` file format
 for `.spz` files.
 
@@ -282,7 +319,7 @@ for `.spz` files.
   schema's `sortingModeHint` has `rayHitDistance` for ray tracers. A project of its own; decide after
   the first step whether anybody wants it.
 
-**Semantic labels (8).** `SemanticsLabelsAPI` puts labels of a taxonomy on prims, inherited down the
+**Semantic labels (6).** `SemanticsLabelsAPI` puts labels of a taxonomy on prims, inherited down the
 hierarchy. They would make a Cryptomatte layer by label, beside object, material and asset.
 
 UsdImaging has no adapter for it, and a render delegate cannot see the stage. The way in is an
@@ -293,7 +330,7 @@ Worth it only if usdcc wants mattes by label.
 implemented in the renderer. Hydra support is under development", and 26.11 has no adapter. Wait for
 Hydra to carry it.
 
-### 3.7 Hydra 2 housekeeping (9)
+### 3.7 Hydra 2 housekeeping (7)
 
 ARCHITECTURE.md §4.3 planned these; none is in the code:
 
@@ -324,27 +361,27 @@ as two more that pass.
 lights, tet meshes, NURBS and the normals of skinned meshes. Not measured: whether Kitchen Set is
 as fast as before.
 
-**Phase 2: UsdLux and the camera.** Done: the camera's exposure.
+**Phase 2: UsdLux and the camera.** Done: the camera's exposure, textured rect lights and the colour
+spaces of lights and of primvars of colours.
 
 | Item | Gap | Size |
 |---|---|---|
-| Textured rect lights | 1 | M |
-| Colour spaces of lights and primvars | 2 | M |
-| `shadow:enable`, `shadow:distance`, `shadow:color` | 3 | M |
-| Dome formats, `poleAxis`, `treatAsPoint`, `treatAsLine` | 4, 10 | S-M |
-| `motion:blurScale`, `motion:nonlinearSampleCount` | 5 | S-M |
+| `shadow:enable`, `shadow:distance`, `shadow:color` | 1 | M |
+| Dome formats, `poleAxis`, `treatAsPoint`, `treatAsLine` | 2, 8 | S-M |
+| `motion:blurScale`, `motion:nonlinearSampleCount` | 3 | S-M |
 
 *Done when* the light probes agree with hdEmbree's UsdLux reference (`enableLighting`) where it has
-the feature, and with the formulas of the UsdLux documentation where it has not.
+the feature, and with the formulas of the UsdLux documentation where it has not. Which way round a
+rect light's texture is was taken from RenderMan, which hdEmbree does not agree with.
 
 **Phase 3: new in 26.x.**
 
 | Item | Gap | Size |
 |---|---|---|
-| Particle fields as points | 7 | S |
-| Back plates in the film | 6 | M |
-| Create args, prim ids, `dropCaches` | 9 | S |
-| Semantic labels as a Cryptomatte layer | 8 | M, if wanted |
+| Particle fields as points | 5 | S |
+| Back plates in the film | 4 | M |
+| Create args, prim ids, `dropCaches` | 7 | S |
+| Semantic labels as a Cryptomatte layer | 6 | M, if wanted |
 
 **Later, each a project of its own:** refitting the deforming meshes that are not cut by size; skinning on the GPU by deferred
 skinning; traced Gaussian splats; a material index per triangle and primvars on subsets; level of
@@ -388,7 +425,8 @@ and deep output, which is why a `deepRaster` product is written flat.
 ## 7. To verify before starting
 
 1. What a `DomeLight_1` with `poleAxis` looks like in its data source (§3.2).
-2. Whether light parameters carry a colour space (§3.4).
+2. Answered: a light's parameters carry a colour space in its network, not in its light data
+   source (§3.4).
 3. Our UsdPreviewSurface opacity against the specification as revised in 26.05 and 26.08 (`opacity`,
    `opacityMode`, "presence"). MaterialX 1.39.5 changed its own definition for the same reason.
 4. OpenPBR 1.1.1 in MaterialX 1.39.5 against the BSDF we ship: metal edge tint without

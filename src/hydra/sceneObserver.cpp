@@ -208,6 +208,29 @@ VtValue PrimvarValue(HdContainerDataSourceHandle const& prim, TfToken const& nam
     return VtValue();
 }
 
+// Whether a primvar is one of colours, and the colour space they are in: the primvar's own, its
+// prim's or that of the nearest prim above that says one (UsdColorSpaceAPI), and linear Rec.709
+// where none does.
+bool PrimvarColorSpace(HdContainerDataSourceHandle const& prim, TfToken const& name, std::string* space)
+{
+    HdPrimvarSchema primvar = HdPrimvarsSchema::GetFromParent(prim).GetPrimvar(name);
+    if (!primvar || TypedValue<TfToken>(primvar.GetRole(), TfToken()) != HdPrimvarRoleTokens->color)
+        return false;
+    *space = TypedValue<TfToken>(primvar.GetColorSpace(), TfToken()).GetString();
+    if (space->empty())
+        *space = "lin_rec709_scene";
+    return true;
+}
+
+// A prim's display colours in the rendering colour space.
+void DisplayColorsToWorking(HdContainerDataSourceHandle const& prim, std::string const& working, GfVec3f* colors,
+                            size_t count)
+{
+    std::string space;
+    if (count > 0 && PrimvarColorSpace(prim, _tokens->displayColor, &space))
+        HdUcrConvertColors(colors->data(), count, 3, space, working);
+}
+
 // The primvars that give geometry its shape, which moves with the shutter open. The others are
 // those of the frame.
 const TfTokenVector& ShapePrimvars()
@@ -301,7 +324,45 @@ bool ToFloat(VtValue const& value, float* result)
 
 // A light's emitted colour: intensity * 2^exposure * colour, tinted by its colour temperature
 // when that is on (UsdLux's blackbody, normalised to unit luminance).
-GfVec3f LightEmission(HdContainerDataSourceHandle const& light)
+// The colour spaces of a light's colour and of its texture, and the one the scene is rendered in.
+// Empty for a colour or a texture that says none.
+struct LightColors
+{
+    std::string color, texture, working;
+};
+
+// Hydra has no colour space in a light's data source. It has one for each parameter of the network
+// that ends in a light, which UsdImaging gives light prims and mesh lights and where the colour space
+// is the attribute's, the prim's or that of the nearest prim above that has one (UsdColorSpaceAPI).
+LightColors ReadLightColors(SdfPath const& path, HdContainerDataSourceHandle const& prim, std::string const& working)
+{
+    LightColors colors;
+    colors.working = working;
+    if (HdContainerDataSourceHandle network = HdMaterialSchema::GetFromParent(prim).GetMaterialNetwork().GetContainer())
+    {
+        HdDataSourceMaterialNetworkInterface interface(path, network, prim);
+        const auto terminal = interface.GetTerminalConnection(HdMaterialTerminalTokens->light);
+        if (terminal.first)
+        {
+            const TfToken& node = terminal.second.upstreamNodeName;
+            colors.color = interface.GetNodeParameterData(node, HdLightTokens->color).colorSpace.GetString();
+            colors.texture = interface.GetNodeParameterData(node, HdLightTokens->textureFile).colorSpace.GetString();
+        }
+    }
+    return colors;
+}
+
+// A light's colour in the rendering colour space. One that says no colour space is of linear Rec.709,
+// as UsdColorSpaceAPI has it. What a smaller gamut cannot hold is cut at 0.
+GfVec3f LightColor(GfVec3f const& color, std::string const& space, std::string const& working)
+{
+    const GfVec3f converted = HdUcrConvertColor(color, space.empty() ? std::string("lin_rec709_scene") : space, working);
+    if (converted == color)
+        return color;
+    return GfVec3f(std::max(converted[0], 0.0f), std::max(converted[1], 0.0f), std::max(converted[2], 0.0f));
+}
+
+GfVec3f LightEmission(HdContainerDataSourceHandle const& light, LightColors const& colors)
 {
     float intensity = 1.0f, exposure = 0.0f, enableTemperature = 0.0f, temperature = 6500.0f;
     GfVec3f color(1.0f);
@@ -310,10 +371,19 @@ GfVec3f LightEmission(HdContainerDataSourceHandle const& light)
     ToColor(SampledValue(light->Get(HdLightTokens->color)), &color);
     ToFloat(SampledValue(light->Get(HdLightTokens->enableColorTemperature)), &enableTemperature);
     ToFloat(SampledValue(light->Get(HdLightTokens->colorTemperature)), &temperature);
-    GfVec3f emission = color * (intensity * std::exp2(exposure));
+    GfVec3f emission = LightColor(color, colors.color, colors.working) * (intensity * std::exp2(exposure));
+    // The colour of a temperature is one of linear Rec.709 whatever the light's colour is in (UsdLux), and
+    // the two are multiplied in the rendering colour space.
     if (enableTemperature != 0.0f)
-        emission = GfCompMult(emission, UsdLuxBlackbodyTemperatureAsRgb(temperature));
+        emission = GfCompMult(emission,
+                              LightColor(UsdLuxBlackbodyTemperatureAsRgb(temperature), std::string(), colors.working));
     return emission;
+}
+
+// The colour space a light's texture is read in: the file's own guess where the light says none.
+std::string LightTextureSpace(LightColors const& colors)
+{
+    return colors.texture.empty() ? std::string("auto") : colors.texture;
 }
 
 // UsdLux's multipliers of what surfaces reflect of a light, by diffuse lobes and by the others.
@@ -335,6 +405,16 @@ GfVec3f TexelRgb(ucr::TextureImage const& image, const uint8_t* pixels, size_t i
 {
     const GfVec4f texel = HdUcrTexel(image, pixels, index);
     return GfVec3f(texel[0], texel[1], texel[2]);
+}
+
+// The file of a light's texture (texture:file); empty for none.
+std::string LightTexturePath(HdContainerDataSourceHandle const& light)
+{
+    const VtValue file = SampledValue(light->Get(HdLightTokens->textureFile));
+    if (!file.IsHolding<SdfAssetPath>())
+        return std::string();
+    const SdfAssetPath& asset = file.UncheckedGet<SdfAssetPath>();
+    return asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
 }
 
 // A light's IES profile as the kernel reads it (core/ies.h): where its candela are in the lights'
@@ -388,8 +468,8 @@ IesShape ReadIes(HdContainerDataSourceHandle const& light, std::vector<float>* l
 
 // A distant, rect, disk, sphere or cylinder light as the kernel samples it (kernel/light/light.h).
 // Sizes take the transform's scale; a sphere scaled unevenly stays a sphere of the mean radius.
-bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, GfMatrix4d const& xf,
-               IesShape const& ies, UcrLightGpu* gpu)
+bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, LightColors const& colors,
+               GfMatrix4d const& xf, IesShape const& ies, UcrLightGpu* gpu)
 {
     const auto param = [&](TfToken const& name, float fallback) {
         float v = fallback;
@@ -400,7 +480,7 @@ bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, Gf
         for (int c = 0; c < 3; ++c)
             out[c] = float(v[c]);
     };
-    const GfVec3f emission = LightEmission(light);
+    const GfVec3f emission = LightEmission(light, colors);
     const bool normalize = param(HdLightTokens->normalize, 0.0f) != 0.0f;
 
     GfVec3d axisX = xf.TransformDir(GfVec3d(1.0, 0.0, 0.0));
@@ -644,13 +724,14 @@ struct DataHash
 
 // What a prim says of its own display colour and opacity. Where there is one for each face, point or
 // corner they are read from its primvars where it is hit, and the first stands in where it has none.
-HdUcrDisplayStyle ReadDisplayStyle(HdContainerDataSourceHandle const& prim)
+HdUcrDisplayStyle ReadDisplayStyle(HdContainerDataSourceHandle const& prim, std::string const& working)
 {
     HdUcrDisplayStyle style;
     TfToken interpolation;
     VtValue value = PrimvarValue(prim, _tokens->displayColor, &interpolation);
     if (ToColor(value, &style.color))
     {
+        DisplayColorsToWorking(prim, working, &style.color, 1);
         style.hasColor = true;
         style.colorVaries = interpolation != HdPrimvarSchemaTokens->constant && value.GetArraySize() > 1;
     }
@@ -667,9 +748,12 @@ HdUcrDisplayStyle ReadDisplayStyle(HdContainerDataSourceHandle const& prim)
 }
 
 // The same of an instancer: one for each of its instances, or one for all.
-void ReadInstanceDisplay(HdContainerDataSourceHandle const& prim, VtVec3fArray* colors, std::vector<float>* opacities)
+void ReadInstanceDisplay(HdContainerDataSourceHandle const& prim, std::string const& working, VtVec3fArray* colors,
+                         std::vector<float>* opacities)
 {
     *colors = ToVec3fArray(PrimvarValue(prim, _tokens->displayColor));
+    if (!colors->empty())
+        DisplayColorsToWorking(prim, working, colors->data(), colors->size());
     uint32_t width = 0;
     if (!ToFloats(PrimvarValue(prim, _tokens->displayOpacity), &width, opacities) || width != 1)
         opacities->clear();
@@ -723,7 +807,7 @@ struct MeshLight
     bool normalize = false;
 };
 
-MeshLight ReadMeshLight(SdfPath const& path, HdContainerDataSourceHandle const& prim)
+MeshLight ReadMeshLight(SdfPath const& path, HdContainerDataSourceHandle const& prim, std::string const& working)
 {
     MeshLight result;
     HdContainerDataSourceHandle light = HdContainerDataSource::Cast(prim->Get(HdLightSchemaTokens->light));
@@ -749,7 +833,7 @@ MeshLight ReadMeshLight(SdfPath const& path, HdContainerDataSourceHandle const& 
     const HdContainerDataSourceHandle inputs =
         HdRetainedContainerDataSource::New(names.size(), names.data(), values.data());
     result.light.on = true;
-    result.light.radiance = LightEmission(inputs);
+    result.light.radiance = LightEmission(inputs, ReadLightColors(path, prim, working));
     for (int c = 0; c < 3; ++c)
         result.light.radiance[c] = std::max(result.light.radiance[c], 0.0f);
     float normalize = 0.0f;
@@ -921,6 +1005,7 @@ struct MeshRecipe
     std::shared_ptr<const HdUcrFaceParts> parts;  // null when it is all one
     std::vector<std::shared_ptr<const HdUcrDisplacement>> displacements;  // of each part; empty without any
     DataHash displacementHash;
+    std::string workingColorSpace;  // that the primvars of colours are converted to
 
     bool Displaces() const { return !displacements.empty(); }
     // Cut by size rather than by level (HdUcrDicer).
@@ -929,6 +1014,7 @@ struct MeshRecipe
     DataHash Hash() const
     {
         DataHash hash;
+        hash.Add(TfToken(workingColorSpace));
         // Not the parts' materials: copies with others share a mesh.
         if (parts)
             hash.Add(parts->ofFace.data(), parts->ofFace.size() * sizeof(int32_t));
@@ -993,6 +1079,8 @@ DataHash HashGeometry(TfToken const& type, HdContainerDataSourceHandle const& pr
             return;
         hash.Add(name);
         hash.Add(interpolation);
+        if (std::string space; PrimvarColorSpace(prim, name, &space))
+            hash.Add(TfToken(space));
         if (recipe.Refines())
             hash.Add(PrimvarIndices(prim, name));
     };
@@ -1575,6 +1663,20 @@ std::vector<std::shared_ptr<const ucr::MeshDesc>> BuildGeometry(SdfPath const& p
     }
     if (arrays.keys < 2 && !build(0.0f, &arrays))
         return {};
+    // Primvars of colours, in the rendering colour space. Done to what the geometry was made with:
+    // where a mesh was refined, the colours between its points are of values not converted yet, which
+    // is the same for a linear colour space and close for an encoded one.
+    for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim.dataSource).GetPrimvarNames())
+    {
+        std::string space;
+        if (!PrimvarColorSpace(prim.dataSource, name, &space))
+            continue;
+        const uint32_t id = ucr::primvarNameId(name.GetString());
+        for (ucr::MeshArrays::Primvar& primvar : arrays.primvars)
+            if (primvar.name == id && primvar.width >= 3)
+                HdUcrConvertColors(primvar.data.data(), primvar.data.size() / primvar.width, primvar.width, space,
+                                   recipe.workingColorSpace);
+    }
     std::vector<ucr::MeshArrays> parts;
     if (recipe.parts)
         parts = HdUcrSplitMesh(arrays, *recipe.parts);
@@ -2044,6 +2146,8 @@ std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex
     {
         _workingColorSpace = targetCs;
         _dirty = true;
+        // Geometry holds its primvars of colours in the rendering colour space.
+        _meshCache.clear();
     }
     if (TfTokenVector purposes = _ReadMaterialPurposes(); purposes != _materialPurposes)
     {
@@ -2205,7 +2309,7 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
         {
             VtVec3fArray colors;
             std::vector<float> opacities;
-            ReadInstanceDisplay(_sceneIndex->GetPrim(path).dataSource, &colors, &opacities);
+            ReadInstanceDisplay(_sceneIndex->GetPrim(path).dataSource, _workingColorSpace, &colors, &opacities);
             const auto known = _instanceDisplays.find(path);
             if (known == _instanceDisplays.end() || known->second != InstanceDisplayHash(colors, opacities))
                 return false;
@@ -2426,7 +2530,8 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
             HdContainerDataSource::Cast(prim.dataSource->Get(HdLightSchemaTokens->light));
         if (!light)
             return true;
-        const GfVec3f emission = LightEmission(light);
+        const LightColors colors = ReadLightColors(path, prim.dataSource, _workingColorSpace);
+        const GfVec3f emission = LightEmission(light, colors);
         // A dome for each place the prim is in, as for the lights below; each is turned as its instance is.
         const std::vector<Placement>& placements = _Placements(path, 0);
         if (placements.empty())
@@ -2440,13 +2545,7 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
         gpu.coneAngle = gpu.coneSmoothStart = float(M_PI);
         SetLightMultipliers(light, &gpu);
         gpu.power = Luminance(emission) * 4.0f * float(M_PI);
-        const VtValue file = SampledValue(light->Get(HdLightTokens->textureFile));
-        std::string path;
-        if (file.IsHolding<SdfAssetPath>())
-        {
-            const SdfAssetPath& asset = file.UncheckedGet<SdfAssetPath>();
-            path = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
-        }
+        const std::string path = LightTexturePath(light);
         if (!path.empty())
         {
             TfToken format;
@@ -2456,7 +2555,7 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
             if (!format.IsEmpty() && format != _tokens->automatic && format != _tokens->latlong)
                 TF_WARN("usdcc Render: dome %s: texture format %s is not supported, read as latlong",
                         path.c_str(), format.GetText());
-            gpu.texture = SceneResources(&_building->textures).textureId(path, "auto");
+            gpu.texture = SceneResources(&_building->textures).textureId(path, LightTextureSpace(colors));
         }
         gpu.lightLinkMask = _LinkMask(light, HdTokens->lightLink);
         gpu.shadowLinkMask = _LinkMask(light, HdTokens->shadowLink);
@@ -2500,13 +2599,18 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
         if (placements.empty())
             return true;
         const IesShape ies = ReadIes(light, &_building->lightData);
+        // A rect light's texture: its image is read with the scene's others, and _FinishLights has
+        // what it comes to.
+        const std::string texture =
+            prim.primType == HdPrimTypeTokens->rectLight ? LightTexturePath(light) : std::string();
+        const LightColors colors = ReadLightColors(path, prim.dataSource, _workingColorSpace);
         // Of the first that gives light: one that gives none takes no link bit and names no group.
         uint32_t lightLinkMask = 0, shadowLinkMask = 0, group = 0;
         bool any = false;
         for (const Placement& placement : placements)
         {
             UcrLightGpu gpu{};
-            if (!MakeLight(prim.primType, light, placement.first, ies, &gpu))
+            if (!MakeLight(prim.primType, light, colors, placement.first, ies, &gpu))
                 continue;
             if (!any)
             {
@@ -2518,6 +2622,11 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
             gpu.lightLinkMask = lightLinkMask;
             gpu.shadowLinkMask = shadowLinkMask;
             gpu.group = group;
+            if (!texture.empty())
+            {
+                gpu.texture = SceneResources(&_building->textures).textureId(texture, LightTextureSpace(colors));
+                gpu.flags |= UCR_LIGHT_TEXTURED;
+            }
             _building->lights.push_back(gpu);
         }
         return true;
@@ -2530,6 +2639,17 @@ void HdUcrSceneObserver::_FinishLights()
     // Importance maps of the domes' textures; a dome whose texture cannot be read is its colour.
     for (UcrLightGpu& light : _building->lights)
     {
+        // A rect light's texture: one that cannot be read leaves the light its colour. Among other
+        // lights it counts by what the texture leaves of it.
+        if ((light.flags & UCR_LIGHT_TEXTURED) != 0u)
+        {
+            const ucr::TextureDesc& texture = _building->textures[light.texture];
+            if (texture.image)
+                light.power *= std::max(_TextureMean(texture.colorSpace + "|" + texture.path, texture.image), 1e-6f);
+            else
+                light.flags &= ~UCR_LIGHT_TEXTURED;
+            continue;
+        }
         if (light.type != UCR_LIGHT_DOME || light.texture == UCR_LIGHT_NO_TEXTURE)
             continue;
         const ucr::TextureDesc& texture = _building->textures[light.texture];
@@ -2584,7 +2704,7 @@ void HdUcrSceneObserver::_BuildMeshes(std::vector<std::pair<SdfPath, HdSceneInde
 {
     const auto recipeOf = [&](SdfPath const& path) {
         const auto found = _recipes.find(path);
-        return found == _recipes.end() ? Recipe() : found->second;
+        return found == _recipes.end() ? _PlainRecipe() : found->second;
     };
     std::vector<GeometryKey> keys(toHash.size()), frames(toHash.size());
     WorkParallelForN(toHash.size(), [&](size_t begin, size_t end) {
@@ -2811,7 +2931,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
         const std::vector<SdfPath> materials = _PartMaterials(path, prim);
         // A mesh that is a light: what it emits is in its instances' materials. Normalized, its radiance is
         // over the area of all its parts where the instance is, the same for instances of one size.
-        const MeshLight meshLight = ReadMeshLight(path, prim.dataSource);
+        const MeshLight meshLight = ReadMeshLight(path, prim.dataSource, _workingColorSpace);
         _hasMeshLights = _hasMeshLights || meshLight.light.on;
         std::vector<GfVec3f> radiances(meshLight.light.on ? placements.size() : 0, meshLight.light.radiance);
         if (meshLight.light.on && meshLight.normalize)
@@ -2845,7 +2965,8 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
             bool displayed = meshLight.light.on;
             const uint32_t material = meshLight.light.on ? 0u : _Material(materialPath, prim.dataSource, &displayed);
             // What the prim says of its colour and opacity goes before what is said for its instances.
-            const HdUcrDisplayStyle own = displayed ? ReadDisplayStyle(prim.dataSource) : HdUcrDisplayStyle();
+            const HdUcrDisplayStyle own =
+                displayed ? ReadDisplayStyle(prim.dataSource, _workingColorSpace) : HdUcrDisplayStyle();
             size_t placed = 0;
             // A material the compiler cannot read still names its prims.
             const uint32_t materialId =
@@ -3154,7 +3275,8 @@ void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& 
     if (!compiled)
     {
         GfVec3f color(0.8f);
-        ToColor(PrimvarValue(prim.dataSource, _tokens->displayColor), &color);
+        if (ToColor(PrimvarValue(prim.dataSource, _tokens->displayColor), &color))
+            DisplayColorsToWorking(prim.dataSource, _workingColorSpace, &color, 1);
         ucr::NetworkDesc desc;
         desc.volumeNode = "volume";
         const auto floats = [](std::vector<float> values) {
@@ -3244,9 +3366,16 @@ void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& 
     }
 }
 
-HdUcrSceneObserver::Recipe HdUcrSceneObserver::_Recipe(SdfPath const& path, HdSceneIndexPrim const& prim)
+HdUcrSceneObserver::Recipe HdUcrSceneObserver::_PlainRecipe() const
 {
     Recipe recipe;
+    recipe.workingColorSpace = _workingColorSpace;
+    return recipe;
+}
+
+HdUcrSceneObserver::Recipe HdUcrSceneObserver::_Recipe(SdfPath const& path, HdSceneIndexPrim const& prim)
+{
+    Recipe recipe = _PlainRecipe();
     if (prim.primType != HdPrimTypeTokens->mesh)
         return recipe;
     if (const auto found = _faceParts.find(path); found != _faceParts.end())
@@ -3553,6 +3682,30 @@ const HdUcrSceneObserver::DomeMap& HdUcrSceneObserver::_DomeMap(
     return map;
 }
 
+float HdUcrSceneObserver::_TextureMean(std::string const& key, std::shared_ptr<const ucr::TextureImage> const& image)
+{
+    TextureMean& mean = _textureMeans[key];
+    if (mean.image == image)
+        return mean.luminance;
+    mean.image = image;
+    mean.luminance = 1.0f;
+    const auto pixels = image->pixels();
+    if (!pixels || image->width <= 0 || image->height <= 0)
+        return mean.luminance;
+    // Of at most 512 x 512 texels, evenly spread: it is a weight among lights, no more.
+    const int W = image->width, H = image->height;
+    const int w = std::min(W, 512), h = std::min(H, 512);
+    double sum = 0.0;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+        {
+            const size_t texel = size_t((2 * y + 1) * H / (2 * h)) * W + size_t((2 * x + 1) * W / (2 * w));
+            sum += std::max(0.0f, Luminance(TexelRgb(*image, pixels->data(), texel)));
+        }
+    mean.luminance = float(sum / (double(w) * h));
+    return mean.luminance;
+}
+
 const std::vector<HdUcrSceneObserver::Placement>&
 HdUcrSceneObserver::_Placements(SdfPath const& path, int depth, float time)
 {
@@ -3744,7 +3897,7 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
         if (time == 0.0f)
         {
             // Read where instances get their materials, which is at the frame's own time.
-            ReadInstanceDisplay(prim.dataSource, &data.colors, &data.opacities);
+            ReadInstanceDisplay(prim.dataSource, _workingColorSpace, &data.colors, &data.opacities);
             _instanceDisplays[path] = InstanceDisplayHash(data.colors, data.opacities);
         }
 
@@ -3890,7 +4043,7 @@ const HdUcrSceneObserver::MeshParts& HdUcrSceneObserver::_Mesh(SdfPath const& pa
         return cached->second;
 
     const auto refined = _recipes.find(path);
-    const Recipe recipe = refined == _recipes.end() ? Recipe() : refined->second;
+    const Recipe recipe = refined == _recipes.end() ? _PlainRecipe() : refined->second;
     GeometryKey key;
     if (const auto found = _geometryKeys.find(path); found != _geometryKeys.end())
         key = found->second;
@@ -3982,7 +4135,7 @@ uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath, HdContainerD
     // No material the compiler can read: the prim's display colour and opacity on the default surface.
     if (displayed)
         *displayed = true;
-    return _DisplayMaterial(ReadDisplayStyle(prim));
+    return _DisplayMaterial(ReadDisplayStyle(prim, _workingColorSpace));
 }
 
 uint32_t HdUcrSceneObserver::_LightMaterial(SdfPath const& materialPath, HdUcrDisplayStyle const& style,

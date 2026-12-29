@@ -13,6 +13,7 @@
 #pragma once
 
 #include "kernel/compat/compat.h"
+#include "kernel/material/material_types.h"
 #include "kernel/scene/scene_types.h"
 #include "kernel/util/math.h"
 
@@ -138,6 +139,25 @@ ucr_device_fn ucr_float3 ucr_light_shaping(ucr_in(UcrLightGpu) light, ucr_global
         scale = scale * value;
     }
     return scale;
+}
+
+// Whether a light's radiance is scaled by a texture where it leaves it. A scene without shaped or
+// textured lights has no code for either.
+#define ucr_light_textured(light) (ucr_feature_light_shaping && ((light).flags & UCR_LIGHT_TEXTURED) != 0u)
+
+// A rect light's texture (UsdLux texture:file) at a point of it. The image's first texel, its top
+// left one, is at the light's (+X, +Y) and its last at (-X, -Y): it reads from where the light
+// shines to, with the light's +Y up. A texture that cannot be read leaves the light its colour.
+template <typename Textures>
+ucr_device_fn ucr_float3 ucr_light_texture(ucr_in(UcrLightGpu) light, ucr_private Textures& textures, ucr_float3 point)
+{
+    const ucr_float3 x = point - ucr_light_vec(light.position);
+    const float s = 0.5f - 0.5f * dot(x, ucr_light_vec(light.axisU)) / light.halfU;
+    const float t = 0.5f + 0.5f * dot(x, ucr_light_vec(light.axisV)) / light.halfV;
+    float c[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (!textures.sample(light.texture, s, t, UCR_ADDRESS_CLAMP, UCR_ADDRESS_CLAMP, c))
+        return ucr_make_float3(1.0f, 1.0f, 1.0f);
+    return ucr_make_float3(max(c[0], 0.0f), max(c[1], 0.0f), max(c[2], 0.0f));
 }
 
 // The pdf of directions uniform in a cone, from 1 - cos of its half angle. The difference has to come
