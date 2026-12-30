@@ -27,6 +27,8 @@
          "stresses": "indirect light, long diffuse paths in a closed room"},
         {"name": "materials", "tier": "lookdev", "stage": "tests/scenes/m2_materials.usda", "camera": "/World/Camera",
          "stresses": "mixed OpenPBR, standard_surface and UsdPreviewSurface materials"},
+        {"name": "closures", "tier": "lookdev", "stage": "tests/scenes/m6_closures.usda", "camera": "/World/Camera",
+         "stresses": "materials of several surfaces, a pick and a second program at a hit"},
         {"name": "kitchen", "tier": "production", "template": "kitchen_set", "camera": "/BenchCamera",
          "requires": "kitchen_set_dl/Kitchen_set/Kitchen_set_instanced.usd",
          "stresses": "production geometry (7 million triangles, 1788 instances), dome light only"},

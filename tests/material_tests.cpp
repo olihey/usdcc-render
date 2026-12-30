@@ -536,6 +536,7 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         diff.inputs["weight"].value = floats({0.9f});
         diff.inputs["color"].value = floats({0.2f, 0.5f, 0.7f});
         diff.inputs["roughness"].value = floats({0.3f});
+        diff.inputs["energy_compensation"].value = floats({1.0f});  // which OpenPBR's has
 
         auto& spec = net.nodes["spec"];
         spec.nodeDef = "ND_dielectric_bsdf";
@@ -972,7 +973,7 @@ void near(const char* what, float got, float expected)
     std::printf("FAIL %s: got %g, expected %g\n", what, got, expected);
 }
 
-ucr::NetworkInput link(const char* node)
+ucr::NetworkInput link(const std::string& node)
 {
     ucr::NetworkInput in;
     in.upstreamNode = node;
@@ -1089,6 +1090,137 @@ void coverage(const ucr::MaterialCompiler& compiler, const mx::DocumentPtr& libr
 
 }  // namespace
 
+// Matrices whose columns are primvars give what constant ones do, through every node of matrices.
+void matrixTests(const ucr::MaterialCompiler& c)
+{
+    struct Env
+    {
+        std::vector<std::vector<float>> primvars;
+        bool texture(uint32_t, float, float, uint32_t, uint32_t, float*, float = 0.0f) { return false; }
+        bool primvar(uint32_t id, float* o)
+        {
+            for (size_t k = 0; k < 4; ++k)
+                o[k] = id < primvars.size() && k < primvars[id].size() ? primvars[id][k] : 0.0f;
+            return id < primvars.size();
+        }
+        void position(uint32_t, float* o) { o[0] = o[1] = o[2] = o[3] = 0.0f; }
+        void normal(uint32_t, float* o) { o[0] = o[1] = o[3] = 0.0f, o[2] = 1.0f; }
+        void tangent(uint32_t, float* o) { o[1] = o[2] = o[3] = 0.0f, o[0] = 1.0f; }
+        void bitangent(uint32_t, float* o) { o[0] = o[2] = o[3] = 0.0f, o[1] = 1.0f; }
+        void viewDirection(uint32_t, float* o) { o[0] = o[1] = o[3] = 0.0f, o[2] = -1.0f; }
+        float time() { return 0.0f; }
+        void transform(uint32_t, uint32_t, uint32_t, float*) {}
+    };
+    const std::vector<float> values[2] = {{0.9f, 0.2f, -0.3f, 0.1f, 0.4f, 1.2f, 0.25f, -0.2f, 0.3f, -0.15f, 0.7f, 0.35f, 0.5f, 0.6f, -0.4f, 1.1f},
+                                          {1.3f, -0.4f, 0.2f, 0.3f, 0.1f, 0.8f, 0.6f, 0.2f, -0.5f, 0.3f, 1.5f, -0.1f, 0.2f, 0.7f, 0.4f, 0.9f}};
+    for (const size_t n : {size_t(3), size_t(4)})
+        for (const std::string& what : {"add", "addF", "subtract", "subtractF", "multiply", "divide", "transpose", "invertmatrix", "determinant",
+                                        "ifgreater", "ifgreatereq", "ifequal", "switch", "dot", "extract"})
+        {
+            const std::string type = n == 3 ? "matrix33" : "matrix44", column = n == 3 ? "vector3" : "vector4";
+            // Columns that vary, or a matrix that does not; seen by rows as well, for the last of them.
+            const auto result = [&](bool varying, bool turned) {
+                ucr::NetworkDesc net;
+                Resources res;
+                Env env;
+                const bool scalar = what == "determinant", vector = what == "extract", byFloat = what.back() == 'F';
+                ucr::NetworkNode& node = net.nodes["n"];
+                node.nodeDef = "ND_" + (byFloat ? what.substr(0, what.size() - 1) : what) + "_" + type + (byFloat ? "FA" : "");
+                const bool one = what == "transpose" || what == "invertmatrix" || scalar || what == "dot" || vector;
+                for (int m = 0; m < (one || byFloat ? 1 : 2); ++m)
+                {
+                    const std::string name = "m" + std::to_string(m);
+                    ucr::NetworkInput& in = node.inputs[one ? "in" : "in" + std::to_string(m + 1)];
+                    std::vector<float> all;
+                    ucr::NetworkNode create;
+                    create.nodeDef = "ND_creatematrix_" + column + "_" + type;
+                    for (size_t k = 0; k < n; ++k)
+                    {
+                        const std::vector<float> v(values[m].begin() + long(4 * k), values[m].begin() + long(4 * k + n));
+                        all.insert(all.end(), v.begin(), v.end());
+                        const std::string p = name + "_" + std::to_string(k);
+                        res.primvarId(p);
+                        env.primvars.push_back(v);
+                        net.nodes[p].nodeDef = "ND_geompropvalue_" + column;
+                        net.nodes[p].inputs["geomprop"].value = {ucr::ParamValue::Kind::String, {}, p, {}};
+                        create.inputs["in" + std::to_string(k + 1)] = link(p);
+                    }
+                    if (varying)
+                    {
+                        net.nodes[name] = create;
+                        in = link(name);
+                    }
+                    else
+                    {
+                        in.value.kind = ucr::ParamValue::Kind::Floats;
+                        in.value.floats = all;
+                    }
+                }
+                if (byFloat)
+                    node.inputs["in2"].value = floats({0.35f});
+                if (what.rfind("if", 0) == 0)
+                {
+                    // By something that varies too.
+                    res.primvarId("one");
+                    env.primvars.push_back({1.0f});
+                    if (varying)
+                    {
+                        net.nodes["one"].nodeDef = "ND_geompropvalue_float";
+                        net.nodes["one"].inputs["geomprop"].value = {ucr::ParamValue::Kind::String, {}, "one", {}};
+                        node.inputs["value1"] = link("one");
+                    }
+                    else
+                        node.inputs["value1"].value = floats({1.0f});
+                    node.inputs["value2"].value = floats({what == "ifgreatereq" ? 1.0f : 2.0f});
+                }
+                if (what == "switch")
+                    node.inputs["which"].value = floats({1.0f});
+                if (vector)
+                    node.inputs["index"].value = floats({1.0f});
+                std::string from = "n";
+                if (!scalar && !vector)
+                {
+                    if (turned)
+                    {
+                        net.nodes["turned"].nodeDef = "ND_transpose_" + type;
+                        net.nodes["turned"].inputs["in"] = link(from);
+                        from = "turned";
+                    }
+                    net.nodes["on"].nodeDef = n == 3 ? "ND_transformmatrix_vector3" : "ND_transformmatrix_vector3M4";
+                    net.nodes["on"].inputs["in"].value = floats({0.3f, 0.5f, 0.7f});
+                    net.nodes["on"].inputs["mat"] = link(from);
+                    from = "on";
+                }
+                net.nodes["color"].nodeDef = scalar ? "ND_convert_float_color3" : vector && n == 4 ? "ND_convert_vector4_color4" : "ND_convert_vector3_color3";
+                net.nodes["color"].inputs["in"] = link(from);
+                from = "color";
+                if (vector && n == 4)
+                {
+                    net.nodes["three"].nodeDef = "ND_convert_color4_color3";
+                    net.nodes["three"].inputs["in"] = link(from);
+                    from = "three";
+                }
+                net.surfaceNode = "surface";
+                net.nodes["surface"].nodeDef = "ND_open_pbr_surface_surfaceshader";
+                net.nodes["surface"].inputs["base_color"] = link(from);
+                ucr::CompiledMaterial mat;
+                const bool known = c.compile(net, res, &mat) && mat.warnings.empty() && mat.code.empty() != varying;
+                std::vector<float> slots(mat.slots, mat.slots + UCR_SLOT_STORAGE);
+                if (!mat.code.empty())
+                    ucr_material_run(mat.code.data(), uint32_t(mat.code.size()), mat.constants.data(), slots.data(), env);
+                return std::vector<float>{slots[UCR_SLOT_BASE_COLOR], slots[UCR_SLOT_BASE_COLOR + 1], slots[UCR_SLOT_BASE_COLOR + 2],
+                                          known ? 1.0f : 0.0f};
+            };
+            for (const bool turned : {false, true})
+            {
+                const std::vector<float> varying = result(true, turned), constant = result(false, turned);
+                for (size_t k = 0; k < 4; ++k)
+                    near((what + " of " + type + (turned ? ", transposed, " : ", ") + std::to_string(k)).c_str(), varying[k],
+                         k == 3 ? 1.0f : constant[k]);
+            }
+        }
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2)
@@ -1115,6 +1247,7 @@ int main(int argc, char** argv)
     valueTests(compiler);
     extraCompilerTests(compiler);
     shaderNodeTests(compiler);
+    matrixTests(compiler);
     coverage(compiler, library, argc > 2 && std::string(argv[2]) == "--list");
     std::printf("values: %d of %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;

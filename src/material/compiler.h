@@ -79,6 +79,8 @@ public:
     virtual ~MaterialResources() = default;
     virtual uint32_t textureId(const std::string& path, const std::string& colorSpace) = 0;
     virtual uint32_t primvarId(const std::string& name) = 0;
+    // The string or file name a primvar has on the prim the material is compiled for; false where it has none.
+    virtual bool primvarString(const std::string&, ParamValue*) { return false; }
 };
 
 struct CompiledMaterial

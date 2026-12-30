@@ -1,0 +1,500 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+# Materials of several surfaces (docs/MATERIALX_COVERAGE_PLAN.md, phase 2).
+# - Mixed, Cut, Glowing: the three of MaterialX's TestSuite/pbrlib/surfaceshader/shader_ops.mtlx, two standard
+#   surfaces under mix_surfaceshader: as they are, one with a checkerboard for its opacity, and one that glows
+#   in a checkerboard. In that file they are in node graphs, where USD finds no Material.
+# - Cloth: a sheen over diffuse. Sum: copper and plastic added. Frosted: diffuse and glass, mixed.
+
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float focalLength = 24
+        float2 clippingRange = (0.1, 1000)
+        double3 xformOp:translate = (0, 3.5, 12)
+        float xformOp:rotateX = -10
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+    def DomeLight "Dome"
+    {
+        float inputs:intensity = 0.4
+    }
+
+    def RectLight "Key"
+    {
+        float inputs:intensity = 12
+        float inputs:width = 4
+        float inputs:height = 4
+        double3 xformOp:translate = (3, 8, 5)
+        float xformOp:rotateX = -60
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+    }
+
+
+    def Mesh "Ground" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        uniform bool doubleSided = 1
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-10, 0, 8), (10, 0, 8), (10, 0, -6), (-10, 0, -6)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Looks/Ground>
+    }
+
+    def Mesh "Mixed" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        uniform bool doubleSided = 1
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-5.1, 2.4, -2), (-2.1, 2.4, -2), (-2.1, 5.4, -2.6), (-5.1, 5.4, -2.6)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Looks/Mixed>
+    }
+
+    def Mesh "Cut" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        uniform bool doubleSided = 1
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1.5, 2.4, -2), (1.5, 2.4, -2), (1.5, 5.4, -2.6), (-1.5, 5.4, -2.6)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Looks/Cut>
+    }
+
+    def Mesh "Glowing" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        uniform bool doubleSided = 1
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(2.1, 2.4, -2), (5.1, 2.4, -2), (5.1, 5.4, -2.6), (2.1, 5.4, -2.6)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Looks/Glowing>
+    }
+
+    def Sphere "ClothBall" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 1.1
+        double3 xformOp:translate = (-3.2, 1.1, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Cloth>
+    }
+
+    def Sphere "SumBall" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 1.1
+        double3 xformOp:translate = (0, 1.1, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Sum>
+    }
+
+    def Sphere "FrostedBall" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 1.1
+        double3 xformOp:translate = (3.2, 1.1, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Frosted>
+    }
+
+    def Scope "Looks"
+    {
+        def Material "Mixed"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Mixed/Surface.outputs:out>
+
+            def Shader "Red"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.85, 0.1, 0.1)
+                token outputs:out
+            }
+
+            def Shader "Blue"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.1, 0.1, 0.85)
+                token outputs:out
+            }
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_mix_surfaceshader"
+                token inputs:fg.connect = </World/Looks/Mixed/Red.outputs:out>
+                token inputs:bg.connect = </World/Looks/Mixed/Blue.outputs:out>
+                float inputs:mix = 0.5
+                token outputs:out
+            }
+
+        }
+
+        def Material "Cut"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Cut/Surface.outputs:out>
+
+            def Shader "St"
+            {
+                uniform token info:id = "ND_texcoord_vector2"
+                float2 outputs:out
+            }
+
+            def Shader "Scaled"
+            {
+                uniform token info:id = "ND_multiply_vector2"
+                float2 inputs:in1.connect = </World/Looks/Cut/St.outputs:out>
+                float2 inputs:in2 = (6, 6)
+                float2 outputs:out
+            }
+
+            def Shader "Floor"
+            {
+                uniform token info:id = "ND_floor_vector2"
+                float2 inputs:in.connect = </World/Looks/Cut/Scaled.outputs:out>
+                float2 outputs:out
+            }
+
+            def Shader "X"
+            {
+                uniform token info:id = "ND_extract_vector2"
+                float2 inputs:in.connect = </World/Looks/Cut/Floor.outputs:out>
+                int inputs:index = 0
+                float outputs:out
+            }
+
+            def Shader "Y"
+            {
+                uniform token info:id = "ND_extract_vector2"
+                float2 inputs:in.connect = </World/Looks/Cut/Floor.outputs:out>
+                int inputs:index = 1
+                float outputs:out
+            }
+
+            def Shader "Both"
+            {
+                uniform token info:id = "ND_add_float"
+                float inputs:in1.connect = </World/Looks/Cut/X.outputs:out>
+                float inputs:in2.connect = </World/Looks/Cut/Y.outputs:out>
+                float outputs:out
+            }
+
+            def Shader "Checker"
+            {
+                uniform token info:id = "ND_modulo_float"
+                float inputs:in1.connect = </World/Looks/Cut/Both.outputs:out>
+                float inputs:in2 = 2
+                float outputs:out
+            }
+
+            def Shader "Colors"
+            {
+                uniform token info:id = "ND_mix_color3"
+                color3f inputs:fg = (0, 0, 0)
+                color3f inputs:bg = (1, 1, 1)
+                float inputs:mix.connect = </World/Looks/Cut/Checker.outputs:out>
+                color3f outputs:out
+            }
+
+            def Shader "Red"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.85, 0.1, 0.1)
+                color3f inputs:opacity.connect = </World/Looks/Cut/Colors.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Blue"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.1, 0.1, 0.85)
+                token outputs:out
+            }
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_mix_surfaceshader"
+                token inputs:fg.connect = </World/Looks/Cut/Red.outputs:out>
+                token inputs:bg.connect = </World/Looks/Cut/Blue.outputs:out>
+                float inputs:mix = 0.7
+                token outputs:out
+            }
+
+        }
+
+        def Material "Glowing"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Glowing/Surface.outputs:out>
+
+            def Shader "St"
+            {
+                uniform token info:id = "ND_texcoord_vector2"
+                float2 outputs:out
+            }
+
+            def Shader "Scaled"
+            {
+                uniform token info:id = "ND_multiply_vector2"
+                float2 inputs:in1.connect = </World/Looks/Glowing/St.outputs:out>
+                float2 inputs:in2 = (10, 10)
+                float2 outputs:out
+            }
+
+            def Shader "Floor"
+            {
+                uniform token info:id = "ND_floor_vector2"
+                float2 inputs:in.connect = </World/Looks/Glowing/Scaled.outputs:out>
+                float2 outputs:out
+            }
+
+            def Shader "X"
+            {
+                uniform token info:id = "ND_extract_vector2"
+                float2 inputs:in.connect = </World/Looks/Glowing/Floor.outputs:out>
+                int inputs:index = 0
+                float outputs:out
+            }
+
+            def Shader "Y"
+            {
+                uniform token info:id = "ND_extract_vector2"
+                float2 inputs:in.connect = </World/Looks/Glowing/Floor.outputs:out>
+                int inputs:index = 1
+                float outputs:out
+            }
+
+            def Shader "Both"
+            {
+                uniform token info:id = "ND_add_float"
+                float inputs:in1.connect = </World/Looks/Glowing/X.outputs:out>
+                float inputs:in2.connect = </World/Looks/Glowing/Y.outputs:out>
+                float outputs:out
+            }
+
+            def Shader "Checker"
+            {
+                uniform token info:id = "ND_modulo_float"
+                float inputs:in1.connect = </World/Looks/Glowing/Both.outputs:out>
+                float inputs:in2 = 2
+                float outputs:out
+            }
+
+            def Shader "Colors"
+            {
+                uniform token info:id = "ND_mix_color3"
+                color3f inputs:fg = (1, 0, 0)
+                color3f inputs:bg = (0, 0, 0)
+                float inputs:mix.connect = </World/Looks/Glowing/Checker.outputs:out>
+                color3f outputs:out
+            }
+
+            def Shader "Red"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.85, 0.1, 0.1)
+                float inputs:emission = 1
+                color3f inputs:emission_color.connect = </World/Looks/Glowing/Colors.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Blue"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.1, 0.1, 0.85)
+                float inputs:emission = 1
+                color3f inputs:emission_color = (0, 0, 0)
+                token outputs:out
+            }
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_mix_surfaceshader"
+                token inputs:fg.connect = </World/Looks/Glowing/Red.outputs:out>
+                token inputs:bg.connect = </World/Looks/Glowing/Blue.outputs:out>
+                float inputs:mix = 0.5
+                token outputs:out
+            }
+
+        }
+
+        def Material "Ground"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Ground/Surface.outputs:out>
+
+            def Shader "Bsdf"
+            {
+                uniform token info:id = "ND_oren_nayar_diffuse_bsdf"
+                color3f inputs:color = (0.5, 0.5, 0.5)
+                float inputs:roughness = 0.5
+                token outputs:out
+            }
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_surface"
+                token inputs:bsdf.connect = </World/Looks/Ground/Bsdf.outputs:out>
+                token outputs:out
+            }
+
+        }
+
+        def Material "Cloth"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Cloth/Surface.outputs:out>
+
+            def Shader "Sheen"
+            {
+                uniform token info:id = "ND_sheen_bsdf"
+                color3f inputs:color = (0.9, 0.9, 1)
+                float inputs:roughness = 0.3
+                token outputs:out
+            }
+
+            def Shader "Base"
+            {
+                uniform token info:id = "ND_burley_diffuse_bsdf"
+                color3f inputs:color = (0.4, 0.05, 0.1)
+                float inputs:roughness = 0.8
+                token outputs:out
+            }
+
+            def Shader "Layer"
+            {
+                uniform token info:id = "ND_layer_bsdf"
+                token inputs:top.connect = </World/Looks/Cloth/Sheen.outputs:out>
+                token inputs:base.connect = </World/Looks/Cloth/Base.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_surface"
+                token inputs:bsdf.connect = </World/Looks/Cloth/Layer.outputs:out>
+                token outputs:out
+            }
+
+        }
+
+        def Material "Sum"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Sum/Surface.outputs:out>
+
+            def Shader "Copper"
+            {
+                uniform token info:id = "ND_conductor_bsdf"
+                float inputs:weight = 0.5
+                color3f inputs:ior = (0.2, 0.92, 1.1)
+                color3f inputs:extinction = (3.9, 2.4, 2.1)
+                float2 inputs:roughness = (0.1, 0.1)
+                token outputs:out
+            }
+
+            def Shader "Plastic"
+            {
+                uniform token info:id = "ND_dielectric_bsdf"
+                float inputs:weight = 1
+                float2 inputs:roughness = (0.02, 0.02)
+                token outputs:out
+            }
+
+            def Shader "Green"
+            {
+                uniform token info:id = "ND_oren_nayar_diffuse_bsdf"
+                float inputs:weight = 0.4
+                color3f inputs:color = (0.1, 0.6, 0.2)
+                token outputs:out
+            }
+
+            def Shader "Half"
+            {
+                uniform token info:id = "ND_add_bsdf"
+                token inputs:in1.connect = </World/Looks/Sum/Copper.outputs:out>
+                token inputs:in2.connect = </World/Looks/Sum/Green.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Bsdf"
+            {
+                uniform token info:id = "ND_layer_bsdf"
+                token inputs:top.connect = </World/Looks/Sum/Plastic.outputs:out>
+                token inputs:base.connect = </World/Looks/Sum/Half.outputs:out>
+                token outputs:out
+            }
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_surface"
+                token inputs:bsdf.connect = </World/Looks/Sum/Bsdf.outputs:out>
+                token outputs:out
+            }
+
+        }
+
+        def Material "Frosted"
+        {
+            token outputs:mtlx:surface.connect = </World/Looks/Frosted/Surface.outputs:out>
+
+            def Shader "Glass"
+            {
+                uniform token info:id = "ND_dielectric_bsdf"
+                uniform string inputs:scatter_mode = "RT"
+                float2 inputs:roughness = (0.02, 0.02)
+                token outputs:out
+            }
+
+            def Shader "White"
+            {
+                uniform token info:id = "ND_oren_nayar_diffuse_bsdf"
+                color3f inputs:color = (0.8, 0.8, 0.75)
+                token outputs:out
+            }
+
+            def Shader "Bsdf"
+            {
+                uniform token info:id = "ND_mix_bsdf"
+                token inputs:fg.connect = </World/Looks/Frosted/White.outputs:out>
+                token inputs:bg.connect = </World/Looks/Frosted/Glass.outputs:out>
+                float inputs:mix = 0.3
+                token outputs:out
+            }
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_surface"
+                token inputs:bsdf.connect = </World/Looks/Frosted/Bsdf.outputs:out>
+                token outputs:out
+            }
+
+        }
+
+    }
+}

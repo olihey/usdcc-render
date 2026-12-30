@@ -1,8 +1,6 @@
-{"ND_oren_nayar_diffuse_bsdf.energy_compensation", "phase 6"},
 {"ND_dielectric_bsdf.distribution", "has one value, ggx"},
 {"ND_conductor_bsdf.distribution", "has one value, ggx"},
 {"ND_generalized_schlick_bsdf.distribution", "has one value, ggx"},
-{"ND_sheen_bsdf.mode", "phase 6"},
 {"ND_UsdPreviewSurface_surfaceshader.displacement", "the displacement terminal is compiled apart"},
 {"ND_UsdPreviewSurface_surfaceshader.occlusion", "for renderers that do not trace it"},
 {"ND_gltf_pbr_surfaceshader.occlusion", "for renderers that do not trace it"},

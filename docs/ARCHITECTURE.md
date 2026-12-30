@@ -1042,7 +1042,16 @@ HdMaterialNetwork2
   of the surface that was picked. `tests/composite_test.cpp` compares images of mixes with the mix of images.
 - **Where OpenPBR's layers are not MaterialX's:** a coat or fuzz takes its share of the base's light on the way
   in and on the way out, MaterialX once, by the view: a metal under a coat is up to 0.12 darker in albedo at
-  low angles. Emission is below the coat, not beside it.
+  low angles. For a sheen the colour below makes up for the way in (`underFuzz`), so only bright metals are
+  darker. Emission is below the coat, not beside it.
+- **Lobes OpenPBR has no formula for** (Conty and Kulla's sheen, Burley's diffuse, Oren-Nayar without
+  compensation) are its own with the parameters that reflect as much light (`charlieToFuzz`, `diffuseColor`).
+  They spread it differently: `docs/MATERIALX_COVERAGE_PLAN.md`, phase 6, has the numbers.
+- **Matrices** that vary are their columns in the compiler, and every node of them is made of the instructions
+  for vectors.
+- **Strings and file names from primvars** (`geompropvalueuniform`, `UsdPrimvarReader_string`) are known when a
+  material is compiled, so it is compiled once for each value its prims have (`_StringsKey` of
+  `hydra/sceneObserver.cpp`), and so are its displacements.
 - **Directional emission** is a program of the angle to the viewer. An IES profile is a texture like any other to
   it: the loader (`hydra/textureLoader.cpp`) makes an image of the hemisphere from a `.ies` file.
   `tests/edf_test.cpp` has the values by hand.

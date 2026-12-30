@@ -257,7 +257,9 @@ constexpr float kExact = 2e-3f, kLayer = 0.045f;
 // And in albedo, for a metal below a layer. OpenPBR takes what the layer reflects from the base's light on its
 // way in and on its way out, which makes the layer the same with view and light exchanged; MaterialX takes it
 // once, by the view. A mirror-like base seen at a low angle is lit at that angle too and shows it most.
-constexpr float kMetalUnder = 0.125f;
+// A sheen's share of the light on its way in is made up for in the colour of what is below, which a metal that
+// reflects nearly all there is has no room for.
+constexpr float kMetalUnder = 0.125f, kMetalUnderSheen = 0.17f;
 
 // Whether what is got is the sum of others with weights.
 void compare(const std::string& what, const Light& got, const std::vector<std::pair<float, const Light*>>& sum,
@@ -444,7 +446,7 @@ int main(int argc, char** argv)
                     const float expected = over[c] + (1.0f - std::max({over.x, over.y, over.z})) * under[c];
                     ++checks;
                     worstLayer = std::max(worstLayer, std::fabs(double(both[c] - expected)));
-                    if (std::fabs(both[c] - expected) <= (metal ? kMetalUnder : 0.06f))
+                    if (std::fabs(both[c] - expected) <= (!metal ? 0.06f : std::string(top) == "sheen" ? kMetalUnderSheen : kMetalUnder))
                         continue;
                     ++failures;
                     std::printf("FAIL %s over %s, cosine %g, channel %d: albedo %.3f, expected %.3f of %.3f and %.3f\n", top, base,
@@ -452,6 +454,65 @@ int main(int argc, char** argv)
                 }
             }
         }
+
+    // MaterialX's diffuse and sheen lobes that OpenPBR has no formula for (pbrlib's mx_microfacet_diffuse.glsl
+    // and mx_microfacet_sheen.glsl): over all angles, or for the sheen at each, as much light as theirs.
+    {
+        constexpr double pi = 3.14159265358979;
+        const auto plain = [](double r, double v, double l, double lv, double) {
+            const double s = lv - l * v, r2 = r * r;
+            return (1.0 - 0.5 * r2 / (r2 + 0.33) + 0.45 * r2 / (r2 + 0.09) * (s > 0.0 ? s / std::max(l, v) : 0.0)) * l / pi;
+        };
+        const auto burley = [](double r, double v, double l, double, double h) {
+            const double lh2 = (l + v) * (l + v) / (4.0 * h * h), f = 2.0 * r * lh2 - 0.5;
+            return (1.0 + f * std::pow(1.0 - l, 5.0)) * (1.0 + f * std::pow(1.0 - v, 5.0)) * l / pi;
+        };
+        const auto charlie = [](double r, double v, double l, double, double h) {
+            return (2.0 + 1.0 / r) * std::pow(std::max(1.0 - h * h, 0.0), 0.5 / r) / (2.0 * pi) / (4.0 * (l + v - l * v)) * l;
+        };
+        const auto theirs = [&](const auto& f, double r, double v) {
+            constexpr int kSide = 200;
+            double sum = 0.0;
+            for (int i = 0; i < kSide; ++i)
+                for (int k = 0; k < kSide; ++k)
+                {
+                    const double l = (i + 0.5) / kSide, phi = 2.0 * pi * (k + 0.5) / kSide;
+                    const double lv = l * v + std::sqrt((1.0 - l * l) * (1.0 - v * v)) * std::cos(phi);
+                    sum += f(r, v, l, lv, (l + v) / std::sqrt(2.0 + 2.0 * lv));
+                }
+            return sum * 2.0 * pi / (kSide * kSide);
+        };
+        const auto lobe = [](const char* def, float roughness, float grey) {
+            std::map<std::string, ucr::NetworkNode> n;
+            n["lobe"] = {def, {{"color", value({grey, grey, grey})}, {"roughness", value({roughness})}}};
+            return surfaceOf(n, "lobe");
+        };
+        const auto within = [&](const std::string& what, double got, double expected, double slack) {
+            ++checks;
+            if (std::fabs(got - expected) <= slack)
+                return;
+            ++failures;
+            std::printf("FAIL %s: albedo %.3f, MaterialX's %.3f\n", what.c_str(), got, expected);
+        };
+        for (const float r : {0.1f, 0.3f, 0.6f, 1.0f})
+        {
+            const std::string at = " of roughness " + std::to_string(r).substr(0, 3);
+            double sum[4] = {}, weights = 0.0;
+            for (const float z : {0.1f, 0.3f, 0.5f, 0.7f, 0.9f})
+            {
+                weights += z;
+                sum[0] += z * double(albedoOf(compiler, lobe("ND_oren_nayar_diffuse_bsdf", r, 0.8f), z).x);
+                sum[1] += z * 0.8 * theirs(plain, r, z);
+                sum[2] += z * double(albedoOf(compiler, lobe("ND_burley_diffuse_bsdf", r, 0.8f), z).x);
+                sum[3] += z * 0.8 * theirs(burley, r, z);
+                if (r >= 0.3f && z >= 0.3f)
+                    within("sheen" + at + ", cosine " + std::to_string(z).substr(0, 3),
+                           double(albedoOf(compiler, lobe("ND_sheen_bsdf", r, 1.0f), z).x), theirs(charlie, r, z), 0.025);
+            }
+            within("Oren-Nayar without compensation" + at, sum[0] / weights, sum[1] / weights, 0.01);
+            within("Burley" + at, sum[2] / weights, sum[3] / weights, 0.01);
+        }
+    }
 
     // Metals reflect by their Fresnel curve: what one does over what a white one does with the same facets.
     {

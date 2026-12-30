@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -200,7 +201,13 @@ private:
     // Whether another view or places want any mesh refined otherwise than it is.
     bool _RefinesOtherwise();
     struct Displacement;
-    std::shared_ptr<const Displacement> _ReadDisplacement(SdfPath const& materialPath);
+    std::shared_ptr<const Displacement> _ReadDisplacement(SdfPath const& materialPath,
+                                                          HdContainerDataSourceHandle const& prim);
+    // The displacement of a material on a prim, null without.
+    std::shared_ptr<const Displacement> _DisplacementOf(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim);
+    // What a prim has for the strings and file names a material reads from primvars: it is compiled once for
+    // each of these. Empty for a material that reads none.
+    std::string _StringsKey(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim) const;
     // Reads the volumes of _volumePaths into _building, in place of those in it. After the lights, whose
     // categories their masks are of. Files already read for the same volume are not read again.
     void _ReadVolumes(HdRenderIndex* renderIndex);
@@ -229,13 +236,15 @@ private:
     // The default surface in a display colour and opacity, with a light where it is one.
     uint32_t _DisplayMaterial(HdUcrDisplayStyle const& style, HdUcrSurfaceLight const& light = {});
     // The material of a prim that is a light: its own, or the display one, with the light.
-    uint32_t _LightMaterial(SdfPath const& materialPath, HdUcrDisplayStyle const& style, HdUcrSurfaceLight const& light);
+    uint32_t _LightMaterial(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim,
+                            HdUcrDisplayStyle const& style, HdUcrSurfaceLight const& light);
     // Compiles a material prim's network, its programs appended to _building's: one material, or a composite
     // and the surfaces it is of (UCR_MATERIAL_COMPOSITE). False, and materials as they were, where it cannot.
-    bool _CompileMaterial(SdfPath const& materialPath, std::vector<UcrMaterialGpu>* materials,
-                          HdUcrSurfaceLight const& light = {});
-    bool _CompileNetwork(ucr::NetworkDesc const& network, std::string const& name,
-                         std::vector<UcrMaterialGpu>* materials);
+    // For a prim, whose primvars may hold strings and file names the material reads.
+    bool _CompileMaterial(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim,
+                          std::vector<UcrMaterialGpu>* materials, HdUcrSurfaceLight const& light = {});
+    bool _CompileNetwork(ucr::NetworkDesc const& network, std::string const& name, std::vector<UcrMaterialGpu>* materials,
+                         HdContainerDataSourceHandle const& prim = nullptr, std::set<std::string>* strings = nullptr);
     // Adds what those made to the scene's materials, under a key.
     uint32_t _AddMaterial(std::string const& key, std::vector<UcrMaterialGpu> const& materials);
 
@@ -344,8 +353,10 @@ private:
     bool _viewChanged = false;  // or something moved, since meshes were refined
     std::unordered_map<SdfPath, GeometryKey, SdfPath::Hash> _recipeKeys;  // of the meshes in the cache
     std::unordered_map<SdfPath, GfRange3f, SdfPath::Hash> _bounds;  // of meshes refined by size
-    // Of the materials meshes are bound to; null for those without.
-    std::unordered_map<SdfPath, std::shared_ptr<const Displacement>, SdfPath::Hash> _displacements;
+    // Of the materials meshes are bound to, by the material and _StringsKey; null for those without.
+    std::unordered_map<std::string, std::shared_ptr<const Displacement>> _displacements;
+    // The primvars each material reads a string or a file name from.
+    std::unordered_map<SdfPath, std::set<std::string>, SdfPath::Hash> _materialStrings;
     uint64_t _displacedTriangles = 0;  // a displaced mesh may have, where no size on screen decides
 
     // Valid during one rebuild.

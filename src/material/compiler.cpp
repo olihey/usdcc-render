@@ -161,6 +161,8 @@ struct Val
     }
     // A constant matrix, as MaterialX lists it: column by column for column vectors.
     std::vector<float> matrix;
+    std::vector<Val> columns;  // of a matrix that varies
+    bool isMatrix() const { return !matrix.empty() || !columns.empty(); }
     static Val matrixConstant(const std::string& text, const std::string& type)
     {
         Val r;
@@ -323,6 +325,13 @@ private:
                                const Val& scale, const Val& scaleRange, const Val& offset,
                                const Val& offsetRange);
     Val hextileBlendWeights(const Val& lumaWeights, const Val& tileWeights, const Val& falloff);
+    Val diffuseColor(const Val& color, const Val& roughness, bool burley);
+    Val charlieToFuzz(Val* roughness);
+    Val fuzzMean(const Val& roughness);
+    Val underFuzz(const Val& color, const Val& weight, const Val& roughness);
+    std::vector<Val> columnsOf(const Val& m);
+    Val inverse(const std::vector<Val>& m, std::vector<Val>* rows);
+    bool varyingMatrix(const std::string& cat, int n, const InputFn& in, Val* result);
     Val rotateAroundAxis(const Val& v, const Val& axis, const Val& angleRad);
     std::string shiftTag() const;
 
@@ -748,6 +757,8 @@ Val Compilation::networkOutput(const std::string& nodeName, const std::string& o
         if (input.connected())
         {
             Val v = networkOutput(input.upstreamNode, input.upstreamOutput);
+            if (v.isString && v.colorSpace.empty())
+                v.colorSpace = input.value.colorSpace;
             return v.valid ? (v.isString ? v : resize(v, width ? width : v.width)) : inputDefault(def, name);
         }
         if (decl && isMatrixType(decl->getType()))
@@ -925,6 +936,179 @@ uint32_t encodeLodBias(const Val& uv)
     return uint32_t(q & 0xff) << 20;
 }
 
+// The columns of a matrix, whether it varies or not.
+std::vector<Val> Compilation::columnsOf(const Val& m)
+{
+    if (m.matrix.empty())
+        return m.columns;
+    const size_t n = m.matrix.size() == 9 ? 3 : 4;
+    std::vector<Val> columns;
+    for (size_t c = 0; c < n; ++c)
+        columns.push_back(Val::constant(int(n), m.matrix.data() + c * n));
+    return columns;
+}
+
+// The rows of a matrix's inverse, zeros where it has none; and its determinant. By cross products: those of
+// a 4 x 4 matrix as in Lengyel's Foundations of Game Engine Development, 1.7.
+Val Compilation::inverse(const std::vector<Val>& m, std::vector<Val>* rows)
+{
+    const auto cross = [&](const Val& a, const Val& b) { return emit(UCR_OP_CROSS, 3, {a, b}); };
+    const auto dot = [&](const Val& a, const Val& b) { return emit(UCR_OP_DOT, 3, {a, b}); };
+    const auto minus = [&](const Val& a, const Val& b) { return emit(UCR_OP_SUB, 3, {a, b}); };
+    Val determinant;
+    std::vector<Val> cofactors;
+    if (m.size() == 3)
+    {
+        cofactors.push_back(cross(m[1], m[2]));
+        determinant = dot(m[0], cofactors[0]);
+        if (rows)
+        {
+            cofactors.push_back(cross(m[2], m[0]));
+            cofactors.push_back(cross(m[0], m[1]));
+        }
+    }
+    else
+    {
+        Val top[4], last[4];
+        for (size_t c = 0; c < 4; ++c)
+        {
+            top[c] = resize(m[c], 3);
+            last[c] = emit(UCR_OP_EXTRACT, 1, {m[c]}, 3);
+        }
+        const Val &a = top[0], &b = top[1], &c = top[2], &d = top[3];
+        const Val s = cross(a, b), t = cross(c, d);
+        const Val u = minus(times(a, last[1]), times(b, last[0])), v = minus(times(c, last[3]), times(d, last[2]));
+        determinant = plus(dot(s, v), dot(t, u));
+        if (rows)
+        {
+            const auto row = [&](const Val& xyz, const Val& w) {
+                return emit(UCR_OP_COMBINE, 4, {emit(UCR_OP_EXTRACT, 1, {xyz}, 0), emit(UCR_OP_EXTRACT, 1, {xyz}, 1),
+                                                emit(UCR_OP_EXTRACT, 1, {xyz}, 2), w});
+            };
+            const Val less = Val::scalar(-1.0f);
+            cofactors = {row(plus(cross(b, v), times(t, last[1])), times(dot(b, t), less)),
+                         row(minus(cross(v, a), times(t, last[0])), dot(a, t)),
+                         row(plus(cross(d, u), times(s, last[3])), times(dot(d, s), less)),
+                         row(minus(cross(u, c), times(s, last[2])), dot(c, s))};
+        }
+    }
+    if (rows)
+    {
+        const Val none = Val::scalar(0.0f);
+        const Val by = emit(UCR_OP_SELECT_EQ, 1, {determinant, none, none,
+                                                  emit(UCR_OP_DIV, 1, {Val::scalar(1.0f), determinant})});
+        for (const Val& cofactor : cofactors)
+            rows->push_back(times(cofactor, by));
+    }
+    return determinant;
+}
+
+// A matrix node with anything at its inputs that varies: false for others, and those without a matrix.
+bool Compilation::varyingMatrix(const std::string& cat, int n, const InputFn& in, Val* result)
+{
+    const auto varies = [](const Val& v) { return !v.columns.empty() || (v.valid && !v.isMatrix() && !v.isConst); };
+    const auto made = [&](std::vector<Val> columns) {
+        result->valid = true;
+        result->isConst = false;
+        result->columns = std::move(columns);
+        return true;
+    };
+    const auto turned = [&](const std::vector<Val>& m) {
+        std::vector<Val> out;
+        for (uint32_t r = 0; r < uint32_t(n); ++r)
+        {
+            std::vector<Val> row;
+            for (const Val& column : m)
+                row.push_back(emit(UCR_OP_EXTRACT, 1, {column}, r));
+            out.push_back(n == 3 ? emit(UCR_OP_COMBINE, 3, {row[0], row[1], row[2]})
+                                 : emit(UCR_OP_COMBINE, 4, {row[0], row[1], row[2], row[3]}));
+        }
+        return out;
+    };
+    const auto product = [&](const std::vector<Val>& a, const std::vector<Val>& b) {
+        std::vector<Val> out;
+        for (const Val& column : b)
+        {
+            Val sum;
+            for (uint32_t k = 0; k < uint32_t(n); ++k)
+            {
+                const Val term = times(a[k], emit(UCR_OP_EXTRACT, 1, {column}, k));
+                sum = k == 0 ? term : plus(sum, term);
+            }
+            out.push_back(sum);
+        }
+        return out;
+    };
+    if (cat == "add" || cat == "subtract" || cat == "multiply" || cat == "divide")
+    {
+        const Val a = in("in1"), b = in("in2");
+        if (!a.isMatrix() || !b.valid || !(varies(a) || varies(b)))
+            return false;
+        const std::vector<Val> left = columnsOf(a);
+        if (b.isMatrix() && cat == "multiply")
+            return made(product(columnsOf(b), left));  // as mx_matrix_mul(in2, in1)
+        if (b.isMatrix() && cat == "divide")
+        {
+            std::vector<Val> rows;
+            inverse(columnsOf(b), &rows);
+            return made(product(turned(rows), left));
+        }
+        const uint32_t op = cat == "add" ? UCR_OP_ADD : cat == "subtract" ? UCR_OP_SUB : cat == "multiply" ? UCR_OP_MUL : UCR_OP_DIV;
+        const std::vector<Val> right = b.isMatrix() ? columnsOf(b) : std::vector<Val>(size_t(n), broadcast(b, n));
+        std::vector<Val> columns;
+        for (size_t c = 0; c < size_t(n); ++c)
+            columns.push_back(emit(op, n, {left[c], right[c]}));
+        return made(columns);
+    }
+    if (cat == "transpose" || cat == "invertmatrix")
+    {
+        const Val a = in("in");
+        if (!varies(a))
+            return false;
+        if (cat == "transpose")
+            return made(turned(a.columns));
+        std::vector<Val> rows;
+        inverse(a.columns, &rows);
+        return made(turned(rows));
+    }
+    if (cat == "creatematrix")
+    {
+        std::vector<Val> columns;
+        bool some = false;
+        for (int c = 0; c < n; ++c)
+        {
+            const Val column = in("in" + std::to_string(c + 1));
+            if (!column.valid || column.width < 3)
+                return false;
+            some = some || varies(column);
+            columns.push_back(column);
+            if (n == 4 && column.width == 3)
+                columns.back() = emit(UCR_OP_COMBINE, 4, {emit(UCR_OP_EXTRACT, 1, {column}, 0), emit(UCR_OP_EXTRACT, 1, {column}, 1),
+                                                          emit(UCR_OP_EXTRACT, 1, {column}, 2), Val::scalar(c == 3 ? 1.0f : 0.0f)});
+        }
+        return some && made(columns);
+    }
+    if (cat == "ifgreater" || cat == "ifgreatereq" || cat == "ifequal")
+    {
+        const Val v1 = in("value1"), v2 = in("value2"), a = in("in1"), b = in("in2");
+        if (!a.isMatrix() || !b.isMatrix() || !v1.valid || !v2.valid || !(varies(v1) || varies(v2) || varies(a) || varies(b)))
+            return false;
+        const uint32_t op = cat == "ifgreater" ? UCR_OP_SELECT_GT : cat == "ifgreatereq" ? UCR_OP_SELECT_GE : UCR_OP_SELECT_EQ;
+        const Val take = emit(op, 1, {v1, v2, Val::scalar(1.0f), Val::scalar(0.0f)});
+        if (take.isConst)
+        {
+            *result = take.c[0] != 0.0f ? a : b;
+            return true;
+        }
+        const std::vector<Val> yes = columnsOf(a), no = columnsOf(b);
+        std::vector<Val> columns;
+        for (size_t c = 0; c < size_t(n); ++c)
+            columns.push_back(emit(op, n, {v1, v2, yes[c], no[c]}));
+        return made(columns);
+    }
+    return false;
+}
+
 bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& output,
                          const InputFn& in, Val* result)
 {
@@ -1007,6 +1191,10 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
             return res;
         };
 
+        // Of what varies by the columns; what is constant stays exact to the last digit below.
+        Val varying;
+        if (varyingMatrix(cat, n, in, &varying))
+            return out(varying);
         if (cat == "constant")
             return out(in("value"));
         if (cat == "dot")
@@ -1117,14 +1305,17 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
     if (cat == "transformmatrix" || cat == "determinant")
     {
         const Val m = in(cat == "determinant" ? "in" : "mat");
-        if (m.matrix.empty())
+        if (!m.isMatrix())
         {
-            warn(def->getName() + " needs a constant matrix");
+            warn(def->getName() + " has no matrix");
             return out(Val());
         }
-        const int n = m.matrix.size() == 9 ? 3 : 4;
+        const std::vector<Val> columns = columnsOf(m);
+        const int n = int(columns.size());
         if (cat == "determinant")
         {
+            if (m.matrix.empty())
+                return out(inverse(columns, nullptr));
             const std::vector<float>& a = m.matrix;
             auto det3 = [&](int r0, int r1, int r2, int c0, int c1, int c2) {
                 auto at = [&](int row, int col) { return a[col * n + row]; };
@@ -1150,10 +1341,7 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         Val sum;
         for (int j = 0; j < n; ++j)
         {
-            float column[4] = {0, 0, 0, 0};
-            for (int i = 0; i < n; ++i)
-                column[i] = m.matrix[j * n + i];
-            Val c = Val::constant(n, column);
+            const Val& c = columns[size_t(j)];
             Val term = j < inWidth ? emit(UCR_OP_MUL, n, {broadcast(emit(UCR_OP_EXTRACT, 1, {v}, uint32_t(j)), n), c})
                                    : c;
             sum = j == 0 ? term : emit(UCR_OP_ADD, n, {sum, term});
@@ -1180,6 +1368,14 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
 
     if (isStringType(type) && (cat == "constant" || cat == "dot"))
         return out(in(cat == "constant" ? "value" : "in"));
+    if (isStringType(type) && cat == "geompropvalueuniform")
+    {
+        Val r = in("default");
+        ParamValue value;
+        if (_resources.primvarString(in("geomprop").str, &value) && value.kind == ParamValue::Kind::String)
+            r = Val::string(value.string, value.colorSpace.empty() ? r.colorSpace : value.colorSpace);
+        return out(r);
+    }
     if (w == 0 && cat != "extract" && type != "multioutput")
         return false;  // matrices, shaders: not native
 
@@ -1259,14 +1455,10 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         Val v = in("in");
         const Val index = in("index");
         const uint32_t i = uint32_t(std::max(0.0f, index.c[0]));
-        if (!v.matrix.empty())
+        if (v.isMatrix())
         {
-            const uint32_t n = v.matrix.size() == 9 ? 3u : 4u;
-            const uint32_t col = std::min(i, n - 1u);
-            float elem[4] = {0, 0, 0, 0};
-            for (uint32_t k = 0; k < n; ++k)
-                elem[k] = v.matrix[col * n + k];
-            return out(Val::constant(int(n), elem));
+            const std::vector<Val> columns = columnsOf(v);
+            return out(columns[std::min(size_t(i), columns.size() - 1)]);
         }
         if (v.isConst)
             return out(Val::scalar(v.c[i & 3u]));
@@ -2138,9 +2330,13 @@ void Compilation::surfaceGltfPbr(const InputFn& in,
     else
     {
         Val denom = emit(UCR_OP_MAX, 1, {sheenMax, Val::scalar(1e-6f)});
-        store(UCR_SLOT_FUZZ_WEIGHT, emit(UCR_OP_CLAMP, 1, {sheenMax, Val::scalar(0.0f), Val::scalar(1.0f)}), 1);
+        // Conty and Kulla's, with the square of glTF's roughness, as in the graph of MaterialX's libraries.
+        Val roughness = times(in("sheen_roughness"), in("sheen_roughness"));
+        const Val weight = times(unit(sheenMax), charlieToFuzz(&roughness));
+        store(UCR_SLOT_FUZZ_WEIGHT, weight, 1);
         store(UCR_SLOT_FUZZ_COLOR, emit(UCR_OP_DIV, 3, {sheen, broadcast(denom, 3)}), 3);
-        store(UCR_SLOT_FUZZ_ROUGHNESS, in("sheen_roughness"), 1);
+        store(UCR_SLOT_FUZZ_ROUGHNESS, roughness, 1);
+        store(UCR_SLOT_BASE_COLOR, underFuzz(baseColor, weight, roughness), 3);
     }
 
     // Iridescence -> thin film (glTF thickness is in nm, OpenPBR in micrometers).
@@ -2815,6 +3011,57 @@ void Compilation::roughness(const Val& alphas, Lobe* lobe)
                                   : unit(rest(emit(UCR_OP_DIV, 1, {emit(UCR_OP_MIN, 1, {x, y}), most})));
 }
 
+// The colour with which OpenPBR's diffuse reflects as much light, over all directions, as MaterialX's
+// Oren-Nayar without compensation or its Burley do with this one.
+Val Compilation::diffuseColor(const Val& color, const Val& roughness, bool burley)
+{
+    if (!burley && roughness.isConst && roughness.c[0] <= 0.0f)
+        return color;
+    const Val r = unit(roughness), one = Val::scalar(1.0f);
+    const auto plusTimes = [&](float a, float b, const Val& x) { return plus(Val::scalar(a), times(Val::scalar(b), x)); };
+    Val wanted;
+    if (burley)
+        wanted = plusTimes(0.95295f, 0.11289f, r);  // the mean of mx_burley_diffuse_dir_albedo
+    else
+    {
+        // A + B x of Oren and Nayar, with the mean of what they multiply B by.
+        const Val r2 = times(r, r);
+        const Val a = emit(UCR_OP_DIV, 1, {r2, plus(r2, Val::scalar(0.33f))});
+        const Val b = emit(UCR_OP_DIV, 1, {r2, plus(r2, Val::scalar(0.09f))});
+        wanted = plus(plusTimes(1.0f, -0.5f, a), times(b, Val::scalar(0.45f * 0.214257f)));
+    }
+    // OpenPBR's (Fujii's, with what is scattered more than once) comes to E c / (1 - c (1 - E)).
+    constexpr float kF1 = 0.5f - 2.0f / (3.0f * float(M_PI)), kF2 = 2.0f / 3.0f - 28.0f / (15.0f * float(M_PI));
+    const Val e = emit(UCR_OP_DIV, 1, {plusTimes(1.0f, kF2, r), plusTimes(1.0f, kF1, r)});
+    const Val t = times(color, wanted);
+    return unit(emit(UCR_OP_DIV, 3, {t, plus(e, times(t, emit(UCR_OP_SUB, 1, {one, e})))}));
+}
+
+// Conty and Kulla's sheen as OpenPBR's fuzz, which is Zeltner's: the roughness and the weight with which that
+// reflects about as much at every angle (docs/MATERIALX_COVERAGE_PLAN.md, phase 6). The weight stays within
+// 1, for light not to be made.
+Val Compilation::charlieToFuzz(Val* roughness)
+{
+    const Val log = emit(UCR_OP_LN, 1, {emit(UCR_OP_CLAMP, 1, {*roughness, Val::scalar(0.005f), Val::scalar(1.0f)})});
+    const auto line = [&](float a, float b) { return plus(Val::scalar(a), times(Val::scalar(b), log)); };
+    *roughness = emit(UCR_OP_MAX, 1, {line(0.82f, 0.19f), line(0.703f, 0.0813f)});
+    return emit(UCR_OP_MIN, 1, {line(0.74f, -0.22f), Val::scalar(1.0f)});
+}
+
+// What OpenPBR's fuzz reflects of light from everywhere, over all angles it is seen at.
+Val Compilation::fuzzMean(const Val& roughness)
+{
+    return plus(Val::scalar(0.0163f), times(Val::scalar(0.4638f), emit(UCR_OP_POW, 1, {unit(roughness), Val::scalar(1.9f)})));
+}
+
+// The colour of what is below a sheen. OpenPBR's fuzz takes what it reflects from the light on its way in and
+// on its way out, and MaterialX's layer on its way out alone: the one on its way in is made up for, as far as
+// a colour goes.
+Val Compilation::underFuzz(const Val& color, const Val& weight, const Val& roughness)
+{
+    return unit(emit(UCR_OP_DIV, 3, {color, broadcast(rest(times(unit(weight), fuzzMean(roughness))), 3)}));
+}
+
 // The lobes of one BSDF node, from the top down.
 bool Compilation::lobes(const NetworkNode& node, const InputFn& in, const std::string& cat, std::vector<Lobe>* out)
 {
@@ -2849,6 +3096,11 @@ bool Compilation::lobes(const NetworkNode& node, const InputFn& in, const std::s
         l.kind = Lobe::Kind::Diffuse;
         l.color = color("color");
         l.roughness = in("roughness");
+        // OpenPBR's diffuse makes up for the light a rough surface loses, which these two do not, or not to
+        // the same amount.
+        const Val compensated = in("energy_compensation");
+        if (!(compensated.isConst && compensated.valid && compensated.c[0] != 0.0f))
+            l.color = diffuseColor(l.color, l.roughness, cat == "burley_diffuse_bsdf");
     }
     else if (cat == "translucent_bsdf")
     {
@@ -2867,6 +3119,8 @@ bool Compilation::lobes(const NetworkNode& node, const InputFn& in, const std::s
         l.kind = Lobe::Kind::Sheen;
         l.color = color("color");
         l.roughness = in("roughness");
+        if (in("mode").str != "zeltner")
+            l.weight = times(l.weight, charlieToFuzz(&l.roughness));
     }
     else if (cat == "thin_film_bsdf")
     {
@@ -2990,7 +3244,7 @@ Val Compilation::seenThrough(const Lobe& l)
         reflected = blend(straight, grazing, emit(UCR_OP_POW, 1, {x, l.exponent}));
     }
     else
-        reflected = Val::scalar(l.kind == Lobe::Kind::Sheen ? 0.1f : 0.0f);
+        reflected = l.kind == Lobe::Kind::Sheen ? fuzzMean(l.roughness) : Val::scalar(0.0f);
     return unit(rest(times(reflected, l.weight)));
 }
 
@@ -3101,6 +3355,7 @@ void Compilation::place(const std::vector<Lobe>& stack, const Weight& weight, st
             s.set(UCR_SLOT_THIN_FILM_IOR, l.filmIor, 1);
         }
     };
+    const auto below = [&](const Val& color) { return fuzz ? underFuzz(color, fuzz->weight, fuzz->roughness) : color; };
     for (size_t i = 0; i < stack.size(); ++i)
     {
         const Lobe& l = stack[i];
@@ -3163,7 +3418,7 @@ void Compilation::place(const std::vector<Lobe>& stack, const Weight& weight, st
             if (i + 1 < stack.size())
                 return apart(i + 1);  // a Schlick curve over something
             s.set(UCR_SLOT_BASE_WEIGHT, Val::scalar(1.0f), 1);
-            s.set(UCR_SLOT_BASE_COLOR, l.color, 3);
+            s.set(UCR_SLOT_BASE_COLOR, below(l.color), 3);
             s.set(UCR_SLOT_BASE_METALNESS, Val::scalar(1.0f), 1);
             s.set(UCR_SLOT_SPECULAR_WEIGHT, l.weight, 1);
             s.set(UCR_SLOT_SPECULAR_COLOR, l.edge, 3);
@@ -3183,13 +3438,13 @@ void Compilation::place(const std::vector<Lobe>& stack, const Weight& weight, st
             break;
         case Kind::Diffuse:
             s.set(UCR_SLOT_BASE_WEIGHT, l.weight, 1);
-            s.set(UCR_SLOT_BASE_COLOR, l.color, 3);
+            s.set(UCR_SLOT_BASE_COLOR, below(l.color), 3);
             s.set(UCR_SLOT_BASE_DIFFUSE_ROUGHNESS, l.roughness, 1);
             break;
         case Kind::Subsurface:
         case Kind::Translucent:
             s.set(UCR_SLOT_SUBSURFACE_WEIGHT, l.weight, 1);
-            s.set(UCR_SLOT_SUBSURFACE_COLOR, l.color, 3);
+            s.set(UCR_SLOT_SUBSURFACE_COLOR, below(l.color), 3);
             s.set(UCR_SLOT_SUBSURFACE_RADIUS_SCALE, l.radius, 3);
             // Thin walls make a diffuse lobe of what scatters inside, and all forward is all through.
             s.set(UCR_SLOT_SUBSURFACE_SCATTER_ANISOTROPY,

@@ -4,8 +4,8 @@ What it takes to render every MaterialX node a USD material can hold: which ones
 something today, how each gets there, and in which order. Written 2026-12-30 against commit fd6489e and the
 MaterialX 1.39.5 libraries of OpenUSD 26.11.
 
-**Built so far:** phases 0 to 4. What the phases found is written with them below, and `docs/ARCHITECTURE.md`
-§8 says how it works now.
+**Built:** all phases. Every nodedef of the libraries compiles. What the phases found is written with them below,
+and `docs/ARCHITECTURE.md` §8 says how it works now.
 
 **How the gaps were found**
 
@@ -289,7 +289,17 @@ hand.
 
 **Done when** both groups are off the list.
 
-### Phase 6: MaterialX's own lobes (L, to be decided)
+**Built.** What came up:
+
+- All 49 nodedefs of matrices work with columns, those that compare and `switch` too. The inverse is by cross
+  products, which is some 80 instructions for a 4x4 one. `material_tests` holds each to what constant matrices
+  give.
+- A material is compiled once for each set of values its prims have, displacements and volumes too. An edit of
+  such a material reads the scene again, where another one's is patched. `tests/primvar_string_test.cpp` has
+  pictures, displacements and edits.
+- Primvars of an instancer's instances are not asked for strings, only those of the prim.
+
+### Phase 6: MaterialX's own lobes (decided: no new lobes)
 
 After phase 5 every node renders. What is left are formulas that OpenPBR does not have:
 
@@ -300,8 +310,34 @@ After phase 5 every node renders. What is left are formulas that OpenPBR does no
 They would be a third kind of closure beside OpenPBR and hair: one lobe with these formulas, as a child of a
 composite. That is new code to evaluate and sample, on three backends, behind a feature.
 
-**The decision** comes after phase 3, from numbers: how far each is from MaterialX (§4). I would build the sheen
-if it is visibly different, and leave the rest documented.
+**Measured** (white of 0.8, light from everywhere, over the angles it is seen at), as they were:
+
+| Lobe | Roughness | Off, of its light | What was seen |
+|---|---|---|---|
+| Conty-Kulla sheen | 0.1 / 0.3 / 0.6 / 1 | 98 / 83 / 41 / 70% | At 0.1 there was none. At 1 there was twice as much |
+| Oren-Nayar, not compensated | 0.3 / 0.6 / 1 | 8 / 23 / 44% | Too bright |
+| Burley | 0 / 0.3 / 1 | 13 / 11 / 30% | Too dark at low angles where rough |
+
+The sheen was visibly wrong, but not for want of a formula: Zeltner's sheen, which is OpenPBR's fuzz, has the
+reflectance of Conty and Kulla's at another roughness and weight.
+
+**Decided:** no lobe in the kernels. The compiler gives OpenPBR's lobes the parameters with which they reflect as
+much light.
+
+- **Sheen** (`charlieToFuzz`): a line in the logarithm of the roughness, and one for the weight. From a roughness
+  of 0.3 on, the reflectance is within 0.025 at angles up to 73 degrees. Below 0.2 it is too weak at the very
+  edge and too strong in the middle: the weight stops at 1, or a surface would make light.
+- **Diffuse** (`diffuseColor`): the colour that gives the same light over all angles, within 0.01.
+- **Below a sheen** (`underFuzz`): OpenPBR's fuzz takes its share of the base's light on its way in too, a fifth of
+  it for the default sheen. The colour below makes up for that. It cannot for a metal that reflects nearly all
+  there is, which stays up to 0.17 darker.
+- **glTF's sheen** takes the same way, with its roughness squared as in its graph.
+- `closure_sum_test` holds all of this to MaterialX's formulas.
+
+**What stays different** is how the reflected light is spread over directions. Under one small light the sheen is
+off by 37% of its own light at a roughness of 0.3 (it was 83%) and by 17% at 1. Oren-Nayar at a roughness of 1 is
+off by 21%, Burley by 11 to 31%, as it was. A lobe of its own would remove that. It would cost a second surface at
+each hit, and its noise, for every cloth. Schlick's curve is fitted at both ends and at 82 degrees (phase 3).
 
 ### Order
 
@@ -326,7 +362,11 @@ If it has to work sooner, steps 1 to 3 of phase 2 can come right after phase 0: 
 | CPU, Metal and OptiX | `parity_test` gets a scene of composites | 2 |
 
 `shader_ops.mtlx` of that suite is the case that started this: two surfaces mixed, with opacity and with
-emission. Its materials sit in a node graph, where USD finds no Material, so our copy is a USD file.
+emission. Its materials sit in a node graph, where USD finds no Material, so our copy is a USD file:
+`tests/scenes/m6_closures.usda`, which `parity_test` renders on every backend and against a golden image.
+
+**Against MaterialX** the lobes are held to its formulas, written again in `closure_sum_test`, and not to the MSL
+it generates.
 
 ## 5. What it costs
 
