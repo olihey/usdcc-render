@@ -5,7 +5,9 @@
 //    those shapes' normals, closed where texture coordinates or normals have seams;
 //  - an edited displacement gives what a fresh scene does, and other edits leave the shape;
 //  - a displaced mesh that deforms while the timeline plays, whose cut and displacement a viewport
-//    keeps, is in every frame the one a fresh viewport shows, and a final frame's knows nothing of it.
+//    keeps, is in every frame the one a fresh viewport shows, and a final frame's knows nothing of it;
+//  - primvars of colours are in the rendering colour space, also where a mesh is displaced by one and
+//    while it deforms.
 #include "surfaces.h"
 
 #include <pxr/base/tf/fileUtils.h>
@@ -220,6 +222,57 @@ void raiseByPosition(const UsdStageRefPtr& stage, const char* prim)
     UsdShadeMaterialBindingAPI::Apply(stage->GetPrimAtPath(SdfPath(prim))).Bind(material);
 }
 
+// A plane with a colour of ACEScg for each point, its red rising with x. Binds a MaterialX material that
+// raises points by the red and has the colour as the surface's.
+UsdStageRefPtr raisedByColor()
+{
+    UsdStageRefPtr stage = grid(8, 1.5f);
+    const UsdGeomMesh mesh(stage->GetPrimAtPath(SdfPath("/Grid")));
+    VtVec3fArray points, colors;
+    mesh.GetPointsAttr().Get(&points);
+    for (const GfVec3f& p : points)
+        colors.push_back(GfVec3f(0.5f + 0.25f * p[0], 0.1f, 0.3f));
+    const UsdGeomPrimvar tint = UsdGeomPrimvarsAPI(mesh.GetPrim())
+                                    .CreatePrimvar(TfToken("tint"), SdfValueTypeNames->Color3fArray, UsdGeomTokens->vertex);
+    tint.Set(colors);
+    tint.GetAttr().SetColorSpace(TfToken("lin_ap1_scene"));
+
+    const TfToken mtlx("mtlx"), out("out");
+    const auto node = [&](const char* name, const char* id) {
+        UsdShadeShader shader = UsdShadeShader::Define(stage, SdfPath(std::string("/Tint/") + name));
+        shader.CreateIdAttr().Set(TfToken(id));
+        return shader;
+    };
+    UsdShadeMaterial material = UsdShadeMaterial::Define(stage, SdfPath("/Tint"));
+    UsdShadeShader color = node("Color", "ND_geompropvalue_color3"), vector = node("Vector", "ND_convert_color3_vector3"),
+                   red = node("Red", "ND_dotproduct_vector3"), raise = node("Displacement", "ND_displacement_float"),
+                   surface = node("Surface", "ND_standard_surface_surfaceshader");
+    color.CreateInput(TfToken("geomprop"), SdfValueTypeNames->String).Set(std::string("tint"));
+    const UsdShadeOutput value = color.CreateOutput(out, SdfValueTypeNames->Color3f);
+    vector.CreateInput(TfToken("in"), SdfValueTypeNames->Color3f).ConnectToSource(value);
+    red.CreateInput(TfToken("in1"), SdfValueTypeNames->Vector3f)
+        .ConnectToSource(vector.CreateOutput(out, SdfValueTypeNames->Vector3f));
+    red.CreateInput(TfToken("in2"), SdfValueTypeNames->Vector3f).Set(GfVec3f(0.5f, 0.0f, 0.0f));
+    raise.CreateInput(TfToken("displacement"), SdfValueTypeNames->Float)
+        .ConnectToSource(red.CreateOutput(out, SdfValueTypeNames->Float));
+    surface.CreateInput(TfToken("base_color"), SdfValueTypeNames->Color3f).ConnectToSource(value);
+    material.CreateDisplacementOutput(mtlx).ConnectToSource(raise.CreateOutput(out, SdfValueTypeNames->Token));
+    material.CreateSurfaceOutput(mtlx).ConnectToSource(surface.CreateOutput(out, SdfValueTypeNames->Token));
+    UsdShadeMaterialBindingAPI::Apply(mesh.GetPrim()).Bind(material);
+    return stage;
+}
+
+// The mean colour of the pixels a frame covers.
+GfVec3d meanColor(const Frame& frame)
+{
+    GfVec3d sum(0.0);
+    const std::vector<size_t> pixels = inside(frame);
+    for (const size_t p : pixels)
+        for (size_t c = 0; c < 3; ++c)
+            sum[c] += frame.at("color")[p * 4 + c];
+    return sum / double(std::max<size_t>(pixels.size(), 1));
+}
+
 // Plays a stage to a frame and compares it with a viewport that shows this frame first.
 void played(const std::function<UsdStageRefPtr()>& stage, int last, double position, double normal, const std::string& what,
             const std::function<void(Viewport&)>& change = {})
@@ -394,6 +447,29 @@ int main()
             return animate(stage, "/Grid", 3, [](GfVec3f p, float t) { return p + GfVec3f(0.15f * t, 0.0f, 0.0f); });
         };
         played(positioned, 3, 1e-3, 1e-3, "one displaced by where its points are");
+        {
+            // One displaced by a primvar of colours, which are converted before that, and shaded with it.
+            const auto tinted = [] {
+                return animate(raisedByColor(), "/Grid", 3, [](GfVec3f p, float t) { return p + GfVec3f(0.05f * t, 0.0f, 0.0f); });
+            };
+            played(tinted, 3, 1e-3, 1e-3, "one displaced by colours of ACEScg");
+            Viewport playing(tinted()), fresh(tinted());
+            for (int t = 0; t < 3; ++t)
+                playing.at(0, UsdTimeCode(t));
+            const GfVec3d a = meanColor(playing.at(0, UsdTimeCode(3))), b = meanColor(fresh.at(0, UsdTimeCode(3)));
+            check((a - b).GetLength() < 2e-3, "and it keeps its colour: " + std::to_string((a - b).GetLength()) + " off");
+            // Rendered in ACEScg the red is what the primvar has, in linear Rec.709 it is larger: a plane that
+            // is raised further, by what the published matrix makes of it.
+            Viewport asAuthored(raisedByColor()), converted(raisedByColor());
+            asAuthored.set("ucr:renderingColorSpace", VtValue(std::string("lin_ap1_scene")));
+            const auto height = [](const Frame& frame) {
+                const size_t p = (kSize / 2) * kSize + kSize / 2;
+                const float* e = &frame.at("Peye")[p * 4];
+                return std::sqrt(double(e[0]) * e[0] + double(e[1]) * e[1] + double(e[2]) * e[2]);
+            };
+            const double raised = height(converted.at(0)), less = height(asAuthored.at(0));
+            check(less - raised > 0.02, "in linear Rec.709 the red raises it further: " + std::to_string(less - raised));
+        }
         {
             // One half gets four times as long: with the cut of the first frame its waves would be too
             // coarse there, so it is cut anew.

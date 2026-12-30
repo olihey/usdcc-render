@@ -194,6 +194,8 @@ private:
     void _SetMotion(SdfPath const& path, uint32_t first, uint32_t count);
     // What is done to a mesh besides reading it.
     struct Recipe;
+    // Of a prim that is neither refined nor in parts: what its colours are converted to.
+    Recipe _PlainRecipe() const;
     Recipe _Recipe(SdfPath const& path, HdSceneIndexPrim const& prim);
     // Whether another view or places want any mesh refined otherwise than it is.
     bool _RefinesOtherwise();
@@ -366,6 +368,14 @@ private:
         float meanLuminance = 0.0f;  // over the sphere
     };
     std::unordered_map<std::string, DomeMap> _domeMaps;
+    // The mean luminance of the textures of rect lights, by the image it is of.
+    struct TextureMean
+    {
+        std::shared_ptr<const ucr::TextureImage> image;
+        float luminance = 1.0f;
+    };
+    std::unordered_map<std::string, TextureMean> _textureMeans;
+    float _TextureMean(std::string const& key, std::shared_ptr<const ucr::TextureImage> const& image);
     const DomeMap& _DomeMap(std::string const& key, std::shared_ptr<const ucr::TextureImage> const& image);
     static void _BuildLightTree(ucr::SceneDesc* scene);
 };

@@ -197,6 +197,15 @@ without USD.
    its own colour and opacity, those of the same colour the same one. What the prim says itself goes
    before what its instancer says, and the innermost instancer before those around it. An instancer
    whose colours are edited has the scene read again. `display_color_test` checks it.
+   **Colour spaces.** A primvar whose role is colour is in the colour space it says, or its prim, or
+   the nearest prim above that says one (`UsdColorSpaceAPI`; `HdPrimvarSchema` has it since 26.03),
+   and in linear Rec.709 where none does (`PrimvarColorSpace`). Display colours are converted to the
+   rendering colour space where they are read, for a prim, an instancer's instances and a volume
+   without a material. Every other primvar of colours is converted in the geometry once it is made
+   and before it is displaced (`PrimvarsToWorking`), also in what a viewport keeps of a mesh that
+   deforms (`MakeDeformer`), so a surface or a displacement that reads one has it as the display
+   material does; what the rendering colour space cannot hold is cut at 0. A geometry's key has the colour spaces of its
+   primvars and the rendering colour space, and a change of the latter makes all geometry again.
 8. **Mesh lights.** A mesh with UsdLux's `MeshLightAPI` stays a mesh, and what it emits is in the
    material of each of its instances (`_LightMaterial`): its radiance is the light's colour, intensity and
    exposure, over the mesh's area in the scene where it is normalized. Hydra has the light's inputs as
@@ -743,6 +752,27 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   `inputs:specular` scale a light's part in the diffuse lobes and in the others, alike where the
   light is sampled and where a BSDF ray reaches it (`UcrLightResponse` keeps the split of the last
   scattering); subsurface scattering counts as diffuse, hair as specular, and volumes ignore both.
+- **Colour spaces of lights.** A light's colour is in the colour space its attribute says, or its
+  prim, or the nearest prim above that says one (`UsdColorSpaceAPI`), and in linear Rec.709 where
+  none does. Hydra has no colour space in a light's data source; it has one for each parameter of
+  the prim's network that ends in a light, which is where `ReadLightColors` takes it from, for light
+  prims and mesh lights alike. `LightEmission` converts the colour to the rendering colour space
+  and cuts at 0 what that cannot hold. The colour of a temperature is one of linear Rec.709
+  whatever the light's colour is in, converted as well, and the two are multiplied in the rendering
+  colour space, as UsdLux says. The textures of domes and rect lights are read in the colour space
+  of `texture:file`, and by the file's own guess (8 bits as sRGB, floats as linear Rec.709) where
+  it says none. With linear Rec.709 as rendering colour space a light that says nothing is as it
+  was.
+- **A rect light's texture** (`texture:file`) scales its radiance at each point of it
+  (`ucr_light_texture`), where the light is sampled and where a ray passes it. The image's first
+  texel, its top left one, is at the light's (+X, +Y) and its last at (−X, −Y), as UsdLux says of a
+  texture file's min and max coordinates: it reads from where the light shines to, with the
+  light's +Y up. RenderMan 28 renders it so; hdEmbree 26.11 has it mirrored in X. The texture is
+  one of the scene's, read at its finest level; a light flagged `UCR_LIGHT_TEXTURED` counts with
+  shaping among a scene's features, so scenes without either have no code for it. The light is
+  sampled as one without a texture is, and weighed among lights by the texture's mean. `normalize`
+  divides by the light's area, not by what the texture leaves of it. Camera rays do not see it, as
+  they see no light.
 - **Dome**: a lat-long texture (OpenEXR convention, +Y up; `poleAxis` is not read), importance
   sampled through a map of at most 1024×512 texels of luminance × cos(latitude) laid out along
   a generalised Hilbert curve, so one random number walks it in order and the next jitters in
@@ -1065,7 +1095,8 @@ Not built: motion vectors as an AOV, deep output, and Cryptomatte's manifest as 
   wants. usdcc currently assumes lin_rec709 (usdcc `COLOR_MANAGEMENT.md`), so we agree on it with
   usdcc before changing the default.
 - **Inputs**: colour spaces come through `UsdColorSpaceAPI` (resolved per attribute, prim,
-  ancestors) and reach Hydra as `colorSpace` on material parameters and primvars. Textures are
+  ancestors) and reach Hydra as `colorSpace` on material parameters and primvars (§4.2); a light's are
+  on the parameters of its network (§7.2). Textures are
   converted once into the working space at load (OIIO/OCIO), cached per (file, colour space);
   constants with `GfColorSpace`.
 - **Outputs**: AOVs stay scene-linear. The host applies display and view (`HdxColorCorrectionTask`
