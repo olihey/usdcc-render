@@ -377,8 +377,23 @@ it generates.
 | Noise | None | That of picking. The merges of §2.3 keep it from the common cases |
 | The kernel for every scene | The code is in it | The same |
 
-**Measured in phase 2, before merging:** `tools/bench` with the scenes there are. The bar is no difference
-beyond the noise and the same images bit for bit without composites, and a new scene for the cost with them.
+**Measured** after phase 6 (Metal, M5 Pro, 1920 x 1080, best sample time, old and new builds in turn):
+
+| Scene | Before | After |
+|---|---|---|
+| `room` | 13.21 ms | 13.23 ms |
+| `materials` | 26.7 ms | 27.0 ms |
+| `glass` | 48.6 ms | 48.1 ms |
+| `patterns` | 34.8 ms | 33.9 ms |
+
+- **Without composites** the images of six scenes of `tests/scenes` are the same bit for bit, and so are the
+  times within the noise. A virtual machine was running beside them, so differences below 3% say nothing; `room`,
+  which had 12 runs of each build, is the surest. `tools/bench/run.py` refuses a machine that busy and has yet to
+  be run.
+- **With them:** `m6_closures.usda` takes 16.5 ms, and 15.8 ms with one surface in the place of two on its three
+  panels.
+- **Not measured:** the noise that picking adds to the guides of the denoised viewport, and anything on OptiX,
+  whose part was written on a machine that can neither build nor run it.
 
 ## 6. What not to build
 
