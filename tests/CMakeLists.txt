@@ -55,6 +55,23 @@ add_test(NAME material_tests
 ucr_test_env(material_tests NO_PLUGIN)
 set_target_properties(material_tests PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# What of MaterialX the compiler supports: every nodedef, every input of a shader or closure, and every
+# pair of BSDFs, against lists of the known gaps.
+add_executable(material_coverage_test material_coverage_test.cpp)
+target_link_libraries(material_coverage_test PRIVATE ucr_material)
+add_test(NAME material_coverage_test
+         COMMAND material_coverage_test "${UCR_PXR_ROOT}/libraries")
+ucr_test_env(material_coverage_test NO_PLUGIN)
+set_target_properties(material_coverage_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# Mixes, sums and layers of closures scatter what MaterialX says.
+add_executable(closure_sum_test closure_sum_test.cpp)
+target_link_libraries(closure_sum_test PRIVATE ucr_material ucr_kernel)
+add_test(NAME closure_sum_test
+         COMMAND closure_sum_test "${UCR_PXR_ROOT}/libraries")
+ucr_test_env(closure_sum_test NO_PLUGIN)
+set_target_properties(closure_sum_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # Render stats (progress) and adaptive sampling, through UsdImagingGL with the built plugin.
 add_executable(render_stats_test render_stats_test.cpp)
 target_link_libraries(render_stats_test PRIVATE usdImagingGL usd)
@@ -85,6 +102,22 @@ add_executable(medium_test medium_test.cpp)
 target_link_libraries(medium_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade)
 add_dependencies(medium_test hdUcr)
 set_target_properties(medium_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# Materials of more than one surface: mixes, a furnace, their light, and edits.
+add_executable(composite_test composite_test.cpp)
+target_link_libraries(composite_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade)
+add_dependencies(composite_test hdUcr)
+set_target_properties(composite_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
+# Emission by angle: cones, Fresnel curves and measured profiles against values worked out by hand.
+add_executable(edf_test edf_test.cpp)
+target_link_libraries(edf_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade)
+add_dependencies(edf_test hdUcr)
+set_target_properties(edf_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+add_executable(primvar_string_test primvar_string_test.cpp)
+target_link_libraries(primvar_string_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade hio)
+add_dependencies(primvar_string_test hdUcr)
+set_target_properties(primvar_string_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 # Interactive latencies against the budgets of docs/ARCHITECTURE.md §11.
 add_executable(latency_test latency_test.cpp)
@@ -384,8 +417,11 @@ add_test(NAME bsdf_test COMMAND bsdf_test)
 add_test(NAME shading_env_test COMMAND shading_env_test)
 add_test(NAME lookdev_test COMMAND lookdev_test)
 add_test(NAME medium_test COMMAND medium_test)
+add_test(NAME composite_test COMMAND composite_test)
+add_test(NAME edf_test COMMAND edf_test)
+add_test(NAME primvar_string_test COMMAND primvar_string_test)
 set(_auto_tests render_pass_test exr_test aov_test mesh_sharing_test subdivision_test displacement_test face_groups_test curves_test
-    shapes_test display_color_test exposure_test motion_test dof_test bsdf_test shading_env_test lookdev_test medium_test)
+    shapes_test display_color_test exposure_test motion_test dof_test bsdf_test shading_env_test lookdev_test medium_test composite_test edf_test primvar_string_test)
 if(TARGET volume_test)
     add_test(NAME volume_test COMMAND volume_test)
     list(APPEND _auto_tests volume_test)
@@ -449,10 +485,13 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
     add_test(NAME cpu_shading_env_test COMMAND shading_env_test)
     add_test(NAME cpu_lookdev_test COMMAND lookdev_test)
     add_test(NAME cpu_medium_test COMMAND medium_test)
+    add_test(NAME cpu_composite_test COMMAND composite_test)
+    add_test(NAME cpu_edf_test COMMAND edf_test)
+    add_test(NAME cpu_primvar_string_test COMMAND primvar_string_test)
     # A change shown in blocks of pixels, at a size that is no whole number of them.
     add_test(NAME cpu_interactive_blocks_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --blocks --size 322x182)
-    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_shapes_test cpu_display_color_test cpu_exposure_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test cpu_interactive_blocks_test)
+    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_shapes_test cpu_display_color_test cpu_exposure_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test cpu_composite_test cpu_edf_test cpu_primvar_string_test cpu_interactive_blocks_test)
     if(TARGET volume_test)
         add_test(NAME cpu_volume_test COMMAND volume_test)
         list(APPEND _cpu_tests cpu_volume_test)
@@ -585,13 +624,16 @@ if(UCR_ENABLE_OPTIX)
     add_test(NAME optix_shading_env_test COMMAND shading_env_test)
     add_test(NAME optix_lookdev_test COMMAND lookdev_test)
     add_test(NAME optix_medium_test COMMAND medium_test)
+    add_test(NAME optix_composite_test COMMAND composite_test)
+    add_test(NAME optix_edf_test COMMAND edf_test)
+    add_test(NAME optix_primvar_string_test COMMAND primvar_string_test)
     add_test(NAME optix_exr_test COMMAND exr_test $<TARGET_FILE:ucr> "${_scenes}/m5_products.usda")
     add_test(NAME optix_mesh_sharing_test COMMAND mesh_sharing_test)
     add_test(NAME optix_subdivision_test COMMAND subdivision_test)
     add_test(NAME optix_displacement_test COMMAND displacement_test)
     add_test(NAME optix_face_groups_test COMMAND face_groups_test)
     set(_optix_tests optix_render_pass_test optix_curves_test optix_shapes_test optix_motion_test optix_dof_test optix_light_test optix_aov_test
-        optix_bsdf_test optix_shading_env_test optix_lookdev_test optix_medium_test optix_exr_test optix_mesh_sharing_test
+        optix_bsdf_test optix_shading_env_test optix_lookdev_test optix_medium_test optix_composite_test optix_edf_test optix_primvar_string_test optix_exr_test optix_mesh_sharing_test
         optix_subdivision_test optix_displacement_test optix_face_groups_test)
     if(TARGET volume_test)
         add_test(NAME optix_volume_test COMMAND volume_test)

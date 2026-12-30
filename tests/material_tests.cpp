@@ -536,10 +536,10 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         diff.inputs["weight"].value = floats({0.9f});
         diff.inputs["color"].value = floats({0.2f, 0.5f, 0.7f});
         diff.inputs["roughness"].value = floats({0.3f});
+        diff.inputs["energy_compensation"].value = floats({1.0f});  // which OpenPBR's has
 
         auto& spec = net.nodes["spec"];
         spec.nodeDef = "ND_dielectric_bsdf";
-        spec.inputs["weight"].value = floats({0.8f});
         spec.inputs["tint"].value = floats({1.0f, 0.9f, 0.8f});
         spec.inputs["ior"].value = floats({1.6f});
         spec.inputs["roughness"].value = floats({0.09f, 0.09f});
@@ -565,7 +565,7 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         checkBool("bsdf_closure_ok", ok && mat.warnings.empty());
         checkNear("bsdf_base_w", mat.slots[UCR_SLOT_BASE_WEIGHT], 0.9f);
         checkNear("bsdf_base_g", mat.slots[UCR_SLOT_BASE_COLOR + 1], 0.5f);
-        checkNear("bsdf_spec_w", mat.slots[UCR_SLOT_SPECULAR_WEIGHT], 0.8f);
+        checkNear("bsdf_spec_w", mat.slots[UCR_SLOT_SPECULAR_WEIGHT], 1.0f);
         checkNear("bsdf_spec_r", mat.slots[UCR_SLOT_SPECULAR_ROUGHNESS], 0.3f);  // sqrt(0.09)
         checkNear("bsdf_spec_ior", mat.slots[UCR_SLOT_SPECULAR_IOR], 1.6f);
         checkNear("bsdf_emit_r", mat.slots[UCR_SLOT_EMISSION_COLOR + 0], 0.5f);
@@ -579,7 +579,7 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
             float weight, color;
         };
         const auto sum = [&](const char* name, const char* nodeDef, const char* color, int weightSlot, int colorSlot,
-                             Lobe a, Lobe b, float weight) {
+                             Lobe a, Lobe b) {
             ucr::NetworkDesc net;
             net.surfaceNode = "surf";
             const auto lobe = [&](const char* node, Lobe l) {
@@ -601,22 +601,22 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
             ucr::CompiledMaterial mat;
             checkBool((std::string(name) + "_ok").c_str(), c.compile(net, res, &mat) && mat.warnings.empty());
             const float expected = a.weight * a.color + b.weight * b.color;
-            checkNear((std::string(name) + "_w").c_str(), mat.slots[weightSlot], weight);
+            checkBool((std::string(name) + "_w").c_str(), mat.children.empty() && mat.slots[weightSlot] <= 1.0f);
             checkNear((std::string(name) + "_r").c_str(), mat.slots[weightSlot] * mat.slots[colorSlot], expected);
             checkNear((std::string(name) + "_g").c_str(), mat.slots[weightSlot] * mat.slots[colorSlot + 1],
                       0.5f * expected);
         };
-        const auto diffuse = [&](const char* name, Lobe a, Lobe b, float weight) {
-            sum(name, "ND_oren_nayar_diffuse_bsdf", "color", UCR_SLOT_BASE_WEIGHT, UCR_SLOT_BASE_COLOR, a, b, weight);
+        const auto diffuse = [&](const char* name, Lobe a, Lobe b) {
+            sum(name, "ND_oren_nayar_diffuse_bsdf", "color", UCR_SLOT_BASE_WEIGHT, UCR_SLOT_BASE_COLOR, a, b);
         };
-        const auto specular = [&](const char* name, Lobe a, Lobe b, float weight) {
-            sum(name, "ND_dielectric_bsdf", "tint", UCR_SLOT_SPECULAR_WEIGHT, UCR_SLOT_SPECULAR_COLOR, a, b, weight);
+        const auto specular = [&](const char* name, Lobe a, Lobe b) {
+            sum(name, "ND_dielectric_bsdf", "tint", UCR_SLOT_SPECULAR_WEIGHT, UCR_SLOT_SPECULAR_COLOR, a, b);
         };
-        diffuse("add_halves", {0.5f, 0.4f}, {0.5f, 0.4f}, 1.0f);
-        diffuse("add_two_colors", {0.5f, 0.6f}, {0.25f, 0.2f}, 0.75f);
-        diffuse("add_whole", {1.0f, 0.4f}, {1.0f, 0.3f}, 1.0f);  // the weights pass 1, the light does not
-        diffuse("add_nothing", {0.0f, 0.4f}, {0.0f, 0.4f}, 0.0f);
-        specular("add_specular", {0.5f, 0.8f}, {0.25f, 0.4f}, 0.75f);
+        diffuse("add_halves", {0.5f, 0.4f}, {0.5f, 0.4f});
+        diffuse("add_two_colors", {0.5f, 0.6f}, {0.25f, 0.2f});
+        diffuse("add_whole", {1.0f, 0.4f}, {1.0f, 0.3f});  // the weights pass 1, the light does not
+        diffuse("add_nothing", {0.0f, 0.4f}, {0.0f, 0.4f});
+        specular("add_specular", {0.5f, 0.8f}, {0.25f, 0.4f});
     }
 
     // 7. UsdPreviewSurface explicit opacityMode="transparent" vs default stochastic cut-out.
@@ -964,6 +964,92 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
     }
 }
 
+void near(const char* what, float got, float expected)
+{
+    ++checks;
+    if (std::fabs(got - expected) <= 1e-4f)
+        return;
+    ++failures;
+    std::printf("FAIL %s: got %g, expected %g\n", what, got, expected);
+}
+
+ucr::NetworkInput link(const std::string& node)
+{
+    ucr::NetworkInput in;
+    in.upstreamNode = node;
+    in.upstreamOutput = "out";
+    return in;
+}
+
+// Shaders that pass others on, or mix them (docs/MATERIALX_COVERAGE_PLAN.md, phase 1).
+void shaderNodeTests(const ucr::MaterialCompiler& c)
+{
+    const auto node = [](ucr::NetworkDesc* net, const char* name, const char* nodeDef) -> ucr::NetworkNode& {
+        net->nodes[name].nodeDef = nodeDef;
+        return net->nodes[name];
+    };
+    Resources res;
+    ucr::CompiledMaterial mat;
+    {
+        // 0.25 * 3 * 2 along the normal, and 0.75 * (0.4, 0.8, 1.2).
+        ucr::NetworkDesc net;
+        net.displacementNode = "dot";
+        node(&net, "dot", "ND_dot_displacementshader").inputs["in"] = link("mix");
+        auto& mix = node(&net, "mix", "ND_mix_displacementshader");
+        mix.inputs["fg"] = link("scalar");
+        mix.inputs["bg"] = link("vector");
+        mix.inputs["mix"].value = floats({0.25f});
+        auto& scalar = node(&net, "scalar", "ND_displacement_float");
+        scalar.inputs["displacement"].value = floats({3.0f});
+        scalar.inputs["scale"].value = floats({2.0f});
+        node(&net, "vector", "ND_displacement_vector3").inputs["displacement"].value = floats({0.4f, 0.8f, 1.2f});
+        near("mix of displacements", c.compileDisplacement(net, res, &mat) ? 1.0f : 0.0f, 1.0f);
+        near("mix of displacements, along the tangent", mat.slots[0], 0.3f);
+        near("mix of displacements, along the bitangent", mat.slots[1], 0.6f);
+        near("mix of displacements, along the normal", mat.slots[2], 2.4f);
+    }
+    {
+        ucr::NetworkDesc net;
+        net.volumeNode = "mix";
+        auto& mix = node(&net, "mix", "ND_mix_volumeshader");
+        mix.inputs["fg"] = link("a");
+        mix.inputs["bg"] = link("b");
+        mix.inputs["mix"].value = floats({0.25f});
+        node(&net, "a", "ND_volume").inputs["vdf"] = link("haze");
+        node(&net, "b", "ND_volume").inputs["edf"] = link("glow");
+        auto& haze = node(&net, "haze", "ND_anisotropic_vdf");
+        haze.inputs["scattering"].value = floats({4.0f, 2.0f, 1.0f});
+        haze.inputs["anisotropy"].value = floats({0.5f});
+        node(&net, "glow", "ND_uniform_edf").inputs["color"].value = floats({0.8f, 0.4f, 0.2f});
+        near("mix of volumes", c.compileVolume(net, res, &mat) ? 1.0f : 0.0f, 1.0f);
+        near("mix of volumes, scattering", mat.slots[UCR_VOLUME_SLOT_SCATTERING], 1.0f);
+        near("mix of volumes, anisotropy", mat.slots[UCR_VOLUME_SLOT_ANISOTROPY], 0.5f);
+        near("mix of volumes, emission", mat.slots[UCR_VOLUME_SLOT_EMISSION], 0.6f);
+    }
+    {
+        ucr::NetworkDesc net;
+        net.surfaceNode = "dot";
+        node(&net, "dot", "ND_dot_surfaceshader").inputs["in"] = link("s");
+        node(&net, "s", "ND_convert_color4_surfaceshader").inputs["in"].value = floats({0.7f, 0.5f, 0.3f, 0.4f});
+        near("a colour as a surface", c.compile(net, res, &mat) ? 1.0f : 0.0f, 1.0f);
+        near("a colour as a surface, emission", mat.slots[UCR_SLOT_EMISSION_COLOR], 0.7f);
+        near("a colour as a surface, opacity", mat.slots[UCR_SLOT_GEOMETRY_OPACITY], 0.4f);
+    }
+    {
+        // Lama's roughness is squared before MaterialX's BSDF, which takes alpha: ours is alpha's root.
+        ucr::NetworkDesc net;
+        net.surfaceNode = "s";
+        node(&net, "s", "ND_surface").inputs["bsdf"] = link("metal");
+        auto& metal = node(&net, "metal", "ND_lama_conductor");
+        metal.inputs["reflectivity"].value = floats({0.9f, 0.6f, 0.3f});
+        metal.inputs["roughness"].value = floats({0.4f});
+        near("Lama's conductor", c.compile(net, res, &mat) ? 1.0f : 0.0f, 1.0f);
+        near("Lama's conductor, metalness", mat.slots[UCR_SLOT_BASE_METALNESS], 1.0f);
+        near("Lama's conductor, colour", mat.slots[UCR_SLOT_BASE_COLOR + 1], 0.6f);
+        near("Lama's conductor, roughness", mat.slots[UCR_SLOT_SPECULAR_ROUGHNESS], 0.4f);
+    }
+}
+
 void coverage(const ucr::MaterialCompiler& compiler, const mx::DocumentPtr& library, bool list)
 {
     static const std::set<std::string> skipTypes = {
@@ -1004,6 +1090,137 @@ void coverage(const ucr::MaterialCompiler& compiler, const mx::DocumentPtr& libr
 
 }  // namespace
 
+// Matrices whose columns are primvars give what constant ones do, through every node of matrices.
+void matrixTests(const ucr::MaterialCompiler& c)
+{
+    struct Env
+    {
+        std::vector<std::vector<float>> primvars;
+        bool texture(uint32_t, float, float, uint32_t, uint32_t, float*, float = 0.0f) { return false; }
+        bool primvar(uint32_t id, float* o)
+        {
+            for (size_t k = 0; k < 4; ++k)
+                o[k] = id < primvars.size() && k < primvars[id].size() ? primvars[id][k] : 0.0f;
+            return id < primvars.size();
+        }
+        void position(uint32_t, float* o) { o[0] = o[1] = o[2] = o[3] = 0.0f; }
+        void normal(uint32_t, float* o) { o[0] = o[1] = o[3] = 0.0f, o[2] = 1.0f; }
+        void tangent(uint32_t, float* o) { o[1] = o[2] = o[3] = 0.0f, o[0] = 1.0f; }
+        void bitangent(uint32_t, float* o) { o[0] = o[2] = o[3] = 0.0f, o[1] = 1.0f; }
+        void viewDirection(uint32_t, float* o) { o[0] = o[1] = o[3] = 0.0f, o[2] = -1.0f; }
+        float time() { return 0.0f; }
+        void transform(uint32_t, uint32_t, uint32_t, float*) {}
+    };
+    const std::vector<float> values[2] = {{0.9f, 0.2f, -0.3f, 0.1f, 0.4f, 1.2f, 0.25f, -0.2f, 0.3f, -0.15f, 0.7f, 0.35f, 0.5f, 0.6f, -0.4f, 1.1f},
+                                          {1.3f, -0.4f, 0.2f, 0.3f, 0.1f, 0.8f, 0.6f, 0.2f, -0.5f, 0.3f, 1.5f, -0.1f, 0.2f, 0.7f, 0.4f, 0.9f}};
+    for (const size_t n : {size_t(3), size_t(4)})
+        for (const std::string& what : {"add", "addF", "subtract", "subtractF", "multiply", "divide", "transpose", "invertmatrix", "determinant",
+                                        "ifgreater", "ifgreatereq", "ifequal", "switch", "dot", "extract"})
+        {
+            const std::string type = n == 3 ? "matrix33" : "matrix44", column = n == 3 ? "vector3" : "vector4";
+            // Columns that vary, or a matrix that does not; seen by rows as well, for the last of them.
+            const auto result = [&](bool varying, bool turned) {
+                ucr::NetworkDesc net;
+                Resources res;
+                Env env;
+                const bool scalar = what == "determinant", vector = what == "extract", byFloat = what.back() == 'F';
+                ucr::NetworkNode& node = net.nodes["n"];
+                node.nodeDef = "ND_" + (byFloat ? what.substr(0, what.size() - 1) : what) + "_" + type + (byFloat ? "FA" : "");
+                const bool one = what == "transpose" || what == "invertmatrix" || scalar || what == "dot" || vector;
+                for (int m = 0; m < (one || byFloat ? 1 : 2); ++m)
+                {
+                    const std::string name = "m" + std::to_string(m);
+                    ucr::NetworkInput& in = node.inputs[one ? "in" : "in" + std::to_string(m + 1)];
+                    std::vector<float> all;
+                    ucr::NetworkNode create;
+                    create.nodeDef = "ND_creatematrix_" + column + "_" + type;
+                    for (size_t k = 0; k < n; ++k)
+                    {
+                        const std::vector<float> v(values[m].begin() + long(4 * k), values[m].begin() + long(4 * k + n));
+                        all.insert(all.end(), v.begin(), v.end());
+                        const std::string p = name + "_" + std::to_string(k);
+                        res.primvarId(p);
+                        env.primvars.push_back(v);
+                        net.nodes[p].nodeDef = "ND_geompropvalue_" + column;
+                        net.nodes[p].inputs["geomprop"].value = {ucr::ParamValue::Kind::String, {}, p, {}};
+                        create.inputs["in" + std::to_string(k + 1)] = link(p);
+                    }
+                    if (varying)
+                    {
+                        net.nodes[name] = create;
+                        in = link(name);
+                    }
+                    else
+                    {
+                        in.value.kind = ucr::ParamValue::Kind::Floats;
+                        in.value.floats = all;
+                    }
+                }
+                if (byFloat)
+                    node.inputs["in2"].value = floats({0.35f});
+                if (what.rfind("if", 0) == 0)
+                {
+                    // By something that varies too.
+                    res.primvarId("one");
+                    env.primvars.push_back({1.0f});
+                    if (varying)
+                    {
+                        net.nodes["one"].nodeDef = "ND_geompropvalue_float";
+                        net.nodes["one"].inputs["geomprop"].value = {ucr::ParamValue::Kind::String, {}, "one", {}};
+                        node.inputs["value1"] = link("one");
+                    }
+                    else
+                        node.inputs["value1"].value = floats({1.0f});
+                    node.inputs["value2"].value = floats({what == "ifgreatereq" ? 1.0f : 2.0f});
+                }
+                if (what == "switch")
+                    node.inputs["which"].value = floats({1.0f});
+                if (vector)
+                    node.inputs["index"].value = floats({1.0f});
+                std::string from = "n";
+                if (!scalar && !vector)
+                {
+                    if (turned)
+                    {
+                        net.nodes["turned"].nodeDef = "ND_transpose_" + type;
+                        net.nodes["turned"].inputs["in"] = link(from);
+                        from = "turned";
+                    }
+                    net.nodes["on"].nodeDef = n == 3 ? "ND_transformmatrix_vector3" : "ND_transformmatrix_vector3M4";
+                    net.nodes["on"].inputs["in"].value = floats({0.3f, 0.5f, 0.7f});
+                    net.nodes["on"].inputs["mat"] = link(from);
+                    from = "on";
+                }
+                net.nodes["color"].nodeDef = scalar ? "ND_convert_float_color3" : vector && n == 4 ? "ND_convert_vector4_color4" : "ND_convert_vector3_color3";
+                net.nodes["color"].inputs["in"] = link(from);
+                from = "color";
+                if (vector && n == 4)
+                {
+                    net.nodes["three"].nodeDef = "ND_convert_color4_color3";
+                    net.nodes["three"].inputs["in"] = link(from);
+                    from = "three";
+                }
+                net.surfaceNode = "surface";
+                net.nodes["surface"].nodeDef = "ND_open_pbr_surface_surfaceshader";
+                net.nodes["surface"].inputs["base_color"] = link(from);
+                ucr::CompiledMaterial mat;
+                const bool known = c.compile(net, res, &mat) && mat.warnings.empty() && mat.code.empty() != varying;
+                std::vector<float> slots(mat.slots, mat.slots + UCR_SLOT_STORAGE);
+                if (!mat.code.empty())
+                    ucr_material_run(mat.code.data(), uint32_t(mat.code.size()), mat.constants.data(), slots.data(), env);
+                return std::vector<float>{slots[UCR_SLOT_BASE_COLOR], slots[UCR_SLOT_BASE_COLOR + 1], slots[UCR_SLOT_BASE_COLOR + 2],
+                                          known ? 1.0f : 0.0f};
+            };
+            for (const bool turned : {false, true})
+            {
+                const std::vector<float> varying = result(true, turned), constant = result(false, turned);
+                for (size_t k = 0; k < 4; ++k)
+                    near((what + " of " + type + (turned ? ", transposed, " : ", ") + std::to_string(k)).c_str(), varying[k],
+                         k == 3 ? 1.0f : constant[k]);
+            }
+        }
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2)
@@ -1029,6 +1246,8 @@ int main(int argc, char** argv)
     const ucr::MaterialCompiler compiler(library);
     valueTests(compiler);
     extraCompilerTests(compiler);
+    shaderNodeTests(compiler);
+    matrixTests(compiler);
     coverage(compiler, library, argc > 2 && std::string(argv[2]) == "--list");
     std::printf("values: %d of %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;

@@ -1216,6 +1216,13 @@ bool ReadNetwork(HdMaterialNetworkInterface const& network, TfToken const& termi
             ucr::NetworkInput& input = node.inputs[inputName.GetString()];
             input.upstreamNode = connections[0].upstreamNodeName.GetString();
             input.upstreamOutput = connections[0].upstreamOutputName.GetString();
+            // The colour space of a file whose name comes from another node, where that says none.
+            if (inputName == _tokens->file && input.value.colorSpace.empty())
+                input.value.colorSpace = !sourceColorSpace.empty()            ? sourceColorSpace
+                                         : type.GetString() == "UsdUVTexture" ? "auto"
+                                                                              : "raw";
+            if (inputName == _tokens->file && input.value.colorSpace == _tokens->sRGB)
+                input.value.colorSpace = "srgb_texture";
         }
     }
     return desc->nodes.count(terminalNode) > 0;
@@ -1789,11 +1796,44 @@ size_t ConstantCount(ucr::SceneDesc const& scene, UcrMaterialGpu const& material
     return end - material.constOffset;
 }
 
+// How many places in the scene's materials one takes: a composite's surfaces follow it.
+size_t MaterialCount(UcrMaterialGpu const& material)
+{
+    return (material.flags & UCR_MATERIAL_COMPOSITE) != 0u
+               ? 1 + size_t(material.slots[UCR_COMPOSITE_SLOT_COUNT])
+               : 1;
+}
+
+// A string or file name a prim has in a primvar.
+bool PrimvarString(HdContainerDataSourceHandle const& prim, std::string const& name, ucr::ParamValue* value)
+{
+    if (!prim || name.empty())
+        return false;
+    VtValue held = PrimvarValue(prim, TfToken(name));
+    if (held.IsArrayValued())
+    {
+        if (held.GetArraySize() == 0)
+            return false;
+        if (held.IsHolding<VtArray<SdfAssetPath>>())
+            held = VtValue(held.UncheckedGet<VtArray<SdfAssetPath>>()[0]);
+        else if (held.IsHolding<VtStringArray>())
+            held = VtValue(held.UncheckedGet<VtStringArray>()[0]);
+        else if (held.IsHolding<VtTokenArray>())
+            held = VtValue(held.UncheckedGet<VtTokenArray>()[0]);
+    }
+    *value = ToParam(held);
+    return value->kind == ucr::ParamValue::Kind::String;
+}
+
 class SceneResources final : public ucr::MaterialResources
 {
 public:
-    explicit SceneResources(std::vector<ucr::TextureDesc>* textures)
+    // For the primvars of a prim that hold strings; the names of those asked for go to strings.
+    explicit SceneResources(std::vector<ucr::TextureDesc>* textures, HdContainerDataSourceHandle const& prim = nullptr,
+                            std::set<std::string>* strings = nullptr)
         : _textures(textures)
+        , _prim(prim)
+        , _strings(strings)
     {
     }
     uint32_t textureId(const std::string& path, const std::string& colorSpace) override
@@ -1806,9 +1846,17 @@ public:
         return uint32_t(_textures->size() - 1);
     }
     uint32_t primvarId(const std::string& name) override { return ucr::primvarNameId(name); }
+    bool primvarString(const std::string& name, ucr::ParamValue* value) override
+    {
+        if (_strings)
+            _strings->insert(name);
+        return PrimvarString(_prim, name, value);
+    }
 
 private:
     std::vector<ucr::TextureDesc>* _textures;
+    HdContainerDataSourceHandle _prim;
+    std::set<std::string>* _strings;
 };
 
 // The material a prim is bound to for the first of the purposes it has one for; else any it has.
@@ -2364,36 +2412,57 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
 
     for (const SdfPath& path : _editedMaterials)
     {
+        // What reads strings from primvars is a material for each value its prims have.
+        const auto readsStrings = [&] {
+            const auto strings = _materialStrings.find(path);
+            return strings != _materialStrings.end() && !strings->second.empty();
+        };
+        if (readsStrings())
+            return false;
         // Another displacement is another shape.
-        if (const auto known = _displacements.find(path); known != _displacements.end())
+        if (const auto known = _displacements.find(path.GetString()); known != _displacements.end())
         {
-            const std::shared_ptr<const Displacement> now = _ReadDisplacement(path);
+            const std::shared_ptr<const Displacement> now = _ReadDisplacement(path, nullptr);
             const auto& before = known->second;
             if (bool(now) != bool(before) || (now && (now->hash.a != before->hash.a || now->hash.b != before->hash.b)))
                 return false;
         }
         const auto found = _materialIndices.find(path.GetString());
-        UcrMaterialGpu material = ucr::defaultMaterial();
+        std::vector<UcrMaterialGpu> materials;
         // One that had no network the compiler reads: its prims have materials of their own. So have
         // mesh lights, of every material.
-        if (found == _materialIndices.end() || _lightMaterialPrims.count(path) || !_CompileMaterial(path, &material))
+        if (found == _materialIndices.end() || _lightMaterialPrims.count(path) ||
+            !_CompileMaterial(path, nullptr, &materials) || readsStrings())
             return false;
-        UcrMaterialGpu& old = _building->materials[found->second];
-        emittersChanged = emittersChanged || emissive(old) || emissive(material);
-        // The new program goes where the old one was if it fits, else stays at the end.
-        if (material.codeCount <= old.codeCount &&
-            _building->materialConstants.size() - material.constOffset <= ConstantCount(*_building, old, material.constOffset))
+        // What it was: one material, or a composite and its surfaces. Of another number, it has no place here.
+        UcrMaterialGpu* const old = &_building->materials[found->second];
+        const size_t count = MaterialCount(old[0]);
+        if (materials.size() != count)
+            return false;
+        emittersChanged = emittersChanged || emissive(old[0]) || emissive(materials[0]);
+        // The new programs, which are one after the other, go where the old ones were if they fit, else stay
+        // at the end.
+        auto& code = _building->materialCode;
+        auto& constants = _building->materialConstants;
+        const uint32_t codeAt = materials[0].codeOffset, constAt = materials[0].constOffset;
+        size_t oldCode = 0;
+        for (size_t i = 0; i < count; ++i)
+            oldCode += old[i].codeCount;
+        const size_t oldConstants = old[count - 1].constOffset - old[0].constOffset +
+                                    ConstantCount(*_building, old[count - 1], constAt);
+        if (code.size() - codeAt <= oldCode && constants.size() - constAt <= oldConstants)
         {
-            auto& code = _building->materialCode;
-            auto& constants = _building->materialConstants;
-            std::copy(code.begin() + material.codeOffset, code.end(), code.begin() + old.codeOffset);
-            std::copy(constants.begin() + material.constOffset, constants.end(), constants.begin() + old.constOffset);
-            code.resize(material.codeOffset);
-            constants.resize(material.constOffset);
-            material.codeOffset = old.codeOffset;
-            material.constOffset = old.constOffset;
+            std::copy(code.begin() + codeAt, code.end(), code.begin() + old[0].codeOffset);
+            std::copy(constants.begin() + constAt, constants.end(), constants.begin() + old[0].constOffset);
+            code.resize(codeAt);
+            constants.resize(constAt);
+            for (UcrMaterialGpu& m : materials)
+            {
+                m.codeOffset = m.codeOffset - codeAt + old[0].codeOffset;
+                m.constOffset = m.constOffset - constAt + old[0].constOffset;
+            }
         }
-        old = material;
+        std::copy(materials.begin(), materials.end(), old);
     }
 
     // Lights go with the instancers they are under.
@@ -2867,20 +2936,14 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
 
     // How fine each mesh is to be and what displaces it; one for which that changed is read again.
     _displacements.clear();
+    _materialStrings.clear();
     size_t displaced = 0;
     for (const auto& [path, prim] : prims)
         if (prim.primType == HdPrimTypeTokens->mesh && PrimRenderable(prim.dataSource))
         {
             bool any = false;
             for (const SdfPath& material : _PartMaterials(path, prim))
-            {
-                if (material.IsEmpty())
-                    continue;
-                auto found = _displacements.find(material);
-                if (found == _displacements.end())
-                    found = _displacements.emplace(material, _ReadDisplacement(material)).first;
-                any = any || found->second;
-            }
+                any = _DisplacementOf(material, prim.dataSource) || any;
             displaced += any ? 1 : 0;
         }
     // Without a size on screen displaced meshes share out a number of triangles, in powers of two
@@ -3019,7 +3082,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                 {
                     HdUcrSurfaceLight light = meshLight.light;
                     light.radiance = radiances[placed];
-                    inst.material = _LightMaterial(materialPath, style, light);
+                    inst.material = _LightMaterial(materialPath, prim.dataSource, style, light);
                 }
                 else if (displayed && (color || opacity))
                     inst.material = _DisplayMaterial(style);
@@ -3185,7 +3248,34 @@ void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
             TF_WARN("usdcc Render: texture %s: no UDIM tiles found", texture.path.c_str());
 }
 
-std::shared_ptr<const HdUcrSceneObserver::Displacement> HdUcrSceneObserver::_ReadDisplacement(SdfPath const& materialPath)
+std::string HdUcrSceneObserver::_StringsKey(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim) const
+{
+    std::string key;
+    if (const auto strings = _materialStrings.find(materialPath); strings != _materialStrings.end())
+        for (const std::string& name : strings->second)
+        {
+            ucr::ParamValue value;
+            const bool has = PrimvarString(prim, name, &value);
+            key += TfStringPrintf(" %s%s%zu:%s", name.c_str(), has ? "=" : "!", value.string.size(), value.string.c_str());
+        }
+    return key;
+}
+
+std::shared_ptr<const HdUcrSceneObserver::Displacement>
+HdUcrSceneObserver::_DisplacementOf(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim)
+{
+    if (materialPath.IsEmpty())
+        return nullptr;
+    const std::string name = materialPath.GetString();
+    if (const auto found = _displacements.find(name + _StringsKey(materialPath, prim)); found != _displacements.end())
+        return found->second;
+    const std::shared_ptr<const Displacement> read = _ReadDisplacement(materialPath, prim);
+    // Which strings it reads is known now that it is read.
+    return _displacements[name + _StringsKey(materialPath, prim)] = read;
+}
+
+std::shared_ptr<const HdUcrSceneObserver::Displacement>
+HdUcrSceneObserver::_ReadDisplacement(SdfPath const& materialPath, HdContainerDataSourceHandle const& meshPrim)
 {
     const HdSceneIndexPrim prim = _sceneIndex->GetPrim(materialPath);
     if (!prim.dataSource)
@@ -3200,7 +3290,7 @@ std::shared_ptr<const HdUcrSceneObserver::Displacement> HdUcrSceneObserver::_Rea
     if (!ReadNetwork(interface, HdMaterialTerminalTokens->displacement, &desc, _workingColorSpace))
         return nullptr;
     auto result = std::make_shared<Displacement>();
-    SceneResources resources(&result->textures);
+    SceneResources resources(&result->textures, meshPrim, &_materialStrings[materialPath]);
     const bool moves = Compiler().compileDisplacement(desc, resources, &result->program);
     for (const std::string& warning : result->program.warnings)
         TF_WARN("usdcc Render: %s: %s", materialPath.GetText(), warning.c_str());
@@ -3273,7 +3363,7 @@ void HdUcrSceneObserver::_ReadVolume(HdRenderIndex* renderIndex, SdfPath const& 
     bool compiled = false;
     const SdfPath materialPath = BoundMaterial(prim.dataSource, _materialPurposes);
     std::vector<ucr::TextureDesc> textures;
-    SceneResources resources(&textures);
+    SceneResources resources(&textures, prim.dataSource);
     if (!materialPath.IsEmpty())
     {
         _volumePrims.insert(materialPath);
@@ -3404,18 +3494,13 @@ HdUcrSceneObserver::Recipe HdUcrSceneObserver::_Recipe(SdfPath const& path, HdSc
     const std::vector<SdfPath> materials = _PartMaterials(path, prim);
     for (size_t part = 0; part < materials.size(); ++part)
     {
-        if (materials[part].IsEmpty())
-            continue;
-        auto found = _displacements.find(materials[part]);
-        if (found == _displacements.end())
-            found = _displacements.emplace(materials[part], _ReadDisplacement(materials[part])).first;
-        if (found->second)
+        if (const auto displacement = _DisplacementOf(materials[part], prim.dataSource))
         {
             recipe.displacements.resize(materials.size());
-            recipe.displacements[part] = found->second;
+            recipe.displacements[part] = displacement;
             recipe.displacementHash.Add(int(part));
-            recipe.displacementHash.Add(&found->second->hash.a, sizeof(uint64_t));
-            recipe.displacementHash.Add(&found->second->hash.b, sizeof(uint64_t));
+            recipe.displacementHash.Add(&displacement->hash.a, sizeof(uint64_t));
+            recipe.displacementHash.Add(&displacement->hash.b, sizeof(uint64_t));
         }
     }
     HdUcrRefinement& refinement = recipe.refinement;
@@ -3609,7 +3694,10 @@ void HdUcrSceneObserver::_BuildLightTree(ucr::SceneDesc* scene)
         if ((m.flags & UCR_MATERIAL_EMISSIVE) == 0u || (m.flags & UCR_MATERIAL_VARYING_EMISSION) != 0u ||
             (features & (UCR_FEATURE_COAT_FUZZ | UCR_FEATURE_TRANSLUCENCY)) != 0u)
             continue;
-        const GfVec3f radiance = vec(m.slots + UCR_SLOT_EMISSION_COLOR) * m.slots[UCR_SLOT_EMISSION_LUMINANCE];
+        // As much of it as there is surface: rays pass what is not opaque.
+        const GfVec3f radiance = vec(m.slots + UCR_SLOT_EMISSION_COLOR) *
+                                 (m.slots[UCR_SLOT_EMISSION_LUMINANCE] *
+                                  std::clamp(m.slots[UCR_SLOT_GEOMETRY_OPACITY], 0.0f, 1.0f));
         if (!(Luminance(radiance) > 0.0f))
             continue;
         const ucr::MeshDesc& mesh = *scene->meshes[inst.mesh];
@@ -4098,8 +4186,8 @@ const HdUcrSceneObserver::MeshParts& HdUcrSceneObserver::_Mesh(SdfPath const& pa
     return _meshCache[path] = std::move(meshes);
 }
 
-bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material,
-                                          HdUcrSurfaceLight const& light)
+bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, HdContainerDataSourceHandle const& meshPrim,
+                                          std::vector<UcrMaterialGpu>* materials, HdUcrSurfaceLight const& light)
 {
     const HdSceneIndexPrim prim = _sceneIndex->GetPrim(materialPath);
     if (!prim.dataSource)
@@ -4114,35 +4202,53 @@ bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, UcrMateri
     if (!ReadNetwork(interface, HdMaterialTerminalTokens->surface, &desc, _workingColorSpace))
         return false;
     SetLight(light, &desc);
-    return _CompileNetwork(desc, materialPath.GetString() + LightKey(light), material);
+    return _CompileNetwork(desc, materialPath.GetString() + LightKey(light), materials, meshPrim,
+                           &_materialStrings[materialPath]);
 }
 
 bool HdUcrSceneObserver::_CompileNetwork(ucr::NetworkDesc const& desc, std::string const& name,
-                                         UcrMaterialGpu* material)
+                                         std::vector<UcrMaterialGpu>* materials, HdContainerDataSourceHandle const& prim,
+                                         std::set<std::string>* strings)
 {
     static const bool verbose = TfGetenvBool("UCR_VERBOSE", false);
-    SceneResources resources(&_building->textures);
+    SceneResources resources(&_building->textures, prim, strings);
     ucr::CompiledMaterial compiled;
     const bool ok = Compiler().compile(desc, resources, &compiled);
     for (const std::string& warning : compiled.warnings)
         TF_WARN("usdcc Render: %s: %s", name.c_str(), warning.c_str());
     if (!ok)
         return false;
-    std::copy(compiled.slots, compiled.slots + UCR_SLOT_STORAGE, material->slots);
-    material->flags = compiled.flags;
-    material->codeOffset = uint32_t(_building->materialCode.size());
-    material->codeCount = uint32_t(compiled.code.size());
-    material->constOffset = uint32_t(_building->materialConstants.size());
-    _building->materialCode.insert(_building->materialCode.end(), compiled.code.begin(), compiled.code.end());
-    _building->materialConstants.insert(_building->materialConstants.end(), compiled.constants.begin(),
-                                        compiled.constants.end());
-    if (verbose)
-        TF_STATUS("usdcc Render: material %s: %zu instructions, %zu constants", name.c_str(), compiled.code.size(),
-                  compiled.constants.size());
     static const bool dump = TfGetenvBool("UCR_DUMP_MATERIALS", false);
-    if (dump)
-        std::printf("%s:\n%s", name.c_str(), ucr::disassemble(compiled).c_str());
+    const auto append = [&](ucr::CompiledMaterial const& from, std::string const& called) {
+        UcrMaterialGpu material{};
+        std::copy(from.slots, from.slots + UCR_SLOT_STORAGE, material.slots);
+        material.flags = from.flags;
+        material.codeOffset = uint32_t(_building->materialCode.size());
+        material.codeCount = uint32_t(from.code.size());
+        material.constOffset = uint32_t(_building->materialConstants.size());
+        _building->materialCode.insert(_building->materialCode.end(), from.code.begin(), from.code.end());
+        _building->materialConstants.insert(_building->materialConstants.end(), from.constants.begin(),
+                                            from.constants.end());
+        materials->push_back(material);
+        if (verbose)
+            TF_STATUS("usdcc Render: material %s: %zu instructions, %zu constants", called.c_str(), from.code.size(),
+                      from.constants.size());
+        if (dump)
+            std::printf("%s:\n%s", called.c_str(), ucr::disassemble(from).c_str());
+    };
+    materials->clear();
+    append(compiled, name);
+    for (size_t i = 0; i < compiled.children.size(); ++i)
+        append(compiled.children[i], TfStringPrintf("%s, surface %zu", name.c_str(), i + 1));
     return true;
+}
+
+uint32_t HdUcrSceneObserver::_AddMaterial(std::string const& key, std::vector<UcrMaterialGpu> const& materials)
+{
+    const uint32_t index = uint32_t(_building->materials.size());
+    _building->materials.insert(_building->materials.end(), materials.begin(), materials.end());
+    _materialIndices.emplace(key, index);
+    return index;
 }
 
 uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim,
@@ -4153,18 +4259,14 @@ uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath, HdContainerD
     if (!materialPath.IsEmpty())
     {
         const std::string key = materialPath.GetString();
-        auto found = _materialIndices.find(key);
+        auto found = _materialIndices.find(key + _StringsKey(materialPath, prim));
         if (found != _materialIndices.end())
             return found->second;
         _materialPrims.insert(materialPath);
-        UcrMaterialGpu material = ucr::defaultMaterial();
-        if (_CompileMaterial(materialPath, &material))
-        {
-            const uint32_t index = uint32_t(_building->materials.size());
-            _building->materials.push_back(material);
-            _materialIndices.emplace(key, index);
-            return index;
-        }
+        std::vector<UcrMaterialGpu> materials;
+        // Which strings it reads from the prim is known once it is compiled.
+        if (_CompileMaterial(materialPath, prim, &materials))
+            return _AddMaterial(key + _StringsKey(materialPath, prim), materials);
     }
     // No material the compiler can read: the prim's display colour and opacity on the default surface.
     if (displayed)
@@ -4172,15 +4274,9 @@ uint32_t HdUcrSceneObserver::_Material(SdfPath const& materialPath, HdContainerD
     return _DisplayMaterial(ReadDisplayStyle(prim, _workingColorSpace));
 }
 
-uint32_t HdUcrSceneObserver::_LightMaterial(SdfPath const& materialPath, HdUcrDisplayStyle const& style,
-                                            HdUcrSurfaceLight const& light)
+uint32_t HdUcrSceneObserver::_LightMaterial(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim,
+                                            HdUcrDisplayStyle const& style, HdUcrSurfaceLight const& light)
 {
-    const auto add = [this](std::string const& key, UcrMaterialGpu const& material) {
-        const uint32_t index = uint32_t(_building->materials.size());
-        _building->materials.push_back(material);
-        _materialIndices.emplace(key, index);
-        return index;
-    };
     if (light.sync == HdUcrSurfaceLight::Sync::Alone)
     {
         // Nothing of a material: a surface that reflects nothing and glows.
@@ -4196,20 +4292,20 @@ uint32_t HdUcrSceneObserver::_LightMaterial(SdfPath const& materialPath, HdUcrDi
         if (most > 0.0f)
             surface.inputs["emission_color"] =
                 FloatsInput({light.radiance[0] / most, light.radiance[1] / most, light.radiance[2] / most});
-        UcrMaterialGpu material = ucr::defaultMaterial();
-        _CompileNetwork(network, key, &material);
-        return add(key, material);
+        std::vector<UcrMaterialGpu> materials = {ucr::defaultMaterial()};
+        _CompileNetwork(network, key, &materials);
+        return _AddMaterial(key, materials);
     }
     if (!materialPath.IsEmpty())
     {
         const std::string key = materialPath.GetString() + LightKey(light);
-        if (const auto found = _materialIndices.find(key); found != _materialIndices.end())
+        if (const auto found = _materialIndices.find(key + _StringsKey(materialPath, prim)); found != _materialIndices.end())
             return found->second;
         _materialPrims.insert(materialPath);
         _lightMaterialPrims.insert(materialPath);
-        UcrMaterialGpu material = ucr::defaultMaterial();
-        if (_CompileMaterial(materialPath, &material, light))
-            return add(key, material);
+        std::vector<UcrMaterialGpu> materials;
+        if (_CompileMaterial(materialPath, prim, &materials, light))
+            return _AddMaterial(key + _StringsKey(materialPath, prim), materials);
     }
     return _DisplayMaterial(style, light);
 }
@@ -4224,9 +4320,9 @@ uint32_t HdUcrSceneObserver::_DisplayMaterial(HdUcrDisplayStyle const& style, Hd
     if (const auto found = _materialIndices.find(key); found != _materialIndices.end())
         return found->second;
 
-    UcrMaterialGpu material = ucr::defaultMaterial();
+    std::vector<UcrMaterialGpu> materials = {ucr::defaultMaterial()};
     for (int c = 0; c < 3; ++c)
-        material.slots[UCR_SLOT_BASE_COLOR + c] = style.color[c];
+        materials[0].slots[UCR_SLOT_BASE_COLOR + c] = style.color[c];
     if (style.colorVaries || style.opacityVaries || style.opacity < 1.0f || light.on)
     {
         // The same surface as a network: what varies is read from the primvars, with the first value
@@ -4237,7 +4333,7 @@ uint32_t HdUcrSceneObserver::_DisplayMaterial(HdUcrDisplayStyle const& style, Hd
         network.surfaceNode = "surface";
         ucr::NetworkNode& surface = network.nodes["surface"];
         surface.nodeDef = "ND_open_pbr_surface_surfaceshader";
-        surface.inputs["specular_roughness"] = FloatsInput({material.slots[UCR_SLOT_SPECULAR_ROUGHNESS]});
+        surface.inputs["specular_roughness"] = FloatsInput({materials[0].slots[UCR_SLOT_SPECULAR_ROUGHNESS]});
         surface.inputs["base_color"] = FloatsInput(color);
         surface.inputs["geometry_opacity"] = FloatsInput({style.opacity});
         if (style.colorVaries)
@@ -4255,13 +4351,9 @@ uint32_t HdUcrSceneObserver::_DisplayMaterial(HdUcrDisplayStyle const& style, Hd
             surface.inputs["geometry_opacity"] = NodeInput("opacity");
         }
         SetLight(light, &network);
-        _CompileNetwork(network, key, &material);
+        _CompileNetwork(network, key, &materials);
     }
-
-    const uint32_t index = uint32_t(_building->materials.size());
-    _building->materials.push_back(material);
-    _materialIndices.emplace(key, index);
-    return index;
+    return _AddMaterial(key, materials);
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE

@@ -59,7 +59,7 @@
 // UcrMaterialGpu::flags
 #define UCR_MATERIAL_HAS_OPACITY 0x1u       // geometry_opacity may be below 1 somewhere
 #define UCR_MATERIAL_EMISSIVE 0x2u          // emission may be above 0 somewhere
-#define UCR_MATERIAL_VARYING_EMISSION 0x4u  // the program writes emission
+#define UCR_MATERIAL_VARYING_EMISSION 0x4u  // the program writes emission, or the opacity of what emits
 #define UCR_MATERIAL_HAIR 0x8u              // Chiang hair BSDF (slots[0..19] hold UCR_HAIR_SLOT_*)
 #define UCR_MATERIAL_HAS_THIN_FILM 0x10u    // thin_film_weight may be above 0 somewhere
 #define UCR_MATERIAL_THIN_WALLED 0x20u      // geometry_thin_walled may be set somewhere
@@ -67,6 +67,18 @@
 #define UCR_MATERIAL_HAS_FUZZ 0x80u         // fuzz_weight may be above 0 somewhere
 // Bits 8 to 11 are the features below.
 #define UCR_MATERIAL_HAS_MEDIUM 0x1000u     // light may meet something inside: subsurface, transmission_depth
+#define UCR_MATERIAL_RETROREFLECTIVE 0x4000u  // reflects as seen from the direction the view is mirrored to
+#define UCR_MATERIAL_COMPOSITE 0x2000u      // several surfaces: slots hold UCR_COMPOSITE_SLOT_*
+
+// A composite: a surface that is a weighted sum of others (mix_surfaceshader, BSDFs that no one OpenPBR
+// surface holds), which follow it in the table of materials. A hit picks one of them by the weights, which
+// are how much each covers. What they cover together is the composite's UCR_SLOT_GEOMETRY_OPACITY, so that
+// shadow rays read no more than that; its emission is that of all, for the sampling of lights. The others
+// hold none of either: their opacity is 1.
+#define UCR_COMPOSITE_MAX 8
+#define UCR_COMPOSITE_SLOT_WEIGHTS 0  // UCR_COMPOSITE_MAX of them
+#define UCR_COMPOSITE_SLOT_COUNT 8
+#define UCR_COMPOSITE_SLOT_INSIDES 9  // bit n: light can get inside through the n-th
 
 // Chiang hair BSDF slots (aliasing OpenPBR slots[0..19] when UCR_MATERIAL_HAIR is set).
 // Emission, opacity, normal, and curve_direction (tangent) reuse the standard UCR_SLOT_* offsets.
@@ -155,6 +167,8 @@
 // The frame may be a debug view, the Metal device's: its kernels for a scene's own frames have no code
 // for one, as the OptiX device's have none (device/optix/kernels.cu).
 #define UCR_FEATURE_DEBUG_VIEWS 0x1000000000ull
+// Some of the scene's materials are composites (UCR_MATERIAL_COMPOSITE).
+#define UCR_FEATURE_COMPOSITES 0x2000000000ull
 // Metal's function constants after the first UCR_FEATURE_COUNT, which are a feature each: the features
 // from UCR_FEATURE_COUNT on as the bits of one number, and the kinds of the scene's materials for the fast
 // BSDF (bsdfKinds of device/scene_tables.h, at most UCR_METAL_BSDF_KINDS; 0 for the reference).
@@ -166,7 +180,7 @@
 #define UCR_FEATURE_METAL_GENERIC                                                                                \
     (0x3f00000ull | UCR_FEATURE_GENERIC | UCR_FEATURE_LIGHT_SHAPING | UCR_FEATURE_LIGHT_LINKS |                  \
      UCR_FEATURE_LIGHT_RESPONSE | UCR_FEATURE_SOLIDS | UCR_FEATURE_HAIR | UCR_FEATURE_MEDIUM | UCR_FEATURE_LENS | \
-     UCR_FEATURE_LIGHT_CHOICE | UCR_FEATURE_FEW_EMITTERS | UCR_FEATURE_DEBUG_VIEWS)
+     UCR_FEATURE_LIGHT_CHOICE | UCR_FEATURE_FEW_EMITTERS | UCR_FEATURE_DEBUG_VIEWS | UCR_FEATURE_COMPOSITES)
 #define UCR_MATERIAL_FEATURE_SHIFT 8u
 // From this bit on: which of the functions of kernels compiled for the scene is the material's program,
 // counted from 1 (device/optix/material_programs.h); 0 for none, and in every other kernel.

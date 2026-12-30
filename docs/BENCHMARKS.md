@@ -137,7 +137,7 @@ because the share of the frame a scene fills decides the time as much as the sce
 | tier | scenes | where they come from |
 |---|---|---|
 | micro | `lights` (1024 lights), `instances` (250 000 instances), `displaced` (2.9 M displaced triangles), `hair` (150 000 fibres), `motion`, `glass`, `textures` (32 of 2048²), `patterns` (procedural networks) | written by `tools/bench/make_scenes.py`, each loading one part of the renderer |
-| lookdev | `room`, `materials` | `tests/scenes` |
+| lookdev | `room`, `materials`, `closures` | `tests/scenes` |
 | production | `kitchen`, `kitchen_lit` | Pixar's Kitchen Set, under the assets folder, through `tools/bench/scenes/*.usda.in` |
 
 Assets that are not in the repository are looked for under `$UCR_BENCH_ASSETS` (default

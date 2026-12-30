@@ -227,7 +227,7 @@ endif()
 
 # The material compiler: shading networks on MaterialX nodedefs to OpenPBR inputs and bytecode
 # (docs/ARCHITECTURE.md §8). No Hydra headers here.
-add_library(ucr_material STATIC material/compiler.cpp material/deep_stack.cpp)
+add_library(ucr_material STATIC material/compiler.cpp material/expand.cpp material/deep_stack.cpp)
 target_include_directories(ucr_material PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ucr_material PUBLIC ucr_kernel MaterialXCore MaterialXFormat)
 set_target_properties(ucr_material PROPERTIES POSITION_INDEPENDENT_CODE ON)

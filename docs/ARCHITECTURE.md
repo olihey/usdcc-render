@@ -1028,6 +1028,36 @@ HdMaterialNetwork2
 - On OptiX a scene's own kernels have a function for each program, which calls the interpreter's step
   (`ucr_material_step`) with each instruction known when it is compiled. Programs that differ only in
   constants, textures and primvars share one, so a changed value needs no new kernel.
+- **Closures** (`surface`, `mix_surfaceshader`, the BSDFs and what `add`, `mix`, `layer` and `multiply` make of
+  them). The compiler takes a tree of them apart into a sum of stacks of lobes, each with a weight, and puts
+  each stack into an OpenPBR surface: a dielectric over something is its interface or coat, sheen its fuzz, a
+  volume below a BSDF what its transmission goes through. Surfaces that OpenPBR can mix itself become one
+  (two diffuse colours, diffuse and subsurface, more or less of the same coat). `tests/closure_sum_test.cpp`
+  holds the light of what comes out to MaterialX's definitions, by numbers.
+- **Composites:** what is left is a material of up to eight surfaces (`UCR_MATERIAL_COMPOSITE`). Its entry in the
+  table has their weights, which its program may write, its opacity and its emission; the surfaces follow it.
+  A hit runs the composite's program, picks one surface by weight and shades that as if it were the only one,
+  so a scene pays for a second program at such a hit and no other does (`UCR_FEATURE_COMPOSITES`). A path
+  inside a solid leaves it through one of the surfaces that let light in. The guides of the denoiser are those
+  of the surface that was picked. `tests/composite_test.cpp` compares images of mixes with the mix of images.
+- **Where OpenPBR's layers are not MaterialX's:** a coat or fuzz takes its share of the base's light on the way
+  in and on the way out, MaterialX once, by the view: a metal under a coat is up to 0.12 darker in albedo at
+  low angles. For a sheen the colour below makes up for the way in (`underFuzz`), so only bright metals are
+  darker. Emission is below the coat, not beside it.
+- **Lobes OpenPBR has no formula for** (Conty and Kulla's sheen, Burley's diffuse, Oren-Nayar without
+  compensation) are its own with the parameters that reflect as much light (`charlieToFuzz`, `diffuseColor`).
+  They spread it differently: `docs/MATERIALX_COVERAGE_PLAN.md`, phase 6, has the numbers.
+- **Matrices** that vary are their columns in the compiler, and every node of them is made of the instructions
+  for vectors.
+- **Strings and file names from primvars** (`geompropvalueuniform`, `UsdPrimvarReader_string`) are known when a
+  material is compiled, so it is compiled once for each value its prims have (`_StringsKey` of
+  `hydra/sceneObserver.cpp`), and so are its displacements.
+- **Directional emission** is a program of the angle to the viewer. An IES profile is a texture like any other to
+  it: the loader (`hydra/textureLoader.cpp`) makes an image of the hemisphere from a `.ies` file.
+  `tests/edf_test.cpp` has the values by hand.
+- **Retroreflective** lobes are surfaces with a flag, which shades them as seen from the mirrored direction.
+- An emitter is sampled as a light with its opacity's part of its emission; one whose emission or opacity a
+  program writes is found by the paths that hit it.
 - Not done yet: MSL generation per material (the interpreter is fast enough so far), `bump` and
   `heighttonormal` (need derivatives), hex tiling, flakes, hair nodes, texture filtering by ray
   footprint (the finest level is sampled and pixel samples filter it).
