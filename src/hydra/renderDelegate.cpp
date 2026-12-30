@@ -195,6 +195,12 @@ VtDictionary HdUcrRenderDelegate::GetRenderStats() const
     return stats;
 }
 
+TfTokenVector HdUcrRenderDelegate::GetMaterialRenderContexts() const
+{
+    static const TfTokenVector contexts = {TfToken("mtlx"), TfToken()};
+    return contexts;
+}
+
 HdAovDescriptor HdUcrRenderDelegate::GetDefaultAovDescriptor(TfToken const& name) const
 {
     if (name == HdAovTokens->color)

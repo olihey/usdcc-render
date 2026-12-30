@@ -81,6 +81,10 @@ public:
     // rendered, is what belongs in an EXR's header with them, strings by attribute name.
     VtDictionary GetRenderStats() const override;
     HdAovDescriptor GetDefaultAovDescriptor(TfToken const& name) const override;
+    // The outputs of a material that are read: outputs:mtlx:surface, else outputs:surface. The scene
+    // observer asks for them itself; this says so to the application (usdcc's material preview warns of
+    // a material that none of them is on) and to UsdImaging's scene delegate, which picks by them.
+    TfTokenVector GetMaterialRenderContexts() const override;
 
     HdRenderPassSharedPtr CreateRenderPass(HdRenderIndex* index,
                                            HdRprimCollection const& collection) override;

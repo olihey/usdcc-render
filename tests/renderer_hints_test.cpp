@@ -1,6 +1,7 @@
 // rendererHints.json against what the delegate lists: every setting in one group, with a description, and
 // nothing named that is not there. usdcc shows a setting no group names under "Other", and drops a range
-// or choices that leave the setting's own default out, so neither would be noticed there.
+// or choices that leave the setting's own default out, so neither would be noticed there. Also what else
+// the delegate tells usdcc: which outputs of a material it reads.
 #include <pxr/base/js/json.h>
 #include <pxr/base/js/value.h>
 #include <pxr/base/plug/plugin.h>
@@ -111,6 +112,10 @@ int main()
         }
         for (HdRenderSettingDescriptor const& descriptor : delegate->GetRenderSettingDescriptors())
             listed[descriptor.key.GetString()] = descriptor.defaultValue;
+        // usdcc's material preview says of a material with outputs:mtlx:surface alone that the renderer
+        // cannot draw it, unless the delegate names mtlx. The empty one is outputs:surface.
+        check(delegate->GetMaterialRenderContexts() == TfTokenVector{TfToken("mtlx"), TfToken()},
+              "the delegate does not say that it reads outputs:mtlx:surface, then outputs:surface");
         renderer->DeleteRenderDelegate(delegate);
     }
     check(!listed.empty(), "the delegate lists no settings");
