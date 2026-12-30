@@ -55,6 +55,15 @@ add_test(NAME material_tests
 ucr_test_env(material_tests NO_PLUGIN)
 set_target_properties(material_tests PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# What of MaterialX the compiler supports: every nodedef, every input of a shader or closure, and every
+# pair of BSDFs, against lists of the known gaps.
+add_executable(material_coverage_test material_coverage_test.cpp)
+target_link_libraries(material_coverage_test PRIVATE ucr_material)
+add_test(NAME material_coverage_test
+         COMMAND material_coverage_test "${UCR_PXR_ROOT}/libraries")
+ucr_test_env(material_coverage_test NO_PLUGIN)
+set_target_properties(material_coverage_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # Render stats (progress) and adaptive sampling, through UsdImagingGL with the built plugin.
 add_executable(render_stats_test render_stats_test.cpp)
 target_link_libraries(render_stats_test PRIVATE usdImagingGL usd)

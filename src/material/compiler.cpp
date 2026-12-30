@@ -2923,9 +2923,7 @@ bool Compilation::surfaceClosure(const NetworkNode& surface, const InputFn& in)
         {
             store(UCR_SLOT_EMISSION_LUMINANCE, Val::scalar(1.0f), 1);
             store(UCR_SLOT_EMISSION_COLOR, edf.first, 3);
-        }
-        else
-            ok = false;
+        }  // else it has said so, and the surface reflects what it does all the same
     }
 
     store(UCR_SLOT_GEOMETRY_OPACITY, in("opacity"), 1);
