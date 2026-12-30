@@ -964,6 +964,92 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
     }
 }
 
+void near(const char* what, float got, float expected)
+{
+    ++checks;
+    if (std::fabs(got - expected) <= 1e-4f)
+        return;
+    ++failures;
+    std::printf("FAIL %s: got %g, expected %g\n", what, got, expected);
+}
+
+ucr::NetworkInput link(const char* node)
+{
+    ucr::NetworkInput in;
+    in.upstreamNode = node;
+    in.upstreamOutput = "out";
+    return in;
+}
+
+// Shaders that pass others on, or mix them (docs/MATERIALX_COVERAGE_PLAN.md, phase 1).
+void shaderNodeTests(const ucr::MaterialCompiler& c)
+{
+    const auto node = [](ucr::NetworkDesc* net, const char* name, const char* nodeDef) -> ucr::NetworkNode& {
+        net->nodes[name].nodeDef = nodeDef;
+        return net->nodes[name];
+    };
+    Resources res;
+    ucr::CompiledMaterial mat;
+    {
+        // 0.25 * 3 * 2 along the normal, and 0.75 * (0.4, 0.8, 1.2).
+        ucr::NetworkDesc net;
+        net.displacementNode = "dot";
+        node(&net, "dot", "ND_dot_displacementshader").inputs["in"] = link("mix");
+        auto& mix = node(&net, "mix", "ND_mix_displacementshader");
+        mix.inputs["fg"] = link("scalar");
+        mix.inputs["bg"] = link("vector");
+        mix.inputs["mix"].value = floats({0.25f});
+        auto& scalar = node(&net, "scalar", "ND_displacement_float");
+        scalar.inputs["displacement"].value = floats({3.0f});
+        scalar.inputs["scale"].value = floats({2.0f});
+        node(&net, "vector", "ND_displacement_vector3").inputs["displacement"].value = floats({0.4f, 0.8f, 1.2f});
+        near("mix of displacements", c.compileDisplacement(net, res, &mat) ? 1.0f : 0.0f, 1.0f);
+        near("mix of displacements, along the tangent", mat.slots[0], 0.3f);
+        near("mix of displacements, along the bitangent", mat.slots[1], 0.6f);
+        near("mix of displacements, along the normal", mat.slots[2], 2.4f);
+    }
+    {
+        ucr::NetworkDesc net;
+        net.volumeNode = "mix";
+        auto& mix = node(&net, "mix", "ND_mix_volumeshader");
+        mix.inputs["fg"] = link("a");
+        mix.inputs["bg"] = link("b");
+        mix.inputs["mix"].value = floats({0.25f});
+        node(&net, "a", "ND_volume").inputs["vdf"] = link("haze");
+        node(&net, "b", "ND_volume").inputs["edf"] = link("glow");
+        auto& haze = node(&net, "haze", "ND_anisotropic_vdf");
+        haze.inputs["scattering"].value = floats({4.0f, 2.0f, 1.0f});
+        haze.inputs["anisotropy"].value = floats({0.5f});
+        node(&net, "glow", "ND_uniform_edf").inputs["color"].value = floats({0.8f, 0.4f, 0.2f});
+        near("mix of volumes", c.compileVolume(net, res, &mat) ? 1.0f : 0.0f, 1.0f);
+        near("mix of volumes, scattering", mat.slots[UCR_VOLUME_SLOT_SCATTERING], 1.0f);
+        near("mix of volumes, anisotropy", mat.slots[UCR_VOLUME_SLOT_ANISOTROPY], 0.5f);
+        near("mix of volumes, emission", mat.slots[UCR_VOLUME_SLOT_EMISSION], 0.6f);
+    }
+    {
+        ucr::NetworkDesc net;
+        net.surfaceNode = "dot";
+        node(&net, "dot", "ND_dot_surfaceshader").inputs["in"] = link("s");
+        node(&net, "s", "ND_convert_color4_surfaceshader").inputs["in"].value = floats({0.7f, 0.5f, 0.3f, 0.4f});
+        near("a colour as a surface", c.compile(net, res, &mat) ? 1.0f : 0.0f, 1.0f);
+        near("a colour as a surface, emission", mat.slots[UCR_SLOT_EMISSION_COLOR], 0.7f);
+        near("a colour as a surface, opacity", mat.slots[UCR_SLOT_GEOMETRY_OPACITY], 0.4f);
+    }
+    {
+        // Lama's roughness is squared before MaterialX's BSDF, which takes alpha: ours is alpha's root.
+        ucr::NetworkDesc net;
+        net.surfaceNode = "s";
+        node(&net, "s", "ND_surface").inputs["bsdf"] = link("metal");
+        auto& metal = node(&net, "metal", "ND_lama_conductor");
+        metal.inputs["reflectivity"].value = floats({0.9f, 0.6f, 0.3f});
+        metal.inputs["roughness"].value = floats({0.4f});
+        near("Lama's conductor", c.compile(net, res, &mat) ? 1.0f : 0.0f, 1.0f);
+        near("Lama's conductor, metalness", mat.slots[UCR_SLOT_BASE_METALNESS], 1.0f);
+        near("Lama's conductor, colour", mat.slots[UCR_SLOT_BASE_COLOR + 1], 0.6f);
+        near("Lama's conductor, roughness", mat.slots[UCR_SLOT_SPECULAR_ROUGHNESS], 0.4f);
+    }
+}
+
 void coverage(const ucr::MaterialCompiler& compiler, const mx::DocumentPtr& library, bool list)
 {
     static const std::set<std::string> skipTypes = {
@@ -1029,6 +1115,7 @@ int main(int argc, char** argv)
     const ucr::MaterialCompiler compiler(library);
     valueTests(compiler);
     extraCompilerTests(compiler);
+    shaderNodeTests(compiler);
     coverage(compiler, library, argc > 2 && std::string(argv[2]) == "--list");
     std::printf("values: %d of %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;

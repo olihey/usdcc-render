@@ -1,6 +1,7 @@
 #include "material/compiler.h"
 
 #include "material/deep_stack.h"
+#include "material/expand.h"
 
 #include "kernel/material/material_eval.h"
 
@@ -200,7 +201,7 @@ public:
     Compilation(const mx::ConstDocumentPtr& library, const NetworkDesc& network,
                 MaterialResources& resources, CompiledMaterial* result)
         : _library(library)
-        , _network(network)
+        , _network(expandClosures(library, network))
         , _resources(resources)
         , _result(result)
     {
@@ -217,6 +218,14 @@ private:
         Val first, second, anisotropy;
     };
     bool medium(const std::string& nodeName, Medium* result);
+    Medium addMedia(const Medium& a, const Medium& b);
+    Medium scaleMedium(const Medium& m, const Val& by);
+    // What a displacement shader moves a point by: along the normal, or a vector in the tangent space.
+    bool displacement(const std::string& nodeName, Val* offset);
+    // What a volume shader's medium and its emission come to.
+    bool volume(const std::string& nodeName, Medium* vdf, Medium* edf);
+    // Adds mix * fg to (1 - mix) * bg.
+    Medium mixMedia(const Medium& fg, const Medium& bg, const Val& mix);
     // Reads the inputs of one of the network's own nodes.
     InputFn inputsOf(const NetworkNode& node, const mx::ConstNodeDefPtr& def);
     // Emission
@@ -279,7 +288,7 @@ private:
     }
 
     mx::ConstDocumentPtr _library;
-    const NetworkDesc& _network;
+    const NetworkDesc _network;
     MaterialResources& _resources;
     CompiledMaterial* _result;
 
@@ -1247,6 +1256,8 @@ bool Compilation::native(const mx::ConstNodeDefPtr& def, const std::string& outp
         return out(emit(UCR_OP_SQRT, 3, {emit(UCR_OP_MAX, 3, {k2, constant(3, {0.0f})})}));
     }
 
+    if (isStringType(type) && (cat == "constant" || cat == "dot"))
+        return out(in(cat == "constant" ? "value" : "in"));
     if (w == 0 && cat != "extract" && type != "multioutput")
         return false;  // matrices, shaders: not native
 
@@ -2961,27 +2972,57 @@ InputFn Compilation::inputsOf(const NetworkNode& node, const mx::ConstNodeDefPtr
     };
 }
 
-bool Compilation::runDisplacement()
+// The node an input is connected to, or nothing.
+std::string upstream(const NetworkNode& node, const char* input)
 {
-    std::fill(_result->slots, _result->slots + UCR_SLOT_STORAGE, 0.0f);
-    const auto found = _network.nodes.find(_network.displacementNode);
+    const auto found = node.inputs.find(input);
+    return found == node.inputs.end() ? std::string() : found->second.upstreamNode;
+}
+
+bool Compilation::displacement(const std::string& nodeName, Val* offset)
+{
+    *offset = Val::scalar(0.0f);
+    const auto found = _network.nodes.find(nodeName);
     if (found == _network.nodes.end())
-        return false;
+        return nodeName.empty();  // nothing connected moves nothing
     const mx::ConstNodeDefPtr def = _library->getNodeDef(found->second.nodeDef);
     if (!def)
     {
         warn("unknown displacement " + found->second.nodeDef);
         return false;
     }
+    const std::string cat = def->getNodeString();
     const InputFn in = inputsOf(found->second, def);
-    if (def->getNodeString() != "displacement" && def->getNodeString() != "UsdPreviewSurface")
+    if (cat == "displacement" || cat == "UsdPreviewSurface")
     {
-        warn("unsupported displacement " + def->getNodeString());
+        *offset = in("displacement");
+        if (cat == "displacement")
+            *offset = emit(UCR_OP_MUL, offset->width, {*offset, broadcast(in("scale"), offset->width)});
+        return true;
+    }
+    if (cat != "mix" || ++_depth > 128)
+    {
+        warn("unsupported displacement " + cat);
         return false;
     }
-    Val amount = in("displacement");
-    if (def->getNodeString() == "displacement")
-        amount = emit(UCR_OP_MUL, amount.width, {amount, broadcast(in("scale"), amount.width)});
+    Val fg, bg;
+    const bool known = displacement(upstream(found->second, "fg"), &fg) &&
+                       displacement(upstream(found->second, "bg"), &bg);
+    --_depth;
+    if (fg.width != bg.width)
+        for (Val* v : {&fg, &bg})
+            if (v->width == 1)  // along the normal
+                *v = emit(UCR_OP_COMBINE, 3, {Val::scalar(0.0f), Val::scalar(0.0f), *v});
+    *offset = emit(UCR_OP_MIX, fg.width, {bg, fg, broadcast(in("mix"), fg.width)});
+    return known;
+}
+
+bool Compilation::runDisplacement()
+{
+    std::fill(_result->slots, _result->slots + UCR_SLOT_STORAGE, 0.0f);
+    Val amount;
+    if (_network.displacementNode.empty() || !displacement(_network.displacementNode, &amount))
+        return false;
     if (amount.width == 1)
         store(2, amount, 1);  // along the normal
     else
@@ -2989,6 +3030,28 @@ bool Compilation::runDisplacement()
     allocateRegisters();
     return !_result->code.empty() || _result->slots[0] != 0.0f || _result->slots[1] != 0.0f ||
            _result->slots[2] != 0.0f;
+}
+
+Compilation::Medium Compilation::scaleMedium(const Medium& m, const Val& by)
+{
+    const Val w = broadcast(by, 3);
+    return {emit(UCR_OP_MUL, 3, {m.first, w}), emit(UCR_OP_MUL, 3, {m.second, w}), m.anisotropy};
+}
+
+Compilation::Medium Compilation::addMedia(const Medium& a, const Medium& b)
+{
+    // One phase function stands for both: each as much as it scatters.
+    const Val third = constant(3, {1.0f / 3.0f});
+    const Val wa = emit(UCR_OP_DOT, 3, {a.second, third}), wb = emit(UCR_OP_DOT, 3, {b.second, third});
+    const Val sum = emit(UCR_OP_MAX, 1, {emit(UCR_OP_ADD, 1, {wa, wb}), Val::scalar(1e-20f)});
+    return {emit(UCR_OP_ADD, 3, {a.first, b.first}), emit(UCR_OP_ADD, 3, {a.second, b.second}),
+            emit(UCR_OP_DIV, 1, {emit(UCR_OP_ADD, 1, {emit(UCR_OP_MUL, 1, {a.anisotropy, wa}),
+                                                      emit(UCR_OP_MUL, 1, {b.anisotropy, wb})}), sum})};
+}
+
+Compilation::Medium Compilation::mixMedia(const Medium& fg, const Medium& bg, const Val& mix)
+{
+    return addMedia(scaleMedium(fg, mix), scaleMedium(bg, emit(UCR_OP_SUB, 1, {Val::scalar(1.0f), mix})));
 }
 
 bool Compilation::medium(const std::string& nodeName, Medium* result)
@@ -3028,35 +3091,18 @@ bool Compilation::medium(const std::string& nodeName, Medium* result)
         }
         else if (cat == "uniform_edf")
             result->first = in("color");
-        else if (cat == "add" || cat == "mix")
+        else if (cat == "add")
         {
-            Medium a = operand(cat == "add" ? "in1" : "fg"), b = operand(cat == "add" ? "in2" : "bg");
-            if (cat == "mix")
-            {
-                const Val w = broadcast(in("mix"), 3);
-                const Val rest = emit(UCR_OP_SUB, 3, {constant(3, {1.0f}), w});
-                for (Val* v : {&a.first, &a.second})
-                    *v = emit(UCR_OP_MUL, 3, {*v, w});
-                for (Val* v : {&b.first, &b.second})
-                    *v = emit(UCR_OP_MUL, 3, {*v, rest});
-            }
-            result->first = emit(UCR_OP_ADD, 3, {a.first, b.first});
-            result->second = emit(UCR_OP_ADD, 3, {a.second, b.second});
-            // One phase function stands for both: each as much as it scatters.
-            const Val third = constant(3, {1.0f / 3.0f});
-            const Val wa = emit(UCR_OP_DOT, 3, {a.second, third}), wb = emit(UCR_OP_DOT, 3, {b.second, third});
-            const Val sum = emit(UCR_OP_MAX, 1, {emit(UCR_OP_ADD, 1, {wa, wb}), Val::scalar(1e-20f)});
-            result->anisotropy =
-                emit(UCR_OP_DIV, 1, {emit(UCR_OP_ADD, 1, {emit(UCR_OP_MUL, 1, {a.anisotropy, wa}),
-                                                          emit(UCR_OP_MUL, 1, {b.anisotropy, wb})}), sum});
+            const Medium a = operand("in1"), b = operand("in2");
+            *result = addMedia(a, b);
+        }
+        else if (cat == "mix")
+        {
+            const Medium fg = operand("fg"), bg = operand("bg");
+            *result = mixMedia(fg, bg, in("mix"));
         }
         else if (cat == "multiply")
-        {
-            *result = operand("in1");
-            const Val w = broadcast(in("in2"), 3);
-            result->first = emit(UCR_OP_MUL, 3, {result->first, w});
-            result->second = emit(UCR_OP_MUL, 3, {result->second, w});
-        }
+            *result = scaleMedium(operand("in1"), in("in2"));
         else
             known = false;
     }
@@ -3066,35 +3112,51 @@ bool Compilation::medium(const std::string& nodeName, Medium* result)
     return known;
 }
 
+bool Compilation::volume(const std::string& nodeName, Medium* vdf, Medium* edf)
+{
+    vdf->first = vdf->second = edf->first = edf->second = constant(3, {0.0f});
+    vdf->anisotropy = edf->anisotropy = Val::scalar(0.0f);
+    const auto found = _network.nodes.find(nodeName);
+    if (found == _network.nodes.end())
+        return nodeName.empty();
+    const NetworkNode& node = found->second;
+    const mx::ConstNodeDefPtr def = _library->getNodeDef(node.nodeDef);
+    const std::string cat = def ? def->getNodeString() : std::string();
+    if (cat == "volume")
+    {
+        bool known = true;
+        if (const std::string from = upstream(node, "vdf"); !from.empty())
+            known = medium(from, vdf);
+        if (const std::string from = upstream(node, "edf"); !from.empty())
+            known = medium(from, edf) && known;
+        return known;
+    }
+    if (cat != "mix" || ++_depth > 128)
+    {
+        warn("unsupported volume " + node.nodeDef);
+        return false;
+    }
+    Medium vdfs[2], edfs[2];
+    const bool fg = volume(upstream(node, "fg"), &vdfs[0], &edfs[0]);
+    const bool bg = volume(upstream(node, "bg"), &vdfs[1], &edfs[1]);
+    --_depth;
+    const Val mix = inputsOf(node, def)("mix");
+    *vdf = mixMedia(vdfs[0], vdfs[1], mix);
+    *edf = mixMedia(edfs[0], edfs[1], mix);
+    return fg && bg;
+}
+
 bool Compilation::runVolume()
 {
     std::fill(_result->slots, _result->slots + UCR_SLOT_STORAGE, 0.0f);
-    const auto found = _network.nodes.find(_network.volumeNode);
-    if (found == _network.nodes.end())
+    if (_network.volumeNode.empty())
         return false;
-    const mx::ConstNodeDefPtr def = _library->getNodeDef(found->second.nodeDef);
-    if (!def || def->getNodeString() != "volume")
-    {
-        warn("unsupported volume " + found->second.nodeDef);
-        return false;
-    }
-    bool known = true;
-    for (const char* input : {"vdf", "edf"})
-    {
-        const auto i = found->second.inputs.find(input);
-        if (i == found->second.inputs.end() || !i->second.connected())
-            continue;
-        Medium m;
-        known = medium(i->second.upstreamNode, &m) && known;
-        if (std::string(input) == "edf")
-        {
-            store(UCR_VOLUME_SLOT_EMISSION, m.first, 3);
-            continue;
-        }
-        store(UCR_VOLUME_SLOT_ABSORPTION, m.first, 3);
-        store(UCR_VOLUME_SLOT_SCATTERING, m.second, 3);
-        store(UCR_VOLUME_SLOT_ANISOTROPY, m.anisotropy, 1);
-    }
+    Medium vdf, edf;
+    const bool known = volume(_network.volumeNode, &vdf, &edf);
+    store(UCR_VOLUME_SLOT_ABSORPTION, vdf.first, 3);
+    store(UCR_VOLUME_SLOT_SCATTERING, vdf.second, 3);
+    store(UCR_VOLUME_SLOT_ANISOTROPY, vdf.anisotropy, 1);
+    store(UCR_VOLUME_SLOT_EMISSION, edf.first, 3);
     allocateRegisters();
     return known;
 }
