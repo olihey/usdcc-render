@@ -1,5 +1,5 @@
 // The material compiler (docs/ARCHITECTURE.md §8.1): a shading network, described with
-// MaterialX node definitions, becomes the inputs of one OpenPBR surface.
+// MaterialX node definitions, becomes the inputs of one OpenPBR surface, or of several with weights.
 //
 // - The surface node is translated: open_pbr_surface directly, standard_surface through
 //   MaterialX's own translation graph, UsdPreviewSurface by the rules of its specification.
@@ -87,6 +87,8 @@ struct CompiledMaterial
     std::vector<UcrInstr> code;
     std::vector<float> constants;
     uint32_t flags = 0;
+    // Of a composite (UCR_MATERIAL_COMPOSITE): the surfaces it is of, which follow it in the scene's table.
+    std::vector<CompiledMaterial> children;
     std::vector<std::string> warnings;
 };
 

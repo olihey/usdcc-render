@@ -1242,6 +1242,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
             _sceneFeatures |= UCR_FEATURE_HAIR;
         if ((m.flags & UCR_MATERIAL_HAS_MEDIUM) != 0u)
             _sceneFeatures |= UCR_FEATURE_MEDIUM;
+        if ((m.flags & UCR_MATERIAL_COMPOSITE) != 0u)
+            _sceneFeatures |= UCR_FEATURE_COMPOSITES;
         if (m.codeCount > 0u)
             _sceneFeatures |= UCR_FEATURE_MATERIAL_CODE;
     }

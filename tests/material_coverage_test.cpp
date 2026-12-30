@@ -96,6 +96,8 @@ void appendMaterial(std::string* s, const ucr::CompiledMaterial& m)
     append(s, m.code.data(), m.code.size() * sizeof(UcrInstr));
     append(s, m.constants.data(), m.constants.size() * sizeof(float));
     append(s, &m.flags, sizeof(m.flags));
+    for (const ucr::CompiledMaterial& child : m.children)
+        appendMaterial(s, child);
 }
 
 Outcome compile(const ucr::MaterialCompiler& compiler, const ucr::NetworkDesc& network)
@@ -295,6 +297,11 @@ ucr::NetworkDesc networkOf(const mx::ConstNodeDefPtr& def)
         net.nodes["n"].inputs[input->getName()].upstreamNode = name;
         net.nodes["n"].inputs[input->getName()].upstreamOutput = "out";
     }
+    if (def->getName() == "ND_layer_vdf")  // a volume is seen through what lets light in
+    {
+        net.nodes["in_top"].nodeDef = "ND_dielectric_bsdf";
+        net.nodes["in_top"].inputs["scatter_mode"].value = text("RT");
+    }
     return net;
 }
 
@@ -330,6 +337,8 @@ void nodeCoverage(const ucr::MaterialCompiler& compiler, const mx::DocumentPtr& 
                 {
                     if (isString && input->getName() != "note")
                         net.nodes["n"].inputs[input->getName()].value = text("probe.exr");
+                    if (type == "EDF" && it == "filename")
+                        net.nodes["n"].inputs[input->getName()].value = text("probe.ies");
                 }
                 else if (type == "displacementshader" && widthOf(it) > 0)
                     net.nodes["n"].inputs[input->getName()].value = floats(lively(it, 1));

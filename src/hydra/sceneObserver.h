@@ -230,9 +230,14 @@ private:
     uint32_t _DisplayMaterial(HdUcrDisplayStyle const& style, HdUcrSurfaceLight const& light = {});
     // The material of a prim that is a light: its own, or the display one, with the light.
     uint32_t _LightMaterial(SdfPath const& materialPath, HdUcrDisplayStyle const& style, HdUcrSurfaceLight const& light);
-    // Compiles a material prim's network, its program appended to _building's.
-    bool _CompileMaterial(SdfPath const& materialPath, UcrMaterialGpu* material, HdUcrSurfaceLight const& light = {});
-    bool _CompileNetwork(ucr::NetworkDesc const& network, std::string const& name, UcrMaterialGpu* material);
+    // Compiles a material prim's network, its programs appended to _building's: one material, or a composite
+    // and the surfaces it is of (UCR_MATERIAL_COMPOSITE). False, and materials as they were, where it cannot.
+    bool _CompileMaterial(SdfPath const& materialPath, std::vector<UcrMaterialGpu>* materials,
+                          HdUcrSurfaceLight const& light = {});
+    bool _CompileNetwork(ucr::NetworkDesc const& network, std::string const& name,
+                         std::vector<UcrMaterialGpu>* materials);
+    // Adds what those made to the scene's materials, under a key.
+    uint32_t _AddMaterial(std::string const& key, std::vector<UcrMaterialGpu> const& materials);
 
     std::mutex _mutex;
     HdSceneIndexBaseRefPtr _sceneIndex;

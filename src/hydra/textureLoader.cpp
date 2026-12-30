@@ -1,10 +1,15 @@
 #include "hydra/textureLoader.h"
 
+#include "core/ies.h"
+
 #include <pxr/base/gf/colorSpace.h>
 #include <pxr/base/gf/half.h>
 #include <pxr/base/tf/span.h>
+#include <pxr/base/tf/stringUtils.h>
 #include <pxr/imaging/hio/image.h>
 #include <pxr/imaging/hio/types.h>
+#include <pxr/usd/ar/asset.h>
+#include <pxr/usd/ar/resolver.h>
 
 #include <algorithm>
 #include <cctype>
@@ -45,6 +50,59 @@ float Component(const uint8_t* p, HioType type)
     case HioTypeDouble: { double v; std::memcpy(&v, p, 8); return float(v); }
     default: return 0.0f;
     }
+}
+
+// An IES profile as measured_edf reads it (Compilation::profile): 0 to 90 degrees from its axis up the image
+// and all around it along the image. What is stored is the radiance of a surface with the profile's
+// distribution times the cosine, over the radiance of one that sends out as much light evenly.
+std::shared_ptr<const ucr::TextureImage> LoadProfile(const std::string& path, std::string* error)
+{
+    std::string text;
+    if (std::shared_ptr<ArAsset> file = ArGetResolver().OpenAsset(ArResolvedPath(path)))
+        if (std::shared_ptr<const char> bytes = file->GetBuffer())
+            text.assign(bytes.get(), file->GetSize());
+    ucr::IesProfile profile;
+    if (text.empty())
+    {
+        *error = "cannot open";
+        return nullptr;
+    }
+    if (!ucr::parseIes(text, &profile, error))
+        return nullptr;
+    constexpr int kAround = 256, kDown = 128;
+    std::vector<double> candela(size_t(kAround) * kDown);
+    double sum = 0.0, solid = 0.0;
+    for (int y = 0; y < kDown; ++y)
+    {
+        const double theta = (double(y) + 0.5) / kDown * 90.0, part = std::sin(theta * M_PI / 180.0);
+        for (int x = 0; x < kAround; ++x)
+        {
+            const double c = profile.sample(theta, (double(x) + 0.5) / kAround * 360.0);
+            candela[size_t(y) * kAround + size_t(x)] = c;
+            sum += c * part;
+            solid += part;
+        }
+    }
+    // An even one has pi of radiance 1 over the hemisphere's 2 pi.
+    const double scale = sum > 0.0 ? 0.5 * solid / sum : 0.0;
+    auto result = std::make_shared<ucr::TextureImage>();
+    result->width = kAround;
+    result->height = kDown;
+    result->format = ucr::TextureImage::Format::R16Float;
+    std::vector<uint8_t> texels(candela.size() * 2);
+    for (size_t i = 0; i < candela.size(); ++i)
+    {
+        const GfHalf h(float(std::min(candela[i] * scale, 65504.0)));
+        std::memcpy(texels.data() + i * 2, &h, 2);
+    }
+    result->setPixels(std::move(texels));
+    result->reload = [path]() {
+        std::string ignored;
+        const std::shared_ptr<const ucr::TextureImage> again = LoadProfile(path, &ignored);
+        const std::shared_ptr<const std::vector<uint8_t>> texels = again ? again->pixels() : nullptr;
+        return texels ? *texels : std::vector<uint8_t>();
+    };
+    return result;
 }
 
 }  // namespace
@@ -139,6 +197,9 @@ std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& pat
                                                          std::string* error,
                                                          const std::string& workingColorSpace)
 {
+    if (TfStringEndsWith(LowerAscii(path), ".ies"))
+        return LoadProfile(path, error);
+
     HioImage::SourceColorSpace source = HioImage::Raw;
     // By any of its names: the conversion below leaves the decoding of sRGB to what reads the pixels.
     if (HdUcrResolveColorSpace(colorSpace) == GfColorSpaceNames->SRGBRec709)

@@ -198,7 +198,16 @@ bool isSolid(const MeshDesc& mesh, const std::vector<UcrMaterialGpu>& materials,
 {
     if (!mesh.isCurves())
         return false;
-    return material >= materials.size() || (materials[material].flags & UCR_MATERIAL_HAIR) == 0u;
+    if (material >= materials.size())
+        return true;
+    // Of a composite, the surfaces that follow it: any that is hair is met in passing.
+    size_t last = material;
+    if ((materials[material].flags & UCR_MATERIAL_COMPOSITE) != 0u)
+        last = std::min(material + size_t(materials[material].slots[UCR_COMPOSITE_SLOT_COUNT]), materials.size() - 1);
+    for (size_t m = material; m <= last; ++m)
+        if ((materials[m].flags & UCR_MATERIAL_HAIR) != 0u)
+            return false;
+    return true;
 }
 
 SolidExtent solidExtent(const SceneDesc& scene, const std::vector<UcrMaterialGpu>& materials)
@@ -338,7 +347,7 @@ uint64_t bsdfKinds(const std::vector<UcrMaterialGpu>& materials, size_t most)
     bool hasPlain = false;
     for (const UcrMaterialGpu& m : materials)
     {
-        if ((m.flags & UCR_MATERIAL_HAIR) != 0u)
+        if ((m.flags & (UCR_MATERIAL_HAIR | UCR_MATERIAL_COMPOSITE)) != 0u)
             continue;
         const uint32_t parts = materialParts(m);
         if ((parts & UCR_PARTS_LARGE) == 0u)

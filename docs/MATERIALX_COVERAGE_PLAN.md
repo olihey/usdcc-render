@@ -2,7 +2,10 @@
 
 What it takes to render every MaterialX node a USD material can hold: which ones are missing or lose
 something today, how each gets there, and in which order. Written 2026-12-30 against commit fd6489e and the
-MaterialX 1.39.5 libraries of OpenUSD 26.11. Nothing of it is built yet.
+MaterialX 1.39.5 libraries of OpenUSD 26.11.
+
+**Built so far:** phases 0 to 4. What the phases found is written with them below, and `docs/ARCHITECTURE.md`
+§8 says how it works now.
 
 **How the gaps were found**
 
@@ -218,6 +221,15 @@ The one that changes how materials work. In this order:
 
 **Done when** §1.2 has no `add`, `layer` or `mix`, and the tests of §4 hold.
 
+**Built.** What came up:
+
+- A dielectric's `weight` is how much of it is there. OpenPBR's `specular_weight` scales the reflection at normal
+  incidence alone and leaves grazing angles white, so a dielectric there in part over something is a coat, whose
+  weight means the same, or two surfaces where it is tinted.
+- OpenPBR's base sees its coat as the medium around it. The compiler gives the base an index against the coat,
+  or a coat over plastic would hide the plastic's own reflection.
+- Emitters were sampled as lights at full strength whatever their opacity, which was so before composites.
+
 ### Phase 3: the inputs OpenPBR has a place for (M)
 
 - **Thin film** of the three microfacet BSDFs: `thin_film_*`, from nanometres to micrometres.
@@ -235,6 +247,18 @@ The one that changes how materials work. In this order:
 
 **Done when** the list of ignored inputs holds only what phase 6 is for.
 
+**Built.** What came up:
+
+- A Schlick curve that is no dielectric's becomes OpenPBR's metal: exact at an exponent of 5 with any grey
+  `color90`, and right at both ends but up to 0.07 off between them with another exponent.
+- MaterialX turns the reflection of a retroreflective lobe around, and not what it transmits, so `RT` is two
+  surfaces.
+- What is seen through a lobe that got a surface of its own goes by the angle it is seen at.
+- `transmission_extra_roughness`: the clear part has its reflection as a coat. Where the material has a coat,
+  that place is taken, and it reflects as roughly as it transmits.
+- Nine inputs of Lama nodes (`sssMode`, `topThickness`, ...) are not used by the graphs in MaterialX's own
+  libraries, so there is nothing to do for them.
+
 ### Phase 4: directional emission (M)
 
 - **`generalized_schlick_edf`** is the base times a Fresnel curve of the angle to the viewer, and
@@ -247,6 +271,12 @@ The one that changes how materials work. In this order:
 
 **Done when** the three nodedefs compile, and an emitting quad has the brightness by angle that is computed by
 hand.
+
+**Built**, but for the last point: emission by angle is found by the paths that hit it, not sampled. What came up:
+
+- `conical_edf` means whole cones: MDL, the one implementation there is, gives the angle to `spot_edf` as its
+  spread. Its default (60 inside, 0 outside) is a cone with a hard edge 30 degrees from the normal.
+- `measured_edf` sends out as much light as a `uniform_edf` of its colour, spread by the profile, as MDL has it.
 
 ### Phase 5: matrices that vary, and strings of the geometry (M)
 

@@ -539,7 +539,6 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
 
         auto& spec = net.nodes["spec"];
         spec.nodeDef = "ND_dielectric_bsdf";
-        spec.inputs["weight"].value = floats({0.8f});
         spec.inputs["tint"].value = floats({1.0f, 0.9f, 0.8f});
         spec.inputs["ior"].value = floats({1.6f});
         spec.inputs["roughness"].value = floats({0.09f, 0.09f});
@@ -565,7 +564,7 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
         checkBool("bsdf_closure_ok", ok && mat.warnings.empty());
         checkNear("bsdf_base_w", mat.slots[UCR_SLOT_BASE_WEIGHT], 0.9f);
         checkNear("bsdf_base_g", mat.slots[UCR_SLOT_BASE_COLOR + 1], 0.5f);
-        checkNear("bsdf_spec_w", mat.slots[UCR_SLOT_SPECULAR_WEIGHT], 0.8f);
+        checkNear("bsdf_spec_w", mat.slots[UCR_SLOT_SPECULAR_WEIGHT], 1.0f);
         checkNear("bsdf_spec_r", mat.slots[UCR_SLOT_SPECULAR_ROUGHNESS], 0.3f);  // sqrt(0.09)
         checkNear("bsdf_spec_ior", mat.slots[UCR_SLOT_SPECULAR_IOR], 1.6f);
         checkNear("bsdf_emit_r", mat.slots[UCR_SLOT_EMISSION_COLOR + 0], 0.5f);
@@ -579,7 +578,7 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
             float weight, color;
         };
         const auto sum = [&](const char* name, const char* nodeDef, const char* color, int weightSlot, int colorSlot,
-                             Lobe a, Lobe b, float weight) {
+                             Lobe a, Lobe b) {
             ucr::NetworkDesc net;
             net.surfaceNode = "surf";
             const auto lobe = [&](const char* node, Lobe l) {
@@ -601,22 +600,22 @@ void extraCompilerTests(const ucr::MaterialCompiler& c)
             ucr::CompiledMaterial mat;
             checkBool((std::string(name) + "_ok").c_str(), c.compile(net, res, &mat) && mat.warnings.empty());
             const float expected = a.weight * a.color + b.weight * b.color;
-            checkNear((std::string(name) + "_w").c_str(), mat.slots[weightSlot], weight);
+            checkBool((std::string(name) + "_w").c_str(), mat.children.empty() && mat.slots[weightSlot] <= 1.0f);
             checkNear((std::string(name) + "_r").c_str(), mat.slots[weightSlot] * mat.slots[colorSlot], expected);
             checkNear((std::string(name) + "_g").c_str(), mat.slots[weightSlot] * mat.slots[colorSlot + 1],
                       0.5f * expected);
         };
-        const auto diffuse = [&](const char* name, Lobe a, Lobe b, float weight) {
-            sum(name, "ND_oren_nayar_diffuse_bsdf", "color", UCR_SLOT_BASE_WEIGHT, UCR_SLOT_BASE_COLOR, a, b, weight);
+        const auto diffuse = [&](const char* name, Lobe a, Lobe b) {
+            sum(name, "ND_oren_nayar_diffuse_bsdf", "color", UCR_SLOT_BASE_WEIGHT, UCR_SLOT_BASE_COLOR, a, b);
         };
-        const auto specular = [&](const char* name, Lobe a, Lobe b, float weight) {
-            sum(name, "ND_dielectric_bsdf", "tint", UCR_SLOT_SPECULAR_WEIGHT, UCR_SLOT_SPECULAR_COLOR, a, b, weight);
+        const auto specular = [&](const char* name, Lobe a, Lobe b) {
+            sum(name, "ND_dielectric_bsdf", "tint", UCR_SLOT_SPECULAR_WEIGHT, UCR_SLOT_SPECULAR_COLOR, a, b);
         };
-        diffuse("add_halves", {0.5f, 0.4f}, {0.5f, 0.4f}, 1.0f);
-        diffuse("add_two_colors", {0.5f, 0.6f}, {0.25f, 0.2f}, 0.75f);
-        diffuse("add_whole", {1.0f, 0.4f}, {1.0f, 0.3f}, 1.0f);  // the weights pass 1, the light does not
-        diffuse("add_nothing", {0.0f, 0.4f}, {0.0f, 0.4f}, 0.0f);
-        specular("add_specular", {0.5f, 0.8f}, {0.25f, 0.4f}, 0.75f);
+        diffuse("add_halves", {0.5f, 0.4f}, {0.5f, 0.4f});
+        diffuse("add_two_colors", {0.5f, 0.6f}, {0.25f, 0.2f});
+        diffuse("add_whole", {1.0f, 0.4f}, {1.0f, 0.3f});  // the weights pass 1, the light does not
+        diffuse("add_nothing", {0.0f, 0.4f}, {0.0f, 0.4f});
+        specular("add_specular", {0.5f, 0.8f}, {0.25f, 0.4f});
     }
 
     // 7. UsdPreviewSurface explicit opacityMode="transparent" vs default stochastic cut-out.

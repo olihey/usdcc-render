@@ -43,6 +43,10 @@
 #ifndef ucr_feature_hair
 #define ucr_feature_hair true
 #endif
+// Whether some materials are composites.
+#ifndef ucr_feature_composites
+#define ucr_feature_composites true
+#endif
 // Whether there may be a choice between lights (UCR_FRAME_LIGHT_CHOICE).
 #ifndef ucr_feature_light_choice
 #define ucr_feature_light_choice true
@@ -1804,6 +1808,37 @@ struct UcrNext
     bool leaves, goesOn, through, delta, guideVertex;
 };
 
+// Which of a composite's surfaces a hit is on, by its slots and a random number, and what the path's
+// throughput is to be scaled by for it: the weights may come to more than they cover. A path that is
+// inside something leaves it through a surface that lets light in, which is the one it came in by.
+ucr_device_fn uint32_t ucr_pick_surface(ucr_private const float* slots, bool inside, float u, ucr_private float& scale)
+{
+    const uint32_t count = min(uint32_t(slots[UCR_COMPOSITE_SLOT_COUNT]), uint32_t(UCR_COMPOSITE_MAX));
+    const uint32_t insides = uint32_t(slots[UCR_COMPOSITE_SLOT_INSIDES]);
+    float among = 0.0f, all = 0.0f;
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        const float weight = max(slots[UCR_COMPOSITE_SLOT_WEIGHTS + i], 0.0f);
+        all += weight;
+        among += ((insides >> i) & 1u) != 0u ? weight : 0.0f;
+    }
+    inside = inside && among > 0.0f;
+    scale = inside ? 1.0f : all / max(clamp(slots[UCR_SLOT_GEOMETRY_OPACITY], 0.0f, 1.0f), 1e-6f);
+    float left = u * (inside ? among : all);
+    uint32_t picked = 0u;
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        const float weight = max(slots[UCR_COMPOSITE_SLOT_WEIGHTS + i], 0.0f);
+        if (!(weight > 0.0f) || (inside && ((insides >> i) & 1u) == 0u))
+            continue;
+        picked = i;
+        if (left < weight)
+            break;
+        left -= weight;
+    }
+    return picked;
+}
+
 // What becomes of a path at a hit.
 #define UCR_HIT_PASSED 0u   // it passes on through: nothing was there
 #define UCR_HIT_ENDS 1u     // it ends, and takes no light here
@@ -1868,40 +1903,54 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
         if (ucr_bench_always(params))
             surface = again;
     }
-    const UcrMaterialGpu material = scene.materials[surface.material];
-    const bool isHair = ucr_feature_hair && (material.flags & UCR_MATERIAL_HAIR) != 0u;
+    UcrMaterialGpu material = scene.materials[surface.material];
+    bool isHair = false;
     const float hitConeRadius = path.coneWidth + path.coneSpread * hit.t;
 
-    // A Chiang hair BSDF already accounts for internal fiber bounces; a ray that emerges
-    // inside a curved hair cylinder and grazes its back wall passes through transparently.
-    if (isHair && !surface.frontFacing && surface.curveRadius > 0.0f)
-    {
-        path.origin = ucr_offset_origin(surface.position, path.direction);
-        return UCR_HIT_PASSED;
-    }
-
-    // The material's inputs: folded constants, then the program for what varies.
+    // The material's inputs: folded constants, then the program for what varies. A composite's say how much
+    // is there and of which of its surfaces, and then those of the one that is picked follow.
     float slots[UCR_SLOT_STORAGE];
-    for (int i = 0; i < UCR_SLOT_STORAGE; ++i)
-        slots[i] = material.slots[i];
     UCR_STAT_AT(ucr_stats_of(textures), surfaceHits, path.bounce);
-    if (ucr_feature_material_code && material.codeCount > 0u && !ucr_ablated(UCR_ABLATE_NO_MATERIAL_CODE))
+    for (uint32_t turn = 0u; turn < 2u; ++turn)
     {
-        UCR_STAT(ucr_stats_of(textures), materialPrograms);
-        UCR_STAT_ADD(ucr_stats_of(textures), materialInstructions, material.codeCount);
-        ucr_material_inputs(params, scene, textures, surface, hit, path.origin, path.direction, rayDiff, hitConeRadius,
-                            material, slots);
-    }
-
-    // Cut-outs: the path passes through with the probability of transparency.
-    if (ucr_feature_cutouts && (material.flags & UCR_MATERIAL_HAS_OPACITY) != 0u)
-    {
-        const float opacity = clamp(slots[UCR_SLOT_GEOMETRY_OPACITY], 0.0f, 1.0f);
-        if (opacity < 1.0f && ucr_rng_at(path.rng, bounceBase + 6u + path.passThrough * 0x10000u) >= opacity)
+        // A Chiang hair BSDF already accounts for internal fiber bounces; a ray that emerges
+        // inside a curved hair cylinder and grazes its back wall passes through transparently.
+        isHair = ucr_feature_hair && (material.flags & UCR_MATERIAL_HAIR) != 0u;
+        if (isHair && !surface.frontFacing && surface.curveRadius > 0.0f)
         {
-            path.origin = ucr_offset_origin(surface.position, -surface.geometricNormal);
+            path.origin = ucr_offset_origin(surface.position, path.direction);
             return UCR_HIT_PASSED;
         }
+
+        for (int i = 0; i < UCR_SLOT_STORAGE; ++i)
+            slots[i] = material.slots[i];
+        if (ucr_feature_material_code && material.codeCount > 0u && !ucr_ablated(UCR_ABLATE_NO_MATERIAL_CODE))
+        {
+            UCR_STAT(ucr_stats_of(textures), materialPrograms);
+            UCR_STAT_ADD(ucr_stats_of(textures), materialInstructions, material.codeCount);
+            ucr_material_inputs(params, scene, textures, surface, hit, path.origin, path.direction, rayDiff,
+                                hitConeRadius, material, slots);
+        }
+
+        // Cut-outs: the path passes through with the probability of transparency.
+        if (ucr_feature_cutouts && (material.flags & UCR_MATERIAL_HAS_OPACITY) != 0u)
+        {
+            const float opacity = clamp(slots[UCR_SLOT_GEOMETRY_OPACITY], 0.0f, 1.0f);
+            if (opacity < 1.0f && ucr_rng_at(path.rng, bounceBase + 6u + path.passThrough * 0x10000u) >= opacity)
+            {
+                path.origin = ucr_offset_origin(surface.position, -surface.geometricNormal);
+                return UCR_HIT_PASSED;
+            }
+        }
+
+        if (!ucr_feature_composites || (material.flags & UCR_MATERIAL_COMPOSITE) == 0u)
+            break;
+        float scale = 1.0f;
+        const uint32_t picked = ucr_pick_surface(slots, path.inVolume && !surface.frontFacing,
+                                                 ucr_rng_at(path.rng, bounceBase + 7u + path.passThrough * 0x10000u),
+                                                 scale);
+        path.throughput *= scale;
+        material = scene.materials[surface.material + 1u + picked];
     }
 
     if (path.primary)
@@ -1924,7 +1973,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
         return UCR_HIT_SHOWN;
     }
 
-    const ucr_float3 wo = -path.direction;
+    ucr_float3 wo = -path.direction;
     ucr_float3 n = ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_NORMAL, surface.shadingNormal);
     if (dot(n, surface.geometricNormal) < 0.0f)
         n = -n;
@@ -1932,6 +1981,9 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
     // steep normal maps) the geometric normal takes over.
     if (dot(n, wo) <= 1e-4f)
         n = surface.geometricNormal;
+    // Seen from the other side, what is a mirror sends light back to where it came from.
+    if ((material.flags & UCR_MATERIAL_RETROREFLECTIVE) != 0u)
+        wo = n * (2.0f * dot(n, wo)) - wo;
 
     // A matte surface is a hole in the image, where it is all the same.
     if (ucr_feature_camera_visibility && path.primary &&
