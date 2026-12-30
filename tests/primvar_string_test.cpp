@@ -20,7 +20,7 @@ std::vector<std::string> gPictures;
 SdfAssetPath picture(const char* name, const GfVec3f& color)
 {
     const std::string path =
-        (std::filesystem::temp_directory_path() / (std::string(name) + "." + std::to_string(ucrProcessId()) + ".exr")).string();
+        (std::filesystem::temp_directory_path() / (std::string(name) + "." + std::to_string(ucrProcessId()) + ".exr")).generic_string();
     std::vector<float> texels;
     for (int i = 0; i < 16; ++i)
         texels.insert(texels.end(), {color[0], color[1], color[2], 1.0f});
@@ -108,7 +108,7 @@ int main()
 
     {
         std::printf("a file name of a primvar, for the colour and for a displacement\n");
-        const SdfAssetPath near = picture("near", GfVec3f(1.0f)), far = picture("far", GfVec3f(0.25f));
+        const SdfAssetPath high = picture("high", GfVec3f(1.0f)), low = picture("low", GfVec3f(0.25f));
         UsdStageRefPtr stage = walls();
         UsdShadeShader file = shader(stage, "/Mat/File", "ND_geompropvalueuniform_filename");
         file.CreateInput(TfToken("geomprop"), SdfValueTypeNames->String).Set(std::string("map"));
@@ -128,8 +128,8 @@ int main()
         material.CreateDisplacementOutput().ConnectToSource(moved.ConnectableAPI(), TfToken("out"));
         name(stage, 0, "map", SdfValueTypeNames->Asset).Set(reds);
         name(stage, 1, "map", SdfValueTypeNames->Asset).Set(greens);
-        name(stage, 0, "bump", SdfValueTypeNames->Asset).Set(near);
-        name(stage, 1, "bump", SdfValueTypeNames->Asset).Set(far);
+        name(stage, 0, "bump", SdfValueTypeNames->Asset).Set(high);
+        name(stage, 1, "bump", SdfValueTypeNames->Asset).Set(low);
 
         Viewport view(stage, GfVec3d(0, 0, 10), 4, {});
         Seen seen = look(&view);
@@ -141,7 +141,7 @@ int main()
               TfStringPrintf("displaced each by its own: %.3f %.3f %.3f", seen.z[0], seen.z[1], seen.z[2]));
 
         name(stage, 1, "map", SdfValueTypeNames->Asset).Set(reds);
-        name(stage, 1, "bump", SdfValueTypeNames->Asset).Set(near);
+        name(stage, 1, "bump", SdfValueTypeNames->Asset).Set(high);
         seen = look(&view);
         checkColor(seen.color[1], red, "another picture for the second wall");
         check(at(seen.z[1], -9.0f), TfStringPrintf("and another displacement: %.3f", seen.z[1]));
@@ -183,7 +183,10 @@ int main()
     }
 
     for (const std::string& path : gPictures)
-        std::filesystem::remove(path);
+    {
+        std::error_code open;  // Windows keeps a file that is open
+        std::filesystem::remove(path, open);
+    }
     std::printf("primvar_string_test: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

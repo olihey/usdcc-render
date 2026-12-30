@@ -205,16 +205,16 @@ void testEmitters()
         return Inputs{{"base_weight", VtValue(0.0f)}, {"specular_weight", VtValue(0.0f)},
                       {"emission_luminance", VtValue(luminance)}, {"geometry_opacity", VtValue(opacity)}};
     };
-    const auto near = [](double got, double expected, const std::string& what) {
+    const auto close = [](double got, double expected, const std::string& what) {
         check(expected > 1e-3 && std::fabs(got / expected - 1.0) <= 0.03,
               what + ": " + std::to_string(got) + " (expected " + std::to_string(expected) + ")");
     };
     const double one = litBy(glow(10.0f, 1.0f), {}, "a");
-    near(litBy(glow(10.0f, 0.5f), {}, "a"), 0.5 * one, "the light of an emitter of half opacity");
+    close(litBy(glow(10.0f, 0.5f), {}, "a"), 0.5 * one, "the light of an emitter of half opacity");
     const Inputs black = glow(0.0f, 1.0f);
-    near(litBy(glow(10.0f, 1.0f), black, "mix"), double(kAmount) * one, "the light of a mix with an emitter");
-    near(litBy(glow(10.0f, 1.0f), black, "varying"), double(kAmount) * one, "the light of a mix with an emitter by a primvar");
-    near(litBy(glow(10.0f, 0.5f), with(kRed, {{"geometry_opacity", VtValue(0.2f)}}), "mix"), 0.5 * double(kAmount) * one,
+    close(litBy(glow(10.0f, 1.0f), black, "mix"), double(kAmount) * one, "the light of a mix with an emitter");
+    close(litBy(glow(10.0f, 1.0f), black, "varying"), double(kAmount) * one, "the light of a mix with an emitter by a primvar");
+    close(litBy(glow(10.0f, 0.5f), with(kRed, {{"geometry_opacity", VtValue(0.2f)}}), "mix"), 0.5 * double(kAmount) * one,
          "the light of a mix of sheer surfaces");
 }
 
