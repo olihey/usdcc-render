@@ -243,6 +243,10 @@ private:
     // For a prim, whose primvars may hold strings and file names the material reads.
     bool _CompileMaterial(SdfPath const& materialPath, HdContainerDataSourceHandle const& prim,
                           std::vector<UcrMaterialGpu>* materials, HdUcrSurfaceLight const& light = {});
+    // The priority among dielectrics that overlap that the surface of a material's network says, where it
+    // says one.
+    bool _MaterialPriority(SdfPath const& materialPath, int32_t* priority);
+    std::pair<bool, int32_t> _ReadMaterialPriority(SdfPath const& materialPath) const;
     bool _CompileNetwork(ucr::NetworkDesc const& network, std::string const& name, std::vector<UcrMaterialGpu>* materials,
                          HdContainerDataSourceHandle const& prim = nullptr, std::set<std::string>* strings = nullptr);
     // Adds what those made to the scene's materials, under a key.
@@ -372,6 +376,9 @@ private:
     std::unordered_map<SdfPath, std::vector<float>, SdfPath::Hash> _placementTimes;
     std::unordered_map<SdfPath, std::string, SdfPath::Hash> _assetNames;
     std::unordered_map<std::string, uint32_t> _materialIndices;
+    // What each material's surface says of its priority among dielectrics that overlap, and whether it
+    // says one (_MaterialPriority).
+    std::unordered_map<SdfPath, std::pair<bool, int32_t>, SdfPath::Hash> _materialPriorities;
     std::unordered_map<const ucr::MeshDesc*, uint32_t> _meshIndices;
     // Texture images by colour space and path, kept across rebuilds; null for files that
     // could not be read.

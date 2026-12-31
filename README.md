@@ -12,8 +12,8 @@ frames AOVs with light path expressions, Cryptomatte, denoising by Open Image De
 multi-part OpenEXR files from the `ucr` command. Materials go through our own
 compiler: UsdPreviewSurface, MaterialX `open_pbr_surface` and `standard_surface` networks with
 textures and the MaterialX standard library (all its value nodes), shaded by Adobe's
-OpenPBR BSDF with volumes, thin walls and cut-outs. The faces of a mesh may have several, by
-`GeomSubset`s. The CPU backend runs the same code on Embree and is the reference for the others.
+OpenPBR BSDF with volumes, thin walls and cut-outs, and with nested dielectrics by priority. The faces
+of a mesh may have several, by `GeomSubset`s. The CPU backend runs the same code on Embree and is the reference for the others.
 
 ## Platforms
 
@@ -235,6 +235,15 @@ Applications get the same AOVs through Hydra:
 
 A light joins a light group with the attribute `inputs:ucr:lightGroup` (or RenderMan's
 `inputs:ri:light:lightGroup`); `<L.'key'>` in an expression is the light of group `key`.
+
+Where things that let light in overlap (water modelled into its glass, ice into the water), a priority says
+which of them is there. MaterialX has no input for it, so it is read from where renderers have theirs: the
+input `karma:dielectricpriority` of the material's MaterialX surface (as Houdini writes it; 0 wins over all,
+higher numbers yield) or `ucr:dielectricPriority` there (higher wins), or on the prim, which goes first,
+`primvars:ucr:dielectricPriority`, RenderMan's `primvars:ri:attributes:trace:intersectpriority` (both: higher
+wins) or Karma's `primvars:karma:object:dielectricpriority`. A prim that says none has priority 0. Meshes
+have to be closed, with normals outwards, and the camera outside of them
+([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7.2).
 
 `ucr:viewportDenoise` and `ucr:denoise` use Open Image Denoise 2, which is not part of this repository and is loaded when
 it is first needed. `UCR_OIDN_LIBRARY` names its library, as an environment variable or when

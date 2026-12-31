@@ -30,6 +30,7 @@ constant uint ucr_more_features =
 #define ucr_feature_few_emitters UCR_METAL_HAS(UCR_FEATURE_FEW_EMITTERS)
 #define ucr_feature_debug_views UCR_METAL_HAS(UCR_FEATURE_DEBUG_VIEWS)
 #define ucr_feature_composites UCR_METAL_HAS(UCR_FEATURE_COMPOSITES)
+#define ucr_feature_nested UCR_METAL_HAS(UCR_FEATURE_NESTED)
 
 #include "device/metal/link_masks.h"
 #include "device/metal/metal_textures.h"

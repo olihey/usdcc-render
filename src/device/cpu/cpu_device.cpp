@@ -242,6 +242,7 @@ bool CpuDevice::prepareScene()
     _counts.volumes = uint32_t(_volumes.size());
     _counts.textures = uint32_t(_textureTable.size());
     _counts.cutouts = sceneHasCutouts(_materials);
+    _counts.nested = sceneHasPriorities(scene);
     _built = _scene;
     _builtVersion = scene.version;
     return true;

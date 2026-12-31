@@ -96,6 +96,12 @@ struct UcrInstanceGpu
 // What it covers of the camera's view is a hole in the image: no colour, alpha 0 (a render pass's
 // matte). All else meets it as it is. Volumes have it too (UcrVolumeGpu::flags).
 #define UCR_INSTANCE_MATTE 0x1u
+// Nested dielectrics (docs/ARCHITECTURE.md §7.2): its prim says a priority, which is the 16 bits from
+// UCR_INSTANCE_PRIORITY_SHIFT on, more for what wins. Where things that let light in overlap, only the one
+// of the highest priority is there. One that says none has priority 0.
+#define UCR_INSTANCE_RANKED 0x2u
+#define UCR_INSTANCE_PRIORITY_SHIFT 16u
+#define UCR_INSTANCE_PRIORITY_ZERO 0x8000  // what a priority of 0 is stored as
 
 // Light linking: an instance's linkMask has UCR_LINK_EVERYONE and the bits of its categories;
 // a light reaches it, or it shadows a light, when their masks share a bit.
@@ -267,6 +273,8 @@ struct UcrVolumeGpu
 // There is a choice between lights for next event estimation: more than one, or a dome with an image,
 // whose directions are as good as many.
 #define UCR_FRAME_LIGHT_CHOICE 0x200u
+// Some instance says a priority (UCR_INSTANCE_RANKED): paths keep track of what they are inside of.
+#define UCR_FRAME_NESTED 0x400u
 
 // The path guiding grid (kernel/integrator/guiding.h): cells of the hash table and the
 // direction bins of each (16 x 16 over the sphere).
