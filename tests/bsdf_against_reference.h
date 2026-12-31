@@ -243,6 +243,7 @@ UcrClosureQuery makeQuery(const vec3& wo)
     query.lightDiffuse = query.lightSpecular = 1.0f;
     query.u = vec3(0.0f);
     query.wanted = 0u;
+    query.exteriorIor = OpenPBR_VacuumIor;
     return query;
 }
 

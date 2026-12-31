@@ -57,6 +57,12 @@ ucr_device_fn ucr_float3 ucr_slot3(ucr_private const float* s, int slot)
     return ucr_make_float3(s[slot], s[slot + 1], s[slot + 2]);
 }
 
+// Whether some instance says a priority among dielectrics that overlap (UCR_FEATURE_NESTED): a surface
+// may then be in something other than a vacuum (UcrClosureQuery::exteriorIor).
+#ifndef ucr_feature_nested
+#define ucr_feature_nested true
+#endif
+
 // What a path asks of a surface's closure at a hit, and what it gets.
 #define UCR_CLOSURE_LIGHT 0x1u      // the value towards the light, toLight
 #define UCR_CLOSURE_LIGHT_PDF 0x2u  // and the density of sampling that direction
@@ -74,6 +80,9 @@ struct UcrClosureQuery
     float lightDiffuse, lightSpecular;  // the light's multipliers
     ucr_float3 u;
     uint32_t wanted;  // UCR_CLOSURE_*
+    // The index of refraction of what the surface is in: 1, but for a path that keeps track of the
+    // dielectrics it is inside of (kernel/integrator/path_trace.h, UcrPathMedia).
+    float exteriorIor;
 #if defined(UCR_TARGET_METAL)
     float benchOne;  // ucr_bench_one, ucr_bench_runs and ucr_bench_always (kernel/util/bench.h)
     bool benchRuns, benchAlways;

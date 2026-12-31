@@ -736,6 +736,28 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   first scattering to the surface the light leaves through is one bounce, however often it is scattered.
   Lights inside the material are met by the walk, dimmed by the way there. Shadow rays take an any-hit
   query first; in scenes with cut-outs a blocked one is traced again through them, multiplying their transparencies.
+- **Nested dielectrics** (`UcrPathMedia` in `kernel/integrator/path_trace.h`). Water is modelled into the
+  glass it is in, ice into the water, and a priority says which of them is there where they overlap (Schmidt
+  and Budge 2002). No standard says where a priority is written: MaterialX's and OpenPBR's surfaces have no
+  input for it (OpenPBR leaves it to the renderer, and tells of the index of the medium a surface is in). So
+  it is read from where renderers have theirs: an input of the material's MaterialX surface node (or, of a
+  mix of surfaces, of the nearest node upstream that has it), `karma:dielectricpriority` as Karma has it or
+  `ucr:dielectricPriority`, or a primvar of the prim, which goes
+  before the material's: `ucr:dielectricPriority`, RenderMan's `ri:attributes:trace:intersectpriority` or
+  Karma's `karma:object:dielectricpriority`. Ours and RenderMan's are more for what wins; Karma's count down
+  from 0, which wins over all, and are negated. A prim that says none has 0, which is what each of those
+  renderers gives it. Inputs of other renderers' own shaders (Arnold's `dielectric_priority`) are not read:
+  their networks are not ours.
+  A scene in which nothing says a priority is rendered as before, and its kernels have no code for this
+  (`UCR_FEATURE_NESTED`, `UCR_FRAME_NESTED`). In one where something does, a path keeps the up to
+  `UCR_MEDIA` things it is inside of, in the order it entered them, each with its priority, the index of
+  refraction of its inside and what light meets there. The one that is there is the one of the highest
+  priority, and among equals the one entered last, so that a thing wholly inside another of its priority is
+  there. A surface with the same thing on both of its sides is no surface: the path passes it as it does a
+  cut-out, without a bounce, and is in one thing more or less from there on. Any other surface is shaded
+  against the index of what is on its far side (OpenPBR's `exterior_ior`), and one that lets no light in
+  against that of what it is in. Leaving a thing, the path is in what is left, and its light fades by that
+  again. The camera is taken to be in none; shadow rays are stopped by glass as before.
 - **Lights, as built in M3** (`kernel/light/`, `hydra/sceneObserver.cpp`). UsdLux rect, disk,
   sphere (radius 0: a point light), cylinder, distant and dome lights, and emissive triangles.
   Lights are not geometry: camera rays do not see them, other rays add their emission weighted

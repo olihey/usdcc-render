@@ -21,6 +21,8 @@ std::vector<UcrMaterialGpu> materialTable(const SceneDesc& scene);
 // Whether anything is somewhere else, or of another shape, while the shutter is open.
 bool sceneMoves(const SceneDesc& scene);
 bool sceneHasCutouts(const std::vector<UcrMaterialGpu>& materials);
+// Whether some instance says a priority among dielectrics that overlap (UCR_FRAME_NESTED).
+bool sceneHasPriorities(const SceneDesc& scene);
 // The kinds of materials there are, for a fast BSDF compiled for each (kernel/closure/bsdf_kind.h): a
 // byte for each from the lowest on, 0x80 and its UCR_PART_*. A kind with less comes before one with
 // more, and every material's parts are in some kind. At most 8: beyond that, like ones become one.
@@ -56,6 +58,7 @@ struct SceneCounts
     uint32_t textures = 0;
     bool cutouts = false;
     SolidExtent solids;
+    bool nested = false;  // sceneHasPriorities
 };
 
 // Whether next event estimation has a choice between lights (UCR_FRAME_LIGHT_CHOICE).

@@ -59,6 +59,11 @@ UcrInstanceGpu instanceRecord(const InstanceDesc& inst, size_t materialCount)
     gpu.motionKeys = inst.motionKeys;
     gpu.motionOffset = inst.motionOffset;
     gpu.flags = inst.matte ? UCR_INSTANCE_MATTE : 0u;
+    if (inst.ranked)
+        gpu.flags |= UCR_INSTANCE_RANKED |
+                     uint32_t(std::clamp(inst.priority, -UCR_INSTANCE_PRIORITY_ZERO, UCR_INSTANCE_PRIORITY_ZERO - 1) +
+                              UCR_INSTANCE_PRIORITY_ZERO)
+                         << UCR_INSTANCE_PRIORITY_SHIFT;
     return gpu;
 }
 
@@ -312,6 +317,12 @@ bool sceneHasCutouts(const std::vector<UcrMaterialGpu>& materials)
                        [](const UcrMaterialGpu& m) { return (m.flags & UCR_MATERIAL_HAS_OPACITY) != 0u; });
 }
 
+bool sceneHasPriorities(const SceneDesc& scene)
+{
+    return std::any_of(scene.instances.begin(), scene.instances.end(),
+                       [](const InstanceDesc& inst) { return inst.ranked; });
+}
+
 namespace {
 
 // The parts of OpenPBR a material may have somewhere.
@@ -498,7 +509,8 @@ UcrFrameParams frameParams(const FrameRequest& request, const SceneDesc* scene, 
     params.flags = (domeSeen ? UCR_FRAME_DOME_VISIBLE_TO_CAMERA : 0u) | (counts.cutouts ? UCR_FRAME_HAS_CUTOUTS : 0u) |
                    (request.fastBsdf ? UCR_FRAME_FAST_BSDF : 0u) |
                    (scene && scene->hidesFromCamera ? UCR_FRAME_CAMERA_MASK : 0u) |
-                   (scene && hasLightChoice(*scene) ? UCR_FRAME_LIGHT_CHOICE : 0u);
+                   (scene && hasLightChoice(*scene) ? UCR_FRAME_LIGHT_CHOICE : 0u) |
+                   (counts.nested ? UCR_FRAME_NESTED : 0u);
     params.textureCount = counts.textures;
     params.noiseThreshold = std::max(request.noiseThreshold, 0.0f);
     params.minSamples = std::max<uint32_t>(request.minSamples, 2);

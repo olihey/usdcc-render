@@ -110,8 +110,9 @@ UCR_CLOSURE_FN void ucr_closure(ucr_private const float* slots, UcrClosureQuery 
     inputs.specular_roughness = max(inputs.specular_roughness, query.minRoughness);
     inputs.coat_roughness = max(inputs.coat_roughness, query.minRoughness);
 
-    OpenPBR_PreparedBsdf bsdf =
-        openpbr_prepare(inputs, query.throughput, query.rgbWavelengths, OpenPBR_VacuumIor, query.wo);
+    // A constant where no scene has one thing inside another: OpenPBR's arithmetic with it is then left out.
+    const float exteriorIor = ucr_feature_nested ? query.exteriorIor : OpenPBR_VacuumIor;
+    OpenPBR_PreparedBsdf bsdf = openpbr_prepare(inputs, query.throughput, query.rgbWavelengths, exteriorIor, query.wo);
 #if defined(UCR_TARGET_METAL)
     if (ucr_ablated(UCR_TWICE_PREPARE) && query.benchRuns)
     {
@@ -127,7 +128,7 @@ UCR_CLOSURE_FN void ucr_closure(ucr_private const float* slots, UcrClosureQuery 
         inputsAgain.geometry_basis = inputs.geometry_basis;
         inputsAgain.geometry_coat_basis = inputs.geometry_coat_basis;
         const OpenPBR_PreparedBsdf again =
-            openpbr_prepare(inputsAgain, query.throughput * one, query.rgbWavelengths, OpenPBR_VacuumIor, query.wo * one);
+            openpbr_prepare(inputsAgain, query.throughput * one, query.rgbWavelengths, exteriorIor, query.wo * one);
         if (query.benchAlways)
             bsdf = again;
     }

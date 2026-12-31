@@ -696,6 +696,65 @@ bool ToFloats(VtValue const& value, uint32_t* width, std::vector<float>* out)
            AppendVec<GfVec4h>(value, width, out) || AppendVec<GfVec4i>(value, width, out);
 }
 
+// A priority among dielectrics that overlap (docs/ARCHITECTURE.md §7.2), more for what wins. No standard
+// says where that is written, MaterialX's and OpenPBR's surfaces have no input for it. So it is read from
+// where renderers have theirs, by the names below: an input of a material's MaterialX surface, as Karma
+// has it, or a primvar of the prim, as RenderMan and Karma have it, and one of ours in either place.
+// Karma's count the other way, down from 0 for what wins over all. Each returns false for a value that
+// is none.
+struct PriorityName
+{
+    TfToken name;
+    float sign;
+};
+
+bool ToPriority(VtValue const& value, float sign, int32_t* priority)
+{
+    uint32_t width = 0;
+    std::vector<float> values;
+    if (!ToFloats(value, &width, &values) || width != 1 || values.empty() || !std::isfinite(values[0]))
+        return false;
+    *priority = int32_t(std::lround(sign * std::clamp(values[0], -32767.0f, 32767.0f)));
+    return true;
+}
+
+// What the prim says, which goes before what its material does, as Karma has it.
+bool PrimPriority(HdContainerDataSourceHandle const& prim, int32_t* priority)
+{
+    static const PriorityName names[] = {{TfToken("ucr:dielectricPriority"), 1.0f},
+                                         {TfToken("ri:attributes:trace:intersectpriority"), 1.0f},
+                                         {TfToken("karma:object:dielectricpriority"), -1.0f}};
+    for (const PriorityName& n : names)
+        if (ToPriority(PrimvarValue(prim, n.name), n.sign, priority))
+            return true;
+    return false;
+}
+
+// What the surface of a material's network says: the node its surface is, or the nearest one upstream
+// that says one, as the surfaces a mix is of do.
+bool SurfacePriority(HdMaterialNetworkInterface const& network, int32_t* priority)
+{
+    static const PriorityName names[] = {{TfToken("ucr:dielectricPriority"), 1.0f},
+                                         {TfToken("karma:dielectricpriority"), -1.0f}};
+    const HdMaterialNetworkInterface::InputConnectionResult terminal =
+        network.GetTerminalConnection(HdMaterialTerminalTokens->surface);
+    if (!terminal.first)
+        return false;
+    std::vector<TfToken> nodes{terminal.second.upstreamNodeName};
+    std::set<TfToken> seen{nodes.front()};
+    for (size_t i = 0; i < nodes.size(); ++i)
+    {
+        for (const PriorityName& n : names)
+            if (ToPriority(network.GetNodeParameterValue(nodes[i], n.name), n.sign, priority))
+                return true;
+        for (const TfToken& input : network.GetNodeInputConnectionNames(nodes[i]))
+            for (const auto& connection : network.GetNodeInputConnection(nodes[i], input))
+                if (seen.insert(connection.upstreamNodeName).second)
+                    nodes.push_back(connection.upstreamNodeName);
+    }
+    return false;
+}
+
 // 128 bits over everything added, in order: equal hashes are taken for equal data.
 struct DataHash
 {
@@ -2427,6 +2486,10 @@ bool HdUcrSceneObserver::_Patch(HdRenderIndex* renderIndex)
             if (bool(now) != bool(before) || (now && (now->hash.a != before->hash.a || now->hash.b != before->hash.b)))
                 return false;
         }
+        // Another priority among dielectrics is another one of its prims' instances.
+        if (const auto known = _materialPriorities.find(path);
+            known != _materialPriorities.end() && known->second != _ReadMaterialPriority(path))
+            return false;
         const auto found = _materialIndices.find(path.GetString());
         std::vector<UcrMaterialGpu> materials;
         // One that had no network the compiler reads: its prims have materials of their own. So have
@@ -2870,6 +2933,7 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _ClearPlacements();
     _assetNames.clear();
     _materialIndices.clear();
+    _materialPriorities.clear();
     _meshIndices.clear();
     _building->version = ++_version;
     _building->shadingVersion = ++_shadingVersion;
@@ -3006,6 +3070,8 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
             if (HdRprim const* rprim = renderIndex->GetRprim(path))
                 primId = rprim->GetPrimId();
         const VtArray<TfToken> categories = CategoryNames(HdCategoriesSchema::GetFromParent(prim.dataSource));
+        int32_t primPriority = 0;
+        const bool primRanked = PrimPriority(prim.dataSource, &primPriority);
 
         meshPrim.firstInstance = uint32_t(_building->instances.size());
         meshPrim.instanceCount = uint32_t(placements.size());
@@ -3058,6 +3124,8 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                     ? _CryptoId(1, _OriginPath(materialPath, _sceneIndex->GetPrim(materialPath).dataSource, SdfPath())
                                        .GetString())
                     : 0u;
+            int32_t priority = primPriority;
+            const bool ranked = primRanked || _MaterialPriority(materialPath, &priority);
             const uint32_t first = uint32_t(_building->instances.size());
             for (const Placement& placement : placements)
             {
@@ -3092,6 +3160,8 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
                 const double* m = placement.first.data();
                 std::copy(m, m + 16, inst.objectToWorld);
                 inst.matte = placement.matte;
+                inst.ranked = ranked;
+                inst.priority = priority;
                 _building->instances.push_back(inst);
                 cameraHidden.push_back(placement.cameraHidden);
                 _building->hidesFromCamera = _building->hidesFromCamera || placement.cameraHidden;
@@ -3131,12 +3201,13 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     _ForgetMeshes();
 
     if (verbose)
-        TF_STATUS("usdcc Render: scene %llu: %zu meshes, %zu instances, %zu materials, "
-                  "%zu lights, %zu emitters in the light tree, dome (%g, %g, %g)",
-                  (unsigned long long)_building->version, _building->meshes.size(),
-                  _building->instances.size(), _building->materials.size(),
-                  _building->lights.size(), _building->emitters.size(), _building->domeRadiance[0],
-                  _building->domeRadiance[1], _building->domeRadiance[2]);
+        TF_STATUS("usdcc Render: scene %llu: %zu meshes, %zu instances (%zu with a priority among dielectrics), "
+                  "%zu materials, %zu lights, %zu emitters in the light tree, dome (%g, %g, %g)",
+                  (unsigned long long)_building->version, _building->meshes.size(), _building->instances.size(),
+                  size_t(std::count_if(_building->instances.begin(), _building->instances.end(),
+                                       [](const ucr::InstanceDesc& inst) { return inst.ranked; })),
+                  _building->materials.size(), _building->lights.size(), _building->emitters.size(),
+                  _building->domeRadiance[0], _building->domeRadiance[1], _building->domeRadiance[2]);
     _ClearPlacements();
     _rebuiltCodeSize = _building->materialCode.size();
     _scene = std::move(_building);
@@ -4184,6 +4255,35 @@ const HdUcrSceneObserver::MeshParts& HdUcrSceneObserver::_Mesh(SdfPath const& pa
         _Share(key, meshes);
     }
     return _meshCache[path] = std::move(meshes);
+}
+
+std::pair<bool, int32_t> HdUcrSceneObserver::_ReadMaterialPriority(SdfPath const& materialPath) const
+{
+    std::pair<bool, int32_t> read(false, 0);
+    const HdSceneIndexPrim prim = _sceneIndex->GetPrim(materialPath);
+    HdContainerDataSourceHandle container;
+    if (prim.dataSource)
+        container = HdMaterialSchema::GetFromParent(prim.dataSource)
+                        .GetMaterialNetwork(TfTokenVector{_tokens->mtlx})
+                        .GetContainer();
+    if (container)
+    {
+        HdDataSourceMaterialNetworkInterface interface(materialPath, container, prim.dataSource);
+        read.first = SurfacePriority(interface, &read.second);
+    }
+    return read;
+}
+
+bool HdUcrSceneObserver::_MaterialPriority(SdfPath const& materialPath, int32_t* priority)
+{
+    if (materialPath.IsEmpty())
+        return false;
+    const auto [found, added] = _materialPriorities.emplace(materialPath, std::pair<bool, int32_t>(false, 0));
+    if (added)
+        found->second = _ReadMaterialPriority(materialPath);
+    if (found->second.first)
+        *priority = found->second.second;
+    return found->second.first;
 }
 
 bool HdUcrSceneObserver::_CompileMaterial(SdfPath const& materialPath, HdContainerDataSourceHandle const& meshPrim,

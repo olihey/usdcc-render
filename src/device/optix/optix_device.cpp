@@ -856,6 +856,7 @@ bool OptixDevice::buildScene(std::string* why)
     _counts.instances = uint32_t(instances.size());
     _counts.textures = _textureCount;
     _counts.cutouts = sceneHasCutouts(materials);
+    _counts.nested = sceneHasPriorities(scene);
     _counts.solids = solidExtent(scene, materials);
     _moves = moves;
     // What the scene uses, as the Metal device has it (metal_device.mm).
@@ -878,6 +879,8 @@ bool OptixDevice::buildScene(std::string* why)
         _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
     if (_counts.cutouts)
         _sceneFeatures |= UCR_FEATURE_CUTOUTS;
+    if (_counts.nested)
+        _sceneFeatures |= UCR_FEATURE_NESTED;
     if (moves)
         _sceneFeatures |= UCR_FEATURE_MOTION;
     if (!scene.volumeInstances.empty())

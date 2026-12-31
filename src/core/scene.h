@@ -135,6 +135,10 @@ struct InstanceDesc
     uint32_t emitterOffset = UCR_NO_EMITTER;  // UcrInstanceGpu::emitterOffset
     uint32_t linkMask = UCR_LINK_EVERYONE;    // UcrInstanceGpu::linkMask
     bool matte = false;                       // UCR_INSTANCE_MATTE
+    // Its priority among dielectrics that overlap, more for what wins, when its prim says one
+    // (UCR_INSTANCE_RANKED).
+    bool ranked = false;
+    int32_t priority = 0;
     // Where it is while the shutter is open, when it moves: that many keys of SceneDesc::motion, at
     // even times, from this one on.
     uint32_t motionKeys = 1;

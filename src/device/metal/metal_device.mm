@@ -347,7 +347,7 @@ private:
     UcrFrameParams frameParams(const FrameRequest& request) const
     {
         return ucr::frameParams(request, _scene.get(),
-                                {_instanceCount, _volumeCount, _textureCount, _sceneHasCutouts, _solids});
+                                {_instanceCount, _volumeCount, _textureCount, _sceneHasCutouts, _solids, _sceneNested});
     }
     void bindScene();
     bool renderInteractive(const FrameRequest& request);
@@ -417,6 +417,7 @@ private:
                 film && _fastBsdf ? _materialKinds : 0u};
     }
     bool _sceneHasCutouts = false;
+    bool _sceneNested = false;  // sceneHasPriorities
     SolidExtent _solids;  // points and curves whose walls rays search for from inside (solids.h)
 
     // The scene: what setScene gave, and what was built from it.
@@ -1231,6 +1232,7 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
 
     _sceneFeatures = 0;
     _sceneHasCutouts = sceneHasCutouts(materials);
+    _sceneNested = sceneHasPriorities(scene);
     _solids = solidExtent(scene, materials);
     _materialKinds = uint32_t(bsdfKinds(materials, UCR_METAL_BSDF_KINDS));
     for (const UcrMaterialGpu& m : materials)
@@ -1251,6 +1253,8 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         _sceneFeatures |= UCR_FEATURE_WAVELENGTHS;
     if (_sceneHasCutouts)
         _sceneFeatures |= UCR_FEATURE_CUTOUTS;
+    if (_sceneNested)
+        _sceneFeatures |= UCR_FEATURE_NESTED;
     if (moving)
         _sceneFeatures |= UCR_FEATURE_MOTION;
     if (links.groups() > 1)

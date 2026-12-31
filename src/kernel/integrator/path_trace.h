@@ -1764,6 +1764,77 @@ struct UcrPath
     bool primary;  // nothing scattered the path yet (cut-outs pass it on unchanged)
 };
 
+// Nested dielectrics (docs/ARCHITECTURE.md §7.2): what a path is inside of, where some instance says a
+// priority (UCR_FRAME_NESTED). Things that let light in may overlap, as water does the glass it is in, and
+// only one of them is there then: the one of the highest rank, and of those of one rank the one the path
+// entered last, so that a thing wholly inside another of its rank is there. A surface between two places
+// with the same thing in them is no surface: the path passes it (Schmidt and Budge 2002).
+//
+// So many at a time, in the order the path entered them: an object it has entered twice is there twice,
+// until it has left it twice. One more than there is room for is not kept, and its surfaces are then all there.
+#define UCR_MEDIA 4u
+struct UcrPathMedia
+{
+    OpenPBR_HomogeneousVolume volume[UCR_MEDIA];  // what light meets inside
+    float ior[UCR_MEDIA];                         // and its index of refraction
+    uint32_t rank[UCR_MEDIA];                     // ucr_instance_rank
+    uint32_t instance[UCR_MEDIA];
+    uint32_t count;
+};
+
+// An instance's rank among dielectrics that overlap: its priority, 0 when its prim says none.
+ucr_device_fn uint32_t ucr_instance_rank(uint32_t flags)
+{
+    return (flags & UCR_INSTANCE_RANKED) != 0u ? flags >> UCR_INSTANCE_PRIORITY_SHIFT
+                                               : uint32_t(UCR_INSTANCE_PRIORITY_ZERO);
+}
+
+// The one of them that is there, leaving out the one at `without`; UCR_MEDIA when there is none.
+ucr_device_fn uint32_t ucr_media_top(ucr_private const UcrPathMedia& media, uint32_t without)
+{
+    uint32_t top = UCR_MEDIA;
+    for (uint32_t i = 0u; i < media.count; ++i)
+        if (i != without && (top == UCR_MEDIA || media.rank[i] >= media.rank[top]))
+            top = i;
+    return top;
+}
+
+// Where an instance is among them, the last time it was entered; UCR_MEDIA when it is not.
+ucr_device_fn uint32_t ucr_media_find(ucr_private const UcrPathMedia& media, uint32_t instance)
+{
+    uint32_t found = UCR_MEDIA;
+    for (uint32_t i = 0u; i < media.count; ++i)
+        if (media.instance[i] == instance)
+            found = i;
+    return found;
+}
+
+ucr_device_fn void ucr_media_enter(ucr_private UcrPathMedia& media, uint32_t instance, uint32_t rank, float ior,
+                                   OpenPBR_HomogeneousVolume volume)
+{
+    if (media.count >= UCR_MEDIA)
+        return;
+    media.volume[media.count] = volume;
+    media.ior[media.count] = ior;
+    media.rank[media.count] = rank;
+    media.instance[media.count] = instance;
+    ++media.count;
+}
+
+ucr_device_fn void ucr_media_leave(ucr_private UcrPathMedia& media, uint32_t index)
+{
+    if (index >= media.count)
+        return;
+    --media.count;
+    for (uint32_t i = index; i < media.count; ++i)
+    {
+        media.volume[i] = media.volume[i + 1u];
+        media.ior[i] = media.ior[i + 1u];
+        media.rank[i] = media.rank[i + 1u];
+        media.instance[i] = media.instance[i + 1u];
+    }
+}
+
 // The radiance cache's vertex, where a path trains it.
 struct UcrPathCache
 {
@@ -1866,9 +1937,12 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
                                          ucr_private UcrPath& path, ucr_private UcrNext& next,
                                          ucr_private const UcrRayDiff* rayDiff, ucr_private UcrPathCache* cacheOrNull,
                                          ucr_private UcrPathGuiding* guidingOrNull, ucr_private UcrPathSeen* seenOrNull,
-                                         ucr_private UcrPrimaryAovs* aovsOrNull, ucr_private UcrAovPixel* aovOrNull)
+                                         ucr_private UcrPrimaryAovs* aovsOrNull, ucr_private UcrAovPixel* aovOrNull,
+                                         ucr_private UcrPathMedia* mediaOrNull)
 {
     UCR_CALLED_SCENE
+    ucr_private UcrPathMedia& media = *mediaOrNull;
+    const bool nested = ucr_feature_nested && (params.flags & UCR_FRAME_NESTED) != 0u;
     ucr_private UcrPathCache& cache = *cacheOrNull;
     ucr_private UcrPathGuiding& guiding = *guidingOrNull;
     ucr_private UcrPathSeen& seen = *seenOrNull;
@@ -2026,6 +2100,10 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
     const bool subsurface = path.inVolume && path.response.kind == UCR_RESPONSE_SUBSURFACE;
     bool enteredVolume = false;
     OpenPBR_HomogeneousVolume nextVolume = path.volume;
+    // Nested dielectrics: where the object is among what the path is in when this is a way out of it, and
+    // its rank and the index of refraction of its inside.
+    uint32_t ownMedium = UCR_MEDIA, mediumRank = uint32_t(UCR_INSTANCE_PRIORITY_ZERO);
+    float mediumIor = OpenPBR_VacuumIor;
     uint32_t guideCell = UCR_GUIDE_NO_CELL;
     float bounceRoughness = 1.0f;
 
@@ -2165,6 +2243,48 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
                        (inputs.geometry_thin_walled && inputs.subsurface_weight > 0.0f));
         const float side = volumetric && !surface.frontFacing ? -1.0f : 1.0f;
 
+        // Nested dielectrics. What the path is in on this side of the surface and what it would be in on
+        // the other, were it to go through: the same thing, and there is no surface here, but the path
+        // is from here on in one thing more or less. Else what is on the other side of this object's
+        // surface gives the index of refraction it is seen against; for one that lets no light in, what
+        // it is in.
+        float exteriorIor = OpenPBR_VacuumIor;
+        if (nested)
+        {
+            if (volumetric)
+            {
+                mediumRank = ucr_instance_rank(scene.instances[surface.instance].flags);
+                mediumIor = openpbr_apply_specular_weight_to_ior(inputs.specular_ior, inputs.specular_weight);
+                if (!surface.frontFacing)
+                    ownMedium = ucr_media_find(media, surface.instance);
+            }
+            const uint32_t other = ucr_media_top(media, ownMedium);
+            if (volumetric && other != UCR_MEDIA)
+            {
+                // Something else stays there: of a higher rank, this object itself entered once more, or
+                // on a way out one of its rank that was entered later.
+                const bool stays =
+                    media.rank[other] > mediumRank || media.instance[other] == surface.instance ||
+                    (ownMedium != UCR_MEDIA && media.rank[other] == mediumRank && other > ownMedium);
+                if (stays)
+                {
+                    if (surface.frontFacing)
+                    {
+                        OpenPBR_VolumeDerivedProps derived;
+                        OpenPBR_PreparedBsdf interior;
+                        openpbr_prepare_volume(inputs, derived, interior, true);
+                        ucr_media_enter(media, surface.instance, mediumRank, mediumIor, interior.volume);
+                    }
+                    else
+                        ucr_media_leave(media, ownMedium);
+                    path.origin = ucr_offset_origin(surface.position, -surface.geometricNormal);
+                    return UCR_HIT_PASSED;
+                }
+            }
+            if (other != UCR_MEDIA)
+                exteriorIor = media.ior[other];
+        }
+
         const float handed =
             dot(cross(surface.shadingNormal, surface.tangent), surface.bitangent) < 0.0f ? -1.0f : 1.0f;
         ucr_float3 cn = ucr_slot_direction(slots, UCR_SLOT_GEOMETRY_COAT_NORMAL, n);
@@ -2227,6 +2347,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
         query.lightDiffuse = query.lightSpecular = 1.0f;
         query.u = ucr_make_float3(0.0f, 0.0f, 0.0f);
         query.wanted = 0u;
+        query.exteriorIor = exteriorIor;
 #if defined(UCR_TARGET_METAL)
         query.benchOne = ucr_bench_one(params);
         query.benchRuns = ucr_bench_runs(params);
@@ -2557,7 +2678,22 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
                                                 all.z > 0.0f ? clamp(d.z / all.z, 0.0f, 1.0f) : 0.0f);
         if (ucr_feature_aovs)
             seen.lobeChoice = ucr_rng_at(path.rng, 0x40000000u + bounceBase + 1u);
-        if (volumetric)
+        if (volumetric && nested)
+        {
+            // In through the front, and the path is inside this object from here on; out through the back,
+            // and no longer. Sent back in by the inside of one it was not known to be in (where the
+            // camera is, or one more than a path keeps), it is known to be now.
+            if (surface.frontFacing ? through : (!through && ownMedium == UCR_MEDIA))
+                ucr_media_enter(media, surface.instance, mediumRank, mediumIor, nextVolume);
+            else if (!surface.frontFacing && through)
+                ucr_media_leave(media, ownMedium);
+            const uint32_t top = ucr_media_top(media, UCR_MEDIA);
+            path.inVolume = top != UCR_MEDIA;
+            path.volume = openpbr_make_empty_volume();
+            if (path.inVolume)
+                path.volume = media.volume[top];
+        }
+        else if (volumetric)
         {
             // Inside after this event: refracted in from outside, or reflected back inside.
             const bool inside = surface.frontFacing ? through : !through;
@@ -2739,6 +2875,9 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
     UcrPathSeen seen;
     seen.guides.on = false;
     seen.guides.tint = ucr_make_float3(1.0f, 1.0f, 1.0f);
+    // The camera is taken to be in none of the scene's dielectrics.
+    UcrPathMedia media;
+    media.count = 0u;
     const UcrLightPicker picker = ucr_light_picker(params, scene);
     const uint32_t cameraMask = ucr_feature_camera_visibility && (params.flags & UCR_FRAME_CAMERA_MASK) != 0u
                                     ? UCR_LINK_EVERYONE
@@ -2988,15 +3127,19 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         {
             const float tSurface = hit.hit ? hit.t : UCR_RAY_FAR;
             float tEvent = UCR_RAY_FAR;
+            // Its own numbers for each stretch of the way: a path that passes a surface inside (a cut-out,
+            // or one of a thing that is not there) has not bounced, and with the numbers of the stretch
+            // before it would get as far again whenever it got that far.
+            const uint32_t stretch = path.passThrough * 0x10000u;
             openpbr_sample_event_distance(path.volume, path.throughput,
-                                          min(ucr_rng_at(path.rng, bounceBase + 3u), 0.99999994f), tEvent);
+                                          min(ucr_rng_at(path.rng, bounceBase + 3u + stretch), 0.99999994f), tEvent);
             if (tEvent < tSurface)
             {
                 UCR_STAT(ucr_stats_of(tracer), subsurfaceScatters);
                 path.throughput *= openpbr_calculate_weight_for_event_at_distance(path.volume, path.throughput, tEvent);
                 path.origin = path.origin + path.direction * tEvent;
                 float r0, r1;
-                ucr_rng_at2(path.rng, bounceBase + 4u, r0, r1);
+                ucr_rng_at2(path.rng, bounceBase + 4u + stretch, r0, r1);
                 path.direction = openpbr_sample_anisotropic_phase_function(path.volume, -path.direction, vec2(r0, r1));
                 seen.guides.on = false;
                 if (ucr_feature_aovs)
@@ -3020,7 +3163,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 }
                 if (path.bounce >= 2u)
                     ucr_rng_drop_blue_noise(path.rng);
-                if (!ucr_walk_medium(params, scene, tracer, textures, bounceBase + 0x30004u,
+                if (!ucr_walk_medium(params, scene, tracer, textures, bounceBase + 0x30004u + stretch,
                                      path.bounce >= 2u ? params.clampIndirect : 0.0f, volumeRng, aov, path, hit))
                     break;
             }
@@ -3077,7 +3220,7 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
             ucr_may_have(UCR_FEATURE_CACHE) ? &cache : nullptr, ucr_may_have(UCR_FEATURE_GUIDING) ? &guiding : nullptr,
             ucr_may_have(UCR_FEATURE_AOVS) ? &seen : nullptr,
             ucr_may_have(UCR_FEATURE_AOVS | UCR_FEATURE_INTERACTIVE) ? &aovs : nullptr,
-            ucr_may_have(UCR_FEATURE_AOVS) ? &aov : nullptr);
+            ucr_may_have(UCR_FEATURE_AOVS) ? &aov : nullptr, ucr_may_have(UCR_FEATURE_NESTED) ? &media : nullptr);
         if (becomes == UCR_HIT_PASSED)
         {
             UCR_STAT(ucr_stats_of(tracer), passThroughRays);
