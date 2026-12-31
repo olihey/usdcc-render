@@ -20,7 +20,10 @@
 namespace {
 
 const GfVec3d kEye(0, 0, 12);
-constexpr int kHalf = 4;         // the pixels compared: those within so many of the image's middle
+// The pixels compared are those within so many of the image's middle: many, of few samples each, as all
+// of them see the same, and the CPU backend renders the others too.
+constexpr int kHalf = 32;
+constexpr int kSamples = 64;
 constexpr double kSlope = 0.02;  // of the camera's rays at the image's edge: all but straight on
 constexpr double kFront = 4.0;   // where depth 0 is on the camera's axis
 constexpr double kRadiance = 1.0;
@@ -136,7 +139,7 @@ void compare(const std::string& what, const std::vector<Box>& boxes, const std::
              double tolerance = 0.005)
 {
     const UsdStageRefPtr stage = scene(boxes);
-    Viewport viewport(stage, kEye, 2048);
+    Viewport viewport(stage, kEye, kSamples);
     UsdGeomCamera camera(stage->GetPrimAtPath(SdfPath("/Camera")));
     camera.CreateFocalLengthAttr().Set(50.0f);
     camera.CreateHorizontalApertureAttr().Set(float(100.0 * kSlope));
