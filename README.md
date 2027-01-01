@@ -411,6 +411,20 @@ prints the error and time of each:
 python3 tests/compare/convergence.py --plugin build/plugin/usd --stage tests/scenes/guiding_room.usda --camera /World/Camera --reference room_ref.exr --reference-samples 16384 --samples 64,256,1024 --set ucr:pathGuiding=1 --out runs --label guided
 ```
 
+`tests/compare/pbrt_hair.py` holds hair to another renderer: it converts the hair scenes of
+[pbrt-v4-scenes](https://github.com/mmp/pbrt-v4-scenes) to OpenUSD and compares this renderer's
+images with pbrt's. The scenes are not in this repository, as their hair is for non-commercial use
+only; the script says where to get them, and what is known to keep the images apart. It needs a
+Python with numpy, OpenImageIO and OpenUSD, such as Blender's:
+
+```bash
+python3 tests/compare/pbrt_hair.py convert --scenes ~/deps/scenes/pbrt-v4-hair
+```
+
+```bash
+python3 tests/compare/pbrt_hair.py compare --scenes ~/deps/scenes/pbrt-v4-hair --out runs/hair
+```
+
 ## Checking M4
 
 `latency_test` (in `ctest`, on its own as it measures time) renders through UsdImagingGL as an
@@ -547,6 +561,6 @@ tools/parity_report.py, update_goldens.py   parity between the backends (docs/PA
 tests/         tests and benchmarks
 tests/scenes/  test stages
 tests/golden/  the CPU's images of the parity cases, rendered on Windows
-tests/compare/ the comparison with Cycles, convergence.py (error against a converged reference over samples and time)
+tests/compare/ the comparison with Cycles, convergence.py (error against a converged reference over samples and time), pbrt_hair.py (hair against pbrt's)
 docs/          architecture, research, parity between the backends
 ```
