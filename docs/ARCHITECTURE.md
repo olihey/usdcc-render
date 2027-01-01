@@ -217,6 +217,12 @@ without USD.
    mesh has no default dome. `light_test` checks it against rect lights' irradiance.
 9. **Render passes and settings.** `HdRenderSettings` and its products and vars drive final
    renders; usdcc's Final Render reads them. Interactive passes use `HdRenderPassAovBinding`s.
+10. **Rendering on another thread.** A render pass reads the scene where it is executed, and OpenUSD's scene
+   indices may not be read while they change: `HdFlatteningSceneIndex` moves the prims it has just read into
+   its table without a lock at every notice. An application that executes its pass on a thread of its own, as
+   usdcc NPR does for its base render, invokes the delegate's command `ucr:readScene` where the scene changes
+   and executes the pass there once, which only reads. The passes after that render what was read and touch no
+   scene index, until the next command (`HdUcrSceneObserver::Hold`). `read_ahead_test` checks it.
 
 When `HdRenderer` gains a real API, the observer and scene delta become the renderer and the
 Rprim classes go.

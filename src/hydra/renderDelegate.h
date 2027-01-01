@@ -114,6 +114,14 @@ public:
     void SetTerminalSceneIndex(HdSceneIndexBaseRefPtr const& terminalSceneIndex) override;
     void Update() override;
 
+    // ucr:readScene, for an application that renders on a thread of its own (usdcc NPR): the next render pass
+    // reads the scene and renders nothing. Those after it render what it read, whatever has changed since,
+    // and may run on another thread, as they don't read the scene index. So it goes until the next of these.
+    // False for other commands. It is not among the descriptors, which are what there is for people to choose.
+    bool InvokeCommand(TfToken const& command, HdCommandArgs const& args = HdCommandArgs()) override;
+    // Called by the render pass that has read the scene. True when that is all it is to do.
+    bool HoldScene(HdCamera const* camera, HdUcrShutter const& shutter);
+
     // The device for the current ucr:backend setting, created or recreated on first use after
     // the setting changes. Called from the render pass.
     // Shared with the render buffers that are to be written from its film once they are read.
@@ -183,6 +191,7 @@ private:
 
     HdSceneIndexBaseRefPtr _terminalSceneIndex;
     HdUcrSceneObserver _sceneObserver;
+    bool _readsAhead = false;  // the next render pass only reads the scene
 
     std::mutex _deviceMutex;
     std::shared_ptr<ucr::Device> _device;

@@ -137,6 +137,12 @@ target_link_libraries(interactive_test PRIVATE usdImagingGL usd usdGeom usdLux u
 add_dependencies(interactive_test hdUcr)
 set_target_properties(interactive_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
+# The command ucr:readScene: frames of a scene that was read before, whatever has changed since.
+add_executable(read_ahead_test read_ahead_test.cpp)
+target_link_libraries(read_ahead_test PRIVATE usdImagingGL usd usdGeom)
+add_dependencies(read_ahead_test hdUcr)
+set_target_properties(read_ahead_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
+
 # Prims with the same geometry share one mesh, and the image is the same as if they did not.
 add_executable(mesh_sharing_test mesh_sharing_test.cpp)
 target_link_libraries(mesh_sharing_test PRIVATE usdImagingGL usd usdGeom usdShade)
@@ -499,7 +505,8 @@ if((UCR_ENABLE_METAL OR UCR_ENABLE_OPTIX) AND UCR_EMBREE_INCLUDE AND UCR_EMBREE_
     # A change shown in blocks of pixels, at a size that is no whole number of them.
     add_test(NAME cpu_interactive_blocks_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --blocks --size 322x182)
-    set(_cpu_tests cpu_render_pass_test cpu_curves_test cpu_shapes_test cpu_display_color_test cpu_exposure_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test cpu_nested_test cpu_composite_test cpu_edf_test cpu_primvar_string_test cpu_interactive_blocks_test)
+    add_test(NAME cpu_read_ahead_test COMMAND read_ahead_test)
+    set(_cpu_tests cpu_read_ahead_test cpu_render_pass_test cpu_curves_test cpu_shapes_test cpu_display_color_test cpu_exposure_test cpu_face_groups_test cpu_motion_test cpu_dof_test cpu_light_test cpu_aov_test cpu_batch_test cpu_bsdf_test cpu_shading_env_test cpu_lookdev_test cpu_medium_test cpu_nested_test cpu_composite_test cpu_edf_test cpu_primvar_string_test cpu_interactive_blocks_test)
     if(TARGET volume_test)
         add_test(NAME cpu_volume_test COMMAND volume_test)
         list(APPEND _cpu_tests cpu_volume_test)

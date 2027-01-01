@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -119,6 +120,13 @@ public:
     // The namespaced settings of the RenderSettings prim the scene globals name as active,
     // read straight from the scene index. Empty when there is none.
     VtDictionary GetActiveRenderSettings();
+
+    // Keeps the scene GetScene() made last, and reads all the others above to keep them too. Until Follow()
+    // they say the same, and only notices come from the scene index: a frame can be rendered on a thread of
+    // its own then, while the application changes the scene. OpenUSD's scene indices may be read by many
+    // threads at once, but not while they change.
+    void Hold(SdfPath const& camera, HdUcrShutter const& shutter);
+    void Follow();
 
     void PrimsAdded(const HdSceneIndexBase& sender, const AddedPrimEntries& entries) override;
     void PrimsRemoved(const HdSceneIndexBase& sender, const RemovedPrimEntries& entries) override;
@@ -251,6 +259,26 @@ private:
                          HdContainerDataSourceHandle const& prim = nullptr, std::set<std::string>* strings = nullptr);
     // Adds what those made to the scene's materials, under a key.
     uint32_t _AddMaterial(std::string const& key, std::vector<UcrMaterialGpu> const& materials);
+
+    // Of the scene index as it is now.
+    std::vector<GfMatrix4d> _ReadCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter) const;
+    bool _ReadMotionBlurDisabled() const;
+    bool _ReadDepthOfFieldDisabled() const;
+    float _ReadCurrentFrame() const;
+    std::string _ReadRenderingColorSpace() const;
+    VtDictionary _ReadActiveRenderSettings() const;
+
+    // What Hold() keeps besides the scene.
+    struct Held
+    {
+        std::vector<GfMatrix4d> cameraMotion;
+        bool motionBlurDisabled = false;
+        bool depthOfFieldDisabled = false;
+        float currentFrame = 0.0f;
+        std::string renderingColorSpace;
+        VtDictionary activeRenderSettings;
+    };
+    std::optional<Held> _held;
 
     std::mutex _mutex;
     HdSceneIndexBaseRefPtr _sceneIndex;

@@ -2141,6 +2141,11 @@ void HdUcrSceneObserver::PrimsRenamed(const HdSceneIndexBase&, const RenamedPrim
 VtDictionary HdUcrSceneObserver::GetActiveRenderSettings()
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    return _held ? _held->activeRenderSettings : _ReadActiveRenderSettings();
+}
+
+VtDictionary HdUcrSceneObserver::_ReadActiveRenderSettings() const
+{
     VtDictionary settings;
     if (!_sceneIndex)
         return settings;
@@ -2162,6 +2167,11 @@ VtDictionary HdUcrSceneObserver::GetActiveRenderSettings()
 bool HdUcrSceneObserver::IsMotionBlurDisabled()
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    return _held ? _held->motionBlurDisabled : _ReadMotionBlurDisabled();
+}
+
+bool HdUcrSceneObserver::_ReadMotionBlurDisabled() const
+{
     if (!_sceneIndex)
         return false;
     HdPathDataSourceHandle active = HdSceneGlobalsSchema::GetFromSceneIndex(_sceneIndex).GetActiveRenderSettingsPrim();
@@ -2174,6 +2184,11 @@ bool HdUcrSceneObserver::IsMotionBlurDisabled()
 bool HdUcrSceneObserver::IsDepthOfFieldDisabled()
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    return _held ? _held->depthOfFieldDisabled : _ReadDepthOfFieldDisabled();
+}
+
+bool HdUcrSceneObserver::_ReadDepthOfFieldDisabled() const
+{
     if (!_sceneIndex)
         return false;
     HdPathDataSourceHandle active = HdSceneGlobalsSchema::GetFromSceneIndex(_sceneIndex).GetActiveRenderSettingsPrim();
@@ -2204,6 +2219,11 @@ TfTokenVector HdUcrSceneObserver::_ReadMaterialPurposes() const
 float HdUcrSceneObserver::GetCurrentFrame()
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    return _held ? _held->currentFrame : _ReadCurrentFrame();
+}
+
+float HdUcrSceneObserver::_ReadCurrentFrame() const
+{
     if (!_sceneIndex)
         return 0.0f;
     HdDoubleDataSourceHandle frame = HdSceneGlobalsSchema::GetFromSceneIndex(_sceneIndex).GetCurrentFrame();
@@ -2216,6 +2236,11 @@ float HdUcrSceneObserver::GetCurrentFrame()
 std::string HdUcrSceneObserver::GetRenderingColorSpace()
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    return _held ? _held->renderingColorSpace : _ReadRenderingColorSpace();
+}
+
+std::string HdUcrSceneObserver::_ReadRenderingColorSpace() const
+{
     if (!_sceneIndex)
         return {};
     HdPathDataSourceHandle active = HdSceneGlobalsSchema::GetFromSceneIndex(_sceneIndex).GetActiveRenderSettingsPrim();
@@ -2230,6 +2255,11 @@ std::string HdUcrSceneObserver::GetRenderingColorSpace()
 std::vector<GfMatrix4d> HdUcrSceneObserver::GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter)
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    return _held ? _held->cameraMotion : _ReadCameraMotion(camera, shutter);
+}
+
+std::vector<GfMatrix4d> HdUcrSceneObserver::_ReadCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter) const
+{
     if (!_sceneIndex || !shutter.Moves())
         return {};
     const HdContainerDataSourceHandle prim = _sceneIndex->GetPrim(camera).dataSource;
@@ -2261,6 +2291,8 @@ std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex
                                                                    std::string const& workingColorSpace, bool live)
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    if (_held)
+        return _scene;
     if (_live && !live && !_deforming.empty())
     {
         // How a mesh is cut in a final frame is not to depend on the frames shown before it.
@@ -2317,6 +2349,25 @@ std::shared_ptr<const ucr::SceneDesc> HdUcrSceneObserver::GetScene(HdRenderIndex
         _viewChanged = true;  // things may have come closer: looked at once nothing moves
     _ClearPending();
     return _scene;
+}
+
+void HdUcrSceneObserver::Hold(SdfPath const& camera, HdUcrShutter const& shutter)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    Held held;
+    held.cameraMotion = _ReadCameraMotion(camera, shutter);
+    held.motionBlurDisabled = _ReadMotionBlurDisabled();
+    held.depthOfFieldDisabled = _ReadDepthOfFieldDisabled();
+    held.currentFrame = _ReadCurrentFrame();
+    held.renderingColorSpace = _ReadRenderingColorSpace();
+    held.activeRenderSettings = _ReadActiveRenderSettings();
+    _held = std::move(held);
+}
+
+void HdUcrSceneObserver::Follow()
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    _held.reset();
 }
 
 bool HdUcrSceneObserver::_InstancerMoved(SdfPath const& path, int depth) const
