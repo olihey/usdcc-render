@@ -187,7 +187,7 @@ add_dependencies(exposure_test hdUcr)
 set_target_properties(exposure_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 
 add_executable(curves_test curves_test.cpp)
-target_link_libraries(curves_test PRIVATE usdImagingGL usd usdGeom)
+target_link_libraries(curves_test PRIVATE usdImagingGL usd usdGeom usdLux usdShade)
 add_dependencies(curves_test hdUcr)
 set_target_properties(curves_test PROPERTIES BUILD_RPATH "${UCR_PXR_ROOT}/lib")
 

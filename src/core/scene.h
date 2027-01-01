@@ -45,6 +45,10 @@ struct MeshArrays
     // Seen from both sides. Emissive one-sided meshes are sampled as lights from the front only
     // (the side of the triangles' winding).
     bool doubleSided = false;
+    // Curves as flat ribbons (hydra/curves.cpp). Each piece has four vertices in a row: the two sides
+    // of its start and the two of its end, its triangles being 0 1 3 and 0 3 2. With n the normal and s
+    // from the first side to the second, n x s goes along the curve: that is the surface's tangent.
+    bool ribbons = false;
     std::vector<uint32_t> triangles;    // three vertex indices per triangle
     std::vector<int32_t> faceIds;       // authored face of each triangle
 
@@ -86,6 +90,7 @@ struct MeshDesc
     ArrayView<float> normals;
     bool normalsPerCorner = false;
     bool doubleSided = false;
+    bool ribbons = false;
     ArrayView<uint32_t> triangles;
     ArrayView<int32_t> faceIds;
     ArrayView<float> controls;  // round curves, as in MeshArrays

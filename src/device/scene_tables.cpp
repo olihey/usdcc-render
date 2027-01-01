@@ -27,6 +27,8 @@ UcrMeshGpu meshRecord(const MeshDesc& mesh)
         gpu.flags |= UCR_MESH_HAS_NORMALS;
     if (mesh.normalsPerCorner)
         gpu.flags |= UCR_MESH_NORMALS_PER_CORNER;
+    if (mesh.ribbons)
+        gpu.flags |= UCR_MESH_RIBBONS;
     return gpu;
 }
 
