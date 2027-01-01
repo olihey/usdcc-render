@@ -27,6 +27,7 @@ TF_DEFINE_PUBLIC_TOKENS(HdUcrSettingsTokens, HDUCR_SETTINGS_TOKENS);
 namespace {
 
 const TfToken kOpenvdbAsset("openvdbAsset");
+const TfToken kReadScene("ucr:readScene");
 const TfTokenVector kSupportedRprimTypes = {HdPrimTypeTokens->mesh, HdPrimTypeTokens->basisCurves,
                                             HdPrimTypeTokens->points, HdPrimTypeTokens->volume};
 const TfTokenVector kSupportedSprimTypes = {HdPrimTypeTokens->camera};
@@ -308,6 +309,24 @@ void HdUcrRenderDelegate::SetTerminalSceneIndex(HdSceneIndexBaseRefPtr const& te
 void HdUcrRenderDelegate::Update()
 {
     // Notices are collected as they arrive; the scene is rebuilt when a render pass needs it.
+}
+
+bool HdUcrRenderDelegate::InvokeCommand(TfToken const& command, HdCommandArgs const&)
+{
+    if (command != kReadScene)
+        return false;
+    _readsAhead = true;
+    _sceneObserver.Follow();
+    return true;
+}
+
+bool HdUcrRenderDelegate::HoldScene(HdCamera const* camera, HdUcrShutter const& shutter)
+{
+    if (!_readsAhead)
+        return false;
+    _readsAhead = false;
+    _sceneObserver.Hold(camera ? camera->GetId() : SdfPath(), shutter);
+    return true;
 }
 
 void HdUcrRenderDelegate::ApplySceneRenderSettings()

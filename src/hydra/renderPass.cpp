@@ -407,6 +407,8 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     std::shared_ptr<const ucr::SceneDesc> scene =
         _renderDelegate->GetScene(GetRenderIndex(), cryptoMask != 0u, shutter, _refinedView, workingColorSpace,
                                   _renderDelegate->GetRenderSetting<bool>(HdRenderSettingsTokens->enableInteractive, true));
+    if (_renderDelegate->HoldScene(camera, shutter))
+        return;
     const std::shared_ptr<ucr::Device> device = _renderDelegate->AcquireDevice();
     device->setScene(scene);
     const auto deviceStart = std::chrono::steady_clock::now();
