@@ -63,21 +63,45 @@ jobs:
           python_root=$("$python" -c "import sys; print(sys.prefix)")
           echo "PYTHON_ROOT=$python_root" >> "$GITHUB_ENV"
 
+      # A self-hosted Mac keeps the unpacked OpenUSD between runs, by the asset's name, which changes with
+      # the pin. Each job gets a clone of it (APFS copies no data), since later steps write into theirs.
       - name: Fetch OpenUSD from olihey/usdcc
         run: |
           if [ -n "${UCR_PXR_ROOT:-}" ] && [ -f "${UCR_PXR_ROOT}/pxrConfig.cmake" ]; then
             echo "USD_INSTALL=${UCR_PXR_ROOT}" >> "$GITHUB_ENV"
             exit 0
           fi
-          gh release download '${{ steps.asset.outputs.tag }}' --repo olihey/usdcc \
-            --pattern '${{ steps.asset.outputs.zip }}' --dir "$RUNNER_TEMP"
+          zip='${{ steps.asset.outputs.zip }}'
+          usd="$RUNNER_TEMP/deps/usd"
           mkdir -p "$RUNNER_TEMP/deps"
-          unzip -q "$RUNNER_TEMP/${{ steps.asset.outputs.zip }}" -d "$RUNNER_TEMP/deps/usd"
-          rm "$RUNNER_TEMP/${{ steps.asset.outputs.zip }}"
+          cache=""
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            cache="$HOME/.cache/usdcc-render-ci/${zip%.zip}"
+          fi
+          if [ -n "$cache" ] && [ -d "$cache" ]; then
+            echo "OpenUSD is in $cache"
+          else
+            if ! gh release download '${{ steps.asset.outputs.tag }}' --repo olihey/usdcc \
+              --pattern "$zip" --dir "$RUNNER_TEMP"; then
+              echo "::error::No $zip in olihey/usdcc release ${{ steps.asset.outputs.tag }}."
+              exit 1
+            fi
+            unpacked="$usd"
+            if [ -n "$cache" ]; then
+              # Under its own name only once complete: a job can be cancelled halfway.
+              mkdir -p "$(dirname "$cache")"
+              unpacked=$(mktemp -d "$cache.XXXXXX")
+              trap 'rm -rf "$unpacked"' EXIT
+            fi
+            unzip -q "$RUNNER_TEMP/$zip" -d "$unpacked"
+            rm "$RUNNER_TEMP/$zip"
+            if [ -n "$cache" ] && [ ! -d "$cache" ]; then mv "$unpacked" "$cache"; fi
+          fi
+          if [ -n "$cache" ]; then /bin/cp -cR "$cache" "$usd"; fi
           # OpenUSD looks for libpython beside itself, then where the Mac that built it had it, which is
           # GitHub's: on any other Mac, this one's has to be beside it.
-          ln -sf "$PYTHON_ROOT"/lib/libpython3.*.dylib "$RUNNER_TEMP/deps/usd/lib/"
-          echo "USD_INSTALL=$RUNNER_TEMP/deps/usd" >> "$GITHUB_ENV"
+          ln -sf "$PYTHON_ROOT"/lib/libpython3.*.dylib "$usd/lib/"
+          echo "USD_INSTALL=$usd" >> "$GITHUB_ENV"
 
       - name: Configure and build (Metal offline + CPU Embree)
         run: |
