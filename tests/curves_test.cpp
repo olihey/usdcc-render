@@ -2,7 +2,8 @@
 // UsdImagingGL, seen along -Z so that eye space is world space moved:
 //  - a straight curve is a cylinder in every basis, a bent one a tube round its spline;
 //  - a curve that widens is a cone, also in its normals; points are spheres;
-//  - with normals a curve is a flat ribbon;
+//  - with normals a curve is a flat ribbon, whose tangent runs along it as a round one's does, which
+//    is how hair knows its fibre;
 //  - primvars run along a curve, ids are its curves';
 //  - pinned and periodic curves go where they should, broken ones are left out;
 //  - an edit in a running viewport shows.
@@ -11,6 +12,11 @@
 #include <pxr/usd/usdGeom/basisCurves.h>
 #include <pxr/usd/usdGeom/points.h>
 #include <pxr/usd/usdGeom/primvarsAPI.h>
+#include <pxr/usd/usdGeom/xformCommonAPI.h>
+#include <pxr/usd/usdLux/distantLight.h>
+#include <pxr/usd/usdShade/material.h>
+#include <pxr/usd/usdShade/materialBindingAPI.h>
+#include <pxr/usd/usdShade/shader.h>
 
 namespace {
 
@@ -66,6 +72,74 @@ double worst(const Frame& frame, const std::function<double(size_t)>& error)
     for (const size_t p : all)
         most = std::max(most, error(p));
     return all.empty() ? 1e9 : most;
+}
+
+UsdShadeShader shader(const UsdStageRefPtr& stage, const char* path, const char* id)
+{
+    UsdShadeShader s = UsdShadeShader::Define(stage, SdfPath(path));
+    s.CreateIdAttr().Set(TfToken(id));
+    return s;
+}
+
+UsdShadeOutput out(UsdShadeShader s, const SdfValueTypeName& type)
+{
+    return s.CreateOutput(TfToken("out"), type);
+}
+
+void bind(const UsdGeomBasisCurves& c, const UsdShadeShader& surface)
+{
+    UsdShadeMaterial material = UsdShadeMaterial::Define(c.GetPrim().GetStage(), SdfPath("/Look"));
+    material.CreateSurfaceOutput(TfToken("mtlx")).ConnectToSource(out(surface, SdfValueTypeNames->Token));
+    UsdShadeMaterialBindingAPI::Apply(c.GetPrim()).Bind(material);
+}
+
+// Makes the curves glow with their world space tangent, as 0.25 t + 0.5 (see tangent).
+void showTangent(const UsdGeomBasisCurves& c)
+{
+    const UsdStageRefPtr stage = c.GetPrim().GetStage();
+    UsdShadeShader t = shader(stage, "/Look/Tangent", "ND_tangent_vector3");
+    t.CreateInput(TfToken("space"), SdfValueTypeNames->String).Set(std::string("world"));
+    UsdShadeShader half = shader(stage, "/Look/Half", "ND_multiply_vector3FA");
+    half.CreateInput(TfToken("in1"), SdfValueTypeNames->Vector3f).ConnectToSource(out(t, SdfValueTypeNames->Vector3f));
+    half.CreateInput(TfToken("in2"), SdfValueTypeNames->Float).Set(0.25f);
+    UsdShadeShader up = shader(stage, "/Look/Up", "ND_add_vector3FA");
+    up.CreateInput(TfToken("in1"), SdfValueTypeNames->Vector3f).ConnectToSource(out(half, SdfValueTypeNames->Vector3f));
+    up.CreateInput(TfToken("in2"), SdfValueTypeNames->Float).Set(0.5f);
+    UsdShadeShader color = shader(stage, "/Look/Color", "ND_convert_vector3_color3");
+    color.CreateInput(TfToken("in"), SdfValueTypeNames->Vector3f).ConnectToSource(out(up, SdfValueTypeNames->Vector3f));
+    UsdShadeShader surface = shader(stage, "/Look/Surface", "ND_open_pbr_surface_surfaceshader");
+    surface.CreateInput(TfToken("base_weight"), SdfValueTypeNames->Float).Set(0.0f);
+    surface.CreateInput(TfToken("specular_weight"), SdfValueTypeNames->Float).Set(0.0f);
+    surface.CreateInput(TfToken("emission_luminance"), SdfValueTypeNames->Float).Set(1.0f);
+    surface.CreateInput(TfToken("emission_color"), SdfValueTypeNames->Color3f)
+        .ConnectToSource(out(color, SdfValueTypeNames->Color3f));
+    bind(c, surface);
+}
+
+GfVec3d tangent(const Frame& frame, size_t p)
+{
+    return (pixel(frame, "color", p) - GfVec3d(0.5)) * 4.0;
+}
+
+// Hair, whose fibre runs the way the geometry says or, where fibre is given, along that.
+void makeHair(const UsdGeomBasisCurves& c, const GfVec3f* fibre)
+{
+    const UsdStageRefPtr stage = c.GetPrim().GetStage();
+    UsdShadeShader hair = shader(stage, "/Look/Hair", "ND_chiang_hair_bsdf");
+    for (const char* lobe : {"roughness_R", "roughness_TT", "roughness_TRT"})
+        hair.CreateInput(TfToken(lobe), SdfValueTypeNames->Float2).Set(GfVec2f(0.02f, 0.3f));
+    // Tilted cuticles, so that root and tip are not the same.
+    hair.CreateInput(TfToken("cuticle_angle"), SdfValueTypeNames->Float).Set(0.53f);
+    if (fibre)
+    {
+        UsdShadeShader constant = shader(stage, "/Look/Fibre", "ND_constant_vector3");
+        constant.CreateInput(TfToken("value"), SdfValueTypeNames->Vector3f).Set(*fibre);
+        hair.CreateInput(TfToken("curve_direction"), SdfValueTypeNames->Vector3f)
+            .ConnectToSource(out(constant, SdfValueTypeNames->Vector3f));
+    }
+    UsdShadeShader surface = shader(stage, "/Look/Surface", "ND_surface");
+    surface.CreateInput(TfToken("bsdf"), SdfValueTypeNames->Token).ConnectToSource(out(hair, SdfValueTypeNames->Token));
+    bind(c, surface);
 }
 
 std::string number(double x)
@@ -237,6 +311,78 @@ int main()
             return (pixel(frame, "normal", p) - GfVec3d(0, 1, 1).GetNormalized()).GetLength();
         });
         check(off < 2e-3 && turned < 1e-3, "with normals it is a flat ribbon, off by " + number(off) + ", normals by " + number(turned));
+    }
+    for (const bool flat : {false, true})
+    {
+        // The tangent of a ring that gets thinner and wider, placed where x is twice as long: round it and
+        // as a ribbon facing the camera. It goes the way the points do, all the way round.
+        VtVec3fArray points;
+        VtFloatArray widths;
+        for (int i = 0; i < 16; ++i)
+        {
+            const double at = i * M_PI / 8 + 0.1;
+            points.push_back(GfVec3f(float(1.2 * std::cos(at)), float(1.2 * std::sin(at)), 0.0f));
+            widths.push_back(i % 2 ? 0.2f : 0.5f);
+        }
+        UsdStageRefPtr stage = newStage();
+        UsdGeomBasisCurves c = curves(stage, points, {16}, cubic, UsdGeomTokens->catmullRom, periodic, widths, vertex);
+        UsdGeomXformCommonAPI(c).SetScale(GfVec3f(2, 1, 1));
+        // What meshes take their tangents from says nothing on a curve.
+        VtVec2fArray st;
+        for (int i = 0; i < 16; ++i)
+            st.push_back(GfVec2f(0.3f * float(i), 0.1f * float(i * i)));
+        UsdGeomPrimvarsAPI(c).CreatePrimvar(TfToken("st"), SdfValueTypeNames->TexCoord2fArray, vertex).Set(st);
+        if (flat)
+        {
+            c.CreateNormalsAttr().Set(VtVec3fArray(16, GfVec3f(0, 0, 1)));
+            c.SetNormalsInterpolation(vertex);
+        }
+        showTangent(c);
+        Viewport view(stage, eye, 1, along);
+        const Frame frame = view.at(0);
+        double turned = 0.0;
+        size_t count = 0;
+        for (const size_t p : hits(frame))
+        {
+            const GfVec3d q = position(frame, p), n = pixel(frame, "normal", p);
+            if (n[2] < 0.7)
+                continue;  // a round one's rim, where a pixel is much of the way round
+            GfVec3d t = GfVec3d(-q[1] * 2.0, q[0] / 2.0, 0.0);
+            t = (t - n * GfDot(n, t)).GetNormalized();
+            turned = std::max(turned, (tangent(frame, p) - t).GetLength());
+            ++count;
+        }
+        check(count > 500 && turned < 0.12, std::string(flat ? "a ribbon" : "a round curve") +
+              " has a tangent along it, off by " + number(turned));
+    }
+    for (const bool tapered : {false, true})
+    {
+        // Hair as a ribbon across the image: as if told which way its fibre runs.
+        const GfVec3f end(2.0f, 1.2f, 0.0f);
+        const auto render = [&](const GfVec3f* fibre) {
+            UsdStageRefPtr stage = newStage();
+            UsdGeomBasisCurves c = curves(stage, {-end, end}, {2}, linear, UsdGeomTokens->bezier, open,
+                                          {1.0f, tapered ? 0.0f : 1.0f}, varying);
+            c.CreateNormalsAttr().Set(VtVec3fArray(2, GfVec3f(0, 0, 1)));
+            c.SetNormalsInterpolation(varying);
+            makeHair(c, fibre);
+            UsdLuxDistantLight light = UsdLuxDistantLight::Define(stage, SdfPath("/Light"));
+            light.CreateIntensityAttr().Set(1.0f);
+            light.CreateAngleAttr().Set(0.0f);
+            UsdGeomXformCommonAPI(light).SetRotate(GfVec3f(-15, 10, 0));
+            Viewport view(stage, eye, 1, along);
+            view.set("ucr:maxBounces", VtValue(1));
+            return view.at(0);
+        };
+        const Frame own = render(nullptr), told = render(&end);
+        double off = 0.0, brightest = 0.0;
+        for (const size_t p : hits(told))
+        {
+            off = std::max(off, (pixel(own, "color", p) - pixel(told, "color", p)).GetLength());
+            brightest = std::max(brightest, pixel(told, "color", p).GetLength());
+        }
+        check(brightest > 1e-3 && off < 1e-2 * brightest, std::string(tapered ? "a tapered" : "a") +
+              " ribbon of hair is lit along its fibre, off by " + number(off) + " of " + number(brightest));
     }
     {
         UsdStageRefPtr stage = newStage();

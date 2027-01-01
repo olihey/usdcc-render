@@ -75,6 +75,7 @@ std::shared_ptr<const MeshDesc> makeMesh(const MeshArrays& arrays)
     auto mesh = std::make_shared<MeshDesc>();
     mesh->normalsPerCorner = arrays.normalsPerCorner;
     mesh->doubleSided = arrays.doubleSided;
+    mesh->ribbons = arrays.ribbons;
     mesh->keys = arrays.keys;
     mesh->spheres = arrays.spheres;
     mesh->segmentControls = arrays.segmentControls;
@@ -148,6 +149,7 @@ std::shared_ptr<const MeshDesc> makeShape(std::shared_ptr<const MeshDesc> frame,
     mesh->keys = frame->keys;
     mesh->normalsPerCorner = frame->normalsPerCorner;
     mesh->doubleSided = frame->doubleSided;
+    mesh->ribbons = frame->ribbons;
     mesh->triangles = frame->triangles;
     mesh->faceIds = frame->faceIds;
     mesh->controls = frame->controls;

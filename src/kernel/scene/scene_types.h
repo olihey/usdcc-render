@@ -11,6 +11,7 @@
 #define UCR_MESH_CURVES 0x4u               // round curves: segments and controls, no positions
 #define UCR_MESH_SPHERES 0x8u              // of which each segment is a sphere
 #define UCR_MESH_STRAIGHT 0x10u            // of which each segment has two control points, not four
+#define UCR_MESH_RIBBONS 0x20u             // triangles that are curves with normals, as MeshArrays::ribbons
 
 // How a primvar's values map onto a mesh's triangles.
 #define UCR_PRIMVAR_CONSTANT 0u  // one value

@@ -229,6 +229,7 @@ void BuildRibbons(Segments const& segments, Basis basis, VtVec3fArray const& poi
     const int steps = basis == Basis::Linear ? 1 : kRibbonSteps;
     mesh->doubleSided = true;
     mesh->normalsPerCorner = false;
+    mesh->ribbons = true;
     for (const Segment& segment : segments.all)
     {
         const auto center = ToBezier(segment, basis, [&](size_t i) {

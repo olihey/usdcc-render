@@ -477,7 +477,27 @@ ucr_device_fn UcrSurface ucr_surface_at(ucr_in(UcrSceneView) scene, UcrHit hit, 
 
     // Tangents from the derivatives of "st" over the triangle, else any frame.
     bool haveTangent = false;
-    const int st = ucr_find_primvar(mesh, UCR_PRIMVAR_ST);
+    const bool ribbon = (mesh.flags & UCR_MESH_RIBBONS) != 0u;
+    if (ribbon)
+    {
+        // Along the curve, as on a round one: primvars are the same on both sides of a ribbon, so "st"
+        // has no derivatives there. From one side to the other at both ends of the piece (MeshArrays::
+        // ribbons), and between them where the hit is.
+        const bool starts = i1 == i0 + 1u;  // the triangle with both sides of the start
+        const ucr_float3 other = ucr_load_moving(scene, mesh, mesh.positions, mesh.keyPositions, i0 + (starts ? 2u : 1u));
+        const ucr_float3 first = (starts ? p1 : other) - p0;
+        const ucr_float3 last = starts ? p2 - other : p1 - p2;
+        const float f = starts ? hit.v : hit.u + hit.v;
+        const ucr_float3 t = ucr_instance_vector(inst, cross(s.objectNormal, first * (1.0f - f) + last * f));
+        const ucr_float3 tp = t - s.shadingNormal * dot(s.shadingNormal, t);
+        if (dot(tp, tp) > 1e-30f)
+        {
+            s.tangent = normalize(tp);
+            s.bitangent = cross(s.shadingNormal, s.tangent);
+            haveTangent = true;
+        }
+    }
+    const int st = ribbon ? -1 : ucr_find_primvar(mesh, UCR_PRIMVAR_ST);
     if (st >= 0 && mesh.primvars[st].width >= 2)
     {
         const UcrPrimvarGpu pv = mesh.primvars[st];

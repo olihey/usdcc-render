@@ -315,9 +315,10 @@ A mesh with the `catmullClark` or `loop` scheme is refined as often as its displ
 
 Curves are Metal's own round curves (`hydra/curves.h`): linear ones stay straight segments, and cubic
 ones of every basis USD has become Bezier segments, which is exact. Curves with authored normals are
-ribbons of triangles that face along them. Points are spheres. Widths and other primvars follow
-their interpolation along a curve. Scenes without curves or points run a kernel without the code
-for them.
+ribbons of triangles that face along them. The tangent runs along the curve from its first point to its
+last on both, whatever "st" says: it is the fibre of the hair BSDF. Points are spheres. Widths and other
+primvars follow their interpolation along a curve. Scenes without curves or points run a kernel without
+the code for them.
 
 The normal is that of the surface the moving circle sweeps, so it is right where a curve widens or
 bends. On an M5 Pro at 1280×934: 2 million points 35-48 ms per sample, fur of straight segments 50 ms,
