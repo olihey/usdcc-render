@@ -319,6 +319,15 @@ if(UCR_ENABLE_METAL)
     set_tests_properties(embedded_kernels_test PROPERTIES LABELS metal)
 
     if(UCR_METAL_KERNELS STREQUAL "OFFLINE")
+        # Kernels for scenes with hair that Apple's compiler crashed on.
+        add_executable(hair_pipelines_test hair_pipelines_test.mm "${PROJECT_SOURCE_DIR}/src/device/metal/pipelines.mm")
+        target_compile_options(hair_pipelines_test PRIVATE -fobjc-arc)
+        target_link_libraries(hair_pipelines_test PRIVATE ucr_kernel "-framework Metal" "-framework Foundation")
+        add_dependencies(hair_pipelines_test ucr_metallib)
+        add_test(NAME hair_pipelines_test COMMAND hair_pipelines_test "${UCR_METALLIB}")
+        ucr_test_env(hair_pipelines_test NO_PLUGIN)
+        set_tests_properties(hair_pipelines_test PROPERTIES LABELS metal SKIP_RETURN_CODE 77)
+
         # Direct CPU vs Metal texture-sampler parity across all 9 formats, 4x4 address modes, and UDIMs.
         set(_tex_parity_air "${CMAKE_CURRENT_BINARY_DIR}/texture_parity_kernel.air")
         set(_tex_parity_lib "${CMAKE_CURRENT_BINARY_DIR}/texture_parity_kernel.metallib")

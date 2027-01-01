@@ -2007,8 +2007,14 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
     UCR_STAT_AT(ucr_stats_of(textures), surfaceHits, path.bounce);
     for (uint32_t turn = 0u; turn < 2u; ++turn)
     {
+        for (int i = 0; i < UCR_SLOT_STORAGE; ++i)
+            slots[i] = material.slots[i];
+
         // A Chiang hair BSDF already accounts for internal fiber bounces; a ray that emerges
         // inside a curved hair cylinder and grazes its back wall passes through transparently.
+        // After the slots, though it needs none: as the first thing in this loop it crashes Apple's
+        // compiler in one in six kernels with hair (tests/hair_pipelines_test.mm). Ahead of the loop it
+        // compiles, but dispersive glass then came out different from run to run (metal_bsdf_sync_test).
         isHair = ucr_feature_hair && (material.flags & UCR_MATERIAL_HAIR) != 0u;
         if (isHair && !surface.frontFacing && surface.curveRadius > 0.0f)
         {
@@ -2016,8 +2022,6 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
             return UCR_HIT_PASSED;
         }
 
-        for (int i = 0; i < UCR_SLOT_STORAGE; ++i)
-            slots[i] = material.slots[i];
         if (ucr_feature_material_code && material.codeCount > 0u && !ucr_ablated(UCR_ABLATE_NO_MATERIAL_CODE))
         {
             UCR_STAT(ucr_stats_of(textures), materialPrograms);
