@@ -338,6 +338,12 @@ even times of it and traced through Metal's motion acceleration structures, each
 Points and instances with authored velocities and accelerations are moved along them by OpenUSD's
 velocity motion scene index. Interactive frames and the guides show the frame's own time.
 
+The ray tracer goes straight from one key to the next. Keys are where the samples are, and there are more
+of them where that would cut a curve: where a transform turns by more than 5 degrees (`TurnsFar`), and
+where the points of a shape are off the straight way halfway between two keys by more than a thousandth of
+its size (`ReadShapeMotion`, `BendsFar`), as those of a skinned mesh are whose joints turn. Each time the
+keys are halved, up to 9 of a shape. What moves by velocities has those it asks for, below.
+
 `MotionAPI` reaches Hydra as two constant primvars, which a prim has from the nearest prim above it
 that says them:
 

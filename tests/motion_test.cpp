@@ -276,6 +276,39 @@ int main()
         binding.CreateJointIndicesPrimvar(false, 1).Set(VtIntArray{0, 1, 1, 0});
         binding.CreateJointWeightsPrimvar(false, 1).Set(VtFloatArray{1, 1, 1, 1});
     });
+    // The joint turns at an even pace from sample to sample, so the points go round it, not straight.
+    for (const bool subdivided : {false, true})
+        compare(subdivided ? "a skinned subdivision surface a joint turns" : "a skinned mesh a joint turns",
+                [subdivided](const UsdStageRefPtr& stage) {
+                    UsdSkelRoot::Define(stage, SdfPath("/Root"));
+                    const VtTokenArray joints{TfToken("turned")};
+                    const VtMatrix4dArray identity{GfMatrix4d(1.0)};
+                    UsdSkelSkeleton skeleton = UsdSkelSkeleton::Define(stage, SdfPath("/Root/Skeleton"));
+                    skeleton.CreateJointsAttr(VtValue(joints));
+                    skeleton.CreateBindTransformsAttr(VtValue(identity));
+                    skeleton.CreateRestTransformsAttr(VtValue(identity));
+                    UsdSkelAnimation animation = UsdSkelAnimation::Define(stage, SdfPath("/Root/Animation"));
+                    animation.CreateJointsAttr(VtValue(joints));
+                    animation.CreateScalesAttr(VtValue(VtVec3hArray{GfVec3h(1.0f)}));
+                    animation.CreateTranslationsAttr(VtValue(VtVec3fArray{GfVec3f(0.0f)}));
+                    for (int f = 0; f < 3; ++f)
+                    {
+                        const float half = float((f - 1) * 75.0 * M_PI / 180.0);
+                        animation.CreateRotationsAttr().Set(
+                            VtQuatfArray{GfQuatf(std::cos(half), GfVec3f(0, 0, std::sin(half)))}, double(f));
+                    }
+                    UsdSkelBindingAPI::Apply(skeleton.GetPrim())
+                        .CreateAnimationSourceRel()
+                        .AddTarget(SdfPath("/Root/Animation"));
+                    UsdGeomMesh mesh = quad(stage, "/Root/Quad", 0.5f);
+                    mesh.GetPointsAttr().Set(VtVec3fArray{{1, -0.6f, 0}, {2.2f, -0.6f, 0}, {2.2f, 0.6f, 0}, {1, 0.6f, 0}});
+                    if (subdivided)
+                        mesh.GetSubdivisionSchemeAttr().Set(UsdGeomTokens->catmullClark);
+                    UsdSkelBindingAPI binding = UsdSkelBindingAPI::Apply(mesh.GetPrim());
+                    binding.CreateSkeletonRel().AddTarget(SdfPath("/Root/Skeleton"));
+                    binding.CreateJointIndicesPrimvar(false, 1).Set(VtIntArray{0, 0, 0, 0});
+                    binding.CreateJointWeightsPrimvar(false, 1).Set(VtFloatArray{1, 1, 1, 1});
+                }, {}, 0.002);
     compare("a curve", [](const UsdStageRefPtr& stage) {
         UsdGeomBasisCurves curves = UsdGeomBasisCurves::Define(stage, SdfPath("/Curve"));
         curves.CreateCurveVertexCountsAttr(VtValue(VtIntArray{4}));

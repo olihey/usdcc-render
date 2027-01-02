@@ -18,6 +18,7 @@
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/quath.h>
 #include <pxr/base/gf/range3d.h>
+#include <pxr/base/gf/range3f.h>
 #include <pxr/base/gf/rotation.h>
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/vec2d.h>
@@ -162,9 +163,10 @@ void AddSampleTimes(HdSampledDataSourceHandle const& source, HdUcrShutter const&
 
 // How many even keys show what changes at times: every sample within the shutter is on one, or as
 // good as. 1 when nothing changes.
+constexpr int kMostShapeKeys = 9;
 int KeyCount(std::vector<float> const& times, HdUcrShutter const& shutter)
 {
-    constexpr int kMostKeys = 9;
+    constexpr int kMostKeys = kMostShapeKeys;
     if (times.empty())
         return 1;
     for (int intervals = 1; intervals + 1 < kMostKeys; ++intervals)
@@ -309,18 +311,6 @@ const TfTokenVector& ShapePrimvars()
     return names;
 }
 
-int ShapeKeys(HdContainerDataSourceHandle const& prim, HdUcrShutter const& shutter)
-{
-    if (!shutter.Moves())
-        return 1;
-    std::vector<float> times;
-    HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim);
-    for (const TfToken& name : ShapePrimvars())
-        if (HdPrimvarSchema primvar = primvars.GetPrimvar(name))
-            AddSampleTimes(primvar.GetFlattenedPrimvarValue(), shutter, &times);
-    return KeyCount(times, shutter);
-}
-
 VtVec3fArray ToVec3fArray(VtValue const& value)
 {
     if (value.IsHolding<VtVec3fArray>())
@@ -342,6 +332,77 @@ VtVec3fArray ToVec3fArray(VtValue const& value)
         return out;
     }
     return VtVec3fArray();
+}
+
+// Whether the points halfway from one key to the next are so far from the straight way between them,
+// which is what the ray tracer takes, that it would be seen: a thousandth of the size of it all, as for
+// a transform that turns (TurnsFar).
+bool BendsFar(VtVec3fArray const& a, VtVec3fArray const& middle, VtVec3fArray const& b)
+{
+    GfRange3f bounds;
+    float farthest = 0.0f;
+    for (size_t i = 0; i < middle.size(); ++i)
+    {
+        bounds.UnionWith(middle[i]);
+        farthest = std::max(farthest, (middle[i] - (a[i] + b[i]) * 0.5f).GetLengthSq());
+    }
+    return farthest > 1e-6f * bounds.GetSize().GetLengthSq();
+}
+
+// The shapes a prim has while the shutter is open: at how many even keys, and its points at each, empty
+// for one that keeps its shape.
+struct ShapeMotion
+{
+    int keys = 1;
+    std::vector<VtValue> points;
+};
+
+// Every sample is on a key, and there are more keys where the points take a curve from one sample to the
+// next, as those a skeleton turns do. What moves by velocities has the keys it asks for (MotionAPI's
+// nonlinearSampleCount).
+ShapeMotion ReadShapeMotion(HdContainerDataSourceHandle const& prim, HdUcrShutter const& shutter)
+{
+    ShapeMotion motion;
+    if (!shutter.Moves())
+        return motion;
+    std::vector<float> times;
+    HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim);
+    for (const TfToken& name : ShapePrimvars())
+        if (HdPrimvarSchema primvar = primvars.GetPrimvar(name))
+            AddSampleTimes(primvar.GetFlattenedPrimvarValue(), shutter, &times);
+    motion.keys = KeyCount(times, shutter);
+    if (motion.keys < 2)
+        return motion;
+    const auto at = [&](int k, int keys) {
+        return PrimvarValue(prim, HdTokens->points, nullptr, shutter.At(k, keys));
+    };
+    for (int k = 0; k < motion.keys; ++k)
+        motion.points.push_back(at(k, motion.keys));
+    if (primvars.GetPrimvar(HdTokens->velocities) || primvars.GetPrimvar(HdTokens->accelerations))
+        return motion;
+
+    while (2 * motion.keys - 1 <= kMostShapeKeys)
+    {
+        const int keys = 2 * motion.keys - 1;
+        std::vector<VtValue> points(static_cast<size_t>(keys));
+        bool bends = false;
+        for (int k = 0; k < keys; k += 2)
+            points[size_t(k)] = motion.points[size_t(k / 2)];
+        for (int k = 1; k < keys; k += 2)
+        {
+            points[size_t(k)] = at(k, keys);
+            const VtVec3fArray a = ToVec3fArray(points[size_t(k) - 1]), middle = ToVec3fArray(points[size_t(k)]),
+                               b = ToVec3fArray(points[size_t(k) + 1]);
+            if (a.size() != middle.size() || b.size() != middle.size())
+                return motion;
+            bends = bends || BendsFar(a, middle, b);
+        }
+        if (!bends)
+            break;
+        motion.keys = keys;
+        motion.points = std::move(points);
+    }
+    return motion;
 }
 
 std::vector<GfQuatd> ToQuatArray(VtValue const& value)
@@ -1228,9 +1289,11 @@ bool IsGeometry(TfToken const& type)
 }
 
 // Of everything a prim's geometry is made from (HdUcrSceneObserver::_Mesh). frame: of all that but what
-// changes as a mesh deforms, its points, and its normals, which a subdivision surface has of its own.
+// changes as a mesh deforms, its points and how many shapes it has of them, and its normals, which a
+// subdivision surface has of its own.
+// shapeKeys: how many shapes it has while the shutter is open, for what builds it.
 DataHash HashGeometry(TfToken const& type, HdContainerDataSourceHandle const& prim, HdUcrShutter const& shutter,
-                      MeshRecipe const& recipe, DataHash* frame = nullptr)
+                      MeshRecipe const& recipe, int* shapeKeys, DataHash* frame = nullptr)
 {
     DataHash hash = recipe.Hash();
     hash.Add(type);
@@ -1258,15 +1321,17 @@ DataHash HashGeometry(TfToken const& type, HdContainerDataSourceHandle const& pr
     for (const TfToken& name : HdPrimvarsSchema::GetFromParent(prim).GetPrimvarNames())
         if (name != HdTokens->points && name != HdTokens->normals)
             add(name);
-    const int keys = ShapeKeys(prim, shutter);
-    hash.Add(keys);
+    const ShapeMotion motion = ReadShapeMotion(prim, shutter);
+    const int keys = *shapeKeys = motion.keys;
     if (frame)
         *frame = hash;
+    hash.Add(keys);
     add(HdTokens->points);
     add(HdTokens->normals);
     for (int k = 0; keys > 1 && k < keys; ++k)
         for (const TfToken& name : ShapePrimvars())
-            hash.Add(PrimvarValue(prim, name, nullptr, shutter.At(k, keys)));
+            hash.Add(name == HdTokens->points ? motion.points[size_t(k)]
+                                             : PrimvarValue(prim, name, nullptr, shutter.At(k, keys)));
     return hash;
 }
 
@@ -1817,7 +1882,8 @@ bool BuildCurvesOrPoints(TfToken const& type, HdContainerDataSourceHandle const&
 // What a prim is traced as, a mesh for each of its parts, null for those without a triangle. It reads
 // nothing but the prim, so many are built at once.
 std::vector<std::shared_ptr<const ucr::MeshDesc>> BuildGeometry(SdfPath const& path, HdSceneIndexPrim const& prim,
-                                                                HdUcrShutter const& shutter, MeshRecipe const& recipe)
+                                                                HdUcrShutter const& shutter, int keys,
+                                                                MeshRecipe const& recipe)
 {
     const auto build = [&](float time, ucr::MeshArrays* arrays) {
         return prim.primType == HdPrimTypeTokens->mesh ? BuildMesh(path, prim.dataSource, time, recipe, arrays)
@@ -1825,7 +1891,7 @@ std::vector<std::shared_ptr<const ucr::MeshDesc>> BuildGeometry(SdfPath const& p
                                                                              recipe.workingColorSpace, arrays);
     };
     ucr::MeshArrays arrays;
-    if (const int keys = ShapeKeys(prim.dataSource, shutter); keys > 1)
+    if (keys > 1)
     {
         // Its shape at every key, one after the other. One whose points are not the same ones at
         // all of them does not move.
@@ -1876,7 +1942,7 @@ struct MeshDeformer
 // Null for meshes it does not do: those with parts, or normals of their own.
 template <class Deformer>
 std::shared_ptr<Deformer> MakeDeformer(SdfPath const& path, HdContainerDataSourceHandle const& prim,
-                                           HdUcrShutter const& shutter, MeshRecipe const& recipe, const Deformer* before)
+                                       int keys, MeshRecipe const& recipe, const Deformer* before)
 {
     HdMeshSchema schema = HdMeshSchema::GetFromParent(prim);
     if (!schema || !recipe.Dices() || recipe.parts)
@@ -1889,7 +1955,7 @@ std::shared_ptr<Deformer> MakeDeformer(SdfPath const& path, HdContainerDataSourc
     if (!BuildRefined(path, prim, schema, HdMeshTopology(schema), recipe, 0.0f, &arrays, &deformer->dicer, before ? before->dicer.get() : nullptr))
         return nullptr;
     arrays.positions.clear();
-    arrays.keys = uint32_t(std::max(ShapeKeys(prim, shutter), 1));
+    arrays.keys = uint32_t(keys);
     deformer->frame = ucr::makeMesh(arrays);
     if (!deformer->frame)
         return nullptr;
@@ -3031,12 +3097,14 @@ void HdUcrSceneObserver::_BuildMeshes(std::vector<std::pair<SdfPath, HdSceneInde
         return found == _recipes.end() ? _PlainRecipe() : found->second;
     };
     std::vector<GeometryKey> keys(toHash.size()), frames(toHash.size());
+    std::vector<int> shapeKeys(toHash.size(), 1);
     WorkParallelForN(toHash.size(), [&](size_t begin, size_t end) {
         for (size_t k = begin; k < end; ++k)
         {
             const auto& [path, prim] = prims[toHash[k]];
             DataHash frame;
-            const DataHash hash = HashGeometry(prim.primType, prim.dataSource, PrimShutter(prim.dataSource, _shutter), recipeOf(path), &frame);
+            const DataHash hash = HashGeometry(prim.primType, prim.dataSource, PrimShutter(prim.dataSource, _shutter),
+                                               recipeOf(path), &shapeKeys[k], &frame);
             keys[k] = {hash.a, hash.b};
             frames[k] = {frame.a, frame.b};
         }
@@ -3065,9 +3133,9 @@ void HdUcrSceneObserver::_BuildMeshes(std::vector<std::pair<SdfPath, HdSceneInde
             if (_live && before != _deforming.end() && before->second.frame == frames[toBuild[i]])
             {
                 deformers[i] = before->second.deformer;
-                if (!deformers[i] || !deformers[i]->dicer->Fits(ToVec3fArray(PrimvarValue(prim.dataSource, HdTokens->points))))
-                    deformers[i] = MakeDeformer(path, prim.dataSource, PrimShutter(prim.dataSource, _shutter), recipe,
-                                                deformers[i].get());
+                if (!deformers[i] || int(deformers[i]->frame->keys) != shapeKeys[toBuild[i]] ||
+                    !deformers[i]->dicer->Fits(ToVec3fArray(PrimvarValue(prim.dataSource, HdTokens->points))))
+                    deformers[i] = MakeDeformer(path, prim.dataSource, shapeKeys[toBuild[i]], recipe, deformers[i].get());
                 if (deformers[i])
                     if (auto mesh = DeformedMesh(*deformers[i], prim.dataSource, PrimShutter(prim.dataSource, _shutter)))
                     {
@@ -3076,7 +3144,8 @@ void HdUcrSceneObserver::_BuildMeshes(std::vector<std::pair<SdfPath, HdSceneInde
                     }
                 deformers[i].reset();
             }
-            const auto meshes = BuildGeometry(path, prim, PrimShutter(prim.dataSource, _shutter), recipe);
+            const auto meshes =
+                BuildGeometry(path, prim, PrimShutter(prim.dataSource, _shutter), shapeKeys[toBuild[i]], recipe);
             for (size_t part = 0; part < meshes.size(); ++part)
                 if (meshes[part] && meshes[part]->triangleCount() > 0)
                     built[i].push_back({uint32_t(part), meshes[part]});
@@ -4447,17 +4516,22 @@ const HdUcrSceneObserver::MeshParts& HdUcrSceneObserver::_Mesh(SdfPath const& pa
     const auto refined = _recipes.find(path);
     const Recipe recipe = refined == _recipes.end() ? _PlainRecipe() : refined->second;
     GeometryKey key;
+    int shapeKeys = 0;  // not known
     if (const auto found = _geometryKeys.find(path); found != _geometryKeys.end())
         key = found->second;
     else
     {
-        const DataHash hash = HashGeometry(prim.primType, prim.dataSource, PrimShutter(prim.dataSource, _shutter), recipe);
+        const DataHash hash =
+            HashGeometry(prim.primType, prim.dataSource, PrimShutter(prim.dataSource, _shutter), recipe, &shapeKeys);
         key = {hash.a, hash.b};
     }
     MeshParts meshes = _Shared(key);
     if (meshes.empty())
     {
-        const auto built = BuildGeometry(path, prim, PrimShutter(prim.dataSource, _shutter), recipe);
+        const HdUcrShutter shutter = PrimShutter(prim.dataSource, _shutter);
+        if (shapeKeys == 0)
+            shapeKeys = ReadShapeMotion(prim.dataSource, shutter).keys;
+        const auto built = BuildGeometry(path, prim, shutter, shapeKeys, recipe);
         for (size_t part = 0; part < built.size(); ++part)
             if (built[part] && built[part]->triangleCount() > 0)
                 meshes.push_back({uint32_t(part), built[part]});
