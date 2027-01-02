@@ -303,6 +303,9 @@ struct TextureDesc
 {
     std::string path;  // may hold <UDIM>
     std::string colorSpace;
+    // Of a dome light's image: its format by UsdLux (texture:format), where that is not a lat-long or may
+    // not be one. The image is made into a lat-long once it is read; empty for any other texture.
+    std::string layout;
     std::shared_ptr<const TextureImage> image;
     // A UDIM set: its tiles, by index (tile number - 1001, so u + 10 v of the tile's corner).
     struct Tile

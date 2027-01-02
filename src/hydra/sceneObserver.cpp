@@ -113,7 +113,10 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
                          (sRGB)
                          (raw)
                          (automatic)
-                         (latlong));
+                         (latlong)
+                         (mirroredBall)
+                         (angular)
+                         (cubeMapVerticalCross));
 
 // Nested instancers deeper than this are cut off; it guards against cycles.
 constexpr int kMaxInstancingDepth = 16;
@@ -143,13 +146,18 @@ GfMatrix4d PrimTransform(HdContainerDataSourceHandle const& prim, float time = 0
     return GfMatrix4d(1.0);
 }
 
-// Adds the times at which a value that changes while the shutter is open has samples.
-void AddSampleTimes(HdSampledDataSourceHandle const& source, HdUcrShutter const& shutter, std::vector<float>* times)
+// Adds the times at which a value that changes while the shutter is open has samples. blurScale: that of
+// the prim the value is of (BlurScale). Its samples are looked for in a time that many times as long, and
+// the times added are the shutter's.
+void AddSampleTimes(HdSampledDataSourceHandle const& source, HdUcrShutter const& shutter, std::vector<float>* times,
+                    float blurScale = 1.0f)
 {
     std::vector<HdSampledDataSource::Time> samples;
-    if (source && source->GetContributingSampleTimesForInterval(shutter.open, shutter.close, &samples) &&
+    if (source && blurScale > 0.0f &&
+        source->GetContributingSampleTimesForInterval(shutter.open * blurScale, shutter.close * blurScale, &samples) &&
         samples.size() > 1)
-        times->insert(times->end(), samples.begin(), samples.end());
+        for (HdSampledDataSource::Time sample : samples)
+            times->push_back(sample / blurScale);
 }
 
 // How many even keys show what changes at times: every sample within the shutter is on one, or as
@@ -254,6 +262,43 @@ void PrimvarsToWorking(HdContainerDataSourceHandle const& prim, std::string cons
                 HdUcrConvertColors(primvar.data.data(), primvar.data.size() / primvar.width, primvar.width, space,
                                    working);
     }
+}
+
+// MotionAPI's blur scale of a prim, its own or that of the nearest prim above it that has one, which
+// UsdImaging gives as a constant primvar; 1 where there is none. The prim moves as if the shutter were
+// open that many times as long round the frame: its value at a time of the shutter is the one it has at
+// blurScale times that time. 0 keeps it still.
+float BlurScale(HdContainerDataSourceHandle const& prim)
+{
+    const VtValue value = PrimvarValue(prim, HdTokens->blurScale);
+    const float scale = value.IsHolding<float>()    ? value.UncheckedGet<float>()
+                        : value.IsHolding<double>() ? float(value.UncheckedGet<double>())
+                                                    : 1.0f;
+    return std::isfinite(scale) ? std::max(scale, 0.0f) : 1.0f;
+}
+
+// The blur scales of a native instancer's instances, where they have their own: UsdImaging gives what
+// is said on an instance, or above it, as a value for each instance. Empty where there are none.
+std::vector<float> InstanceBlurScales(HdContainerDataSourceHandle const& prim)
+{
+    const VtValue value = PrimvarValue(prim, HdTokens->blurScale);
+    if (!value.IsHolding<VtFloatArray>())
+        return {};
+    const VtFloatArray& scales = value.UncheckedGet<VtFloatArray>();
+    std::vector<float> result(scales.begin(), scales.end());
+    for (float& scale : result)
+        scale = std::isfinite(scale) ? std::max(scale, 0.0f) : 1.0f;
+    return result;
+}
+
+// The shutter for what is read of a prim alone, its shape: as long as the prim's blur scale makes it. Even
+// keys within it are at even keys of the shutter itself.
+HdUcrShutter PrimShutter(HdContainerDataSourceHandle const& prim, HdUcrShutter const& shutter)
+{
+    const float scale = shutter.Moves() ? BlurScale(prim) : 1.0f;
+    if (scale == 1.0f)
+        return shutter;
+    return scale > 0.0f ? HdUcrShutter{shutter.open * scale, shutter.close * scale} : HdUcrShutter();
 }
 
 // The primvars that give geometry its shape, which moves with the shutter open. The others are
@@ -1939,11 +1984,20 @@ public:
     }
     uint32_t textureId(const std::string& path, const std::string& colorSpace) override
     {
-        const std::string key = colorSpace + "|" + path;
+        return textureId(path, colorSpace, std::string());
+    }
+    // layout: of a dome's image (TextureDesc::layout).
+    uint32_t textureId(const std::string& path, const std::string& colorSpace, const std::string& layout)
+    {
         for (size_t i = 0; i < _textures->size(); ++i)
-            if ((*_textures)[i].colorSpace + "|" + (*_textures)[i].path == key)
+            if ((*_textures)[i].path == path && (*_textures)[i].colorSpace == colorSpace &&
+                (*_textures)[i].layout == layout)
                 return uint32_t(i);
-        _textures->push_back({path, colorSpace});
+        ucr::TextureDesc texture;
+        texture.path = path;
+        texture.colorSpace = colorSpace;
+        texture.layout = layout;
+        _textures->push_back(std::move(texture));
         return uint32_t(_textures->size() - 1);
     }
     uint32_t primvarId(const std::string& name) override { return ucr::primvarNameId(name); }
@@ -2300,11 +2354,16 @@ std::vector<GfMatrix4d> HdUcrSceneObserver::GetCameraMotion(SdfPath const& camer
     return _held ? _held->cameraMotion : _ReadCameraMotion(camera, shutter);
 }
 
-std::vector<GfMatrix4d> HdUcrSceneObserver::_ReadCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter) const
+std::vector<GfMatrix4d> HdUcrSceneObserver::_ReadCameraMotion(SdfPath const& camera,
+                                                              HdUcrShutter const& sceneShutter) const
 {
-    if (!_sceneIndex || !shutter.Moves())
+    if (!_sceneIndex || !sceneShutter.Moves())
         return {};
     const HdContainerDataSourceHandle prim = _sceneIndex->GetPrim(camera).dataSource;
+    // A camera with a blur scale moves as anything else with one does.
+    const HdUcrShutter shutter = PrimShutter(prim, sceneShutter);
+    if (!shutter.Moves())
+        return {};
     std::vector<float> times;
     AddSampleTimes(HdXformSchema::GetFromParent(prim).GetMatrix(), shutter, &times);
     int keys = KeyCount(times, shutter);
@@ -2797,24 +2856,39 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
         const std::string path = LightTexturePath(light);
         if (!path.empty())
         {
+            // The kernels read a lat-long. An image in another of UsdLux's formats is made into one when
+            // it is loaded (HdUcrDomeAsLatLong), and one that says none is looked at then.
             TfToken format;
             const VtValue formatValue = SampledValue(light->Get(HdLightTokens->textureFormat));
             if (formatValue.IsHolding<TfToken>())
                 format = formatValue.UncheckedGet<TfToken>();
-            if (!format.IsEmpty() && format != _tokens->automatic && format != _tokens->latlong)
-                TF_WARN("usdcc Render: dome %s: texture format %s is not supported, read as latlong",
-                        path.c_str(), format.GetText());
-            gpu.texture = SceneResources(&_building->textures).textureId(path, LightTextureSpace(colors));
+            std::string layout;
+            if (format.IsEmpty() || format == _tokens->automatic)
+                layout = _tokens->automatic.GetString();
+            else if (format == _tokens->mirroredBall || format == _tokens->angular ||
+                     format == _tokens->cubeMapVerticalCross)
+                layout = format.GetString();
+            else if (format != _tokens->latlong)
+                TF_WARN("usdcc Render: dome %s: texture format %s is not known, read as latlong", path.c_str(),
+                        format.GetText());
+            gpu.texture = SceneResources(&_building->textures).textureId(path, LightTextureSpace(colors), layout);
         }
         gpu.lightLinkMask = _LinkMask(light, HdTokens->lightLink);
         gpu.shadowLinkMask = _LinkMask(light, HdTokens->shadowLink);
         gpu.group = _LightGroup(light);
+        // DomeLight_1's pole axis: UsdImaging gives the turn that brings the image's pole, +Y, to it. It is
+        // of the dome itself, before the light's transform.
+        GfMatrix4d pole(1.0);
+        const VtValue offset = SampledValue(light->Get(HdLightTokens->domeOffset));
+        if (offset.IsHolding<GfMatrix4d>())
+            pole = offset.UncheckedGet<GfMatrix4d>();
         for (const Placement& placement : placements)
         {
-            // The dome's frame: its rotation, without scale. Lat-long maps only, +Y up.
-            GfVec3d axisX = placement.first.TransformDir(GfVec3d(1.0, 0.0, 0.0));
-            GfVec3d axisY = placement.first.TransformDir(GfVec3d(0.0, 1.0, 0.0));
-            GfVec3d axisZ = placement.first.TransformDir(GfVec3d(0.0, 0.0, 1.0));
+            // The dome's frame: its rotation, without scale. The image's +Y is up in it.
+            const GfMatrix4d frame = pole * placement.first;
+            GfVec3d axisX = frame.TransformDir(GfVec3d(1.0, 0.0, 0.0));
+            GfVec3d axisY = frame.TransformDir(GfVec3d(0.0, 1.0, 0.0));
+            GfVec3d axisZ = frame.TransformDir(GfVec3d(0.0, 0.0, 1.0));
             if (axisX.Normalize() <= 0.0 || axisY.Normalize() <= 0.0 || axisZ.Normalize() <= 0.0)
                 continue;
             for (int c = 0; c < 3; ++c)
@@ -2907,7 +2981,8 @@ void HdUcrSceneObserver::_FinishLights()
             light.texture = UCR_LIGHT_NO_TEXTURE;
             continue;
         }
-        const DomeMap& map = _DomeMap(texture.colorSpace + "|" + texture.path, texture.image);
+        const DomeMap& map =
+            _DomeMap(texture.colorSpace + "|" + texture.layout + "|" + texture.path, texture.image);
         light.mapWidth = map.map.width;
         light.mapHeight = map.map.height;
         light.mapParts = map.map.parts;
@@ -2961,7 +3036,7 @@ void HdUcrSceneObserver::_BuildMeshes(std::vector<std::pair<SdfPath, HdSceneInde
         {
             const auto& [path, prim] = prims[toHash[k]];
             DataHash frame;
-            const DataHash hash = HashGeometry(prim.primType, prim.dataSource, _shutter, recipeOf(path), &frame);
+            const DataHash hash = HashGeometry(prim.primType, prim.dataSource, PrimShutter(prim.dataSource, _shutter), recipeOf(path), &frame);
             keys[k] = {hash.a, hash.b};
             frames[k] = {frame.a, frame.b};
         }
@@ -2991,16 +3066,17 @@ void HdUcrSceneObserver::_BuildMeshes(std::vector<std::pair<SdfPath, HdSceneInde
             {
                 deformers[i] = before->second.deformer;
                 if (!deformers[i] || !deformers[i]->dicer->Fits(ToVec3fArray(PrimvarValue(prim.dataSource, HdTokens->points))))
-                    deformers[i] = MakeDeformer(path, prim.dataSource, _shutter, recipe, deformers[i].get());
+                    deformers[i] = MakeDeformer(path, prim.dataSource, PrimShutter(prim.dataSource, _shutter), recipe,
+                                                deformers[i].get());
                 if (deformers[i])
-                    if (auto mesh = DeformedMesh(*deformers[i], prim.dataSource, _shutter))
+                    if (auto mesh = DeformedMesh(*deformers[i], prim.dataSource, PrimShutter(prim.dataSource, _shutter)))
                     {
                         built[i].push_back({0u, std::move(mesh)});
                         continue;
                     }
                 deformers[i].reset();
             }
-            const auto meshes = BuildGeometry(path, prim, _shutter, recipe);
+            const auto meshes = BuildGeometry(path, prim, PrimShutter(prim.dataSource, _shutter), recipe);
             for (size_t part = 0; part < meshes.size(); ++part)
                 if (meshes[part] && meshes[part]->triangleCount() > 0)
                     built[i].push_back({uint32_t(part), meshes[part]});
@@ -3369,11 +3445,15 @@ void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
             files.push_back({i, tile, path, nullptr, {}});
         }
     }
+    // A dome's image in another layout than a lat-long is another image of the same file.
+    const auto cacheKey = [&](FileToLoad const& file) {
+        const ucr::TextureDesc& texture = textures[file.texture];
+        return _workingColorSpace + "|" + texture.colorSpace + "|" + texture.layout + "|" + file.path;
+    };
     std::vector<size_t> toLoad;
     for (size_t k = 0; k < files.size(); ++k)
     {
-        auto cached =
-            _textureCache.find(_workingColorSpace + "|" + textures[files[k].texture].colorSpace + "|" + files[k].path);
+        auto cached = _textureCache.find(cacheKey(files[k]));
         if (cached != _textureCache.end())
             files[k].image = cached->second;
         else
@@ -3385,6 +3465,8 @@ void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
             FileToLoad& file = files[toLoad[k]];
             file.image =
                 HdUcrLoadTexture(file.path, textures[file.texture].colorSpace, &file.error, _workingColorSpace);
+            if (file.image && !textures[file.texture].layout.empty())
+                file.image = HdUcrDomeAsLatLong(file.image, textures[file.texture].layout);
             if (file.image)
                 file.image->prepareMipChain();
         }
@@ -3393,7 +3475,7 @@ void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
     {
         const FileToLoad& file = files[k];
         const std::string& colorSpace = textures[file.texture].colorSpace;
-        _textureCache[_workingColorSpace + "|" + colorSpace + "|" + file.path] = file.image;
+        _textureCache[cacheKey(file)] = file.image;
         if (!file.image)
             TF_WARN("usdcc Render: texture %s: %s", file.path.c_str(), file.error.c_str());
         else if (verbose)
@@ -3995,7 +4077,9 @@ HdUcrSceneObserver::_Placements(SdfPath const& path, int depth, float time)
 
     std::vector<Placement> result;
     const HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
-    const GfMatrix4d xform = PrimTransform(prim.dataSource, time);
+    // time is the shutter's. Each prim on the way, this one and the instancers it is in, is where its own
+    // blur scale has it then.
+    const GfMatrix4d xform = PrimTransform(prim.dataSource, time == 0.0f ? 0.0f : time * BlurScale(prim.dataSource));
 
     HdInstancedBySchema instancedBy = HdInstancedBySchema::GetFromParent(prim.dataSource);
     const VtArray<SdfPath> instancers = TypedValue<VtArray<SdfPath>>(instancedBy.GetPaths(), {});
@@ -4094,12 +4178,20 @@ const std::vector<float>& HdUcrSceneObserver::_PlacementTimes(SdfPath const& pat
         return found->second;
     std::vector<float> times;
     const HdContainerDataSourceHandle prim = _sceneIndex->GetPrim(path).dataSource;
-    AddSampleTimes(HdXformSchema::GetFromParent(prim).GetMatrix(), _shutter, &times);
+    const float blurScale = BlurScale(prim);
+    AddSampleTimes(HdXformSchema::GetFromParent(prim).GetMatrix(), _shutter, &times, blurScale);
+    // A native instancer's instances may each have their own, which are then few.
+    std::vector<float> scales = InstanceBlurScales(prim);
+    std::sort(scales.begin(), scales.end());
+    scales.erase(std::unique(scales.begin(), scales.end()), scales.end());
+    if (scales.empty())
+        scales.push_back(blurScale);
     const auto primvars = HdPrimvarsSchema::GetFromParent(prim);
     for (const TfToken& name : {HdInstancerTokens->instanceTransforms, HdInstancerTokens->instanceScales,
                                 HdInstancerTokens->instanceRotations, HdInstancerTokens->instanceTranslations})
         if (HdPrimvarSchema primvar = primvars.GetPrimvar(name))
-            AddSampleTimes(primvar.GetFlattenedPrimvarValue(), _shutter, &times);
+            for (float scale : scales)
+                AddSampleTimes(primvar.GetFlattenedPrimvarValue(), _shutter, &times, scale);
     if (depth < kMaxInstancingDepth)
         for (const SdfPath& instancer :
              TypedValue<VtArray<SdfPath>>(HdInstancedBySchema::GetFromParent(prim).GetPaths(), {}))
@@ -4213,32 +4305,50 @@ const HdUcrSceneObserver::InstancerData& HdUcrSceneObserver::_Instancer(SdfPath 
         data.cameraHidden = PassInstanceFlags(prim.dataSource, HdUcrRenderPassTokens->cameraHidden);
         data.matte = PassInstanceFlags(prim.dataSource, HdUcrRenderPassTokens->matte);
 
-        // Instance transforms, in Hydra's order: transform * scale * rotate * translate.
-        const VtValue transformsValue =
-            PrimvarValue(prim.dataSource, HdInstancerTokens->instanceTransforms, nullptr, time);
-        const VtMatrix4dArray transforms = transformsValue.IsHolding<VtMatrix4dArray>()
-                                               ? transformsValue.UncheckedGet<VtMatrix4dArray>()
-                                               : VtMatrix4dArray();
-        const VtVec3fArray scales =
-            ToVec3fArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceScales, nullptr, time));
-        const std::vector<GfQuatd> rotations =
-            ToQuatArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceRotations, nullptr, time));
-        const VtVec3fArray translations =
-            ToVec3fArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceTranslations, nullptr, time));
-
+        // Instance transforms, in Hydra's order: transform * scale * rotate * translate. At the time the
+        // instancer's blur scale makes of the shutter's, or each instance's own where they have their own:
+        // those with the scale wanted are read, all of them where it is negative.
         data.instanceTransforms.resize(instanceCount, GfMatrix4d(1.0));
-        for (size_t i = 0; i < instanceCount; ++i)
+        const std::vector<float> each = time == 0.0f ? std::vector<float>() : InstanceBlurScales(prim.dataSource);
+        const auto read = [&](float at, float wanted) {
+            const VtValue transformsValue =
+                PrimvarValue(prim.dataSource, HdInstancerTokens->instanceTransforms, nullptr, at);
+            const VtMatrix4dArray transforms = transformsValue.IsHolding<VtMatrix4dArray>()
+                                                   ? transformsValue.UncheckedGet<VtMatrix4dArray>()
+                                                   : VtMatrix4dArray();
+            const VtVec3fArray scales =
+                ToVec3fArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceScales, nullptr, at));
+            const std::vector<GfQuatd> rotations =
+                ToQuatArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceRotations, nullptr, at));
+            const VtVec3fArray translations =
+                ToVec3fArray(PrimvarValue(prim.dataSource, HdInstancerTokens->instanceTranslations, nullptr, at));
+            for (size_t i = 0; i < instanceCount; ++i)
+            {
+                if (wanted >= 0.0f && (i < each.size() ? each[i] : 1.0f) != wanted)
+                    continue;
+                GfMatrix4d m(1.0);
+                if (i < transforms.size())
+                    m = transforms[i];
+                if (i < scales.size())
+                    m = m * GfMatrix4d(1.0).SetScale(GfVec3d(scales[i]));
+                if (i < rotations.size())
+                    m = m * GfMatrix4d(1.0).SetRotate(rotations[i]);
+                if (i < translations.size())
+                    m = m * GfMatrix4d(1.0).SetTranslate(GfVec3d(translations[i]));
+                data.instanceTransforms[i] = m;
+            }
+        };
+        if (each.empty())
+            read(time == 0.0f ? 0.0f : time * BlurScale(prim.dataSource), -1.0f);
+        else
         {
-            GfMatrix4d m(1.0);
-            if (i < transforms.size())
-                m = transforms[i];
-            if (i < scales.size())
-                m = m * GfMatrix4d(1.0).SetScale(GfVec3d(scales[i]));
-            if (i < rotations.size())
-                m = m * GfMatrix4d(1.0).SetRotate(rotations[i]);
-            if (i < translations.size())
-                m = m * GfMatrix4d(1.0).SetTranslate(GfVec3d(translations[i]));
-            data.instanceTransforms[i] = m;
+            std::vector<float> distinct = each;
+            if (each.size() < instanceCount)
+                distinct.push_back(1.0f);
+            std::sort(distinct.begin(), distinct.end());
+            distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+            for (float scale : distinct)
+                read(time * scale, scale);
         }
     }
     return known.emplace(path, std::move(data)).first->second;
@@ -4341,13 +4451,13 @@ const HdUcrSceneObserver::MeshParts& HdUcrSceneObserver::_Mesh(SdfPath const& pa
         key = found->second;
     else
     {
-        const DataHash hash = HashGeometry(prim.primType, prim.dataSource, _shutter, recipe);
+        const DataHash hash = HashGeometry(prim.primType, prim.dataSource, PrimShutter(prim.dataSource, _shutter), recipe);
         key = {hash.a, hash.b};
     }
     MeshParts meshes = _Shared(key);
     if (meshes.empty())
     {
-        const auto built = BuildGeometry(path, prim, _shutter, recipe);
+        const auto built = BuildGeometry(path, prim, PrimShutter(prim.dataSource, _shutter), recipe);
         for (size_t part = 0; part < built.size(); ++part)
             if (built[part] && built[part]->triangleCount() > 0)
                 meshes.push_back({uint32_t(part), built[part]});

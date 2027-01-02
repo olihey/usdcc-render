@@ -38,6 +38,16 @@ std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(
     std::string* error,
     const std::string& workingColorSpace = {});
 
+// A dome light's image in one of UsdLux's formats (texture:format) as the lat-long the kernels read
+// (kernel/light/dome.h), of about as many texels along the equator. layout is "mirroredBall",
+// "angular" or "cubeMapVerticalCross"; "automatic" is a vertical cross where the image is 3 wide and 4
+// high. Any other layout, and an automatic one of another shape, is a lat-long already: the image itself.
+// In the three, +Z is in the middle of the image as in a lat-long, +X to its right and +Y up: a mirrored
+// ball as a camera on +Z sees it, an angular map with the angle from +Z as the radius, and a cube
+// unfolded round its +Z face, with +Y above it, -Y below it and -Z below that.
+std::shared_ptr<const ucr::TextureImage> HdUcrDomeAsLatLong(std::shared_ptr<const ucr::TextureImage> const& image,
+                                                            const std::string& layout);
+
 // A texel as linear RGBA, as the GPU reads it: grey images are (g, g, g, 1) or (g, g, g, a).
 GfVec4f HdUcrTexel(ucr::TextureImage const& image, const uint8_t* pixels, size_t index);
 

@@ -338,6 +338,19 @@ even times of it and traced through Metal's motion acceleration structures, each
 Points and instances with authored velocities and accelerations are moved along them by OpenUSD's
 velocity motion scene index. Interactive frames and the guides show the frame's own time.
 
+`MotionAPI` reaches Hydra as two constant primvars, which a prim has from the nearest prim above it
+that says them:
+
+- **`motion:blurScale`** (`blurScale`): the prim moves as if the shutter were open that many times as
+  long round the frame. What it is at a time of the shutter is what it is at `blurScale` times that
+  time, and its samples are looked for in the longer time (`BlurScale`, `PrimShutter`,
+  `AddSampleTimes`). That holds for each prim by itself: a mesh's shape, its transform, an instancer's
+  instances and the instancers round it, and the camera. 0 keeps a prim still. A native instance's
+  own arrives as a value for each instance of its instancer, which then reads each at its own time.
+- **`motion:nonlinearSampleCount`** (`nonlinearSampleCount`): the velocity motion scene index gives
+  points and instances that move by a velocity and an acceleration that many samples, 3 where nothing
+  is said, and they become the keys (`KeyCount`), 9 at most.
+
 - **Cost:** Kitchen Set with everything in it moving takes 30 ms per sample against 13.5 ms still.
   Where nothing moves the kernel has none of the code for it.
 - **Limits:** lights and volumes do not blur, primvars other than points and normals are the frame's,
@@ -802,7 +815,18 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   sampled as one without a texture is, and weighed among lights by the texture's mean. `normalize`
   divides by the light's area, not by what the texture leaves of it. Camera rays do not see it, as
   they see no light.
-- **Dome**: a lat-long texture (OpenEXR convention, +Y up; `poleAxis` is not read), importance
+- **Dome**: a lat-long texture (OpenEXR convention: +Y up, +Z in the middle of the image, +X a quarter
+  to its left). An image in another of UsdLux's formats (`texture:format`) is made into a lat-long of
+  about as many texels along the equator once it is read (`HdUcrDomeAsLatLong`, `TextureDesc::layout`),
+  so the kernels have one mapping and the importance map is of what they read: each texel is the mean of
+  four directions in it, each read between the four texels round it, none from outside a cube's face or
+  a ball's rim. UsdLux says what the formats are and not which way round. Here +Z is in the middle
+  of the image as in a lat-long, +X to its right and +Y up: `mirroredBall` as a camera on +Z sees the
+  ball, by an orthographic projection; `angular` with the angle from +Z as the radius, -Z at the rim;
+  `cubeMapVerticalCross` a cube unfolded round its +Z face, with +Y above it, -X and +X beside it, -Y
+  below it and -Z, upside down, below that. `automatic`, and no format, is such a cross where the image
+  is 3 wide and 4 high and a lat-long otherwise. The pole axis of `DomeLight_1` is a turn UsdImaging
+  gives (`domeOffset`): it is of the dome itself, before the light's transform. The lat-long is importance
   sampled through a map of at most 1024×512 texels of luminance × cos(latitude) laid out along
   a generalised Hilbert curve, so one random number walks it in order and the next jitters in
   the texel. An index over the map finds a number's step in a read or two (`core/dome_map.h`). Constant

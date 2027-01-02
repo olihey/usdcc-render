@@ -6,6 +6,7 @@
 #include <pxr/base/gf/half.h>
 #include <pxr/base/tf/span.h>
 #include <pxr/base/tf/stringUtils.h>
+#include <pxr/base/work/loops.h>
 #include <pxr/imaging/hio/image.h>
 #include <pxr/imaging/hio/types.h>
 #include <pxr/usd/ar/asset.h>
@@ -391,6 +392,197 @@ std::shared_ptr<const ucr::TextureImage> HdUcrLoadTexture(const std::string& pat
         std::shared_ptr<const std::vector<uint8_t>> texels = again ? again->pixels() : nullptr;
         return texels && again->format == format0 ? *texels : std::vector<uint8_t>();
     };
+    return result;
+}
+
+namespace {
+
+enum class DomeLayout
+{
+    LatLong,
+    MirroredBall,
+    Angular,
+    VerticalCross,
+};
+
+DomeLayout DomeLayoutOf(ucr::TextureImage const& image, const std::string& layout)
+{
+    if (layout == "mirroredBall")
+        return DomeLayout::MirroredBall;
+    if (layout == "angular")
+        return DomeLayout::Angular;
+    if (layout == "cubeMapVerticalCross")
+        return DomeLayout::VerticalCross;
+    if (layout == "automatic" && image.width > 0 && int64_t(image.width) * 4 == int64_t(image.height) * 3)
+        return DomeLayout::VerticalCross;
+    return DomeLayout::LatLong;
+}
+
+// Where in an image of width by height texels the light from direction d of the dome's frame is: x
+// across from the left and y up from the bottom, in texels. box is the part of the image, left,
+// bottom, right and top, that the texels read for it are of: a face of the cube, or all of it.
+void DomeSpot(DomeLayout layout, GfVec3d const& d, double width, double height, double* x, double* y, double box[4])
+{
+    box[0] = box[1] = 0.0;
+    box[2] = width;
+    box[3] = height;
+    if (layout == DomeLayout::VerticalCross)
+    {
+        // The faces from the top: +Y; -X, +Z and +X; -Y; -Z, which is upside down. u goes right
+        // and v up in a face, both from -1 to 1.
+        const double ax = std::fabs(d[0]), ay = std::fabs(d[1]), az = std::fabs(d[2]);
+        int column = 1, row = 1;
+        double u = 0.0, v = 0.0;
+        if (ay >= ax && ay >= az)
+        {
+            row = d[1] > 0.0 ? 0 : 2;
+            u = d[0] / ay;
+            v = (d[1] > 0.0 ? -d[2] : d[2]) / ay;
+        }
+        else if (ax >= az)
+        {
+            column = d[0] > 0.0 ? 2 : 0;
+            u = (d[0] > 0.0 ? -d[2] : d[2]) / ax;
+            v = d[1] / ax;
+        }
+        else
+        {
+            row = d[2] > 0.0 ? 1 : 3;
+            u = d[0] / az;
+            v = (d[2] > 0.0 ? d[1] : -d[1]) / az;
+        }
+        const double faceWidth = width / 3.0, faceHeight = height / 4.0;
+        *x = (column + 0.5 * (u + 1.0)) * faceWidth;
+        *y = height - (row + 0.5 * (1.0 - v)) * faceHeight;
+        box[0] = column * faceWidth;
+        box[2] = box[0] + faceWidth;
+        box[3] = height - row * faceHeight;
+        box[1] = box[3] - faceHeight;
+        return;
+    }
+    // A disc that touches the image's edges: u goes right and v up, and the radius is 1 at its rim,
+    // where every point is -Z.
+    double u = 1.0, v = 0.0;
+    if (layout == DomeLayout::Angular)
+    {
+        // The angle from +Z is the radius.
+        const double across = std::sqrt(d[0] * d[0] + d[1] * d[1]);
+        const double radius = std::acos(std::clamp(d[2], -1.0, 1.0)) / M_PI;
+        if (across > 0.0)
+        {
+            u = d[0] * radius / across;
+            v = d[1] * radius / across;
+        }
+        else
+            u = radius;
+    }
+    else if (d[2] > -1.0)
+    {
+        // The ball's normal where it reflects d into the camera, which is far away on +Z.
+        const double length = std::sqrt(2.0 * (1.0 + d[2]));
+        u = d[0] / length;
+        v = d[1] / length;
+    }
+    // Half a texel inside the rim at most: past it the image shows nothing.
+    const double radius = std::sqrt(u * u + v * v), most = 1.0 - 1.0 / std::min(width, height);
+    if (radius > most && radius > 0.0)
+    {
+        u *= most / radius;
+        v *= most / radius;
+    }
+    *x = 0.5 * (u + 1.0) * width;
+    *y = 0.5 * (v + 1.0) * height;
+}
+
+// The texels of the lat-long a dome's image in another layout is, rows bottom to top, as 16-bit
+// floats or as 32-bit ones; empty when the image has no texels.
+std::vector<uint8_t> DomeLatLongTexels(ucr::TextureImage const& source, DomeLayout layout, int width, int height,
+                                       bool wide)
+{
+    const std::shared_ptr<const std::vector<uint8_t>> texels = source.pixels();
+    if (!texels)
+        return {};
+    const int sourceWidth = source.width, sourceHeight = source.height;
+    std::vector<GfVec4f> linear(size_t(sourceWidth) * size_t(sourceHeight));
+    WorkParallelForN(size_t(sourceHeight), [&](size_t begin, size_t end) {
+        for (size_t i = begin * size_t(sourceWidth); i < end * size_t(sourceWidth); ++i)
+            linear[i] = HdUcrTexel(source, texels->data(), i);
+    });
+    const auto at = [&](int x, int y) {
+        return linear[size_t(std::clamp(y, 0, sourceHeight - 1)) * size_t(sourceWidth) +
+                      size_t(std::clamp(x, 0, sourceWidth - 1))];
+    };
+    std::vector<uint8_t> out(size_t(width) * size_t(height) * (wide ? 16 : 8));
+    // Each texel is the mean of four directions in it, each read between the four texels round it.
+    const int fine = 2;
+    WorkParallelForN(size_t(height), [&](size_t begin, size_t end) {
+        for (size_t row = begin; row < end; ++row)
+            for (int column = 0; column < width; ++column)
+            {
+                GfVec4f sum(0.0f);
+                for (int j = 0; j < fine; ++j)
+                    for (int i = 0; i < fine; ++i)
+                    {
+                        // As the kernels have it (ucr_dome_direction).
+                        const double s = (column + (i + 0.5) / fine) / width, t = (double(row) + (j + 0.5) / fine) / height;
+                        const double lon = M_PI - 2.0 * M_PI * s, lat = (t - 0.5) * M_PI;
+                        const GfVec3d d(std::cos(lat) * std::sin(lon), std::sin(lat), std::cos(lat) * std::cos(lon));
+                        double x = 0.0, y = 0.0, box[4];
+                        DomeSpot(layout, d, sourceWidth, sourceHeight, &x, &y, box);
+                        // Texel centres are at halves; none is read from outside the box.
+                        x = std::clamp(x, box[0] + 0.5, std::max(box[2] - 0.5, box[0] + 0.5)) - 0.5;
+                        y = std::clamp(y, box[1] + 0.5, std::max(box[3] - 0.5, box[1] + 0.5)) - 0.5;
+                        const int x0 = int(std::floor(x)), y0 = int(std::floor(y));
+                        const float fx = float(x - x0), fy = float(y - y0);
+                        sum += (at(x0, y0) * (1.0f - fx) + at(x0 + 1, y0) * fx) * (1.0f - fy) +
+                               (at(x0, y0 + 1) * (1.0f - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
+                    }
+                sum /= float(fine * fine);
+                const size_t index = row * size_t(width) + size_t(column);
+                if (wide)
+                    std::memcpy(out.data() + index * 16, sum.data(), 16);
+                else
+                {
+                    GfHalf* half = reinterpret_cast<GfHalf*>(out.data() + index * 8);
+                    for (int c = 0; c < 4; ++c)
+                        half[c] = GfHalf(std::clamp(sum[c], -65504.0f, 65504.0f));
+                }
+            }
+    });
+    return out;
+}
+
+}  // namespace
+
+std::shared_ptr<const ucr::TextureImage> HdUcrDomeAsLatLong(std::shared_ptr<const ucr::TextureImage> const& image,
+                                                            const std::string& layout)
+{
+    if (!image || image->width <= 0 || image->height <= 0)
+        return image;
+    const DomeLayout kind = DomeLayoutOf(*image, layout);
+    if (kind == DomeLayout::LatLong)
+        return image;
+    // As many texels along the equator as the image has there: four faces of the cube, or about the
+    // rim of the disc, which is twice its width in a lat-long of that many rows.
+    const int rows = kind == DomeLayout::VerticalCross ? 2 * std::max(image->width / 3, 1)
+                                                       : std::max(std::min(image->width, image->height), 1);
+    const int height = std::min(rows, 4096), width = 2 * height;
+    const bool wide = image->format == ucr::TextureImage::Format::Rgba32Float;
+    std::vector<uint8_t> texels = DomeLatLongTexels(*image, kind, width, height, wide);
+    if (texels.empty())
+        return image;
+    auto result = std::make_shared<ucr::TextureImage>();
+    result->width = width;
+    result->height = height;
+    result->format = wide ? ucr::TextureImage::Format::Rgba32Float : ucr::TextureImage::Format::Rgba16Float;
+    result->setPixels(std::move(texels));
+    // Made again on demand from the image it is of, whose own texels are read again for it.
+    result->reload = [image, kind, width, height, wide]() {
+        std::vector<uint8_t> again = DomeLatLongTexels(*image, kind, width, height, wide);
+        image->releasePixels();
+        return again;
+    };
+    image->releasePixels();
     return result;
 }
 

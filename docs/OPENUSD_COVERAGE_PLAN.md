@@ -17,7 +17,7 @@ fixes made after that check.
 **The second check.** All probes were rendered again with a build of 95ea12a, which is main less its
 last commit (#39). That commit changes the CPU kernels and nothing in `src/hydra` or `src/core`, and
 its images are byte for byte the ones before it. The 24 commits since the first check closed two
-gaps and left the others as they were. The check found one more, and that and nine others were
+gaps and left the others as they were. The check found one more, and that and eleven others were
 closed right after it:
 
 | Was | Now | By |
@@ -34,6 +34,8 @@ closed right after it:
 | A light's colour, the colour of its temperature and its texture were taken as values of the rendering colour space | Converted from the colour space the attribute, its prim or a prim above says, and from linear Rec.709 where none does | `ReadLightColors`, `LightEmission`, `light_test` |
 | `displayColor` and other primvars of colours were taken as values of the rendering colour space | Converted from the colour space the primvar, its prim or a prim above says, and from linear Rec.709 where none does | `PrimvarColorSpace`, `HdUcrConvertColors`, `display_color_test` |
 | A light's shadow controls (`ShadowAPI`) were ignored | `shadow:enable`, `:distance`, `:falloff`, `:falloffGamma` and `:color` are rendered; such a light is sampled at surfaces and not found by the rays that pass it | `SetLightShadows`, `ucr_shadow_transmittance`, `light_test` |
+| A dome's image in a format other than lat-long was read as a lat-long, and the pole axis of `DomeLight_1` was not read | `mirroredBall`, `angular` and `cubeMapVerticalCross` are made into a lat-long once read, `automatic` looks at the image's shape, and the pole axis turns the dome | `HdUcrDomeAsLatLong`, `TextureDesc::layout`, `domeOffset`, `light_test` |
+| `MotionAPI`'s `motion:blurScale` was not read | A prim moves as if the shutter were open that many times as long: shapes, transforms, instancers, native instances and the camera | `BlurScale`, `PrimShutter`, `AddSampleTimes`, `motion_test` |
 
 What they left open is in §3.1, §3.2, §3.3 and §5. The probes are not in the repository yet. Phase 0 puts
 them there as a test.
@@ -46,15 +48,13 @@ Size: S is a day or less, M a few days, L a week or more.
 
 | # | Gap | What happens now | Evidence | Size |
 |---|---|---|---|---|
-| 1 | Dome light: formats other than lat-long, `DomeLight_1` `poleAxis` | Other formats read as lat-long with a warning; pole axis not verified | Read | S-M |
-| 2 | `MotionAPI` `motion:blurScale`, `motion:nonlinearSampleCount` | Not read | Read | S-M |
-| 3 | Back plates (`BackPlateAPI`, new in 26.08) | Not there | Read | M |
-| 4 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
-| 5 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
-| 6 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
-| 7 | `sphereLight` `treatAsPoint`, `cylinderLight` `treatAsLine` | Not read | Read | S |
+| 1 | Back plates (`BackPlateAPI`, new in 26.08) | Not there | Read | M |
+| 2 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
+| 3 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
+| 4 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
+| 5 | `sphereLight` `treatAsPoint`, `cylinderLight` `treatAsLine` | Not read | Read | S |
 
-1 and 2 change the look. 3 to 5 are things OpenUSD gained in 26.x. 6 and 7 are housekeeping.
+1 to 3 are things OpenUSD gained in 26.x. 4 and 5 are housekeeping.
 Nothing known is missing or misplaced any more.
 
 ## 2. What was checked and works
@@ -75,6 +75,16 @@ So that nobody checks it again:
   and instance, with linear Rec.709 and with ACEScg as rendering colour space, also once either is
   said later: in `display_color_test`. Of a mesh that is displaced by its colours, also while it
   deforms: in `displacement_test`.
+- **`MotionAPI`**: a blur scale of a half, of two and of nothing on a mesh that slides, a parent's on
+  a mesh that changes shape, on one of two meshes, on points and instances that move by velocities,
+  on two native instances and on the camera, each against the average of stills at the scaled times;
+  one said later. And the count of samples, on a mesh and an instance thrown by a velocity and an
+  acceleration, its own and its parent's, against the same points said at that many keys: in
+  `motion_test`.
+- **The formats of a dome's image**: a lat-long, a mirrored ball, an angular map and a vertical cross
+  of the same skies, lit on the side of each axis, within a cap and by a small bright disc; with no
+  format and `automatic`; said later. And the pole axis of `DomeLight_1`, with a transform after it:
+  in `light_test`.
 - **A light's shadow controls**: shadows off, a distance, a falloff with and without a gamma, a
   colour in its colour space, behind a cut-out, with shadow linking, said later, for point, distant,
   rect, sphere and dome lights, with path guiding and on a rough surface: in `light_test`.
@@ -226,17 +236,27 @@ Found on the way and fixed with it: a constant dome with a shadow link was black
 scattered, as only the rays that escape found it and those leave a shadow-linked light alone. It is
 sampled now.
 
-**Dome lights (1).**
+**Dome lights: what is left.** `mirroredBall`, `angular` and `cubeMapVerticalCross` are made into a
+lat-long once the image is read, so the kernels keep one mapping (ARCHITECTURE.md §7.2). The pole
+axis of `DomeLight_1` (`scene`, `Y`, `Z`) is a turn UsdImaging puts in the light's data source
+(`domeOffset`), which was not read; it is now. Open:
 
-- **Formats:** `mirroredBall`, `angular` and `cubeMapVerticalCross` are resampled to lat-long once at
-  load, so the kernel keeps one mapping.
-- **`DomeLight_1` `poleAxis`** (`scene`, `Y`, `Z`): a fixed turn of the dome's frame. Not verified
-  what UsdImaging delivers: on a Y-up stage a Z-pole dome looks all but the same as a `DomeLight`,
-  which a turn by 90 degrees would not. Look at the light's data source first.
+- **Which way round the three formats are** UsdLux does not say, and no renderer of OpenUSD's own
+  reads them. Here +Z is in the middle of the image, as in a lat-long, +X to its right and +Y up: a
+  mirrored ball as a camera sees it, and the formulas light probes are given with. No image of another
+  renderer was compared. If one is mirrored, this is where.
+- **`automatic`** looks at the image's shape alone: 3 wide and 4 high is a cross, all else a lat-long.
+  A square image is not taken for a ball.
+- **A cross of another shape** than 3 by 4 is read with faces that are not square.
+- **The pole axis `scene` on a Z-up stage** is UsdImaging's as the others are; the tests have a Y-up
+  stage.
+- **The lat-long that is made** has at most 8192 by 4096 texels.
 - **Portals** (`light:portals`): UsdLux calls them guides for sampling, so a converged image does not
   change. They belong with path guiding, not here.
+- **OptiX and Metal** have the change from the scene observer they share with the CPU, which gives
+  them a lat-long as before. Neither was run with it.
 
-**Small ones (7).** `treatAsPoint` makes a sphere light a point whatever its radius, `treatAsLine` a
+**Small ones (5).** `treatAsPoint` makes a sphere light a point whatever its radius, `treatAsLine` a
 cylinder light a line.
 
 ### 3.3 Camera
@@ -252,7 +272,7 @@ of the exposed image. Open:
 - **Frames while navigating** are scaled as each is traced. Not run: this machine's build has no
   such frames, so what the first frames after an edit of the exposure look like is not known either.
 
-**Back plates (3).** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11 renamed its
+**Back plates (1).** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11 renamed its
 grade to `luma:slope`, `luma:offset`, `luma:power`). Hydra has `HdCameraSchema::GetBackPlate()` and
 `HdsiBackPlateSceneIndex`, which turns a plate into a mesh and a material. Only Storm registers it.
 
@@ -307,16 +327,26 @@ plugin (26.08) was read for what a colour that says nothing is: linear Rec.709. 
 
 ### 3.5 Motion
 
-**`MotionAPI` (2).** Since 26.08 it applies to any prim and reaches Hydra.
+**`MotionAPI`: what is left.** Both attributes reach Hydra as constant primvars (`blurScale`,
+`nonlinearSampleCount`), inherited down the namespace. `motion:blurScale` was not read and is now
+(ARCHITECTURE.md §4.6). `motion:nonlinearSampleCount` was read all along, which this plan had wrong:
+`HdsiVelocityMotionResolvingSceneIndex` gives that many samples and the scene observer makes keys of
+them; the image of a mesh thrown by a velocity and an acceleration is, texel for texel, that of the
+same points said at those keys. Open:
 
-- `motion:blurScale` scales the shutter interval for that prim. It belongs where a prim's sample
-  times are made (`AddSampleTimes`, `ShapeKeys`).
-- `motion:nonlinearSampleCount` says how many keys motion by velocity and acceleration gets.
-  `HdsiVelocityMotionResolvingSceneIndex` takes it into account and still asks consumers to check it.
+- **Inside a native instance's prototype**, what moves there by itself was not tested. UsdImaging
+  gives an instance's blur scale as a value for each instance of the instancer, which covers the
+  instance's own transform; the prototype's prims very likely keep their own.
+- **More than 9 samples** are 9 keys.
+- **Instances that turn by an angular velocity** get their keys from how far they turn, as every
+  transform does; the count of samples adds to those only where it asks for more.
+- **Lights and volumes** do not blur, with or without a blur scale.
+- **OptiX and Metal** have the change from the scene observer they share with the CPU. Neither was
+  run with it.
 
 ### 3.6 New in 26.x
 
-**Particle fields (4).** `UsdVolParticleField` and `ParticleField3DGaussianSplat` (26.03), the
+**Particle fields (2).** `UsdVolParticleField` and `ParticleField3DGaussianSplat` (26.03), the
 Hydra prim type `particleField` with `HdParticleFieldSchema` (26.11), and the `usdSpz` file format
 for `.spz` files.
 
@@ -327,7 +357,7 @@ for `.spz` files.
   schema's `sortingModeHint` has `rayHitDistance` for ray tracers. A project of its own; decide after
   the first step whether anybody wants it.
 
-**Semantic labels (5).** `SemanticsLabelsAPI` puts labels of a taxonomy on prims, inherited down the
+**Semantic labels (3).** `SemanticsLabelsAPI` puts labels of a taxonomy on prims, inherited down the
 hierarchy. They would make a Cryptomatte layer by label, beside object, material and asset.
 
 UsdImaging has no adapter for it, and a render delegate cannot see the stage. The way in is an
@@ -338,7 +368,7 @@ Worth it only if usdcc wants mattes by label.
 implemented in the renderer. Hydra support is under development", and 26.11 has no adapter. Wait for
 Hydra to carry it.
 
-### 3.7 Hydra 2 housekeeping (6)
+### 3.7 Hydra 2 housekeeping (4)
 
 ARCHITECTURE.md §4.3 planned these; none is in the code:
 
@@ -372,12 +402,12 @@ as fast as before.
 **Phase 2: UsdLux and the camera.** Done: the camera's exposure, textured rect lights and the colour
 spaces of lights and of primvars of colours. Their tests (`exposure_test`, `light_test`,
 `display_color_test`) pass on OptiX too, on an RTX 4090. Done after that, and on the CPU only so
-far: a light's shadow controls.
+far: a light's shadow controls, the formats of a dome's image, the pole axis of `DomeLight_1` and
+`MotionAPI`'s blur scale.
 
 | Item | Gap | Size |
 |---|---|---|
-| Dome formats, `poleAxis`, `treatAsPoint`, `treatAsLine` | 1, 7 | S-M |
-| `motion:blurScale`, `motion:nonlinearSampleCount` | 2 | S-M |
+| `treatAsPoint`, `treatAsLine` | 5 | S |
 
 *Done when* the light probes agree with hdEmbree's UsdLux reference (`enableLighting`) where it has
 the feature, and with the formulas of the UsdLux documentation where it has not. Which way round a
@@ -387,10 +417,10 @@ rect light's texture is was taken from RenderMan, which hdEmbree does not agree 
 
 | Item | Gap | Size |
 |---|---|---|
-| Particle fields as points | 4 | S |
-| Back plates in the film | 3 | M |
-| Create args, prim ids, `dropCaches` | 6 | S |
-| Semantic labels as a Cryptomatte layer | 5 | M, if wanted |
+| Particle fields as points | 2 | S |
+| Back plates in the film | 1 | M |
+| Create args, prim ids, `dropCaches` | 4 | S |
+| Semantic labels as a Cryptomatte layer | 3 | M, if wanted |
 
 **Later, each a project of its own:** refitting the deforming meshes that are not cut by size; skinning on the GPU by deferred
 skinning; traced Gaussian splats; a material index per triangle and primvars on subsets; level of
