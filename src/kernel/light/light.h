@@ -361,6 +361,34 @@ ucr_device_fn UcrLightSample ucr_light_sample(ucr_in(UcrLightGpu) light, ucr_glo
 
     if (!ucr_feature_light_type(UCR_LIGHT_DISK) && !ucr_feature_light_type(UCR_LIGHT_CYLINDER))
         return s;
+    if (ucr_light_is(light, UCR_LIGHT_CYLINDER) && light.halfV <= 0.0f)
+    {
+        // A line, which a cylinder of no radius is: radiance holds the radiant intensity of each unit of
+        // its length, seen from its side. At an angle from its axis it has the sine of that, as the side
+        // of a thin cylinder has.
+        const ucr_float3 ax = ucr_light_vec(light.axisU);
+        const ucr_float3 toC = c - p;
+        const float along = dot(toC, ax);
+        const ucr_float3 foot = toC - ax * along;  // from p to the nearest point of the line's axis
+        const float D2 = dot(foot, foot);
+        const float D = sqrt(D2);
+        if (!(D > 1e-6f))
+            return s;  // seen end on
+        // A point at an even angle as p sees the line, which takes each part by what arrives from it
+        // but for the sine: the light over the chance of the point is intensity * sine / D.
+        const float a0 = atan((along - light.halfU) / D), a1 = atan((along + light.halfU) / D);
+        // Not tan: CUDA's keeps a table on a thread's stack, which its sin and cos here do not
+        // (compat/cuda.h). The angle is between a quarter turn either way, so the cosine is above 0.
+        const float angle = a0 + (a1 - a0) * u0;
+        const float t = D * sin(angle) / cos(angle);
+        const float d2 = D2 + t * t;
+        s.distance = sqrt(d2);
+        s.direction = (foot + ax * t) / s.distance;
+        s.radiance = s.radiance * ((a1 - a0) / s.distance) * ucr_light_shaping(light, data, -s.direction);
+        s.pdf = 1.0f;
+        s.delta = true;
+        return s;
+    }
     // Disk and cylinder: uniform over the emitting area, converted to solid angle.
     ucr_float3 x;
     ucr_float3 n;
@@ -476,7 +504,7 @@ ucr_device_fn bool ucr_light_hit(ucr_in(UcrLightGpu) light, ucr_global const flo
         const float A = dot(dp, dp);
         const float B = 2.0f * dot(dp, op);
         const float C = dot(op, op) - light.halfV * light.halfV;
-        if (A < 1e-12f || C <= 0.0f)  // parallel to the axis, or inside
+        if (A < 1e-12f || C <= 0.0f || light.halfV <= 0.0f)  // parallel to the axis, inside, or a line
             return false;
         const float disc = B * B - 4.0f * A * C;
         if (disc < 0.0f)
