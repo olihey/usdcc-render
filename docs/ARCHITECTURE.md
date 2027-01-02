@@ -844,6 +844,19 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   light's collection (`UCR_FEATURE_SHADOW_GROUPS`, `device/metal/link_masks.h`): memory and build time of
   the instances, not the meshes, grow with it, tracing stays with the hardware's masks. OptiX filters in
   an any-hit program instead (§5.2); Embree compares all 32 bits.
+- **Shadow controls** (UsdLux's `ShadowAPI`, which are not physical; `SetLightShadows`,
+  `UCR_LIGHT_SHADOW_CONTROLS`). `shadow:enable` off: nothing shadows the light. `shadow:distance`: nothing
+  further from the surface than that does; the shadow ray ends there. `shadow:falloff`: over the last
+  part of that distance a shadow fades out, by the power of `shadow:falloffGamma`; the ray then looks
+  for the nearest surface, which is the one that shadows most, and ends at the first that lets nothing
+  through (`ucr_fading_shadow_transmittance`). `shadow:color`: the share of the light that still arrives
+  where it is shadowed, in the rendering colour space as the light's colour is. A light says its
+  controls to the shadow ray by its index, which the hit carries (`UcrNext::shadowLight`). Such a light
+  is left to next event estimation alone, as a shadow-linked one is: the rays that pass it stop at
+  all that is in the way. A constant dome is otherwise found by those rays only; one whose shadows are
+  linked or have controls is sampled as a textured dome is. The kernels have the controls with the links
+  (`UCR_FEATURE_LIGHT_LINKS`). A volume on the way dims the light as before, whatever the controls say;
+  mesh lights have none.
 - **Render passes** (`hydra/renderPassSceneIndexPlugin.cpp`, docs/RENDER_PASS_PLAN.md): the scene index
   makes prims outside `renderVisibility` invisible, and marks those outside `cameraVisibility` or in
   `matte`. A prim hidden from the camera gives up `UCR_LINK_EVERYONE` in its `linkMask`, for the first bit

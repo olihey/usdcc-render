@@ -146,7 +146,7 @@
 #define UCR_FEATURE_FAST_BSDF 0x80000000u
 // The same, of the scene's lights: which types there are (a bit for each UCR_LIGHT_*), and whether
 // some light is shaped, some light or shadow is linked (or, as there are no more bits, something is hidden
-// from the camera or matte), and some light has a diffuse or specular multiplier that is not 1. And
+// from the camera or matte, or a light has shadow controls), and some light has a diffuse or specular multiplier that is not 1. And
 // whether there are points or curves a ray can start inside (kernel/integrator/solids.h).
 #define UCR_FEATURE_LIGHT_TYPE(type) (0x100000u << (type))
 #define UCR_FEATURE_LIGHT_SHAPING 0x4000000u

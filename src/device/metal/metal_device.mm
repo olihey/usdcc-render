@@ -1275,7 +1275,9 @@ bool MetalDevice::buildInstances(const SceneDesc& scene)
         // A texture on a light is in the kernels with the shaping.
         if ((l.flags & (UCR_LIGHT_SHAPED | UCR_LIGHT_TEXTURED)) != 0u)
             _sceneFeatures |= UCR_FEATURE_LIGHT_SHAPING;
-        if (l.lightLinkMask != UCR_LINK_ALL || l.shadowLinkMask != UCR_LINK_ALL)
+        // Shadow controls are in the kernels with the links.
+        if (l.lightLinkMask != UCR_LINK_ALL || l.shadowLinkMask != UCR_LINK_ALL ||
+            (l.flags & UCR_LIGHT_SHADOW_CONTROLS) != 0u)
             _sceneFeatures |= UCR_FEATURE_LIGHT_LINKS;
         if (l.diffuse != 1.0f || l.specular != 1.0f)
             _sceneFeatures |= UCR_FEATURE_LIGHT_RESPONSE;

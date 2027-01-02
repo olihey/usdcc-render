@@ -353,7 +353,7 @@ bool ToFloat(VtValue const& value, float* result)
 // Empty for a colour or a texture that says none.
 struct LightColors
 {
-    std::string color, texture, working;
+    std::string color, texture, shadow, working;
 };
 
 // Hydra has no colour space in a light's data source. It has one for each parameter of the network
@@ -372,6 +372,7 @@ LightColors ReadLightColors(SdfPath const& path, HdContainerDataSourceHandle con
             const TfToken& node = terminal.second.upstreamNodeName;
             colors.color = interface.GetNodeParameterData(node, HdLightTokens->color).colorSpace.GetString();
             colors.texture = interface.GetNodeParameterData(node, HdLightTokens->textureFile).colorSpace.GetString();
+            colors.shadow = interface.GetNodeParameterData(node, HdLightTokens->shadowColor).colorSpace.GetString();
         }
     }
     return colors;
@@ -419,6 +420,46 @@ void SetLightMultipliers(HdContainerDataSourceHandle const& light, UcrLightGpu* 
     ToFloat(SampledValue(light->Get(HdLightTokens->specular)), &gpu->specular);
     gpu->diffuse = std::max(gpu->diffuse, 0.0f);
     gpu->specular = std::max(gpu->specular, 0.0f);
+}
+
+// UsdLux's shadow controls (ShadowAPI), which are not physical: whether a light has shadows at all,
+// how far from a surface something shadows it, a falloff over the last part of that distance, and the
+// colour of its shadows, which is the share of the light that still arrives where it is shadowed. A
+// light that says none of them is left as it is (UCR_LIGHT_SHADOW_CONTROLS).
+void SetLightShadows(HdContainerDataSourceHandle const& light, LightColors const& colors, UcrLightGpu* gpu)
+{
+    float enable = 1.0f, distance = -1.0f, falloff = -1.0f, gamma = 1.0f;
+    GfVec3f color(0.0f);
+    ToFloat(SampledValue(light->Get(HdLightTokens->shadowEnable)), &enable);
+    ToFloat(SampledValue(light->Get(HdLightTokens->shadowDistance)), &distance);
+    ToFloat(SampledValue(light->Get(HdLightTokens->shadowFalloff)), &falloff);
+    ToFloat(SampledValue(light->Get(HdLightTokens->shadowFalloffGamma)), &gamma);
+    ToColor(SampledValue(light->Get(HdLightTokens->shadowColor)), &color);
+    color = LightColor(color, colors.shadow, colors.working);
+    for (int c = 0; c < 3; ++c)
+        color[c] = std::isfinite(color[c]) ? std::max(color[c], 0.0f) : 0.0f;
+    // A distance below 0 is no limit.
+    const bool limited = std::isfinite(distance) && distance >= 0.0f;
+    gpu->shadowDistance = 1e30f;
+    gpu->shadowFalloffGamma = 1.0f;
+    if (enable != 0.0f && !limited && color == GfVec3f(0.0f))
+        return;
+    gpu->flags |= UCR_LIGHT_SHADOW_CONTROLS;
+    for (int c = 0; c < 3; ++c)
+        gpu->shadowColor[c] = color[c];
+    if (enable == 0.0f)
+    {
+        gpu->shadowDistance = 0.0f;
+        return;
+    }
+    if (!limited)
+        return;
+    gpu->shadowDistance = distance;
+    // The falloff is part of the distance, and there is none without one.
+    if (std::isfinite(falloff) && falloff > 0.0f)
+        gpu->shadowFalloff = std::min(falloff, distance);
+    if (std::isfinite(gamma) && gamma > 0.0f)
+        gpu->shadowFalloffGamma = gamma;
 }
 
 float Luminance(GfVec3f const& c)
@@ -520,6 +561,7 @@ bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, Li
     put(gpu->normal, -axisZ);  // UsdLux lights emit along -Z
     gpu->coneAngle = gpu->coneSmoothStart = float(M_PI);
     SetLightMultipliers(light, gpu);
+    SetLightShadows(light, colors, gpu);
     gpu->oneMinusCosHalfAngle = 0.0f;
 
     float area = 0.0f;
@@ -2750,6 +2792,7 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
             gpu.radiance[c] = emission[c];
         gpu.coneAngle = gpu.coneSmoothStart = float(M_PI);
         SetLightMultipliers(light, &gpu);
+        SetLightShadows(light, colors, &gpu);
         gpu.power = Luminance(emission) * 4.0f * float(M_PI);
         const std::string path = LightTexturePath(light);
         if (!path.empty())
@@ -3726,15 +3769,20 @@ bool HdUcrSceneObserver::_RefinesOtherwise()
     return differs;
 }
 
-// Orders the lights (distant lights and textured domes, then local lights, then constant domes)
-// and builds the light tree over the local lights and the triangles of emissive meshes whose
+// Orders the lights (distant lights and domes that are sampled, then local lights, then the other
+// constant domes) and builds the light tree over the local lights and the triangles of emissive meshes whose
 // emission next event estimation can sample: a constant one, not under a coat or fuzz, on a
 // surface that is not volumetric. The others are found by BSDF rays alone.
 void HdUcrSceneObserver::_BuildLightTree(ucr::SceneDesc* scene)
 {
     auto& lights = scene->lights;
+    // A constant dome is left to the rays that escape, which need no shadow ray. One whose shadows are
+    // linked or have controls is sampled as a textured one is: those rays stop at all that is in the way.
     const auto infinite = [](UcrLightGpu const& l) {
-        return l.type == UCR_LIGHT_DISTANT || (l.type == UCR_LIGHT_DOME && l.texture != UCR_LIGHT_NO_TEXTURE);
+        return l.type == UCR_LIGHT_DISTANT ||
+               (l.type == UCR_LIGHT_DOME &&
+                (l.texture != UCR_LIGHT_NO_TEXTURE || l.shadowLinkMask != UCR_LINK_ALL ||
+                 (l.flags & UCR_LIGHT_SHADOW_CONTROLS) != 0u));
     };
     const auto local = std::stable_partition(lights.begin(), lights.end(), infinite);
     const auto constant = std::stable_partition(local, lights.end(),

@@ -75,6 +75,9 @@ struct UcrLightSample
     bool delta;            // a point or a zero-angle distant light: no BSDF ray can hit it
     float diffuse;         // the light's multipliers (UcrLightGpu), set by ucr_sample_light
     float specular;
+    // The light, when it has shadow controls (UCR_LIGHT_SHADOW_CONTROLS), for its shadow ray;
+    // UCR_NO_EMITTER otherwise. Set by ucr_sample_light.
+    uint32_t shadowLight;
 };
 
 #define UCR_LIGHT_INFINITE 1e30f

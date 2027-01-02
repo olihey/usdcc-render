@@ -327,7 +327,7 @@ struct SceneDesc
     std::vector<UcrLightGpu> lights;
     std::vector<float> lightData;  // dome importance maps (UcrLightGpu::dataOffset)
     uint32_t sampledLightCount = 0;  // the lights next event estimation picks from come first
-    uint32_t infiniteLightCount = 0;  // and of them, distant lights and textured domes first
+    uint32_t infiniteLightCount = 0;  // and of them, distant lights and the domes that are sampled first
     std::vector<UcrLightTreeNodeGpu> lightTree;
     std::vector<UcrEmitterGpu> emitters;
     // The names of the light groups lights are in: group g (UcrLightGpu::group) is lightGroups[g - 1].
