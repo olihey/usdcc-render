@@ -85,6 +85,8 @@ render var. Without one, the image of one camera.
       --refine LEVEL      how often subdivision surfaces are refined, 0 to 8 (default 2)
       --hide-dome         dome lights still light the scene and show in reflections, but not
                           behind it: the alpha there is 0, not 1
+      --back-plates       the camera's back plates behind the scene, as a viewport shows them
+                          (and no dome there)
       --set NAME=VALUE    any ucr: setting, with or without the prefix
       --list              what the stage asks for, without rendering
   -q, --quiet             no progress
@@ -121,7 +123,7 @@ struct Options
     std::vector<std::string> aovs;
     std::vector<std::pair<std::string, std::string>> set;
     int refine = 2;
-    bool hideDome = false, list = false, quiet = false;
+    bool hideDome = false, backPlates = false, list = false, quiet = false;
     // Benchmarks.
     std::string bench, ablate, features, gpuTrace;
     int profile = 0, gpuTraceSample = -1;
@@ -235,6 +237,8 @@ Options parse(int argc, char** argv)
         }
         else if (arg == "--hide-dome")
             options.hideDome = true;
+        else if (arg == "--back-plates")
+            options.backPlates = true;
         else if (arg == "--list")
             options.list = true;
         else if (arg == "--bench")
@@ -721,6 +725,9 @@ public:
         _engine->SetRendererSetting(HdRenderSettingsTokens->enableInteractive, VtValue(false));
         _engine->SetRendererSetting(TfToken("ucr:frameBudgetMs"), VtValue(200));
         _engine->SetRendererSetting(HdRenderSettingsTokens->domeLightCameraVisibility, VtValue(!options.hideDome));
+        // A plate is for a viewport: what is behind a final frame is put there when it is composited. The
+        // stage's settings and --set may say otherwise.
+        _engine->SetRendererSetting(TfToken("ucr:backPlates"), VtValue(options.backPlates));
         if (!settings.IsEmpty())
             _engine->SetActiveRenderSettingsPrimPath(settings);
         if (!renderPass.IsEmpty())

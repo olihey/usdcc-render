@@ -114,8 +114,11 @@ bool HdUcrRenderBuffer::_Contains(GfRect2i const& region) const
            region.GetMaxX() < int(_width) && region.GetMaxY() < int(_height);
 }
 
-void HdUcrRenderBuffer::WriteFloats(const float* source, GfRect2i const& region, int components, int block)
+void HdUcrRenderBuffer::WriteFloats(const float* source, GfRect2i const& region, int components, int block,
+                                    const float* behind)
 {
+    if (components != 4)
+        behind = nullptr;
     if (!source || !_Contains(region) || block < 1)
         return;
     const HdFormat componentFormat = HdGetComponentFormat(_format);
@@ -133,6 +136,20 @@ void HdUcrRenderBuffer::WriteFloats(const float* source, GfRect2i const& region,
             const float* from = source + row / step * sourceWidth * size_t(components);
             uint8_t* to = _data.data() +
                           ((size_t(region.GetMinY()) + row) * _width + size_t(region.GetMinX())) * pixelSize;
+            if (behind)
+            {
+                // Each pixel over its own of the image behind, also those of one block.
+                const float* under = behind + row * width * 4u;
+                for (size_t x = 0; x < width; ++x, to += pixelSize, under += 4)
+                {
+                    const float* pixel = from + x / step * 4u;
+                    const float through = 1.0f - std::clamp(pixel[3], 0.0f, 1.0f);
+                    for (size_t c = 0; c < componentCount; ++c)
+                        StoreComponent(to + c * componentSize, componentFormat,
+                                       c < 4 ? pixel[c] + through * under[c] : 0.0f);
+                }
+                continue;
+            }
             // The rows of a block after its first are that one again.
             if (row % step != 0 && row > begin)
             {

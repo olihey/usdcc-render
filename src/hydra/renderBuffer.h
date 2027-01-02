@@ -41,7 +41,10 @@ public:
     // bottom) must lie inside the buffer; the pixels around it stay. With a block above 1 the
     // source is an image of the region's size over block, rounded up, and each of its pixels fills
     // a block of that many pixels across and high.
-    void WriteFloats(const float* source, GfRect2i const& region, int components, int block = 1);
+    // behind: an image of the region's size, premultiplied RGBA, that shows where a source of four
+    // components has an alpha below 1 (a camera's back plates).
+    void WriteFloats(const float* source, GfRect2i const& region, int components, int block = 1,
+                     const float* behind = nullptr);
     void WriteInts(const int32_t* source, GfRect2i const& region, int block = 1);
     // Fills every pixel with a Hydra clear value (float, int, GfVec3f or GfVec4f).
     void Fill(VtValue const& value);

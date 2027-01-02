@@ -39,6 +39,7 @@ class HdCamera;
     ((motionBlur, "ucr:motionBlur"))      \
     ((depthOfField, "ucr:depthOfField"))  \
     ((exposureCompensation, "ucr:exposureCompensation")) \
+    ((backPlates, "ucr:backPlates"))      \
     ((edgePixels, "ucr:edgePixels"))      \
     ((frameBudgetMs, "ucr:frameBudgetMs")) \
     ((interactiveDenoise, "ucr:interactiveDenoise")) \
@@ -180,6 +181,8 @@ public:
     float GetLensRadius(HdCamera const* camera);
     // What the camera's exposure makes of the light that reaches it: 1 with ucr:exposureCompensation off.
     float GetExposure(HdCamera const* camera);
+    // The back plates the camera shows (hydra/backPlate.h): none with ucr:backPlates off.
+    std::vector<HdUcrBackPlate> GetBackPlates(HdCamera const* camera);
 
     // The final frames' denoiser, made when first asked for; null when there is none, said once.
     ucr::Denoiser* AcquireDenoiser();

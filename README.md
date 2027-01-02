@@ -5,7 +5,7 @@ The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITE
 
 **Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes, also those skinned by UsdSkel,
 subdivision surfaces with displacement, curves, points, OpenVDB volumes,
-implicit surfaces, tet meshes and NURBS as OpenUSD approximates them, point instancers and native instances (of lights too), display colours and opacities by face, point and instance for prims without a material, primvars of colours in their colour space, motion blur, depth of field, the camera's exposure, all UsdLux lights (rect, disk,
+implicit surfaces, tet meshes and NURBS as OpenUSD approximates them, point instancers and native instances (of lights too), display colours and opacities by face, point and instance for prims without a material, primvars of colours in their colour space, motion blur, depth of field, the camera's exposure and back plates, all UsdLux lights (rect, disk,
 sphere, cylinder, distant, dome) with shaping and IES profiles, point and line lights (`treatAsPoint`, `treatAsLine`, or a radius of 0), textures on rect lights, dome images in every format of UsdLux and the pole axis of `DomeLight_1`, the colour spaces of their colours and textures, emissive meshes and mesh lights, a light tree,
 light and shadow linking, UsdLux's shadow controls, OpenQMC sampling, denoised frames while navigating, and for final
 frames AOVs with light path expressions, Cryptomatte, denoising by Open Image Denoise and
@@ -219,7 +219,8 @@ A product can have `ucr:` settings of its own, over the settings prim's. `--set`
 
 Subdivision surfaces are refined twice unless `--refine` says otherwise, or by their size on screen
 with `--set edgePixels=2`. Motion blur follows the camera's shutter, and a prim's `motion:blurScale`. `--hide-dome` keeps dome lights out
-of the background, with alpha 0 there, but not out of the lighting and reflections.
+of the background, with alpha 0 there, but not out of the lighting and reflections. `--back-plates` puts the
+camera's back plates behind the scene, which a viewport does by itself and `ucr` leaves to compositing.
 
 It finds the plugin beside itself (`build/plugin/usd`) unless `PXR_PLUGINPATH_NAME` names one.
 Applications get the same AOVs through Hydra:
@@ -282,6 +283,7 @@ goes (docs/BENCHMARKS.md).
 | `ucr:motionBlur` | on | Motion blur while the camera's shutter is open (`shutter:open`, `shutter:close`) |
 | `ucr:depthOfField` | on | Depth of field from the camera's `fStop` and `focusDistance` (none while either is 0). Frames while navigating stay sharp. Applications that pass a view as matrices only give no lens |
 | `ucr:exposureCompensation` | on | The image and its light path AOVs as the camera exposes them: `exposure`, `exposure:iso`, `exposure:time`, `exposure:fStop` and `exposure:responsivity`. The clamp of indirect light and the noise threshold are of the exposed image. A view passed as matrices has no exposure |
+| `ucr:backPlates` | on (`ucr`: off) | The camera's back plates (`BackPlateAPI`) behind the image, where nothing of the scene is: each an image on a card at the camera's focus distance, with its tweaks, alpha image, grade and visibility. A camera that shows one shows no dome behind the scene. Off: alpha 0 there |
 | `ucr:edgePixels` | 0 | Above 0, cuts subdivision surfaces and displaced meshes into edges about this many pixels long, in place of the application's complexity. 8 halves the Kitchen Set's memory at the same speed; 1 or 2 is for close displacement |
 | `ucr:seed` | 0 | Another seed gives noise independent of the default's (references, animation frames) |
 | `ucr:frameBudgetMs` | 33 | Time spent adding samples per Hydra render call; OptiX takes as many at once as fit |
@@ -474,7 +476,7 @@ back gives the cage to the bit.
 In `ctest`, each against shapes or values worked out by hand, or against what a fresh scene gives after
 an edit: `curves_test`, `displacement_test` (also `ucr:edgePixels`), `motion_test` (against the average
 of still frames, with `MotionAPI`'s blur scale and its count of samples), `dof_test` (against a thin lens), `volume_test`, which writes the OpenVDB files it reads,
-and `medium_test` (the inside of materials, against a walk in double precision). `exposure_test` checks the camera's exposure: the image and its light path AOVs by the scale of each attribute, and the same image of lights four times as bright through a camera two stops down. What is supported and what is not is in the design doc, §4.4 to §4.9.
+and `medium_test` (the inside of materials, against a walk in double precision). `exposure_test` checks the camera's exposure: the image and its light path AOVs by the scale of each attribute, and the same image of lights four times as bright through a camera two stops down. `back_plate_test` checks a camera's back plates: where a plate is in the frame against the card OpenUSD's own scene index makes of it, moved, turned, scaled, through an orthographic camera and through another camera; its alpha image, grade and visibility; two plates; with a scene, a dome and an exposure; and edits. What is supported and what is not is in the design doc, §4.4 to §4.10.
 
 ## Checking M7
 

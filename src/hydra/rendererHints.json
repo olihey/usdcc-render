@@ -38,7 +38,8 @@
       "keys": [
         "ucr:motionBlur",
         "ucr:depthOfField",
-        "ucr:exposureCompensation"
+        "ucr:exposureCompensation",
+        "ucr:backPlates"
       ]
     },
     {
@@ -148,6 +149,10 @@
     "ucr:exposureCompensation": {
       "label": "Exposure",
       "help": "Brightens or darkens the image as the camera's exposure says: exposure, exposure:iso, exposure:time, exposure:fStop and exposure:responsivity. Off: the light of the scene as it is."
+    },
+    "ucr:backPlates": {
+      "label": "Back Plates",
+      "help": "Shows the camera's back plates (BackPlateAPI) behind the image, where nothing of the scene is. A camera that shows one shows no dome light behind the scene. Off: the image has alpha 0 there, for compositing."
     },
     "ucr:edgePixels": {
       "label": "Subdivision Edge Length (px)",

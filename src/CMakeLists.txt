@@ -252,6 +252,7 @@ endif()
 add_library(hdUcr SHARED
     hydra/rendererPlugin.cpp
     hydra/renderDelegate.cpp
+    hydra/backPlate.cpp
     hydra/renderPass.cpp
     hydra/renderBuffer.cpp
     hydra/renderSettings.cpp

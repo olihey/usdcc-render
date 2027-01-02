@@ -60,6 +60,8 @@ private:
     float _frame = 0.0f;
     float _lens[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // FrameRequest::lensNear and lensFar
     float _exposure = 1.0f;                     // FrameRequest::exposure
+    std::vector<HdUcrBackPlate> _backPlates;    // the camera's, of the image now rendering
+    HdUcrBackdrop _backdrop;                    // and what they show behind it
     std::vector<float> _cameraMotion;  // ucr::FrameRequest::cameraMotion
     float _ndc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     GfRect2i _region;  // of the buffers, that the film is

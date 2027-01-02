@@ -2295,6 +2295,17 @@ bool HdUcrSceneObserver::_ReadMotionBlurDisabled() const
                                       false);
 }
 
+std::vector<HdUcrBackPlate> HdUcrSceneObserver::GetBackPlates(SdfPath const& camera)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _held ? _held->backPlates : _ReadBackPlates(camera);
+}
+
+std::vector<HdUcrBackPlate> HdUcrSceneObserver::_ReadBackPlates(SdfPath const& camera) const
+{
+    return HdUcrReadBackPlates(_sceneIndex, camera, _cameras);
+}
+
 bool HdUcrSceneObserver::IsDepthOfFieldDisabled()
 {
     std::lock_guard<std::mutex> lock(_mutex);
@@ -2475,6 +2486,7 @@ void HdUcrSceneObserver::Hold(SdfPath const& camera, HdUcrShutter const& shutter
     std::lock_guard<std::mutex> lock(_mutex);
     Held held;
     held.cameraMotion = _ReadCameraMotion(camera, shutter);
+    held.backPlates = _ReadBackPlates(camera);
     held.motionBlurDisabled = _ReadMotionBlurDisabled();
     held.depthOfFieldDisabled = _ReadDepthOfFieldDisabled();
     held.currentFrame = _ReadCurrentFrame();
@@ -3156,11 +3168,14 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     std::vector<size_t> toHash;
     std::unordered_map<SdfPath, std::vector<HdSceneIndexPrim>, SdfPath::Hash> subsets;  // of each prim
     _subsetPrims.clear();
+    _cameras.clear();
     for (const SdfPath& path : HdSceneIndexPrimView(_sceneIndex))
     {
         HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
         if (!prim.dataSource)
             continue;
+        if (prim.primType == HdPrimTypeTokens->camera)
+            _cameras.push_back(path);
         if (prim.primType == HdPrimTypeTokens->geomSubset)
         {
             _subsetPrims.insert(path);
