@@ -116,7 +116,7 @@ struct UcrInstanceGpu
 #define UCR_LIGHT_RECT 1u
 #define UCR_LIGHT_DISK 2u
 #define UCR_LIGHT_SPHERE 3u  // a point light when its radius is 0
-#define UCR_LIGHT_CYLINDER 4u
+#define UCR_LIGHT_CYLINDER 4u  // a line light when its radius is 0
 #define UCR_LIGHT_DOME 5u  // a lat-long environment, or a constant colour without a texture
 
 #define UCR_LIGHT_NO_TEXTURE 0xffffffffu

@@ -6,7 +6,7 @@ The design and the research behind it are in [docs/ARCHITECTURE.md](docs/ARCHITE
 **Status: M7, a CPU backend and light reuse.** A progressive path tracer on Metal hardware ray tracing: meshes, also those skinned by UsdSkel,
 subdivision surfaces with displacement, curves, points, OpenVDB volumes,
 implicit surfaces, tet meshes and NURBS as OpenUSD approximates them, point instancers and native instances (of lights too), display colours and opacities by face, point and instance for prims without a material, primvars of colours in their colour space, motion blur, depth of field, the camera's exposure, all UsdLux lights (rect, disk,
-sphere, cylinder, distant, dome) with shaping and IES profiles, textures on rect lights, dome images in every format of UsdLux and the pole axis of `DomeLight_1`, the colour spaces of their colours and textures, emissive meshes and mesh lights, a light tree,
+sphere, cylinder, distant, dome) with shaping and IES profiles, point and line lights (`treatAsPoint`, `treatAsLine`, or a radius of 0), textures on rect lights, dome images in every format of UsdLux and the pole axis of `DomeLight_1`, the colour spaces of their colours and textures, emissive meshes and mesh lights, a light tree,
 light and shadow linking, UsdLux's shadow controls, OpenQMC sampling, denoised frames while navigating, and for final
 frames AOVs with light path expressions, Cryptomatte, denoising by Open Image Denoise and
 multi-part OpenEXR files from the `ucr` command. Materials go through our own
@@ -384,7 +384,7 @@ the prim, and `exr_test` runs `ucr`'s pass options on `tests/scenes/render_passe
 `light_test` (in `ctest`) renders a white plane under each kind of light and compares the
 irradiance with its closed form: every light type, exposure and normalize, the diffuse and
 specular multipliers, shaping and IES, a rect light's texture and which way round it is, the colour spaces of colours, temperatures and textures,
-emissive quads (both sides), cut-out shadows, light and shadow linking, shadow controls (off, a distance,
+point and line lights by `treatAsPoint`, `treatAsLine` and a radius of 0, emissive quads (both sides), cut-out shadows, light and shadow linking, shadow controls (off, a distance,
 a falloff, a colour), and constant, textured
 and rotated domes, their images as lat-long, mirrored ball, angular map and vertical cross, and the pole axis of `DomeLight_1`. `tests/scenes/m3_lights.usda` shows every light over diffuse, glossy and
 mirror surfaces. For the comparison with Cycles see the design doc, §13.1, and

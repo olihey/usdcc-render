@@ -779,7 +779,13 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   against that of what it is in. Leaving a thing, the path is in what is left, and its light fades by that
   again. The camera is taken to be in none; shadow rays are stopped by glass as before.
 - **Lights, as built in M3** (`kernel/light/`, `hydra/sceneObserver.cpp`). UsdLux rect, disk,
-  sphere (radius 0: a point light), cylinder, distant and dome lights, and emissive triangles.
+  sphere (radius 0: a point light), cylinder (radius 0: a line light), distant and dome lights, and
+  emissive triangles. UsdLux's hints `treatAsPoint` and `treatAsLine` make a sphere a point and a
+  cylinder a line as a radius of 0 does, whatever their radius and `normalize`: a point's intensity
+  is its radiant intensity, a line's that of all its length seen from its side, and at an angle from
+  its axis the line has the sine of that, as the side of a thin cylinder has. Neither is met by a
+  ray, so a small thing in the way hides all of it. The line is sampled at an even angle as the
+  shaded point sees it.
   Lights are not geometry: camera rays do not see them, other rays add their emission weighted
   against next event estimation. Radiance is intensity · 2^exposure · colour · blackbody
   (`UsdLuxBlackbodyTemperatureAsRgb`), over the surface's area with `normalize`; a distant

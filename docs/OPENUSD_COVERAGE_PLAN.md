@@ -17,7 +17,7 @@ fixes made after that check.
 **The second check.** All probes were rendered again with a build of 95ea12a, which is main less its
 last commit (#39). That commit changes the CPU kernels and nothing in `src/hydra` or `src/core`, and
 its images are byte for byte the ones before it. The 24 commits since the first check closed two
-gaps and left the others as they were. The check found one more, and that and eleven others were
+gaps and left the others as they were. The check found one more, and that and twelve others were
 closed right after it:
 
 | Was | Now | By |
@@ -36,6 +36,7 @@ closed right after it:
 | A light's shadow controls (`ShadowAPI`) were ignored | `shadow:enable`, `:distance`, `:falloff`, `:falloffGamma` and `:color` are rendered; such a light is sampled at surfaces and not found by the rays that pass it | `SetLightShadows`, `ucr_shadow_transmittance`, `light_test` |
 | A dome's image in a format other than lat-long was read as a lat-long, and the pole axis of `DomeLight_1` was not read | `mirroredBall`, `angular` and `cubeMapVerticalCross` are made into a lat-long once read, `automatic` looks at the image's shape, and the pole axis turns the dome | `HdUcrDomeAsLatLong`, `TextureDesc::layout`, `domeOffset`, `light_test` |
 | `MotionAPI`'s `motion:blurScale` was not read | A prim moves as if the shutter were open that many times as long: shapes, transforms, instancers, native instances and the camera | `BlurScale`, `PrimShutter`, `AddSampleTimes`, `motion_test` |
+| `treatAsPoint` and `treatAsLine` were not read, and a cylinder light of radius 0 was black | A sphere with the hint is a point and a cylinder with it, or of radius 0, a line | `MakeLight`, `ucr_light_sample`, `light_test` |
 
 What they left open is in §3.1, §3.2, §3.3 and §5. The probes are not in the repository yet. Phase 0 puts
 them there as a test.
@@ -52,9 +53,8 @@ Size: S is a day or less, M a few days, L a week or more.
 | 2 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
 | 3 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
 | 4 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
-| 5 | `sphereLight` `treatAsPoint`, `cylinderLight` `treatAsLine` | Not read | Read | S |
 
-1 to 3 are things OpenUSD gained in 26.x. 4 and 5 are housekeeping.
+1 to 3 are things OpenUSD gained in 26.x. 4 is housekeeping.
 Nothing known is missing or misplaced any more.
 
 ## 2. What was checked and works
@@ -75,6 +75,11 @@ So that nobody checks it again:
   and instance, with linear Rec.709 and with ACEScg as rendering colour space, also once either is
   said later: in `display_color_test`. Of a mesh that is displaced by its colours, also while it
   deforms: in `displacement_test`.
+- **Points and lines**: a sphere with `treatAsPoint` and a cylinder with `treatAsLine`, with another
+  radius, normalized, with a radius of 0 and with the hint off; the line from its side, from near its
+  end, from below and long and near, against the integral over its length; each behind a small thing
+  that hides a part of the sphere and the cylinder and all of the point and the line; on a rough
+  plane; said later with an input; a line and a sphere together: in `light_test`.
 - **`MotionAPI`**: a blur scale of a half, of two and of nothing on a mesh that slides, a parent's on
   a mesh that changes shape, on one of two meshes, on points and instances that move by velocities,
   on two native instances and on the camera, each against the average of stills at the scaled times;
@@ -256,8 +261,21 @@ axis of `DomeLight_1` (`scene`, `Y`, `Z`) is a turn UsdImaging puts in the light
 - **OptiX and Metal** have the change from the scene observer they share with the CPU, which gives
   them a lat-long as before. Neither was run with it.
 
-**Small ones (5).** `treatAsPoint` makes a sphere light a point whatever its radius, `treatAsLine` a
-cylinder light a line.
+**Points and lines: what is left.** `treatAsPoint` makes a sphere light a point and `treatAsLine` a
+cylinder light a line, as a radius of 0 does (ARCHITECTURE.md §7.2). A cylinder of radius 0 was
+black before. Open:
+
+- **How bright they are** UsdLux does not say. Here the radius and `normalize` no longer count: a
+  point's intensity is its radiant intensity, which is what Arnold's and Gaffer's translators, the
+  Hydra delegate of standalone Cycles and, by what is reported of it, Karma make of the hint. Blender
+  and the Cycles in it agree where `normalize` is off and give a quarter of that where it is on, the
+  limit of a small normalized sphere. For the line there is next to nothing to go by: its intensity
+  is that of all its length seen from its side, by analogy with the point.
+- **An edit of the hint alone** is not seen: UsdImaging tells of a light's `inputs:` and not of
+  `treatAsPoint` or `treatAsLine`. Said with an input, or at load, it is.
+- **A line seen end on**, from a point on its axis, sends nothing.
+- **OptiX and Metal**: the line is in the kernels they share with the CPU. Neither was built or run
+  with it.
 
 ### 3.3 Camera
 
@@ -402,12 +420,9 @@ as fast as before.
 **Phase 2: UsdLux and the camera.** Done: the camera's exposure, textured rect lights and the colour
 spaces of lights and of primvars of colours. Their tests (`exposure_test`, `light_test`,
 `display_color_test`) pass on OptiX too, on an RTX 4090. Done after that, and on the CPU only so
-far: a light's shadow controls, the formats of a dome's image, the pole axis of `DomeLight_1` and
-`MotionAPI`'s blur scale.
-
-| Item | Gap | Size |
-|---|---|---|
-| `treatAsPoint`, `treatAsLine` | 5 | S |
+far: a light's shadow controls, the formats of a dome's image, the pole axis of `DomeLight_1`,
+`MotionAPI`'s blur scale, and point and line lights by `treatAsPoint` and `treatAsLine`. Nothing of
+this phase is left.
 
 *Done when* the light probes agree with hdEmbree's UsdLux reference (`enableLighting`) where it has
 the feature, and with the formulas of the UsdLux documentation where it has not. Which way round a
