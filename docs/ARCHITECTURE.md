@@ -338,6 +338,19 @@ even times of it and traced through Metal's motion acceleration structures, each
 Points and instances with authored velocities and accelerations are moved along them by OpenUSD's
 velocity motion scene index. Interactive frames and the guides show the frame's own time.
 
+`MotionAPI` reaches Hydra as two constant primvars, which a prim has from the nearest prim above it
+that says them:
+
+- **`motion:blurScale`** (`blurScale`): the prim moves as if the shutter were open that many times as
+  long round the frame. What it is at a time of the shutter is what it is at `blurScale` times that
+  time, and its samples are looked for in the longer time (`BlurScale`, `PrimShutter`,
+  `AddSampleTimes`). That holds for each prim by itself: a mesh's shape, its transform, an instancer's
+  instances and the instancers round it, and the camera. 0 keeps a prim still. A native instance's
+  own arrives as a value for each instance of its instancer, which then reads each at its own time.
+- **`motion:nonlinearSampleCount`** (`nonlinearSampleCount`): the velocity motion scene index gives
+  points and instances that move by a velocity and an acceleration that many samples, 3 where nothing
+  is said, and they become the keys (`KeyCount`), 9 at most.
+
 - **Cost:** Kitchen Set with everything in it moving takes 30 ms per sample against 13.5 ms still.
   Where nothing moves the kernel has none of the code for it.
 - **Limits:** lights and volumes do not blur, primvars other than points and normals are the frame's,

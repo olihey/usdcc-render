@@ -218,7 +218,7 @@ A product can have `ucr:` settings of its own, over the settings prim's. `--set`
 `deepRaster` products are written flat, with a warning.
 
 Subdivision surfaces are refined twice unless `--refine` says otherwise, or by their size on screen
-with `--set edgePixels=2`. Motion blur follows the camera's shutter. `--hide-dome` keeps dome lights out
+with `--set edgePixels=2`. Motion blur follows the camera's shutter, and a prim's `motion:blurScale`. `--hide-dome` keeps dome lights out
 of the background, with alpha 0 there, but not out of the lighting and reflections.
 
 It finds the plugin beside itself (`build/plugin/usd`) unless `PXR_PLUGINPATH_NAME` names one.
@@ -473,7 +473,7 @@ back gives the cage to the bit.
 
 In `ctest`, each against shapes or values worked out by hand, or against what a fresh scene gives after
 an edit: `curves_test`, `displacement_test` (also `ucr:edgePixels`), `motion_test` (against the average
-of still frames), `dof_test` (against a thin lens), `volume_test`, which writes the OpenVDB files it reads,
+of still frames, with `MotionAPI`'s blur scale and its count of samples), `dof_test` (against a thin lens), `volume_test`, which writes the OpenVDB files it reads,
 and `medium_test` (the inside of materials, against a walk in double precision). `exposure_test` checks the camera's exposure: the image and its light path AOVs by the scale of each attribute, and the same image of lights four times as bright through a camera two stops down. What is supported and what is not is in the design doc, §4.4 to §4.9.
 
 ## Checking M7
