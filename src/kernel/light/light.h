@@ -377,7 +377,10 @@ ucr_device_fn UcrLightSample ucr_light_sample(ucr_in(UcrLightGpu) light, ucr_glo
         // A point at an even angle as p sees the line, which takes each part by what arrives from it
         // but for the sine: the light over the chance of the point is intensity * sine / D.
         const float a0 = atan((along - light.halfU) / D), a1 = atan((along + light.halfU) / D);
-        const float t = D * tan(a0 + (a1 - a0) * u0);
+        // Not tan: CUDA's keeps a table on a thread's stack, which its sin and cos here do not
+        // (compat/cuda.h). The angle is between a quarter turn either way, so the cosine is above 0.
+        const float angle = a0 + (a1 - a0) * u0;
+        const float t = D * sin(angle) / cos(angle);
         const float d2 = D2 + t * t;
         s.distance = sqrt(d2);
         s.direction = (foot + ax * t) / s.distance;
