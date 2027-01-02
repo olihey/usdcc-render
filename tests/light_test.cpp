@@ -329,6 +329,167 @@ void writeColor(const std::string& path, const Rgb& color)
         out.write(reinterpret_cast<const char*>(rgbe), 4);
 }
 
+// The direction whose light a point of a dome's image shows, in the dome's frame, by the image's
+// format (UsdLux's texture:format): x across from the left and y down from the top, both from 0 to 1.
+// False where the image shows nothing. A lat-long is OpenEXR's: +Y up, +Z in the middle, +X a
+// quarter to its left. In the others +Z is in the middle as well, +X to its right and +Y up: a
+// mirrored ball as a camera on +Z sees it, an angular map with the angle from +Z as the radius, and
+// a cube unfolded round its +Z face, with +Y above it, -Y below it and -Z below that.
+bool domeDirection(const std::string& format, double x, double y, double d[3])
+{
+    if (format == "latlong")
+    {
+        const double longitude = kPi - 2.0 * kPi * x, latitude = (0.5 - y) * kPi;
+        d[0] = std::cos(latitude) * std::sin(longitude);
+        d[1] = std::sin(latitude);
+        d[2] = std::cos(latitude) * std::cos(longitude);
+        return true;
+    }
+    if (format == "cubeMapVerticalCross")
+    {
+        const int col = std::min(int(3.0 * x), 2), row = std::min(int(4.0 * y), 3);
+        const double u = 2.0 * (3.0 * x - col) - 1.0, v = 1.0 - 2.0 * (4.0 * y - row);
+        if (col != 1 && row != 1)
+            return false;
+        if (row == 0)
+            d[0] = u, d[1] = 1.0, d[2] = -v;
+        else if (row == 2)
+            d[0] = u, d[1] = -1.0, d[2] = v;
+        else if (row == 3)
+            d[0] = u, d[1] = -v, d[2] = -1.0;
+        else if (col == 0)
+            d[0] = -1.0, d[1] = v, d[2] = u;
+        else if (col == 1)
+            d[0] = u, d[1] = v, d[2] = 1.0;
+        else
+            d[0] = 1.0, d[1] = v, d[2] = -u;
+        const double length = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        for (int c = 0; c < 3; ++c)
+            d[c] /= length;
+        return true;
+    }
+    const double u = 2.0 * x - 1.0, v = 1.0 - 2.0 * y, r = std::sqrt(u * u + v * v);
+    if (r > 1.0)
+        return false;
+    if (format == "angular")
+    {
+        const double phi = kPi * r, across = r > 0.0 ? std::sin(phi) / r : 0.0;
+        d[0] = across * u;
+        d[1] = across * v;
+        d[2] = std::cos(phi);
+        return true;
+    }
+    // The mirrored ball: its normal there reflects the camera's ray, which goes along -Z.
+    const double nz = std::sqrt(1.0 - r * r);
+    d[0] = 2.0 * nz * u;
+    d[1] = 2.0 * nz * v;
+    d[2] = 2.0 * nz * nz - 1.0;
+    return true;
+}
+
+// A dome's image in a format, as a Radiance .hdr: each texel is the mean of sky(direction) over it.
+template <typename Sky>
+void writeDome(const std::string& path, const std::string& format, Sky&& sky)
+{
+    const int width = format == "cubeMapVerticalCross" ? 384 : 512;
+    const int height = format == "latlong" ? 256 : 512;
+    const int fine = 4;
+    std::ofstream out(path, std::ios::binary);
+    out << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " << height << " +X " << width << "\n";
+    for (int row = 0; row < height; ++row)
+        for (int col = 0; col < width; ++col)
+        {
+            double v = 0.0;
+            for (int j = 0; j < fine; ++j)
+                for (int i = 0; i < fine; ++i)
+                {
+                    double d[3];
+                    if (domeDirection(format, (col + (i + 0.5) / fine) / width, (row + (j + 0.5) / fine) / height, d))
+                        v += sky(d) / (fine * fine);
+                }
+            unsigned char rgbe[4] = {0, 0, 0, 0};
+            if (v > 1e-32)
+            {
+                int e;
+                const double m = std::frexp(v, &e) * 256.0 / v;
+                rgbe[0] = rgbe[1] = rgbe[2] = (unsigned char)(v * m);
+                rgbe[3] = (unsigned char)(e + 128);
+            }
+            out.write(reinterpret_cast<const char*>(rgbe), 4);
+        }
+}
+
+// The formats of a dome's image (UsdLux's texture:format) and the pole axis of DomeLight_1.
+void domeFormats()
+{
+    const auto dome = [](const std::string& type, const std::string& file, const std::string& inputs) {
+        return "    def " + type + " \"Light\"\n    {\n        asset inputs:texture:file = @" + file + "@\n" + inputs +
+               "    }";
+    };
+    const auto as = [](const std::string& format) { return "        token inputs:texture:format = \"" + format + "\"\n"; };
+    const auto turned = [](const std::string& axis, int degrees) {
+        return "        float xformOp:rotate" + axis + " = " + std::to_string(degrees) +
+               "\n        uniform token[] xformOpOrder = [\"xformOp:rotate" + axis + "\"]\n";
+    };
+    // Skies of radiance 1 on the side of an axis, which give pi once that axis is up; one within 60
+    // degrees of +Y; and a dim one with a bright disc of 10 degrees round a direction that is not on an axis.
+    const double s = std::sqrt(0.5 * 0.5 + 0.7 * 0.7 + 0.5 * 0.5), sun[3] = {0.5 / s, 0.7 / s, 0.5 / s};
+    const double dim = 0.2, bright = 50.0, disc = std::sin(10.0 * kPi / 180.0);
+    const auto sunny = [&](const double d[3]) {
+        const bool in = d[0] * sun[0] + d[1] * sun[1] + d[2] * sun[2] > std::cos(10.0 * kPi / 180.0);
+        return in ? bright : d[1] > 0.0 ? dim : 0.0;
+    };
+    for (const char* kind : {"latlong", "angular", "mirroredBall", "cubeMapVerticalCross"})
+    {
+        const std::string format = kind;
+        const std::string file = "light_test_dome_" + format;
+        const std::string name = "dome, " + format;
+        writeDome(file + "_y.hdr", format, [](const double d[3]) { return d[1] > 0.0 ? 1.0 : 0.0; });
+        writeDome(file + "_x.hdr", format, [](const double d[3]) { return d[0] > 0.0 ? 1.0 : 0.0; });
+        writeDome(file + "_z.hdr", format, [](const double d[3]) { return d[2] > 0.0 ? 1.0 : 0.0; });
+        writeDome(file + "_cap.hdr", format, [](const double d[3]) { return d[1] > 0.5 ? 1.0 : 0.0; });
+        writeDome(file + "_sun.hdr", format, sunny);
+        expect(name + ", +Y lit", dome("DomeLight", file + "_y.hdr", as(format)), kPi);
+        expect(name + ", +X lit, turned up", dome("DomeLight", file + "_x.hdr", as(format) + turned("Z", 90)), kPi);
+        expect(name + ", +X lit, turned down", dome("DomeLight", file + "_x.hdr", as(format) + turned("Z", -90)), 0.0);
+        expect(name + ", +Z lit, turned up", dome("DomeLight", file + "_z.hdr", as(format) + turned("X", -90)), kPi);
+        expect(name + ", +Z lit, turned down", dome("DomeLight", file + "_z.hdr", as(format) + turned("X", 90)), 0.0);
+        expect(name + ", a cap", dome("DomeLight", file + "_cap.hdr", as(format)), 0.75 * kPi);
+        expect(name + ", a sun", dome("DomeLight", file + "_sun.hdr", as(format)),
+               kPi * dim + (bright - dim) * kPi * disc * disc * sun[1]);
+    }
+    // One that says no format, or automatic: a cross where the image is 3 wide and 4 high, else a lat-long.
+    expect("dome, a cross without a format", dome("DomeLight", "light_test_dome_cubeMapVerticalCross_cap.hdr", ""),
+           0.75 * kPi);
+    expect("dome, a cross, automatic",
+           dome("DomeLight", "light_test_dome_cubeMapVerticalCross_cap.hdr", as("automatic")), 0.75 * kPi);
+    expect("dome, a lat-long, automatic", dome("DomeLight", "light_test_dome_latlong_cap.hdr", as("automatic")),
+           0.75 * kPi);
+    // The format said once there is an image.
+    gEdit = [](const UsdStageRefPtr& stage) {
+        stage->GetPrimAtPath(SdfPath("/World/Light"))
+            .CreateAttribute(TfToken("inputs:texture:format"), SdfValueTypeNames->Token)
+            .Set(TfToken("angular"));
+    };
+    expect("dome, angular said later", dome("DomeLight", "light_test_dome_angular_cap.hdr", as("latlong")), 0.75 * kPi);
+    gEdit = nullptr;
+
+    // DomeLight_1: its pole, +Y of the image, is along an axis before the light's own transform turns it.
+    // The stage is Y-up, so the scene's axis is +Y.
+    const std::string sky = "light_test_dome_latlong_y.hdr";
+    const auto pole = [](const std::string& axis) { return "        uniform token poleAxis = \"" + axis + "\"\n"; };
+    expect("dome 1, no pole axis", dome("DomeLight_1", sky, ""), kPi);
+    expect("dome 1, pole Y", dome("DomeLight_1", sky, pole("Y")), kPi);
+    expect("dome 1, pole scene", dome("DomeLight_1", sky, pole("scene")), kPi);
+    expect("dome 1, pole Z", dome("DomeLight_1", sky, pole("Z")), 0.5 * kPi);
+    // A transform that takes X to Z, Y to X and Z to Y brings the pole up again, if it comes after.
+    const std::string cycled = "        matrix4d xformOp:transform = ( (0, 0, 1, 0), (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 0, 1) )\n"
+                               "        uniform token[] xformOpOrder = [\"xformOp:transform\"]\n";
+    expect("dome 1, pole Z, turned up", dome("DomeLight_1", sky, pole("Z") + cycled), kPi);
+    expect("dome 1, pole Y, turned", dome("DomeLight_1", sky, pole("Y") + cycled), 0.5 * kPi);
+    expect("dome 1, angular", dome("DomeLight_1", "light_test_dome_angular_cap.hdr", as("angular")), 0.75 * kPi);
+}
+
 // Irradiance of a surface facing +Y from radiance L over latitudes [lat0, lat1] and a span of
 // longitude: L * dLon * (sin^2 lat1 - sin^2 lat0) / 2.
 double bandIrradiance(double L, double lat0, double lat1, double dLon)
@@ -383,6 +544,7 @@ void domes()
                    "@\n        float xformOp:rotateX = 90\n        uniform token[] xformOpOrder = [\"xformOp:rotateX\"]\n    }",
                0.5 * kPi * kSky + rotatedSun);
     }
+    domeFormats();
 }
 
 }  // namespace

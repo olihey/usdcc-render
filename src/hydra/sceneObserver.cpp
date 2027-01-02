@@ -113,7 +113,10 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
                          (sRGB)
                          (raw)
                          (automatic)
-                         (latlong));
+                         (latlong)
+                         (mirroredBall)
+                         (angular)
+                         (cubeMapVerticalCross));
 
 // Nested instancers deeper than this are cut off; it guards against cycles.
 constexpr int kMaxInstancingDepth = 16;
@@ -1939,11 +1942,20 @@ public:
     }
     uint32_t textureId(const std::string& path, const std::string& colorSpace) override
     {
-        const std::string key = colorSpace + "|" + path;
+        return textureId(path, colorSpace, std::string());
+    }
+    // layout: of a dome's image (TextureDesc::layout).
+    uint32_t textureId(const std::string& path, const std::string& colorSpace, const std::string& layout)
+    {
         for (size_t i = 0; i < _textures->size(); ++i)
-            if ((*_textures)[i].colorSpace + "|" + (*_textures)[i].path == key)
+            if ((*_textures)[i].path == path && (*_textures)[i].colorSpace == colorSpace &&
+                (*_textures)[i].layout == layout)
                 return uint32_t(i);
-        _textures->push_back({path, colorSpace});
+        ucr::TextureDesc texture;
+        texture.path = path;
+        texture.colorSpace = colorSpace;
+        texture.layout = layout;
+        _textures->push_back(std::move(texture));
         return uint32_t(_textures->size() - 1);
     }
     uint32_t primvarId(const std::string& name) override { return ucr::primvarNameId(name); }
@@ -2797,24 +2809,39 @@ bool HdUcrSceneObserver::_ReadLight(SdfPath const& path, HdSceneIndexPrim const&
         const std::string path = LightTexturePath(light);
         if (!path.empty())
         {
+            // The kernels read a lat-long. An image in another of UsdLux's formats is made into one when
+            // it is loaded (HdUcrDomeAsLatLong), and one that says none is looked at then.
             TfToken format;
             const VtValue formatValue = SampledValue(light->Get(HdLightTokens->textureFormat));
             if (formatValue.IsHolding<TfToken>())
                 format = formatValue.UncheckedGet<TfToken>();
-            if (!format.IsEmpty() && format != _tokens->automatic && format != _tokens->latlong)
-                TF_WARN("usdcc Render: dome %s: texture format %s is not supported, read as latlong",
-                        path.c_str(), format.GetText());
-            gpu.texture = SceneResources(&_building->textures).textureId(path, LightTextureSpace(colors));
+            std::string layout;
+            if (format.IsEmpty() || format == _tokens->automatic)
+                layout = _tokens->automatic.GetString();
+            else if (format == _tokens->mirroredBall || format == _tokens->angular ||
+                     format == _tokens->cubeMapVerticalCross)
+                layout = format.GetString();
+            else if (format != _tokens->latlong)
+                TF_WARN("usdcc Render: dome %s: texture format %s is not known, read as latlong", path.c_str(),
+                        format.GetText());
+            gpu.texture = SceneResources(&_building->textures).textureId(path, LightTextureSpace(colors), layout);
         }
         gpu.lightLinkMask = _LinkMask(light, HdTokens->lightLink);
         gpu.shadowLinkMask = _LinkMask(light, HdTokens->shadowLink);
         gpu.group = _LightGroup(light);
+        // DomeLight_1's pole axis: UsdImaging gives the turn that brings the image's pole, +Y, to it. It is
+        // of the dome itself, before the light's transform.
+        GfMatrix4d pole(1.0);
+        const VtValue offset = SampledValue(light->Get(HdLightTokens->domeOffset));
+        if (offset.IsHolding<GfMatrix4d>())
+            pole = offset.UncheckedGet<GfMatrix4d>();
         for (const Placement& placement : placements)
         {
-            // The dome's frame: its rotation, without scale. Lat-long maps only, +Y up.
-            GfVec3d axisX = placement.first.TransformDir(GfVec3d(1.0, 0.0, 0.0));
-            GfVec3d axisY = placement.first.TransformDir(GfVec3d(0.0, 1.0, 0.0));
-            GfVec3d axisZ = placement.first.TransformDir(GfVec3d(0.0, 0.0, 1.0));
+            // The dome's frame: its rotation, without scale. The image's +Y is up in it.
+            const GfMatrix4d frame = pole * placement.first;
+            GfVec3d axisX = frame.TransformDir(GfVec3d(1.0, 0.0, 0.0));
+            GfVec3d axisY = frame.TransformDir(GfVec3d(0.0, 1.0, 0.0));
+            GfVec3d axisZ = frame.TransformDir(GfVec3d(0.0, 0.0, 1.0));
             if (axisX.Normalize() <= 0.0 || axisY.Normalize() <= 0.0 || axisZ.Normalize() <= 0.0)
                 continue;
             for (int c = 0; c < 3; ++c)
@@ -2907,7 +2934,8 @@ void HdUcrSceneObserver::_FinishLights()
             light.texture = UCR_LIGHT_NO_TEXTURE;
             continue;
         }
-        const DomeMap& map = _DomeMap(texture.colorSpace + "|" + texture.path, texture.image);
+        const DomeMap& map =
+            _DomeMap(texture.colorSpace + "|" + texture.layout + "|" + texture.path, texture.image);
         light.mapWidth = map.map.width;
         light.mapHeight = map.map.height;
         light.mapParts = map.map.parts;
@@ -3369,11 +3397,15 @@ void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
             files.push_back({i, tile, path, nullptr, {}});
         }
     }
+    // A dome's image in another layout than a lat-long is another image of the same file.
+    const auto cacheKey = [&](FileToLoad const& file) {
+        const ucr::TextureDesc& texture = textures[file.texture];
+        return _workingColorSpace + "|" + texture.colorSpace + "|" + texture.layout + "|" + file.path;
+    };
     std::vector<size_t> toLoad;
     for (size_t k = 0; k < files.size(); ++k)
     {
-        auto cached =
-            _textureCache.find(_workingColorSpace + "|" + textures[files[k].texture].colorSpace + "|" + files[k].path);
+        auto cached = _textureCache.find(cacheKey(files[k]));
         if (cached != _textureCache.end())
             files[k].image = cached->second;
         else
@@ -3385,6 +3417,8 @@ void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
             FileToLoad& file = files[toLoad[k]];
             file.image =
                 HdUcrLoadTexture(file.path, textures[file.texture].colorSpace, &file.error, _workingColorSpace);
+            if (file.image && !textures[file.texture].layout.empty())
+                file.image = HdUcrDomeAsLatLong(file.image, textures[file.texture].layout);
             if (file.image)
                 file.image->prepareMipChain();
         }
@@ -3393,7 +3427,7 @@ void HdUcrSceneObserver::_LoadTextures(std::vector<ucr::TextureDesc>* list)
     {
         const FileToLoad& file = files[k];
         const std::string& colorSpace = textures[file.texture].colorSpace;
-        _textureCache[_workingColorSpace + "|" + colorSpace + "|" + file.path] = file.image;
+        _textureCache[cacheKey(file)] = file.image;
         if (!file.image)
             TF_WARN("usdcc Render: texture %s: %s", file.path.c_str(), file.error.c_str());
         else if (verbose)

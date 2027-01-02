@@ -802,7 +802,18 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   sampled as one without a texture is, and weighed among lights by the texture's mean. `normalize`
   divides by the light's area, not by what the texture leaves of it. Camera rays do not see it, as
   they see no light.
-- **Dome**: a lat-long texture (OpenEXR convention, +Y up; `poleAxis` is not read), importance
+- **Dome**: a lat-long texture (OpenEXR convention: +Y up, +Z in the middle of the image, +X a quarter
+  to its left). An image in another of UsdLux's formats (`texture:format`) is made into a lat-long of
+  about as many texels along the equator once it is read (`HdUcrDomeAsLatLong`, `TextureDesc::layout`),
+  so the kernels have one mapping and the importance map is of what they read: each texel is the mean of
+  four directions in it, each read between the four texels round it, none from outside a cube's face or
+  a ball's rim. UsdLux says what the formats are and not which way round. Here +Z is in the middle
+  of the image as in a lat-long, +X to its right and +Y up: `mirroredBall` as a camera on +Z sees the
+  ball, by an orthographic projection; `angular` with the angle from +Z as the radius, -Z at the rim;
+  `cubeMapVerticalCross` a cube unfolded round its +Z face, with +Y above it, -X and +X beside it, -Y
+  below it and -Z, upside down, below that. `automatic`, and no format, is such a cross where the image
+  is 3 wide and 4 high and a lat-long otherwise. The pole axis of `DomeLight_1` is a turn UsdImaging
+  gives (`domeOffset`): it is of the dome itself, before the light's transform. The lat-long is importance
   sampled through a map of at most 1024×512 texels of luminance × cos(latitude) laid out along
   a generalised Hilbert curve, so one random number walks it in order and the next jitters in
   the texel. An index over the map finds a number's step in a read or two (`core/dome_map.h`). Constant
