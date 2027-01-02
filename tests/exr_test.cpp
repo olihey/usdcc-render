@@ -135,6 +135,45 @@ void testHideDome(const std::string& ucr)
           "and the light as it was");
 }
 
+// A camera's back plate is for a viewport: a frame of ucr has it behind the scene only with --back-plates.
+void testBackPlates(const std::string& ucr)
+{
+    // A Radiance .hdr of four texels of (0.5, 0.25, 1).
+    std::ofstream image("plate.hdr", std::ios::binary);
+    image << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n";
+    for (int texel = 0; texel < 4; ++texel)
+        image.write("\x40\x20\x80\x81", 4);
+    image.close();
+    std::ofstream stage("plated.usda");
+    stage << "#usda 1.0\n"
+             "def Camera \"Camera\" (\n    prepend apiSchemas = [\"BackPlateAPI:plate\"]\n)\n{\n"
+             "    float focusDistance = 20\n    asset backPlate:plate:image = @plate.hdr@\n"
+             // A plate is as large as the camera's aperture: of the frame's shape here, so that it fills it.
+             "    float horizontalAperture = 24\n    float verticalAperture = 18\n"
+             "    double3 xformOp:translate = (0, 0, 10)\n"
+             "    uniform token[] xformOpOrder = [\"xformOp:translate\"]\n}\n"
+             "def Cube \"Cube\"\n{\n}\n"
+             "def DomeLight \"Dome\"\n{\n    color3f inputs:color = (0.2, 0.4, 0.6)\n}\n";
+    stage.close();
+    for (const char* name : {"plate_off.exr", "plate_on.exr", "plate_set.exr"})
+        std::remove(name);
+    const std::string usual = "-q -r 64x48 -n 4 -a depth ";
+    check(run(ucr, usual + "-o plate_off.exr", "plated.usda").first &&
+              run(ucr, usual + "--back-plates -o plate_on.exr", "plated.usda").first &&
+              run(ucr, usual + "--set backPlates=true -o plate_set.exr", "plated.usda").first,
+          "ucr renders a camera with a back plate, without it and with it");
+    const File off = read("plate_off.exr"), on = read("plate_on.exr"), set = read("plate_set.exr");
+    // A corner, and the middle of the cube.
+    check(off.at("A", 0, 0) == 1.0f && std::abs(off.at("B", 0, 0) - 0.6f) < 1e-3f, "without it the dome is behind the scene");
+    check(on.at("A", 0, 0) == 1.0f && std::abs(on.at("R", 0, 0) - 0.5f) < 1e-3f && std::abs(on.at("G", 0, 0) - 0.25f) < 1e-3f &&
+              std::abs(on.at("B", 0, 0) - 1.0f) < 1e-3f,
+          "--back-plates has the plate there: (" + std::to_string(on.at("R", 0, 0)) + ", " + std::to_string(on.at("G", 0, 0)) +
+              ", " + std::to_string(on.at("B", 0, 0)) + ", " + std::to_string(on.at("A", 0, 0)) + ")");
+    check(on.at("A", 32, 24) == 1.0f && on.at("B", 32, 24) > 0.05f && on.at("B", 32, 24) == off.at("B", 32, 24),
+          "and the cube as it was");
+    check(difference(on, set) == 0.0, "--set backPlates=true is the same");
+}
+
 void testRenderPasses(const std::string& ucr, const std::string& stage)
 {
     const char* const files[] = {"shot.0001.exr",      "shot_set.0001.exr",  "shot_hero.0001.exr", "shot_comp.0001.exr",
@@ -289,6 +328,7 @@ int main(int argc, char** argv)
     try
     {
         testHideDome(ucr);
+        testBackPlates(ucr);
         if (argc > 3)
         {
             testRenderPasses(ucr, argv[3]);

@@ -419,6 +419,125 @@ void writeDome(const std::string& path, const std::string& format, Sky&& sky)
         }
 }
 
+// The irradiance at the origin from a line light along X whose middle is at (along, H, z): the radiant
+// intensity of each unit of its length is K seen from its side, and K times the sine of the angle from its
+// axis elsewhere, as the side of a thin cylinder has it.
+double lineIrradiance(double K, double length, double H, double z = 0.0, double along = 0.0)
+{
+    const int n = 20000;
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        const double x = along + (-0.5 + (i + 0.5) / n) * length;
+        const double side2 = H * H + z * z, d2 = x * x + side2, d = std::sqrt(d2);
+        sum += K * (std::sqrt(side2) / d) * (H / d) / d2;
+    }
+    return sum * length / n;
+}
+
+// A sphere light that is to be treated as a point and a cylinder light that is to be treated as a line
+// (UsdLux's treatAsPoint and treatAsLine): they are what a radius of 0 makes of them, whatever their radius
+// and whether they are normalized. The point's intensity is its radiant intensity, and the line's that of
+// all its length seen from its side. A small thing in the way hides all of them.
+void pointsAndLines()
+{
+    const double H = kHeight;
+    const auto at = [](const std::string& type, const std::string& inputs, double x, double z) {
+        return "    def " + type + " \"Light\"\n    {\n" + inputs + "        double3 xformOp:translate = (" +
+               std::to_string(x) + ", " + std::to_string(kHeight) + ", " + std::to_string(z) +
+               ")\n        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }";
+    };
+    const std::string asPoint = "        bool treatAsPoint = 1\n", asLine = "        bool treatAsLine = 1\n";
+    const std::string normalized = "        bool inputs:normalize = 1\n";
+
+    // A sphere of radius 0.3 to the left.
+    const std::string ball = "        float inputs:radius = 0.3\n";
+    const double d2 = 4.0 + H * H, cosine = H / std::sqrt(d2);
+    const double sphere = kPi * 0.09 * cosine / d2, point = cosine / d2;
+    expect("sphere to the left", at("SphereLight", ball, -2.0, 0.0), sphere);
+    expect("treat as point", at("SphereLight", ball + asPoint, -2.0, 0.0), point);
+    expectRough("treat as point", at("SphereLight", ball + asPoint, -2.0, 0.0), point);
+    expect("treat as point, off", at("SphereLight", ball + "        bool treatAsPoint = 0\n", -2.0, 0.0), sphere);
+    expect("treat as point, intensity 3", at("SphereLight", ball + asPoint + "        float inputs:intensity = 3\n", -2.0, 0.0),
+           3.0 * point);
+    expect("treat as point, normalized", at("SphereLight", ball + normalized + asPoint, -2.0, 0.0), point);
+    expect("treat as point, radius 0.1", at("SphereLight", "        float inputs:radius = 0.1\n" + asPoint, -2.0, 0.0), point);
+    expect("treat as point, radius 0", at("SphereLight", "        float inputs:radius = 0\n" + asPoint, -2.0, 0.0), point);
+    // A small square a quarter of the way to the plane: it hides a little of the sphere and all of the point.
+    const std::string speck =
+        "\n    def Mesh \"Blocker\"\n    {\n"
+        "        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n"
+        "        point3f[] points = [(-1.55, 1.5, -0.05), (-1.45, 1.5, -0.05), (-1.45, 1.5, 0.05), (-1.55, 1.5, 0.05)]\n"
+        "        uniform bool doubleSided = 1\n    }";
+    const double dimmed = render(at("SphereLight", ball, -2.0, 0.0) + speck, "sphere behind a speck") * kPi / sphere;
+    std::printf("%s sphere behind a speck: %.3f of it arrives\n", dimmed > 0.8 && dimmed < 0.99 ? "ok  " : "FAIL", dimmed);
+    failures += dimmed > 0.8 && dimmed < 0.99 ? 0 : 1;
+    expect("treat as point, behind a speck", at("SphereLight", ball + asPoint, -2.0, 0.0) + speck, 0.0);
+    // Said once there is an image. UsdImaging tells of a light's inputs alone, so one of them is said with it.
+    gEdit = [](const UsdStageRefPtr& stage) {
+        UsdPrim light = stage->GetPrimAtPath(SdfPath("/World/Light"));
+        light.GetAttribute(TfToken("treatAsPoint")).Set(true);
+        light.GetAttribute(TfToken("inputs:intensity")).Set(2.0f);
+    };
+    expect("treat as point, said later", at("SphereLight", ball + "        float inputs:intensity = 1\n", -2.0, 0.0),
+           2.0 * point);
+    gEdit = nullptr;
+
+    // A cylinder of radius 0.1 and length 2 behind the origin. It sends about what a line with its radiance
+    // times the width it shows would, and a little more: its near side is nearer than its axis, by which
+    // its ends are further apart as the plane sees them.
+    const std::string tube = "        float inputs:radius = 0.1\n        float inputs:length = 2\n";
+    const double thin = lineIrradiance(0.2, 2.0, H, -2.0), line = lineIrradiance(0.5, 2.0, H, -2.0);
+    const double cylinder = render(at("CylinderLight", tube, 0.0, -2.0), "cylinder behind") * kPi;
+    std::printf("%s cylinder behind: %.3f of a line as wide\n", cylinder > thin && cylinder < 1.05 * thin ? "ok  " : "FAIL",
+                cylinder / thin);
+    failures += cylinder > thin && cylinder < 1.05 * thin ? 0 : 1;
+    expect("treat as line", at("CylinderLight", tube + asLine, 0.0, -2.0), line);
+    expectRough("treat as line", at("CylinderLight", tube + asLine, 0.0, -2.0), line);
+    expect("treat as line, off", at("CylinderLight", tube + "        bool treatAsLine = 0\n", 0.0, -2.0), cylinder);
+    expect("treat as line, intensity 3", at("CylinderLight", tube + asLine + "        float inputs:intensity = 3\n", 0.0, -2.0),
+           3.0 * line);
+    // Seen from near its end, and from right below.
+    expect("treat as line, to the side", at("CylinderLight", tube + asLine, 3.0, -2.0), lineIrradiance(0.5, 2.0, H, -2.0, 3.0));
+    expect("treat as line, above", at("CylinderLight", tube + asLine, 0.0, 0.0), lineIrradiance(0.5, 2.0, H));
+    // A long one that is nearer, its end above the plane's middle.
+    expect("treat as line, long and near",
+           "    def CylinderLight \"Light\"\n    {\n        float inputs:radius = 0.01\n        float inputs:length = 8\n" +
+               asLine + "        double3 xformOp:translate = (4, 1, 0)\n"
+                        "        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }",
+           lineIrradiance(1.0 / 8.0, 8.0, 1.0, 0.0, 4.0));
+    expect("treat as line, normalized", at("CylinderLight", tube + normalized + asLine, 0.0, -2.0), line);
+    expect("treat as line, radius 0.02",
+           at("CylinderLight", "        float inputs:radius = 0.02\n        float inputs:length = 2\n" + asLine, 0.0, -2.0), line);
+    const std::string thread = "        float inputs:radius = 0\n        float inputs:length = 2\n";
+    expect("cylinder, radius 0", at("CylinderLight", thread, 0.0, -2.0), line);
+    expect("treat as line, radius 0", at("CylinderLight", thread + asLine, 0.0, -2.0), line);
+    // A strip along it, a quarter of the way to the plane: it hides a part of the cylinder and all of the line.
+    const std::string strip =
+        "\n    def Mesh \"Blocker\"\n    {\n"
+        "        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n"
+        "        point3f[] points = [(-1.5, 1.5, -1.55), (1.5, 1.5, -1.55), (1.5, 1.5, -1.45), (-1.5, 1.5, -1.45)]\n"
+        "        uniform bool doubleSided = 1\n    }";
+    const double left = render(at("CylinderLight", tube, 0.0, -2.0) + strip, "cylinder behind a strip") * kPi / cylinder;
+    std::printf("%s cylinder behind a strip: %.3f of it arrives\n", left > 0.2 && left < 0.8 ? "ok  " : "FAIL", left);
+    failures += left > 0.2 && left < 0.8 ? 0 : 1;
+    expect("treat as line, behind a strip", at("CylinderLight", tube + asLine, 0.0, -2.0) + strip, 0.0);
+    gEdit = [](const UsdStageRefPtr& stage) {
+        UsdPrim light = stage->GetPrimAtPath(SdfPath("/World/Light"));
+        light.GetAttribute(TfToken("treatAsLine")).Set(true);
+        light.GetAttribute(TfToken("inputs:intensity")).Set(2.0f);
+    };
+    expect("treat as line, said later", at("CylinderLight", tube + "        float inputs:intensity = 1\n", 0.0, -2.0), 2.0 * line);
+    gEdit = nullptr;
+    // A line and a sphere together: the light tree takes each by what it sends.
+    expect("treat as line, and a sphere",
+           at("CylinderLight", tube + asLine, 0.0, -2.0) + "\n" +
+               "    def SphereLight \"Ball\"\n    {\n        float inputs:radius = 0.3\n"
+               "        double3 xformOp:translate = (-2, " + std::to_string(H) + ", 0)\n"
+               "        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }",
+           line + sphere);
+}
+
 // The formats of a dome's image (UsdLux's texture:format) and the pole axis of DomeLight_1.
 void domeFormats()
 {
@@ -549,9 +668,15 @@ void domes()
 
 }  // namespace
 
-// Usage: light_test [--domes], for the domes alone
+// Usage: light_test [--domes | --points], for the domes alone or the points and lines alone
 int main(int argc, char** argv)
 {
+    if (argc > 1 && std::string(argv[1]) == "--points")
+    {
+        pointsAndLines();
+        std::printf("%s\n", failures ? "points: FAILED" : "points: all passed");
+        return failures ? 1 : 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--domes")
     {
         domes();
@@ -1488,6 +1613,7 @@ int main(int argc, char** argv)
                one);
     }
 
+    pointsAndLines();
     domes();
 
     std::printf("%s\n", failures ? "lights: FAILED" : "lights: all passed");

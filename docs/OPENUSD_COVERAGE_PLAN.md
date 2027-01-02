@@ -17,7 +17,7 @@ fixes made after that check.
 **The second check.** All probes were rendered again with a build of 95ea12a, which is main less its
 last commit (#39). That commit changes the CPU kernels and nothing in `src/hydra` or `src/core`, and
 its images are byte for byte the ones before it. The 24 commits since the first check closed two
-gaps and left the others as they were. The check found one more, and that and eleven others were
+gaps and left the others as they were. The check found one more, and that and thirteen others were
 closed right after it:
 
 | Was | Now | By |
@@ -36,6 +36,8 @@ closed right after it:
 | A light's shadow controls (`ShadowAPI`) were ignored | `shadow:enable`, `:distance`, `:falloff`, `:falloffGamma` and `:color` are rendered; such a light is sampled at surfaces and not found by the rays that pass it | `SetLightShadows`, `ucr_shadow_transmittance`, `light_test` |
 | A dome's image in a format other than lat-long was read as a lat-long, and the pole axis of `DomeLight_1` was not read | `mirroredBall`, `angular` and `cubeMapVerticalCross` are made into a lat-long once read, `automatic` looks at the image's shape, and the pole axis turns the dome | `HdUcrDomeAsLatLong`, `TextureDesc::layout`, `domeOffset`, `light_test` |
 | `MotionAPI`'s `motion:blurScale` was not read | A prim moves as if the shutter were open that many times as long: shapes, transforms, instancers, native instances and the camera | `BlurScale`, `PrimShutter`, `AddSampleTimes`, `motion_test` |
+| `treatAsPoint` and `treatAsLine` were not read, and a cylinder light of radius 0 was black | A sphere with the hint is a point and a cylinder with it, or of radius 0, a line | `MakeLight`, `ucr_light_sample`, `light_test` |
+| A camera's back plates (`BackPlateAPI`) were not there | Behind the image where the scene is not, placed as OpenUSD's card of a plate is, with alpha image, grade and visibility | `hydra/backPlate.h`, `ucr:backPlates`, `back_plate_test` |
 
 What they left open is in §3.1, §3.2, §3.3 and §5. The probes are not in the repository yet. Phase 0 puts
 them there as a test.
@@ -48,13 +50,11 @@ Size: S is a day or less, M a few days, L a week or more.
 
 | # | Gap | What happens now | Evidence | Size |
 |---|---|---|---|---|
-| 1 | Back plates (`BackPlateAPI`, new in 26.08) | Not there | Read | M |
-| 2 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
-| 3 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
-| 4 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
-| 5 | `sphereLight` `treatAsPoint`, `cylinderLight` `treatAsLine` | Not read | Read | S |
+| 1 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
+| 2 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
+| 3 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
 
-1 to 3 are things OpenUSD gained in 26.x. 4 and 5 are housekeeping.
+1 and 2 are things OpenUSD gained in 26.x. 3 is housekeeping.
 Nothing known is missing or misplaced any more.
 
 ## 2. What was checked and works
@@ -75,6 +75,11 @@ So that nobody checks it again:
   and instance, with linear Rec.709 and with ACEScg as rendering colour space, also once either is
   said later: in `display_color_test`. Of a mesh that is displaced by its colours, also while it
   deforms: in `displacement_test`.
+- **Points and lines**: a sphere with `treatAsPoint` and a cylinder with `treatAsLine`, with another
+  radius, normalized, with a radius of 0 and with the hint off; the line from its side, from near its
+  end, from below and long and near, against the integral over its length; each behind a small thing
+  that hides a part of the sphere and the cylinder and all of the point and the line; on a rough
+  plane; said later with an input; a line and a sphere together: in `light_test`.
 - **`MotionAPI`**: a blur scale of a half, of two and of nothing on a mesh that slides, a parent's on
   a mesh that changes shape, on one of two meshes, on points and instances that move by velocities,
   on two native instances and on the camera, each against the average of stills at the scaled times;
@@ -93,6 +98,14 @@ So that nobody checks it again:
   and with ACEScg as rendering colour space, also once said later: in `light_test`.
 - **A rect light's `texture:file`**, the way round RenderMan has it, with the light's colour,
   normalized, instanced and set later: rendered, and in `light_test`.
+- **A camera's back plates**: where a plate is against OpenUSD's card of it, as it is, scaled, moved,
+  turned about each axis and all three, with another focus distance, through an orthographic camera
+  and through another camera for a plate that all see; which way up and round; muted, another
+  camera's own, a focus distance of 0, no image; its grade, an image of 8 bits, ACEScg, an image
+  finer than the frame, alpha images of one to four channels; before and behind a square, with a
+  dome, two plates, through a camera two stops up; an image, a scale, a focus distance and the
+  camera's place said later: in `back_plate_test`. And `ucr` with and without `--back-plates`: in
+  `exr_test`.
 - **A camera's exposure**, by `exposure` and by `exposure:iso`, `:time`, `:fStop` and
   `:responsivity`, in the image and its light path AOVs, also once it is edited: rendered, and in
   `exposure_test`.
@@ -256,8 +269,21 @@ axis of `DomeLight_1` (`scene`, `Y`, `Z`) is a turn UsdImaging puts in the light
 - **OptiX and Metal** have the change from the scene observer they share with the CPU, which gives
   them a lat-long as before. Neither was run with it.
 
-**Small ones (5).** `treatAsPoint` makes a sphere light a point whatever its radius, `treatAsLine` a
-cylinder light a line.
+**Points and lines: what is left.** `treatAsPoint` makes a sphere light a point and `treatAsLine` a
+cylinder light a line, as a radius of 0 does (ARCHITECTURE.md §7.2). A cylinder of radius 0 was
+black before. Open:
+
+- **How bright they are** UsdLux does not say. Here the radius and `normalize` no longer count: a
+  point's intensity is its radiant intensity, which is what Arnold's and Gaffer's translators, the
+  Hydra delegate of standalone Cycles and, by what is reported of it, Karma make of the hint. Blender
+  and the Cycles in it agree where `normalize` is off and give a quarter of that where it is on, the
+  limit of a small normalized sphere. For the line there is next to nothing to go by: its intensity
+  is that of all its length seen from its side, by analogy with the point.
+- **An edit of the hint alone** is not seen: UsdImaging tells of a light's `inputs:` and not of
+  `treatAsPoint` or `treatAsLine`. Said with an input, or at load, it is.
+- **A line seen end on**, from a point on its axis, sends nothing.
+- **OptiX and Metal**: the line is in the kernels they share with the CPU. Neither was built or run
+  with it.
 
 ### 3.3 Camera
 
@@ -272,20 +298,31 @@ of the exposed image. Open:
 - **Frames while navigating** are scaled as each is traced. Not run: this machine's build has no
   such frames, so what the first frames after an edit of the exposure look like is not known either.
 
-**Back plates (1).** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11 renamed its
-grade to `luma:slope`, `luma:offset`, `luma:power`). Hydra has `HdCameraSchema::GetBackPlate()` and
-`HdsiBackPlateSceneIndex`, which turns a plate into a mesh and a material. Only Storm registers it.
+**Back plates: what is left.** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11
+renamed its grade to `luma:slope`, `luma:offset`, `luma:power`). A camera's plates are behind the
+image now, where the scene's alpha lets them through (ARCHITECTURE.md §4.10): nothing is traced, a
+plate lights nothing, and its alpha is 1 as a dome's is. On in viewports, off for `ucr` unless
+`--back-plates` (compositing owns plates). The camera's exposure is not for a plate, which is an
+image already. Where a plate is in the frame is compared with the card OpenUSD's
+`HdsiBackPlateSceneIndex` makes of it, which only Storm registers. Open:
 
-Two ways for a path tracer:
-
-- **In the film:** where a camera ray leaves the scene, show the plate. Nothing is traced, and the
-  plate lights nothing, which is what a plate is for. Since #19 a dome the camera sees has alpha 1
-  there; a plate takes the same rule, and `ucr --hide-dome` its counterpart.
-- **As geometry:** take OpenUSD's mesh and make it visible to the camera only, unlit, casting
-  nothing. More to get wrong, and the plate's depth image is still unused.
-
-**In the film.** Off for `ucr` (compositing owns plates), on in viewports. It needs the camera prim,
-as exposure does. A plate is an image already exposed: the camera's exposure is not for it.
+- **A plate is behind everything**, also what is further from the camera than its card. OpenUSD's
+  proposal has a plate rendered as any object, and Storm's card hides what is behind it: with the
+  card at the focus distance that is most of a scene that is in focus. `depth:image`, which is there
+  to say what of the footage is in front, and its three offsets are not read.
+- **A camera that shows a plate shows no dome** behind the scene, also where the plate is clear or
+  ends: a dome the camera sees has alpha 1 (#19), which nothing shows through.
+- **No reflection or glass** has a plate in it, and a plate moved out of focus is not blurred, nor
+  one that moves while the shutter is open.
+- **What a plate says for the first time once there is an image, and `plateVisibility` said later,**
+  are not seen: the last of UsdImaging's scene indices (26.11) goes on giving the camera's plates
+  as they were, where its first gives the new ones. An attribute the stage has already, the focus
+  distance and the camera's place are followed.
+- **The camera prim**, as for exposure: usdcc's free camera has no plates (§5). Whether usdcc's
+  viewport takes the alpha of 1 as it takes a dome's was not tried.
+- **Frames while navigating and denoised viewport frames** go over the plates by the same write.
+  Neither was run.
+- **OptiX and Metal**: no kernel changed. Neither was built or run with it.
 
 Not planned: `clippingPlanes`, lens distortion (`HdLensDistortionSchema`), `dofAspect`, `focusOn` and
 split diopters. ARCHITECTURE.md §4.8 names the last three.
@@ -346,7 +383,7 @@ same points said at those keys. Open:
 
 ### 3.6 New in 26.x
 
-**Particle fields (2).** `UsdVolParticleField` and `ParticleField3DGaussianSplat` (26.03), the
+**Particle fields (1).** `UsdVolParticleField` and `ParticleField3DGaussianSplat` (26.03), the
 Hydra prim type `particleField` with `HdParticleFieldSchema` (26.11), and the `usdSpz` file format
 for `.spz` files.
 
@@ -357,7 +394,7 @@ for `.spz` files.
   schema's `sortingModeHint` has `rayHitDistance` for ray tracers. A project of its own; decide after
   the first step whether anybody wants it.
 
-**Semantic labels (3).** `SemanticsLabelsAPI` puts labels of a taxonomy on prims, inherited down the
+**Semantic labels (2).** `SemanticsLabelsAPI` puts labels of a taxonomy on prims, inherited down the
 hierarchy. They would make a Cryptomatte layer by label, beside object, material and asset.
 
 UsdImaging has no adapter for it, and a render delegate cannot see the stage. The way in is an
@@ -368,7 +405,7 @@ Worth it only if usdcc wants mattes by label.
 implemented in the renderer. Hydra support is under development", and 26.11 has no adapter. Wait for
 Hydra to carry it.
 
-### 3.7 Hydra 2 housekeeping (4)
+### 3.7 Hydra 2 housekeeping (3)
 
 ARCHITECTURE.md §4.3 planned these; none is in the code:
 
@@ -402,25 +439,21 @@ as fast as before.
 **Phase 2: UsdLux and the camera.** Done: the camera's exposure, textured rect lights and the colour
 spaces of lights and of primvars of colours. Their tests (`exposure_test`, `light_test`,
 `display_color_test`) pass on OptiX too, on an RTX 4090. Done after that, and on the CPU only so
-far: a light's shadow controls, the formats of a dome's image, the pole axis of `DomeLight_1` and
-`MotionAPI`'s blur scale.
-
-| Item | Gap | Size |
-|---|---|---|
-| `treatAsPoint`, `treatAsLine` | 5 | S |
+far: a light's shadow controls, the formats of a dome's image, the pole axis of `DomeLight_1`,
+`MotionAPI`'s blur scale, and point and line lights by `treatAsPoint` and `treatAsLine`. Nothing of
+this phase is left.
 
 *Done when* the light probes agree with hdEmbree's UsdLux reference (`enableLighting`) where it has
 the feature, and with the formulas of the UsdLux documentation where it has not. Which way round a
 rect light's texture is was taken from RenderMan, which hdEmbree does not agree with.
 
-**Phase 3: new in 26.x.**
+**Phase 3: new in 26.x.** Done, and on the CPU only so far: back plates behind the image.
 
 | Item | Gap | Size |
 |---|---|---|
-| Particle fields as points | 2 | S |
-| Back plates in the film | 1 | M |
-| Create args, prim ids, `dropCaches` | 4 | S |
-| Semantic labels as a Cryptomatte layer | 3 | M, if wanted |
+| Particle fields as points | 1 | S |
+| Create args, prim ids, `dropCaches` | 3 | S |
+| Semantic labels as a Cryptomatte layer | 2 | M, if wanted |
 
 **Later, each a project of its own:** refitting the deforming meshes that are not cut by size; skinning on the GPU by deferred
 skinning; traced Gaussian splats; a material index per triangle and primvars on subsets; level of
@@ -438,8 +471,8 @@ and deep output, which is why a `deepRaster` product is written flat.
 - **The camera prim.** Exposure and back plates need Hydra to have the camera prim, not matrices
   alone. Final Render gives it. The viewport does so with the `viewport-lens` branch, which
   ARCHITECTURE.md §4.8 names as not merged.
-- **Settings.** `ucr:exposureCompensation` is there, and in the settings' groups under Camera. A switch for
-  back plates in the viewport is not.
+- **Settings.** `ucr:exposureCompensation` and `ucr:backPlates` are there, and in the settings' groups
+  under Camera.
 - **Generative procedurals.** Since 25.11 the application has to resolve them
   (`HDGP_INCLUDE_DEFAULT_RESOLVER=1` gives OpenUSD's own resolver). Not verified whether usdcc does.
 - **OpenExec** is off in UsdImaging since 26.11 unless

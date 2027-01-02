@@ -440,6 +440,43 @@ make it 1.
 `exposure_test` checks each attribute against its scale, the AOVs, an edit, and the same image at
 another exposure with the clamp, with adaptive sampling and with path guiding.
 
+### 4.10 Back plates
+
+`UsdGeomBackPlateAPI` (26.08) puts images on cards that go with a camera: for footage a scene is
+matched to, and for looking through a camera at what it was pointed at. Each plate is at the camera's
+focus distance and as large as the camera's aperture is there, so it fills a frame of the aperture's
+shape and stays sharp; its tweaks scale it, turn it about its middle and move it from there. Hydra has
+them on the camera prim (`HdCameraSchema::GetBackPlate()`).
+
+They are put behind the image, not traced (`hydra/backPlate.h`):
+
+- **Read** by the scene observer for the camera a view is through (`HdUcrReadBackPlates`): the
+  camera's own plates unless `plateVisibility` is `mute`, and those of every other camera that are
+  for `all`. A card is placed as OpenUSD's `HdsiBackPlateSceneIndex` places the mesh it makes of a
+  plate for Storm, which `back_plate_test` compares it with.
+- **An image of them** for the frame (`HdUcrBackdrop`): each pixel takes 16 samples of the cards,
+  the furthest first, through the projection, so a card that is turned or moved is where a mesh
+  would be. The image is read through Hio as a texture is (8 bits are sRGB, all of it in the
+  rendering colour space) and kept with halved copies of itself, of which a sample reads the one
+  as fine as it is. `alpha:image` gives the alpha (its one channel, the second of two, the fourth
+  of four), `luma:slope`, `:offset` and `:power` grade the colour as (c · slope + offset)^power.
+  A plate whose image cannot be read is black, as UsdGeom says. The image is made again only when
+  a plate, the projection or the frame changes: a camera's own plate is the same wherever the
+  camera goes.
+- **Behind the colour buffer:** where the render pass writes the `color` AOV, each pixel goes over
+  the plates by its alpha (`HdUcrRenderBuffer::WriteFloats`), after exposure and after denoising.
+  Alpha is 1 where a plate is. The other AOVs have no plate, and no kernel knows of one: every
+  backend shows the same.
+- **No dome behind the scene** for a camera that shows a plate: where a dome is seen the alpha is
+  1 (§7.2) and nothing could show through. The dome lights the scene as before.
+- **`ucr:backPlates`** is on; `ucr` turns it off unless `--back-plates` or a setting says
+  otherwise, since a final frame's background belongs to compositing.
+
+What this is not: a card in the scene. A plate is behind everything, also what is further away than
+its card, where Storm's mesh hides it; it is in no reflection and behind no glass; it is not blurred
+by the lens or by motion when it is moved out of focus; `depth:image` and its offsets are not read.
+A plate lights nothing in either renderer.
+
 ---
 
 ## 5. Backends
@@ -779,7 +816,13 @@ camera rays ─► intersect ─► sort by material ─► shade_surface[materi
   against that of what it is in. Leaving a thing, the path is in what is left, and its light fades by that
   again. The camera is taken to be in none; shadow rays are stopped by glass as before.
 - **Lights, as built in M3** (`kernel/light/`, `hydra/sceneObserver.cpp`). UsdLux rect, disk,
-  sphere (radius 0: a point light), cylinder, distant and dome lights, and emissive triangles.
+  sphere (radius 0: a point light), cylinder (radius 0: a line light), distant and dome lights, and
+  emissive triangles. UsdLux's hints `treatAsPoint` and `treatAsLine` make a sphere a point and a
+  cylinder a line as a radius of 0 does, whatever their radius and `normalize`: a point's intensity
+  is its radiant intensity, a line's that of all its length seen from its side, and at an angle from
+  its axis the line has the sine of that, as the side of a thin cylinder has. Neither is met by a
+  ray, so a small thing in the way hides all of it. The line is sampled at an even angle as the
+  shaded point sees it.
   Lights are not geometry: camera rays do not see them, other rays add their emission weighted
   against next event estimation. Radiance is intensity · 2^exposure · colour · blackbody
   (`UsdLuxBlackbodyTemperatureAsRgb`), over the surface's area with `normalize`; a distant

@@ -446,6 +446,10 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
 
     // A debug view shows values, not light.
     const float exposure = debugView == "none" ? _renderDelegate->GetExposure(camera) : 1.0f;
+    // The camera's back plates, behind the image. They are images already: nothing is traced for them, and
+    // the exposure is not for them.
+    const std::vector<HdUcrBackPlate> backPlates =
+        debugView == "none" ? _renderDelegate->GetBackPlates(camera) : std::vector<HdUcrBackPlate>();
 
     if (!_lpes || _filmAovs != gathered || _lightGroups != scene->lightGroups)
     {
@@ -479,7 +483,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     const bool restart = device.get() != _device || scene->version != _sceneVersion ||
                          settingsVersion != _settingsVersion || worldToClip != _worldToClip ||
                          shutter != _shutter || frame != _frame || cameraMotion != _cameraMotion ||
-                         !std::equal(lens, lens + 4, _lens) || exposure != _exposure ||
+                         !std::equal(lens, lens + 4, _lens) || exposure != _exposure || backPlates != _backPlates ||
                          region != _region || _filmAovs != gathered ||
                          !std::equal(ndc, ndc + 4, _ndc);
     // What changed is the view or the scene of an image already on screen: someone is working
@@ -497,6 +501,7 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         _cameraMotion = cameraMotion;
         std::copy(lens, lens + 4, _lens);
         _exposure = exposure;
+        _backPlates = backPlates;
         std::copy(ndc, ndc + 4, _ndc);
         _region = region;
         _filmAovs = gathered;
@@ -570,8 +575,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
     request.cryptoMask = cryptoMask;
     const GfMatrix4d worldToView = renderPassState->GetWorldToViewMatrix();
     std::copy(worldToView.data(), worldToView.data() + 16, request.worldToView);
-    request.domeVisibleToCamera = _renderDelegate->GetRenderSetting<bool>(
-        HdRenderSettingsTokens->domeLightCameraVisibility, true);
+    // A plate is what is behind the scene for its camera, in a dome's place.
+    request.domeVisibleToCamera = backPlates.empty() && _renderDelegate->GetRenderSetting<bool>(
+                                                            HdRenderSettingsTokens->domeLightCameraVisibility, true);
     if (debugView == "shadingNormal")
         request.debugView = UCR_DEBUG_VIEW_SHADING_NORMAL;
     else if (debugView == "geometricNormal")
@@ -856,6 +862,9 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         else
             buffer->SetPending(copy);
     };
+    const std::shared_ptr<const std::vector<float>> behind =
+        _backdrop.Get(backPlates, renderPassState->GetWorldToViewMatrix(), renderPassState->GetProjectionMatrix(), ndc,
+                      region.GetWidth(), region.GetHeight(), workingColorSpace);
     for (size_t i = 0; i < bindings.size(); ++i)
     {
         HdUcrRenderBuffer* buffer = buffers[i];
@@ -875,11 +884,12 @@ void HdUcrRenderPass::_Execute(HdRenderPassStateSharedPtr const& renderPassState
         if (restart && region != wholeBuffer)
             buffer->Fill(bindings[i].clearValue);
         if (color && (!_denoised.empty() || _viewport))
-            buffer->WriteFloats(!_denoised.empty() ? _denoised.data() : _viewport, region, 4);
+            buffer->WriteFloats(!_denoised.empty() ? _denoised.data() : _viewport, region, 4, 1,
+                                behind ? behind->data() : nullptr);
         else if (color)
             later(buffer, ucr::kFilmColor,
-                  [buffer, region, block](ucr::FilmView const& film) {
-                      buffer->WriteFloats(film.color, region, 4, block);
+                  [buffer, region, block, behind](ucr::FilmView const& film) {
+                      buffer->WriteFloats(film.color, region, 4, block, behind ? behind->data() : nullptr);
                   });
         else if (lightPath && interactiveFrame)
             buffer->Fill(VtValue(GfVec4f(0.0f)));  // no coverage either: nothing is known here

@@ -124,6 +124,7 @@ HdRenderSettingDescriptorList HdUcrRenderDelegate::GetRenderSettingDescriptors()
         {"Depth of field (as the camera's f-stop and focus distance)", HdUcrSettingsTokens->depthOfField, VtValue(true)},
         {"Exposure (as the camera's exposure, ISO, time, f-stop and responsivity)",
          HdUcrSettingsTokens->exposureCompensation, VtValue(true)},
+        {"Back plates (the camera's, behind the image)", HdUcrSettingsTokens->backPlates, VtValue(true)},
         {"Edge length of refined surfaces in pixels (0 = as the complexity)", HdUcrSettingsTokens->edgePixels,
          VtValue(0.0f)},
         {"Sampling seed", HdUcrSettingsTokens->seed, VtValue(0)},
@@ -410,6 +411,13 @@ float HdUcrRenderDelegate::GetExposure(HdCamera const* camera)
     // :responsivity. A view given as matrices has none of them, and 1.
     const float scale = camera->GetLinearExposureScale();
     return std::isfinite(scale) && scale > 0.0f ? scale : 1.0f;
+}
+
+std::vector<HdUcrBackPlate> HdUcrRenderDelegate::GetBackPlates(HdCamera const* camera)
+{
+    if (!camera || !GetRenderSetting<bool>(HdUcrSettingsTokens->backPlates, true))
+        return {};
+    return _sceneObserver.GetBackPlates(camera->GetId());
 }
 
 std::vector<GfMatrix4d> HdUcrRenderDelegate::GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter)

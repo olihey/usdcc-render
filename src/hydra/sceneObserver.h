@@ -10,6 +10,7 @@
 
 #include "core/dome_map.h"
 #include "core/scene.h"
+#include "hydra/backPlate.h"
 #include "hydra/displacement.h"
 #include "hydra/faceParts.h"
 #include "hydra/shutter.h"
@@ -107,6 +108,9 @@ public:
     // Where a camera prim goes while the shutter is open, as what takes its place at the frame to
     // the one at even times, at most UCR_MAX_CAMERA_KEYS. Empty when it stands still.
     std::vector<GfMatrix4d> GetCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter);
+
+    // The back plates a view through a camera prim shows (hydra/backPlate.h).
+    std::vector<HdUcrBackPlate> GetBackPlates(SdfPath const& camera);
 
     // Whether the active RenderSettings prim turns motion blur off.
     bool IsMotionBlurDisabled();
@@ -262,6 +266,7 @@ private:
 
     // Of the scene index as it is now.
     std::vector<GfMatrix4d> _ReadCameraMotion(SdfPath const& camera, HdUcrShutter const& shutter) const;
+    std::vector<HdUcrBackPlate> _ReadBackPlates(SdfPath const& camera) const;
     bool _ReadMotionBlurDisabled() const;
     bool _ReadDepthOfFieldDisabled() const;
     float _ReadCurrentFrame() const;
@@ -272,6 +277,7 @@ private:
     struct Held
     {
         std::vector<GfMatrix4d> cameraMotion;
+        std::vector<HdUcrBackPlate> backPlates;
         bool motionBlurDisabled = false;
         bool depthOfFieldDisabled = false;
         float currentFrame = 0.0f;
@@ -327,6 +333,7 @@ private:
     std::unordered_map<SdfPath, std::vector<std::array<double, 6>>, SdfPath::Hash> _normalizedLights;
     std::vector<SdfPath> _lightPrims;  // in the order they were read
     std::vector<SdfPath> _volumePaths;  // in the order they were read
+    SdfPathVector _cameras;             // every camera prim: one may have a plate for all to see
     // Volumes, their fields and materials: a change of any reads the volumes again.
     std::unordered_set<SdfPath, SdfPath::Hash> _volumePrims;
     size_t _rebuiltCodeSize = 0;  // of the material programs after the last rebuild

@@ -116,7 +116,9 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
                          (latlong)
                          (mirroredBall)
                          (angular)
-                         (cubeMapVerticalCross));
+                         (cubeMapVerticalCross)
+                         (treatAsPoint)
+                         (treatAsLine));
 
 // Nested instancers deeper than this are cut off; it guards against cycles.
 constexpr int kMaxInstancingDepth = 16;
@@ -656,26 +658,42 @@ bool MakeLight(TfToken const& type, HdContainerDataSourceHandle const& light, Li
     }
     else if (type == HdPrimTypeTokens->sphereLight)
     {
+        // UsdLux's hint that it may be a point makes it one, as a radius of 0 does.
         gpu->type = UCR_LIGHT_SPHERE;
-        gpu->halfU = gpu->halfV = param(HdLightTokens->radius, 0.5f) * float(scaleX + scaleY + scaleZ) / 3.0f;
+        const bool point = param(_tokens->treatAsPoint, 0.0f) != 0.0f;
+        gpu->halfU = gpu->halfV =
+            point ? 0.0f : param(HdLightTokens->radius, 0.5f) * float(scaleX + scaleY + scaleZ) / 3.0f;
         area = 4.0f * float(M_PI) * gpu->halfU * gpu->halfU;
     }
     else
     {
-        // Along local X, emitting from its side.
+        // Along local X, emitting from its side. The hint that it may be a line makes it one, as a radius
+        // of 0 does.
         gpu->type = UCR_LIGHT_CYLINDER;
+        const bool line = param(_tokens->treatAsLine, 0.0f) != 0.0f;
         gpu->halfU = 0.5f * param(HdLightTokens->length, 1.0f) * float(scaleX);
-        gpu->halfV = param(HdLightTokens->radius, 0.5f) * float(scaleY);
+        gpu->halfV = line ? 0.0f : param(HdLightTokens->radius, 0.5f) * float(scaleY);
         area = 2.0f * float(M_PI) * gpu->halfV * 2.0f * gpu->halfU;
     }
     if (gpu->halfU < 0.0f || gpu->halfV < 0.0f)
         return false;
     gpu->area = area;
     // A sphere of radius 0 is a point light whose intensity is radiant intensity.
-    const GfVec3f radiance = normalize && area > 0.0f ? emission / area : emission;
-    put(gpu->radiance, GfVec3d(radiance));
+    GfVec3f radiance = normalize && area > 0.0f ? emission / area : emission;
     // Emitted power: radiance * area * pi for each emitting side, 4 pi intensity for a point.
     gpu->power = Luminance(radiance) * (area > 0.0f ? area * float(M_PI) : 4.0f * float(M_PI));
+    if (gpu->type == UCR_LIGHT_CYLINDER && gpu->halfV == 0.0f)
+    {
+        // A cylinder of radius 0 is a line light whose intensity is radiant intensity as well: that of
+        // all its length, seen from its side. The kernels have it for each unit of length. Seen at an
+        // angle from the axis it has the sine of that, which over all directions comes to pi squared.
+        const float length = 2.0f * gpu->halfU;
+        if (!(length > 0.0f))
+            return false;
+        radiance = emission / length;
+        gpu->power = Luminance(radiance) * length * float(M_PI * M_PI);
+    }
+    put(gpu->radiance, GfVec3d(radiance));
 
     // Shaping (UsdLuxShapingAPI): focus, and a cone. One that cuts nothing off is left out: it is hard
     // and as wide as the directions the light emits in, 90 degrees from its axis for rect and disk
@@ -2277,6 +2295,17 @@ bool HdUcrSceneObserver::_ReadMotionBlurDisabled() const
                                       false);
 }
 
+std::vector<HdUcrBackPlate> HdUcrSceneObserver::GetBackPlates(SdfPath const& camera)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _held ? _held->backPlates : _ReadBackPlates(camera);
+}
+
+std::vector<HdUcrBackPlate> HdUcrSceneObserver::_ReadBackPlates(SdfPath const& camera) const
+{
+    return HdUcrReadBackPlates(_sceneIndex, camera, _cameras);
+}
+
 bool HdUcrSceneObserver::IsDepthOfFieldDisabled()
 {
     std::lock_guard<std::mutex> lock(_mutex);
@@ -2457,6 +2486,7 @@ void HdUcrSceneObserver::Hold(SdfPath const& camera, HdUcrShutter const& shutter
     std::lock_guard<std::mutex> lock(_mutex);
     Held held;
     held.cameraMotion = _ReadCameraMotion(camera, shutter);
+    held.backPlates = _ReadBackPlates(camera);
     held.motionBlurDisabled = _ReadMotionBlurDisabled();
     held.depthOfFieldDisabled = _ReadDepthOfFieldDisabled();
     held.currentFrame = _ReadCurrentFrame();
@@ -3138,11 +3168,14 @@ void HdUcrSceneObserver::_Rebuild(HdRenderIndex* renderIndex)
     std::vector<size_t> toHash;
     std::unordered_map<SdfPath, std::vector<HdSceneIndexPrim>, SdfPath::Hash> subsets;  // of each prim
     _subsetPrims.clear();
+    _cameras.clear();
     for (const SdfPath& path : HdSceneIndexPrimView(_sceneIndex))
     {
         HdSceneIndexPrim prim = _sceneIndex->GetPrim(path);
         if (!prim.dataSource)
             continue;
+        if (prim.primType == HdPrimTypeTokens->camera)
+            _cameras.push_back(path);
         if (prim.primType == HdPrimTypeTokens->geomSubset)
         {
             _subsetPrims.insert(path);
