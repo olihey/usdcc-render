@@ -82,7 +82,8 @@ prints their hashes in both rows); what calls them is compiled for another proce
 The cases, each rendered at 160×160 on both sides:
 
 1. The test scenes at 32 samples (`m1_features`, `m2_materials`, `m2_patterns`, `m3_lights`,
-   `m5_products`, `guiding_room` with path guiding).
+   `m5_products`, `m6_closures`, `m7_lights_and_glass`, `guiding_room` with path guiding). The last but
+   one has a rect light with a texture, a mesh light, glass that overlaps by priority, and ribbons of hair.
 2. Every AOV of `m5_products`: depth, ids, normals, albedos, roughness, light path expressions,
    Cryptomatte.
 3. What each backend does its own way: curves and points, motion blur, depth of field, textures in
@@ -242,6 +243,10 @@ Metal is held to the CPU by the statistical checks; its pixels are not expected 
   or of any tube of OptiX's, slip out about once in a thousand; in Embree's Bezier tubes almost never.
   Only a camera inside a tube with no light inside shows it.
 - **Ends and joints of straight curves**: 0.2% of the pixels of `straight_curves` are apart.
+- **Faces in the same place**: which of two a ray hits is a tie that Embree and OptiX break differently.
+  The prism of `dispersion.usda` stood with its bottom face in the floor: the image was 0.1–0.3% brighter
+  on OptiX, with 3.8% of its pixels apart. 1 mm above the floor they are the same. Scenes that compare
+  backends should have no such faces.
 
 ## Figures
 

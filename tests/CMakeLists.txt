@@ -657,9 +657,10 @@ if(UCR_ENABLE_OPTIX)
     add_test(NAME optix_subdivision_test COMMAND subdivision_test)
     add_test(NAME optix_displacement_test COMMAND displacement_test)
     add_test(NAME optix_face_groups_test COMMAND face_groups_test)
+    add_test(NAME optix_read_ahead_test COMMAND read_ahead_test)
     set(_optix_tests optix_render_pass_test optix_curves_test optix_shapes_test optix_motion_test optix_dof_test optix_light_test optix_aov_test
         optix_bsdf_test optix_shading_env_test optix_lookdev_test optix_medium_test optix_nested_test optix_composite_test optix_edf_test optix_primvar_string_test optix_exr_test optix_mesh_sharing_test
-        optix_subdivision_test optix_displacement_test optix_face_groups_test)
+        optix_subdivision_test optix_displacement_test optix_face_groups_test optix_read_ahead_test)
     if(TARGET volume_test)
         add_test(NAME optix_volume_test COMMAND volume_test)
         list(APPEND _optix_tests optix_volume_test)
@@ -720,15 +721,23 @@ if(UCR_ENABLE_OPTIX)
     # Without the denoised frames: the film in blocks of pixels.
     add_test(NAME optix_interactive_blocks_test
              COMMAND interactive_test "${_scenes}/m1_features.usda" --blocks --size 322x182)
+    # What a mirror shows while things move in front of it, and while the camera does, to the limits of Metal.
+    add_test(NAME optix_interactive_mirror_test COMMAND interactive_test "${_scenes}/mirror_motion.usda"
+             --play 0 --measure 24 --region 0,0,1,0.5 --at-most 0.00005)
+    add_test(NAME optix_interactive_mirror_camera_test COMMAND interactive_test "${_scenes}/mirror_motion.usda"
+             --measure 24 --region 0,0,1,0.5 --at-most 0.00003)
     set(_optix_interactive optix_latency_test optix_interactive_test optix_interactive_lights_test
+        optix_interactive_mirror_test optix_interactive_mirror_camera_test
         optix_interactive_cache_test optix_interactive_instancer_test optix_interactive_odd_size_test
         optix_interactive_light_paths_test optix_interactive_blocks_test)
     ucr_test_env(${_optix_interactive} ENV UCR_VIEWPORT_DENOISE=0 UCR_BACKEND=optix)
     # OIDN on its default device, which is its CUDA one beside an NVIDIA GPU.
     if(_oidn)
         add_test(NAME optix_viewport_denoise_test COMMAND interactive_test "${_scenes}/m3_lights.usda" --denoised)
-        ucr_test_env(optix_viewport_denoise_test ENV UCR_BACKEND=optix)
-        list(APPEND _optix_interactive optix_viewport_denoise_test)
+        add_test(NAME optix_viewport_denoise_light_paths_test COMMAND interactive_test "${_scenes}/m1_features.usda"
+                 --light-paths --denoised)
+        ucr_test_env(optix_viewport_denoise_test optix_viewport_denoise_light_paths_test ENV UCR_BACKEND=optix)
+        list(APPEND _optix_interactive optix_viewport_denoise_test optix_viewport_denoise_light_paths_test)
     endif()
     set_tests_properties(${_optix_interactive} PROPERTIES LABELS gpu)
     # It measures time: nothing may run beside it.
