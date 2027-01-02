@@ -122,7 +122,9 @@ def Xform "World"
             interpolation = "vertex"
         )
         uniform token subdivisionScheme = "none"
-        double3 xformOp:translate = (-0.8, 0, 0.4)
+        # 1 mm above the floor: with its bottom face in the floor, which of the two a ray hits is a tie that
+        # each backend breaks its own way (docs/PARITY.md).
+        double3 xformOp:translate = (-0.8, 0.001, 0.4)
         uniform token[] xformOpOrder = ["xformOp:translate"]
         rel material:binding = </World/Looks/PrismGlass>
     }

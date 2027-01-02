@@ -527,6 +527,7 @@ void testSceneParity(const std::string& scenes)
         {"lights", "m3_lights.usda", {0, 4, 12}, false},
         {"products", "m5_products.usda", {3, 2.5, 5}, false},
         {"closures", "m6_closures.usda", {0, 4, 12}, false},
+        {"lights_and_glass", "m7_lights_and_glass.usda", {0, 4, 12}, false},
         {"guided", "guiding_room.usda", {1.5, 1, 1.5}, true},
     };
     for (const Case& c : cases)
@@ -1277,6 +1278,7 @@ void testConverged(const std::string& scenes, int samples)
         {"lights", "m3_lights.usda", {0, 4, 12}, false},
         {"products", "m5_products.usda", {3, 2.5, 5}, false},
         {"closures", "m6_closures.usda", {0, 4, 12}, false},
+        {"lights_and_glass", "m7_lights_and_glass.usda", {0, 4, 12}, false},
         {"guided", "guiding_room.usda", {1.5, 1, 1.5}, true},
     };
     for (const Case& c : cases)
