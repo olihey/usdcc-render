@@ -175,6 +175,14 @@ Rgb times(const double m[3][3], const Rgb& c)
     return out;
 }
 
+// The published matrices between linear Rec.709 and ACEScg (AP1), with the white of each kept.
+const double toAp1[3][3] = {{0.6130974, 0.3395231, 0.0473795},
+                            {0.0701937, 0.9163539, 0.0134524},
+                            {0.0206156, 0.1095698, 0.8698147}};
+const double fromAp1[3][3] = {{1.7050510, -0.6217921, -0.0832590},
+                              {-0.1302564, 1.1408047, -0.0105483},
+                              {-0.0240034, -0.1289690, 1.1529724}};
+
 // Each channel of the image against the irradiance of a light of radiance 1 times a colour, in the
 // rendering colour space given.
 void expectColor(const std::string& name, const std::string& space, const std::string& light, double irradiance,
@@ -1107,12 +1115,6 @@ int main(int argc, char** argv)
     // temperature is one of linear Rec.709 always. The matrices are the published ones between
     // Rec.709 and ACEScg (AP1), with the white of each kept.
     {
-        const double toAp1[3][3] = {{0.6130974, 0.3395231, 0.0473795},
-                                    {0.0701937, 0.9163539, 0.0134524},
-                                    {0.0206156, 0.1095698, 0.8698147}};
-        const double fromAp1[3][3] = {{1.7050510, -0.6217921, -0.0832590},
-                                      {-0.1302564, 1.1408047, -0.0105483},
-                                      {-0.0240034, -0.1289690, 1.1529724}};
         const Rgb c = {{1.0, 0.2, 0.1}};
         const std::string color = "        color3f inputs:color = (1, 0.2, 0.1)";
         const std::string inAp1 = " (\n            colorSpace = \"lin_ap1_scene\"\n        )\n";
@@ -1201,6 +1203,127 @@ int main(int argc, char** argv)
         };
         expectColor("rect, colour space said later", "", downLight("RectLight", color + "\n"), E, times(fromAp1, c));
         gEdit = nullptr;
+    }
+
+    // Shadow controls (UsdLux's ShadowAPI), which are not physical. The point light and the blocker
+    // of the shadow linking cases: the blocker is halfway, sqrt(2) from the point on the plane.
+    {
+        const std::string blocker =
+            "\n    def Mesh \"Blocker\"\n    {\n"
+            "        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n"
+            "        point3f[] points = [(-1.2, 1, -0.2), (-0.8, 1, -0.2), (-0.8, 1, 0.2), (-1.2, 1, 0.2)]\n    }";
+        const auto point = [&](const std::string& inputs) {
+            return "    def SphereLight \"Light\"\n    {\n        float inputs:radius = 0\n" + inputs +
+                   "        double3 xformOp:translate = (-2, " + std::to_string(H) + ", 0)\n"
+                   "        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }";
+        };
+        const double d = std::sqrt(4.0 + H * H), one = H / (d * d * d), toBlocker = std::sqrt(2.0);
+        const std::string off = "        bool inputs:shadow:enable = 0\n";
+        expect("shadows, on", point("        bool inputs:shadow:enable = 1\n") + blocker, 0.0);
+        expect("shadows, off", point(off) + blocker, one);
+        // No further than a distance from the surface: the blocker is past 1 and within 2.
+        expect("shadows, distance 1", point("        float inputs:shadow:distance = 1\n") + blocker, one);
+        expect("shadows, distance 2", point("        float inputs:shadow:distance = 2\n") + blocker, 0.0);
+        expect("shadows, distance 0", point("        float inputs:shadow:distance = 0\n") + blocker, one);
+        // Over the last part of that distance they fade out: here from 1 to 2, by the power of a gamma.
+        const double fade = 2.0 - toBlocker;
+        const std::string faded = "        float inputs:shadow:distance = 2\n        float inputs:shadow:falloff = 1\n";
+        expect("shadows, falloff", point(faded) + blocker, one * (1.0 - fade));
+        expect("shadows, falloff gamma 2", point(faded + "        float inputs:shadow:falloffGamma = 2\n") + blocker,
+               one * (1.0 - fade * fade));
+        expect("shadows, before the falloff",
+               point("        float inputs:shadow:distance = 4\n        float inputs:shadow:falloff = 1\n") + blocker, 0.0);
+        expect("shadows, falloff without a distance", point("        float inputs:shadow:falloff = 1\n") + blocker, 0.0);
+        // A colour: what the light gives where it is shadowed.
+        const Rgb c = {{0.25, 0.5, 1.0}};
+        const std::string color = "        color3f inputs:shadow:color = (0.25, 0.5, 1)";
+        const std::string inAp1 = " (\n            colorSpace = \"lin_ap1_scene\"\n        )\n";
+        expectColor("shadows, colour", "", point(color + "\n") + blocker, one, c);
+        expectColor("shadows, Rec.709 colour in ACEScg", "lin_ap1_scene", point(color + "\n") + blocker, one,
+                    times(toAp1, c));
+        expectColor("shadows, ACEScg colour in Rec.709", "", point(color + inAp1) + blocker, one, times(fromAp1, c));
+        expect("shadows, colour and off", point(color + "\n" + off) + blocker, one);
+        expect("shadows, colour, falloff", point(color + "\n" + faded) + blocker, one * (1.0 - fade + fade * c.v[0]));
+        // Behind a cut-out of opacity 0.5.
+        const std::string half =
+            "\n    def Material \"Half\"\n    {\n"
+            "        token outputs:mtlx:surface.connect = </World/Half/Surface.outputs:out>\n"
+            "        def Shader \"Surface\"\n        {\n"
+            "            uniform token info:id = \"ND_open_pbr_surface_surfaceshader\"\n"
+            "            float inputs:geometry_opacity = 0.5\n            token outputs:out\n        }\n    }";
+        std::string cutout = blocker;
+        cutout.replace(cutout.find("\n    {\n"), 7,
+                       " (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n    )\n    {\n"
+                       "        rel material:binding = </World/Half>\n");
+        expect("shadows, colour, cut-out", point(color + "\n") + cutout + half, one * (0.5 + 0.5 * c.v[0]));
+        expect("shadows, falloff, cut-out", point(faded) + cutout + half, one * (1.0 - 0.5 * fade));
+        expect("shadows, distance 1, cut-out", point("        float inputs:shadow:distance = 1\n") + cutout + half, one);
+        // With shadow linking: what is not in the collection does not shadow, whatever the colour.
+        expect("shadows, colour, blocker excluded",
+               point(color + "\n        rel collection:shadowLink:excludes = </World/Blocker>\n") + blocker, one);
+        // Said once there is an image.
+        gEdit = [](const UsdStageRefPtr& stage) {
+            stage->GetPrimAtPath(SdfPath("/World/Light"))
+                .CreateAttribute(TfToken("inputs:shadow:enable"), SdfValueTypeNames->Bool)
+                .Set(false);
+        };
+        expect("shadows, off later", point("") + blocker, one);
+        gEdit = [](const UsdStageRefPtr& stage) {
+            stage->GetPrimAtPath(SdfPath("/World/Light")).GetAttribute(TfToken("inputs:shadow:enable")).Set(true);
+        };
+        expect("shadows, on again later", point(off) + blocker, 0.0);
+        gEdit = nullptr;
+
+        // A distant light from the same side, 45 degrees off the normal.
+        const auto distant = [&](const std::string& inputs) {
+            return "    def DistantLight \"Light\"\n    {\n        float inputs:intensity = 1\n" + inputs +
+                   "        float xformOp:rotateZ = 45\n        float xformOp:rotateX = -90\n"
+                   "        uniform token[] xformOpOrder = [\"xformOp:rotateZ\", \"xformOp:rotateX\"]\n    }";
+        };
+        const double sun = std::cos(45.0 * kPi / 180.0);
+        const std::string sharp = "        float inputs:angle = 0\n", wide = "        float inputs:angle = 5\n";
+        expect("shadows, distant", distant(sharp) + blocker, 0.0);
+        expect("shadows, distant, off", distant(sharp + off) + blocker, sun);
+        expect("shadows, distant, distance 1", distant(sharp + "        float inputs:shadow:distance = 1\n") + blocker,
+               sun);
+        expect("shadows, distant 5 deg, off", distant(wide + "        bool inputs:normalize = 1\n" + off) + blocker, sun);
+        expectGuided("shadows, distant 5 deg, off", distant(wide + "        bool inputs:normalize = 1\n" + off) + blocker,
+                     sun);
+        expectColor("shadows, distant, colour", "", distant(sharp + color + "\n") + blocker, sun, c);
+
+        // Lights with a size, which the plane's own rays reach as well: a blocker beside the camera's
+        // view hides part of them, and of the sky, from the point.
+        const std::string beside =
+            "\n    def Mesh \"Blocker\"\n    {\n"
+            "        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n"
+            "        point3f[] points = [(0.15, 1, -0.5), (0.6, 1, -0.5), (0.6, 1, 0.5), (0.15, 1, 0.5)]\n    }";
+        const std::string rect = "        float inputs:width = 1\n        float inputs:height = 1\n";
+        const double E = rectIrradiance(1.0, 1.0, 1.0, H), ball = kPi * (0.3 / H) * (0.3 / H);
+        expect("shadows, rect, off", downLight("RectLight", rect + off) + beside, E);
+        expectGuided("shadows, rect, off", downLight("RectLight", rect + off) + beside, E);
+        expectRough("shadows, rect, off", downLight("RectLight", rect + off) + beside, E);
+        expect("shadows, rect, distance 0.5", downLight("RectLight", rect + "        float inputs:shadow:distance = 0.5\n") + beside, E);
+        expect("shadows, rect, white", downLight("RectLight", rect + "        color3f inputs:shadow:color = (1, 1, 1)\n") + beside, E);
+        std::string higher = beside;
+        higher.replace(higher.find("[(0.15, 1, -0.5)"), std::string("[(0.15, 1, -0.5), (0.6, 1, -0.5), (0.6, 1, 0.5), (0.15, 1, 0.5)]").size(),
+                       "[(0.11, 1.5, -0.5), (0.6, 1.5, -0.5), (0.6, 1.5, 0.5), (0.11, 1.5, 0.5)]");
+        expect("shadows, sphere, off", downLight("SphereLight", "        float inputs:radius = 0.3\n" + off) + higher, ball);
+        expectRough("shadows, sphere, off", downLight("SphereLight", "        float inputs:radius = 0.3\n" + off) + higher,
+                    ball);
+        expect("shadows, dome, off", "    def DomeLight \"Light\"\n    {\n" + off + "    }" + beside, kPi);
+        expectGuided("shadows, dome, off", "    def DomeLight \"Light\"\n    {\n" + off + "    }" + beside, kPi);
+        expect("shadows, dome, distance 0.5", "    def DomeLight \"Light\"\n    {\n        float inputs:shadow:distance = 0.5\n    }" + beside, kPi);
+        expect("shadows, dome, white", "    def DomeLight \"Light\"\n    {\n        color3f inputs:shadow:color = (1, 1, 1)\n    }" + beside, kPi);
+        expect("shadow linking, dome, blocker excluded",
+               "    def DomeLight \"Light\"\n    {\n        rel collection:shadowLink:excludes = </World/Blocker>\n    }" + beside,
+               kPi);
+        // Two lights, one of them without shadows: the other keeps its own.
+        expect("shadows, off for one of two",
+               point(off) + blocker + "\n" +
+                   "    def SphereLight \"Other\"\n    {\n        float inputs:radius = 0\n"
+                   "        double3 xformOp:translate = (-4, " + std::to_string(2.0 * H) + ", 0)\n"
+                   "        uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    }",
+               one);
     }
 
     domes();

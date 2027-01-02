@@ -125,6 +125,10 @@ struct UcrInstanceGpu
 #define UCR_LIGHT_IES 0x2u     // an IES profile in the light data (core/ies.h)
 #define UCR_LIGHT_CAMERA_HIDDEN 0x4u  // a dome camera rays do not see
 #define UCR_LIGHT_TEXTURED 0x8u       // a rect light whose texture scales its radiance at each point
+// Its shadows are not what is in the way makes them (UsdLux's ShadowAPI): shadowColor, shadowDistance and
+// shadowFalloff say what they are. Such a light is sampled at a surface and not found by the rays
+// that pass it, as one whose shadows are linked: those rays stop at all that is in the way.
+#define UCR_LIGHT_SHADOW_CONTROLS 0x10u
 
 struct UcrLightGpu
 {
@@ -169,6 +173,13 @@ struct UcrLightGpu
     float diffuse;
     float specular;
     uint32_t mapParts;  // domes
+    // With UCR_LIGHT_SHADOW_CONTROLS. The share of the light that still arrives where it is shadowed. How
+    // far from a surface something shadows it: 1e30 for any distance, 0 for no shadows at all. And the
+    // last part of that distance, over which shadows fade out by the power of a gamma; 0 for none.
+    float shadowColor[3];
+    float shadowDistance;
+    float shadowFalloff;
+    float shadowFalloffGamma;
 };
 
 // The light tree (kernel/light/light_tree.h) over local lights and emissive triangles: a binary
@@ -305,9 +316,10 @@ struct UcrFrameParams
 
     uint32_t lightCount;
     // Next event estimation picks among the first sampledLightCount lights; the rest (domes of
-    // a constant colour, which BSDF sampling finds as well as anything) only BSDF rays reach.
+    // a constant colour, which BSDF sampling finds as well as anything) only BSDF rays reach. A constant
+    // dome whose shadows are linked or have controls is among the first: its shadow rays are its own.
     uint32_t sampledLightCount;
-    // The first infiniteLightCount lights (distant lights and textured domes) are picked against
+    // The first infiniteLightCount lights (distant lights and the domes that are sampled) are picked against
     // the light tree; the rest up to sampledLightCount are in it.
     uint32_t infiniteLightCount;
     uint32_t emitterCount;  // 0: no tree

@@ -17,7 +17,7 @@ fixes made after that check.
 **The second check.** All probes were rendered again with a build of 95ea12a, which is main less its
 last commit (#39). That commit changes the CPU kernels and nothing in `src/hydra` or `src/core`, and
 its images are byte for byte the ones before it. The 24 commits since the first check closed two
-gaps and left the others as they were. The check found one more, and that and eight others were
+gaps and left the others as they were. The check found one more, and that and nine others were
 closed right after it:
 
 | Was | Now | By |
@@ -33,6 +33,7 @@ closed right after it:
 | A rect light's `texture:file` was ignored: a plain light | Its radiance is its colour times the texture, the way round RenderMan has it | `ucr_light_texture`, `UCR_LIGHT_TEXTURED`, `light_test` |
 | A light's colour, the colour of its temperature and its texture were taken as values of the rendering colour space | Converted from the colour space the attribute, its prim or a prim above says, and from linear Rec.709 where none does | `ReadLightColors`, `LightEmission`, `light_test` |
 | `displayColor` and other primvars of colours were taken as values of the rendering colour space | Converted from the colour space the primvar, its prim or a prim above says, and from linear Rec.709 where none does | `PrimvarColorSpace`, `HdUcrConvertColors`, `display_color_test` |
+| A light's shadow controls (`ShadowAPI`) were ignored | `shadow:enable`, `:distance`, `:falloff`, `:falloffGamma` and `:color` are rendered; such a light is sampled at surfaces and not found by the rays that pass it | `SetLightShadows`, `ucr_shadow_transmittance`, `light_test` |
 
 What they left open is in §3.1, §3.2, §3.3 and §5. The probes are not in the repository yet. Phase 0 puts
 them there as a test.
@@ -45,16 +46,15 @@ Size: S is a day or less, M a few days, L a week or more.
 
 | # | Gap | What happens now | Evidence | Size |
 |---|---|---|---|---|
-| 1 | `ShadowAPI` (`shadow:enable`, `:color`, `:distance`, `:falloff`) | Ignored | Rendered (enable, color) | M |
-| 2 | Dome light: formats other than lat-long, `DomeLight_1` `poleAxis` | Other formats read as lat-long with a warning; pole axis not verified | Read | S-M |
-| 3 | `MotionAPI` `motion:blurScale`, `motion:nonlinearSampleCount` | Not read | Read | S-M |
-| 4 | Back plates (`BackPlateAPI`, new in 26.08) | Not there | Read | M |
-| 5 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
-| 6 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
-| 7 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
-| 8 | `sphereLight` `treatAsPoint`, `cylinderLight` `treatAsLine` | Not read | Read | S |
+| 1 | Dome light: formats other than lat-long, `DomeLight_1` `poleAxis` | Other formats read as lat-long with a warning; pole axis not verified | Read | S-M |
+| 2 | `MotionAPI` `motion:blurScale`, `motion:nonlinearSampleCount` | Not read | Read | S-M |
+| 3 | Back plates (`BackPlateAPI`, new in 26.08) | Not there | Read | M |
+| 4 | Particle fields and Gaussian splats (`ParticleField3DGaussianSplat`, new in 26.03) | Not there | Rendered | S, then L |
+| 5 | Semantic labels (`SemanticsLabelsAPI`) | Not used | Read | M |
+| 6 | Hydra 2 hooks of 26.11 (create args, prim ids, `dropCaches`) | Not used | Read | S |
+| 7 | `sphereLight` `treatAsPoint`, `cylinderLight` `treatAsLine` | Not read | Read | S |
 
-1 to 3 change the look. 4 to 6 are things OpenUSD gained in 26.x. 7 and 8 are housekeeping.
+1 and 2 change the look. 3 to 5 are things OpenUSD gained in 26.x. 6 and 7 are housekeeping.
 Nothing known is missing or misplaced any more.
 
 ## 2. What was checked and works
@@ -75,6 +75,9 @@ So that nobody checks it again:
   and instance, with linear Rec.709 and with ACEScg as rendering colour space, also once either is
   said later: in `display_color_test`. Of a mesh that is displaced by its colours, also while it
   deforms: in `displacement_test`.
+- **A light's shadow controls**: shadows off, a distance, a falloff with and without a gamma, a
+  colour in its colour space, behind a cut-out, with shadow linking, said later, for point, distant,
+  rect, sphere and dome lights, with path guiding and on a rough surface: in `light_test`.
 - **The colour spaces of lights**: a colour's own, its prim's and that of a prim above, an encoded
   colour, the colour of a temperature, and textures of rect lights and domes, with linear Rec.709
   and with ACEScg as rendering colour space, also once said later: in `light_test`.
@@ -201,17 +204,29 @@ has the image mirrored in X: it is not the reference for this. Open:
   noise that a coarser level would not have.
 - **A UDIM set** is not read for a light: it keeps its colour.
 
-**Shadow controls (1).** `HdLightTokens` carries all five. They are not physical, and UsdLux has
-them. In a path tracer:
+**Shadow controls: what is left.** All five inputs of `ShadowAPI` are rendered (ARCHITECTURE.md
+§7.2): `shadow:enable`, `shadow:distance`, `shadow:falloff` with `shadow:falloffGamma`, and
+`shadow:color`. They are not physical. A light that has one is sampled at a surface and gets no
+weight from a path that happens to reach it, or what is in the way would count on one side and not
+the other. Open:
 
-- `shadow:enable` off: the light's shadow rays test nothing. Such a light is then sampled by next
-  event estimation alone; a path that happens to reach it gets no weight, or occluders would count
-  on one side and not the other.
-- `shadow:distance`: the shadow ray ends there. -1 is no limit.
-- `shadow:color`: where the ray is blocked, the light still gives that colour's share.
-- `shadow:falloff`, `shadow:falloffGamma`: a blend over the distance. Last, if at all.
+- **More noise.** Such a light has next event estimation alone, so a large one close to a glossy
+  surface is noisier than without the controls.
+- **Behind glass and in mirrors** the light is met by a ray, which stops at all that is in the way:
+  there its shadows are as without the controls.
+- **Mesh lights** have no controls: their triangles are emitters, not lights.
+- **A volume on the way** dims the light whatever the controls say. Light scattered inside a volume
+  has the controls by the same code as a surface; no test renders it.
+- **The falloff** is by the nearest surface on the shadow ray. The words of UsdLux and of RenderMan's
+  lights were followed; no image of another renderer was compared.
+- **OptiX and Metal** have the change in the kernels they share with the CPU, and two lines each
+  that turn it on for a scene. Neither was built or run with it.
 
-**Dome lights (2).**
+Found on the way and fixed with it: a constant dome with a shadow link was black wherever a surface
+scattered, as only the rays that escape found it and those leave a shadow-linked light alone. It is
+sampled now.
+
+**Dome lights (1).**
 
 - **Formats:** `mirroredBall`, `angular` and `cubeMapVerticalCross` are resampled to lat-long once at
   load, so the kernel keeps one mapping.
@@ -221,7 +236,7 @@ them. In a path tracer:
 - **Portals** (`light:portals`): UsdLux calls them guides for sampling, so a converged image does not
   change. They belong with path guiding, not here.
 
-**Small ones (8).** `treatAsPoint` makes a sphere light a point whatever its radius, `treatAsLine` a
+**Small ones (7).** `treatAsPoint` makes a sphere light a point whatever its radius, `treatAsLine` a
 cylinder light a line.
 
 ### 3.3 Camera
@@ -237,7 +252,7 @@ of the exposed image. Open:
 - **Frames while navigating** are scaled as each is traced. Not run: this machine's build has no
   such frames, so what the first frames after an edit of the exposure look like is not known either.
 
-**Back plates (4).** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11 renamed its
+**Back plates (3).** `BackPlateAPI` is a multiple-apply schema on a camera (26.08; 26.11 renamed its
 grade to `luma:slope`, `luma:offset`, `luma:power`). Hydra has `HdCameraSchema::GetBackPlate()` and
 `HdsiBackPlateSceneIndex`, which turns a plate into a mesh and a material. Only Storm registers it.
 
@@ -292,7 +307,7 @@ plugin (26.08) was read for what a colour that says nothing is: linear Rec.709. 
 
 ### 3.5 Motion
 
-**`MotionAPI` (3).** Since 26.08 it applies to any prim and reaches Hydra.
+**`MotionAPI` (2).** Since 26.08 it applies to any prim and reaches Hydra.
 
 - `motion:blurScale` scales the shutter interval for that prim. It belongs where a prim's sample
   times are made (`AddSampleTimes`, `ShapeKeys`).
@@ -301,7 +316,7 @@ plugin (26.08) was read for what a colour that says nothing is: linear Rec.709. 
 
 ### 3.6 New in 26.x
 
-**Particle fields (5).** `UsdVolParticleField` and `ParticleField3DGaussianSplat` (26.03), the
+**Particle fields (4).** `UsdVolParticleField` and `ParticleField3DGaussianSplat` (26.03), the
 Hydra prim type `particleField` with `HdParticleFieldSchema` (26.11), and the `usdSpz` file format
 for `.spz` files.
 
@@ -312,7 +327,7 @@ for `.spz` files.
   schema's `sortingModeHint` has `rayHitDistance` for ray tracers. A project of its own; decide after
   the first step whether anybody wants it.
 
-**Semantic labels (6).** `SemanticsLabelsAPI` puts labels of a taxonomy on prims, inherited down the
+**Semantic labels (5).** `SemanticsLabelsAPI` puts labels of a taxonomy on prims, inherited down the
 hierarchy. They would make a Cryptomatte layer by label, beside object, material and asset.
 
 UsdImaging has no adapter for it, and a render delegate cannot see the stage. The way in is an
@@ -323,7 +338,7 @@ Worth it only if usdcc wants mattes by label.
 implemented in the renderer. Hydra support is under development", and 26.11 has no adapter. Wait for
 Hydra to carry it.
 
-### 3.7 Hydra 2 housekeeping (7)
+### 3.7 Hydra 2 housekeeping (6)
 
 ARCHITECTURE.md §4.3 planned these; none is in the code:
 
@@ -356,13 +371,13 @@ as fast as before.
 
 **Phase 2: UsdLux and the camera.** Done: the camera's exposure, textured rect lights and the colour
 spaces of lights and of primvars of colours. Their tests (`exposure_test`, `light_test`,
-`display_color_test`) pass on OptiX too, on an RTX 4090.
+`display_color_test`) pass on OptiX too, on an RTX 4090. Done after that, and on the CPU only so
+far: a light's shadow controls.
 
 | Item | Gap | Size |
 |---|---|---|
-| `shadow:enable`, `shadow:distance`, `shadow:color` | 1 | M |
-| Dome formats, `poleAxis`, `treatAsPoint`, `treatAsLine` | 2, 8 | S-M |
-| `motion:blurScale`, `motion:nonlinearSampleCount` | 3 | S-M |
+| Dome formats, `poleAxis`, `treatAsPoint`, `treatAsLine` | 1, 7 | S-M |
+| `motion:blurScale`, `motion:nonlinearSampleCount` | 2 | S-M |
 
 *Done when* the light probes agree with hdEmbree's UsdLux reference (`enableLighting`) where it has
 the feature, and with the formulas of the UsdLux documentation where it has not. Which way round a
@@ -372,10 +387,10 @@ rect light's texture is was taken from RenderMan, which hdEmbree does not agree 
 
 | Item | Gap | Size |
 |---|---|---|
-| Particle fields as points | 5 | S |
-| Back plates in the film | 4 | M |
-| Create args, prim ids, `dropCaches` | 7 | S |
-| Semantic labels as a Cryptomatte layer | 6 | M, if wanted |
+| Particle fields as points | 4 | S |
+| Back plates in the film | 3 | M |
+| Create args, prim ids, `dropCaches` | 6 | S |
+| Semantic labels as a Cryptomatte layer | 5 | M, if wanted |
 
 **Later, each a project of its own:** refitting the deforming meshes that are not cut by size; skinning on the GPU by deferred
 skinning; traced Gaussian splats; a material index per triangle and primvars on subsets; level of

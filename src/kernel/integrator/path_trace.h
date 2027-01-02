@@ -752,9 +752,12 @@ ucr_device_fn UcrLightPicker ucr_light_picker(ucr_constant UcrFrameParams& param
     picker.lights = scene.lights;
     picker.nodes = scene.lightTree;
     picker.emitters = scene.emitters;
-    // Distant lights and textured domes.
-    picker.infiniteCount =
-        ucr_feature_light_type(UCR_LIGHT_DISTANT) || ucr_feature_dome_texture ? params.infiniteLightCount : 0u;
+    // Distant lights and the domes that are sampled: textured ones, and constant ones whose shadows are
+    // linked or have controls.
+    picker.infiniteCount = ucr_feature_light_type(UCR_LIGHT_DISTANT) || ucr_feature_dome_texture ||
+                                   (ucr_feature_light_links && ucr_feature_light_type(UCR_LIGHT_DOME))
+                               ? params.infiniteLightCount
+                               : 0u;
     // The tree holds local lights and emissive triangles.
     picker.emitterCount = ucr_feature_local_lights || ucr_feature_emitters ? params.emitterCount : 0u;
     return picker;
@@ -923,9 +926,12 @@ ucr_device_fn bool ucr_light_on_ray(ucr_private const UcrSceneView& scene, ucr_p
     pdf = 0.0f;
     L = ucr_make_float3(0.0f, 0.0f, 0.0f);  // on every way through, as UcrLightSample in ucr_shade_hit
     // Light linking; a shadow-linked light is left to next event estimation, whose shadow
-    // rays see only the instances that shadow it, unless that cannot sample the direction.
+    // rays see only the instances that shadow it, unless that cannot sample the direction. So is one
+    // with shadow controls, whose shadow rays are not what this ray is.
     if (ucr_feature_light_links &&
-        ((light.lightLinkMask & receiverMask) == 0u || (bsdfPdf > 0.0f && light.shadowLinkMask != UCR_LINK_ALL)))
+        ((light.lightLinkMask & receiverMask) == 0u ||
+         (bsdfPdf > 0.0f &&
+          (light.shadowLinkMask != UCR_LINK_ALL || (light.flags & UCR_LIGHT_SHADOW_CONTROLS) != 0u))))
         return false;
     if (ucr_light_is(light, UCR_LIGHT_DISTANT))
         return escaped && ucr_distant_light_hit(light, direction, L, pdf);
@@ -1396,15 +1402,72 @@ ucr_device_call_fn float ucr_opacity_at(UCR_CALLED_PARAMETERS, float hitT, float
     return slots[UCR_SLOT_GEOMETRY_OPACITY];
 }
 
+// The fraction of light a shadow ray carries over tMax where the light's shadows fade out over the
+// last part of it, falloff, by the power of gamma (UsdLux's shadow:falloff): a surface shadows by
+// how far before the end it is, all of the light before the falloff and none of it at the end. The
+// nearest surface is the one that shadows most, so the ray ends at the first that lets nothing through.
+template <typename Tracer, typename Textures>
+ucr_device_fn float ucr_fading_shadow_transmittance(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene,
+                                                   ucr_private Tracer& tracer, ucr_private Textures& textures,
+                                                   ucr_float3 origin, ucr_float3 direction, float tMax,
+                                                   uint32_t mask, float falloff, float gamma)
+{
+    UCR_STAT(ucr_stats_of(tracer), shadowRays);
+    float transmittance = 1.0f;
+    for (uint32_t i = 0; i <= UCR_MAX_PASS_THROUGH; ++i)
+    {
+        UCR_STAT(ucr_stats_of(tracer), shadowNearestRays);
+        const UcrHit hit = tracer.intersect(origin, direction, tMax, mask);
+        if (!hit.hit)
+            return transmittance;
+        const float strength = pow(clamp((tMax - hit.t) / falloff, 0.0f, 1.0f), gamma);
+        const UcrMaterialGpu material = scene.materials[scene.instances[hit.instance].material];
+        float opacity = 1.0f;
+        if (ucr_feature_cutouts && (material.flags & UCR_MATERIAL_HAS_OPACITY) != 0u)
+        {
+            opacity = material.slots[UCR_SLOT_GEOMETRY_OPACITY];
+            if (ucr_feature_material_code && material.codeCount > 0u)
+            {
+                UCR_STAT(ucr_stats_of(tracer), opacityPrograms);
+                opacity = ucr_opacity_at<Textures>(UCR_CALLED_ARGUMENTS(params, scene, textures), hit.t, hit.u, hit.v,
+                                                   hit.instance, hit.primitive, origin, direction);
+            }
+            opacity = clamp(opacity, 0.0f, 1.0f);
+        }
+        transmittance *= 1.0f - opacity * strength;
+        if (!(opacity < 1.0f) || !(transmittance > 0.0f))
+            return transmittance;
+        const ucr_float3 p = origin + direction * hit.t;
+        origin = ucr_offset_origin(p, direction);
+        tMax -= length(origin - p) + hit.t;
+        if (!(tMax > 0.0f))
+            return transmittance;
+    }
+    return transmittance;
+}
+
 // The fraction of light a shadow ray carries over tMax: 0 behind an opaque surface, else the
-// product of the transparencies of the cut-outs it passes.
+// product of the transparencies of the cut-outs it passes. shadowLight is the light when it has
+// shadow controls (UCR_LIGHT_SHADOW_CONTROLS), UCR_NO_EMITTER otherwise: nothing further from the
+// ray's start than that light's shadow distance shadows it.
 template <typename Tracer, typename Textures>
 ucr_device_fn float ucr_shadow_transmittance(ucr_constant UcrFrameParams& params, ucr_in(UcrSceneView) scene,
                                             ucr_private Tracer& tracer, ucr_private Textures& textures,
-                                            ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask)
+                                            ucr_float3 origin, ucr_float3 direction, float tMax, uint32_t mask,
+                                            uint32_t shadowLight)
 {
     if (ucr_ablated(UCR_ABLATE_NO_SHADOW_RAYS))
         return 1.0f;
+    if (ucr_feature_light_links && shadowLight != UCR_NO_EMITTER)
+    {
+        const UcrLightGpu light = scene.lights[shadowLight];
+        tMax = min(tMax, light.shadowDistance);
+        if (!(tMax > 0.0f))
+            return 1.0f;
+        if (light.shadowFalloff > 0.0f)
+            return ucr_fading_shadow_transmittance(params, scene, tracer, textures, origin, direction, tMax, mask,
+                                                   light.shadowFalloff, light.shadowFalloffGamma);
+    }
     UCR_STAT(ucr_stats_of(tracer), shadowRays);
     // Most shadow rays are clear; the any-hit query says so fastest.
     if (!tracer.occluded(origin, direction, tMax, mask))
@@ -1440,6 +1503,16 @@ ucr_device_fn float ucr_shadow_transmittance(ucr_constant UcrFrameParams& params
     return 0.0f;
 }
 
+// What arrives of a light whose shadow ray carries clear of it: with shadow controls, where it is
+// shadowed, still the share its shadow colour says (UsdLux's shadow:color).
+ucr_device_fn ucr_float3 ucr_shadowed(ucr_in(UcrSceneView) scene, uint32_t shadowLight, float clear)
+{
+    ucr_float3 arrives = ucr_make_float3(clear, clear, clear);
+    if (ucr_feature_light_links && shadowLight != UCR_NO_EMITTER)
+        arrives += ucr_light_vec(scene.lights[shadowLight].shadowColor) * (1.0f - clear);
+    return arrives;
+}
+
 // The point u0, u1 on a light, by its index in the scene or that of an emitter, as a sample from p;
 // pdf 0 when there is none. What shadows the light and what it is in a light path go to shadowMask
 // and lightEnd.
@@ -1456,11 +1529,13 @@ ucr_device_fn UcrLightSample ucr_sample_light(ucr_in(UcrSceneView) scene, ucr_pr
     ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
     ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
     ls.diffuse = ls.specular = 1.0f;
+    ls.shadowLight = UCR_NO_EMITTER;
     if (l == UCR_NO_EMITTER)
     {
         if (ucr_feature_emitters)
             ls = ucr_triangle_sample(scene, scene.emitters[emitter], p, u0, u1);
         ls.diffuse = ls.specular = 1.0f;
+        ls.shadowLight = UCR_NO_EMITTER;
         return ls;
     }
     const UcrLightGpu light = scene.lights[l];
@@ -1476,6 +1551,8 @@ ucr_device_fn UcrLightSample ucr_sample_light(ucr_in(UcrSceneView) scene, ucr_pr
     }
     ls.diffuse = ucr_feature_light_response ? light.diffuse : 1.0f;
     ls.specular = ucr_feature_light_response ? light.specular : 1.0f;
+    ls.shadowLight =
+        ucr_feature_light_links && (light.flags & UCR_LIGHT_SHADOW_CONTROLS) != 0u ? l : UCR_NO_EMITTER;
     shadowMask = ucr_feature_light_links ? light.shadowLinkMask : UCR_LINK_ALL;
     lightEnd = ucr_light_end(light);
     return ls;
@@ -1505,6 +1582,7 @@ ucr_device_fn UcrLightSample ucr_sample_a_light(ucr_constant UcrFrameParams& par
     ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
     ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
     ls.diffuse = ls.specular = 1.0f;
+    ls.shadowLight = UCR_NO_EMITTER;
     return ls;
 }
 
@@ -1531,6 +1609,7 @@ ucr_device_fn UcrLightSample ucr_better_light(ucr_constant UcrFrameParams& param
     ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
     ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
     ls.diffuse = ls.specular = 1.0f;
+    ls.shadowLight = UCR_NO_EMITTER;
     pickPdf = 0.0f;
     float sum = 0.0f, target = 0.0f;
     const bool few = ucr_few_emitters(picker);
@@ -1895,6 +1974,7 @@ struct UcrNext
     ucr_float3 shadowOrigin, shadowDirection;
     float shadowEnd;
     uint32_t shadowMask;
+    uint32_t shadowLight;  // the light when it has shadow controls (UcrLightSample)
     bool lit, above;  // light may come, from the side the geometric normal is on
     bool leaves, goesOn, through, delta, guideVertex;
 };
@@ -1983,6 +2063,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
     next.light = next.shadowOrigin = next.shadowDirection = ucr_make_float3(0.0f, 0.0f, 0.0f);
     next.shadowEnd = 0.0f;
     next.shadowMask = UCR_LINK_ALL;
+    next.shadowLight = UCR_NO_EMITTER;
     next.lit = next.above = next.leaves = next.goesOn = next.through = next.delta = next.guideVertex = false;
 
     UcrSurface surface = ucr_surface_at(scene, hit, path.origin, path.direction);
@@ -2108,6 +2189,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
     float lightDistance = UCR_LIGHT_INFINITE;
     const uint32_t receiverMask = scene.instances[surface.instance].linkMask;
     uint32_t shadowMask = UCR_LINK_ALL;
+    uint32_t shadowLight = UCR_NO_EMITTER;
     uint32_t lightEnd = UCR_LPE_END_EMISSION;
     if (ucr_feature_aovs)
         seen.lightDiffuse = ucr_make_float3(0.0f, 0.0f, 0.0f);
@@ -2192,6 +2274,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
                                                          receiverMask, path.rng, pickPdf, shadowMask, lightEnd);
             toLight = ls.direction;
             lightDistance = ls.distance;
+            shadowLight = ls.shadowLight;
             if (ls.pdf > 0.0f)
             {
                 // All of hair counts as specular, as it does for light path expressions.
@@ -2199,7 +2282,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
                 if (ucr_luminance(f) > 0.0f && ucr_luminance(ls.radiance) > 0.0f)
                 {
                     float w = 1.0f;
-                    if (!ls.delta && shadowMask == UCR_LINK_ALL)
+                    if (!ls.delta && shadowMask == UCR_LINK_ALL && shadowLight == UCR_NO_EMITTER)
                         w = ucr_power_heuristic(pickPdf * ls.pdf, ucr_chiang_hair_pdf(hair, toLight));
                     next.light = path.throughput * f * ls.radiance * (w / (pickPdf * ls.pdf));
                 }
@@ -2229,11 +2312,12 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
                                                          receiverMask, path.rng, pickPdf, shadowMask, lightEnd);
             toLight = ls.direction;
             lightDistance = ls.distance;
+            shadowLight = ls.shadowLight;
             const float cosine = dot(toLight, n);
             if (ls.pdf > 0.0f && cosine > 0.0f && dot(toLight, surface.geometricNormal) > 0.0f &&
                 ucr_luminance(ls.radiance) > 0.0f)
             {
-                const float w = ls.delta || shadowMask != UCR_LINK_ALL
+                const float w = ls.delta || shadowMask != UCR_LINK_ALL || shadowLight != UCR_NO_EMITTER
                                     ? 1.0f
                                     : ucr_power_heuristic(
                                           pickPdf * ls.pdf * float(ucr_light_candidates(params, false)),
@@ -2420,6 +2504,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
         ls.distance = UCR_LIGHT_INFINITE;
         ls.direction = ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
         ls.diffuse = ls.specular = 1.0f;
+        ls.shadowLight = UCR_NO_EMITTER;
         if (!last && params.infiniteLightCount + params.emitterCount > 0u && !ucr_ablated(UCR_ABLATE_NO_NEE))
         {
             lampsSampled = ucr_lamps_sampled_alone(inputs, transmissive, subsurface, guideProb > 0.0f);
@@ -2443,6 +2528,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
                 ls.direction = ucr_make_float3(0.0f, 0.0f, 1.0f);
                 ls.radiance = ucr_make_float3(0.0f, 0.0f, 0.0f);
                 ls.diffuse = ls.specular = 1.0f;
+                ls.shadowLight = UCR_NO_EMITTER;
                 pickPdf = 0.0f;
                 if (chosen.weight > 0.0f)
                 {
@@ -2480,14 +2566,16 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
             }
             toLight = ls.direction;
             lightDistance = ls.distance;
+            shadowLight = ls.shadowLight;
             if (ls.pdf > 0.0f && (transmissive || dot(toLight, surface.geometricNormal) > 0.0f) &&
                 ucr_luminance(ls.radiance) > 0.0f)
             {
-                // A shadow-linked light only comes through here (ucr_lights_along_ray).
+                // A shadow-linked light only comes through here (ucr_lights_along_ray), and one with shadow
+                // controls.
                 query.wanted |= UCR_CLOSURE_LIGHT;
                 const bool lamp = ls.distance < UCR_LIGHT_INFINITE &&
                                   !(ucr_feature_emitters && lightEnd == UCR_LPE_END_EMISSION);
-                if (!ls.delta && shadowMask == UCR_LINK_ALL && !(lampsSampled && lamp))
+                if (!ls.delta && shadowMask == UCR_LINK_ALL && shadowLight == UCR_NO_EMITTER && !(lampsSampled && lamp))
                     query.wanted |= UCR_CLOSURE_LIGHT_PDF;
                 query.toLight = toLight;
                 query.lightDiffuse = ls.diffuse;
@@ -2654,6 +2742,7 @@ ucr_device_hit_fn uint32_t ucr_shade_hit(UCR_CALLED_PARAMETERS, float hitT, floa
     next.shadowDirection = toLight;
     next.shadowEnd = UCR_RAY_FAR;
     next.shadowMask = shadowMask;
+    next.shadowLight = shadowLight;
     if (ucr_feature_aovs)
         seen.lightEnd = lightEnd;
     if (next.lit)
@@ -3097,15 +3186,20 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
                 if (ls.pdf > 0.0f && ucr_luminance(ls.radiance) > 0.0f)
                 {
                     const float phase = ucr_phase(medium.anisotropy, dot(path.direction, ls.direction));
-                    const float w =
-                        ls.delta || shadowMask != UCR_LINK_ALL ? 1.0f : ucr_power_heuristic(pickPdf * ls.pdf, phase);
+                    const bool controlled = ucr_feature_light_links && ls.shadowLight != UCR_NO_EMITTER;
+                    const float w = ls.delta || shadowMask != UCR_LINK_ALL || controlled
+                                        ? 1.0f
+                                        : ucr_power_heuristic(pickPdf * ls.pdf, phase);
                     const float tLight = ls.distance >= UCR_LIGHT_INFINITE ? UCR_RAY_FAR : ls.distance * 0.999f;
-                    const float clear =
-                        ucr_shadow_transmittance(params, scene, tracer, textures, at, ls.direction, tLight, shadowMask);
-                    if (clear > 0.0f)
+                    const float clear = ucr_shadow_transmittance(params, scene, tracer, textures, at, ls.direction,
+                                                                 tLight, shadowMask, ls.shadowLight);
+                    if (clear > 0.0f || controlled)
                     {
-                        const ucr_float3 reached = path.throughput * ls.radiance *
-                                                   (clear * phase * w / (pickPdf * ls.pdf)) *
+                        const float share = clear * phase * w / (pickPdf * ls.pdf);
+                        ucr_float3 shares = ucr_make_float3(share, share, share);
+                        if (controlled)
+                            shares = ucr_shadowed(scene, ls.shadowLight, clear) * (phase * w / (pickPdf * ls.pdf));
+                        const ucr_float3 reached = path.throughput * ls.radiance * shares *
                                                    ucr_volume_transmittance(scene.volumes, params.volumeCount, at,
                                                                             ls.direction, tLight, volumeRng);
                         const ucr_float3 kept =
@@ -3285,10 +3379,13 @@ ucr_device_fn ucr_float3 ucr_path_trace(ucr_constant UcrFrameParams& params,
         // hit, its material and its closure is used up.
         if (next.lit)
         {
-            const float clear = ucr_shadow_transmittance(params, scene, tracer, textures, next.shadowOrigin,
-                                                         next.shadowDirection, next.shadowEnd, next.shadowMask);
-            ucr_float3 transmittance = ucr_make_float3(clear, clear, clear);
-            if (volumes && clear > 0.0f)
+            const float clear =
+                ucr_shadow_transmittance(params, scene, tracer, textures, next.shadowOrigin, next.shadowDirection,
+                                         next.shadowEnd, next.shadowMask, next.shadowLight);
+            // With shadow controls, what is shadowed may still have a share of the light.
+            const bool controlled = ucr_feature_light_links && next.shadowLight != UCR_NO_EMITTER;
+            ucr_float3 transmittance = ucr_shadowed(scene, next.shadowLight, clear);
+            if (volumes && (clear > 0.0f || controlled))
                 transmittance *= ucr_volume_transmittance(scene.volumes, params.volumeCount, next.shadowOrigin,
                                                           next.shadowDirection, next.shadowEnd, volumeRng);
             const ucr_float3 reached = next.light * transmittance;
