@@ -12,7 +12,7 @@ for this plan is in §2.
 | Phase | State |
 |---|---|
 | 1. The pass reaches the scene | Built (`hydra/renderPassSceneIndexPlugin`) |
-| 2. Kernels | Built, on Metal and the CPU. OptiX uses the same kernel code, but could be neither compiled nor run here |
+| 2. Kernels | Built, on Metal, OptiX and the CPU |
 | 3. `ucr` | Built |
 | 4. The rest of UsdRender | Built |
 | 5. usdcc | PR 353, except for what is left in phase 5 below |
