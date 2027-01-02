@@ -392,8 +392,8 @@ it generates.
   be run.
 - **With them:** `m6_closures.usda` takes 16.5 ms, and 15.8 ms with one surface in the place of two on its three
   panels.
-- **Not measured:** the noise that picking adds to the guides of the denoised viewport, and anything on OptiX,
-  whose part was written on a machine that can neither build nor run it.
+- **On OptiX** (RTX 4090) `composite_test` passes, and `parity_test` has the CPU's image of `m6_closures.usda`.
+- **Not measured:** the noise that picking adds to the guides of the denoised viewport, and the times on OptiX.
 
 ## 6. What not to build
 
